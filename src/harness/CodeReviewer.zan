@@ -1,0 +1,277 @@
+// Review staged text without applying it or creating a workspace index.
+using System;
+using System.Text;
+using System.IO;
+using Zan.Security.Cryptography;
+using System.Collections.Generic;
+
+public class CodeReviewer {
+    // Keep code tokens and explicit diagnostic tags only. Comments, sample code in
+    // strings and braces inside literals must not affect executable-code checks.
+    private static string CodeLine(string raw, ref int state) {
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < raw.Length; i++) {
+            char c = raw[i];
+            char next = i + 1 < raw.Length ? raw[i + 1] : ' ';
+            if (state == 1) {
+                if (c == '*' && next == '/') { state = 0; i++; }
+                continue;
+            }
+            if (state != 0) {
+                if (c == '\\') i++;
+                else if (c == state) state = 0;
+                continue;
+            }
+            if (c == '/' && next == '/') break;
+            if (c == '/' && next == '*') { state = 1; i++; text.Append(" "); continue; }
+            if (c == '"' || c == '\'' || c == '`') {
+                state = c;
+                int len = raw.Length - i - 1;
+                string prefix = raw.Substring(i + 1, len > 32 ? 32 : len).Trim().ToLower();
+                bool probe = prefix.StartsWith("[probe]") || prefix.StartsWith("[tmp-probe]") || prefix.StartsWith("[临时探针]") || prefix.StartsWith("[临时调试]");
+                bool debug = prefix.StartsWith("[debug]") || prefix.StartsWith("[dbg]");
+                if (probe || debug) {
+                    // Fingerprint just the marked literal. Trailing comments or a
+                    // second statement must not turn an old log into a new probe.
+                    i++;
+                    int start = i;
+                    while (i < raw.Length && raw[i] != c) {
+                        if (raw[i] == '\\' && i + 1 < raw.Length) i++;
+                        i++;
+                    }
+                    text.Append(probe ? "@PROBE@" : "@DEBUG@").Append(Hex.Encode(Sha256.Hash(raw.Substring(start, i - start))));
+                    if (i < raw.Length) state = 0;
+                } else text.Append("@LITERAL@");
+                continue;
+            }
+            text.Append(c);
+        }
+        return text.ToString().Trim();
+    }
+
+    private static void CheckDiagnostics(string path, int number, string statement, bool web, ReviewReport report) {
+        string code = statement.Trim();
+        if (web && (code == "debugger" || code.EndsWith(") debugger") || code.EndsWith(")debugger"))) {
+            report.AddFinding(new ReviewFinding(path, number, "BLOCK", "DBG008_BREAK", "移除临时 debugger 语句，改用编辑器断点。", "debugger"));
+            return;
+        }
+        if (!code.Contains("(")) return;
+        string compact = code.Replace(" ", "").Replace("\t", "");
+        bool debug = compact.StartsWith("console.debug(") || compact.StartsWith("Debug.WriteLine(");
+        bool output = debug || compact.StartsWith("Console.WriteLine(") || compact.StartsWith("Console.Write(") ||
+            compact.StartsWith("console.log(") || compact.StartsWith("console.warn(") || compact.StartsWith("console.error(");
+        if (!output) return;
+        if (compact.IndexOf("(@PROBE@") == compact.IndexOf("(")) {
+            report.AddFinding(new ReviewFinding(path, number, "BLOCK", "DBG009_PROBE", "发现明确标记的临时探针输出，请移除后再提交。", code));
+        } else if (debug || compact.IndexOf("(@DEBUG@") == compact.IndexOf("(")) {
+            report.AddFinding(new ReviewFinding(path, number, "WARN", "DBG010_LOG", "请核对新增调试输出是否需要长期保留。", code));
+        }
+    }
+
+    // Compare complete, nontrivial Zan method bodies in the reviewed files only.
+    // Keep the literals in the digest so different constants cannot appear identical.
+    private static void RecordBody(List<string> lines, int start, int end, string path, Dictionary<string, string> seen, ReviewReport report) {
+        if (seen == null || end - start < 5 || end - start > 81 || !lines[start - 1].Trim().EndsWith("{") || lines[end - 1].Trim() != "}") return;
+        StringBuilder body = new StringBuilder();
+        int count = 0;
+        for (int i = start; i < end - 1; i++) {
+            string part = lines[i].Trim();
+            if (part.Length == 0 || part.StartsWith("//")) continue;
+            if (body.Length + part.Length > 16384) return;
+            body.Append(part).Append("\n");
+            if (part.EndsWith(";")) count++;
+        }
+        if (count < 4 || body.Length < 80) return;
+        string hash = Hex.Encode(Sha256.Hash(body.ToString()));
+        if (seen.ContainsKey(hash)) {
+            report.AddFinding(new ReviewFinding(path, start, "WARN", "ARCH011_REUSE", "方法体与 " + seen[hash] + " 相同，请核对能否复用。", hash));
+        } else seen.Add(hash, path + ":" + start);
+    }
+
+    // 对单个源码文本执行规则审计
+    public void AuditSource(string filePath, string sourceCode, ReviewReport report) {
+        Inspect(filePath, sourceCode, report, new Dictionary<string, string>());
+    }
+
+    private static void Inspect(string filePath, string sourceCode, ReviewReport report, Dictionary<string, string> seen) {
+        if (sourceCode == null || sourceCode.Length == 0) return;
+        string path = filePath.Replace("\\", "/").ToLower();
+        bool web = path.EndsWith(".js") || path.EndsWith(".ts") || path.EndsWith(".jsx") || path.EndsWith(".tsx");
+        bool zan = path.EndsWith(".zan");
+        if (!zan && !web) return;
+        string fullPath = "/" + path;
+        bool production = !fullPath.Contains("/tests/") && !fullPath.Contains("/test/") && !fullPath.Contains("/__tests__/") &&
+            !path.Contains(".test.") && !path.Contains(".spec.");
+        int state = 0;
+        string pendingCall = "";
+
+        List<string> lines = sourceCode.Replace("\r\n", "\n").Split('\n');
+
+        // 规则 5: [ARCH005] 单文件行数暴增失控检测 (God File 反模式)
+        if (lines.Count > 600) {
+            report.AddFinding(new ReviewFinding(
+                filePath, 1, "WARN", "ARCH005_FILE_OVERSIZED",
+                "单源码文件行数达到 " + lines.Count + " 行 (阈值 600 行)！违背高内聚单一职责原则，必须按业务领域或模块拆分文件。",
+                "file"
+            ));
+        }
+
+        int currentMethodStartLine = 0;
+        string currentMethodSig = "";
+        int braceDepth = 0;
+        int entityStringFieldCount = 0;
+        string currentClassHeader = "";
+        // Reuse the same comment/string masking and brace depth as the method audit.
+        string stem = Path.GetFileNameWithoutExtension(filePath);
+        bool checkName = zan && production && stem != "main" && stem != "lib" && !stem.EndsWith(".g") &&
+            !("/" + path.Replace("\\", "/")).Contains("/generated/");
+        string primary = "";
+        int primaryLine = 0;
+
+        for (int i = 0; i < lines.Count; i++) {
+            int lineNum = i + 1;
+            string rawLine = lines[i];
+            string line = CodeLine(rawLine, ref state);
+            if (line.Length == 0) continue;
+            if (checkName && braceDepth == 0 && line.StartsWith("public ")) {
+                string name = RepoMap.TypeName(line);
+                if (name.Length > 0) {
+                    if (primary.Length > 0 || name == stem || line.Contains("} public ") ||
+                        (line.Contains("partial ") && stem.StartsWith(name + "."))) checkName = false;
+                    primary = name;
+                    primaryLine = lineNum;
+                }
+            }
+            if (production) {
+                if (line.Contains("debugger") || line.Contains("console.") || line.Contains("Console.") || line.Contains("Debug.") || pendingCall.Length > 0) {
+                    string calls = pendingCall + line;
+                    pendingCall = "";
+                    foreach (string item in calls.Replace("{", ";").Replace("}", ";").Split(';')) {
+                        string part = item.Trim();
+                        if (part.EndsWith("(") && part.Length < 60) pendingCall = part;
+                        else CheckDiagnostics(filePath, lineNum, part, web, report);
+                    }
+                }
+            }
+            if (!zan) continue;
+
+            // 规则 1: [ARC001] static 可变容器持有风险 (易引发退出期 ARC 循环引用警告)
+            if (line.Contains("static ") && (line.Contains("List<") || line.Contains("Dictionary<") || line.Contains("HashSet<"))) {
+                report.AddFinding(new ReviewFinding(
+                    filePath, lineNum, "WARN", "ARC001_STATIC_LEAK",
+                    "在 static 静态字段中持有长生命周期可变集合，可能在程序退出时产生 ARC 泄漏告警，建议移至实例字段。",
+                    line
+                ));
+            }
+
+            // 规则 2: [NULL002] 裸空链式调用高危隐患 (Zan 强空安全崩溃风险)
+            if (line.Contains(".Get(") && (line.Contains(").Str") || line.Contains(").Length") || line.Contains(").ToInt("))) {
+                report.AddFinding(new ReviewFinding(
+                    filePath, lineNum, "BLOCK", "NULL002_UNCHECKED_CHAIN",
+                    "严禁在可能返回 null 的 .Get(...) 调用后直接链式访问成员，必须先赋给局部变量进行判空保护。",
+                    line
+                ));
+            }
+
+            // 规则 3: [SEC003] 未受控外部命令拼接风险
+            if ((line.Contains("SafeExec.Run(") || line.Contains("Process.Run(")) && line.Contains("+") && !line.Contains("EscapeArgument")) {
+                report.AddFinding(new ReviewFinding(
+                    filePath, lineNum, "WARN", "SEC003_CMD_INJECTION",
+                    "命令行参数拼接未显式使用 SafeExec.EscapeArgument 进行转义，存在路径或字符注入隐患。",
+                    line
+                ));
+            }
+
+            // 规则 4: [TMP004] 野生临时文件落盘反模式
+            if (line.Contains("File.") && (rawLine.Contains(".new.") || rawLine.Contains(".tmp.") || rawLine.Contains("_scratch_temp"))) {
+                report.AddFinding(new ReviewFinding(
+                    filePath, lineNum, "WARN", "TMP004_WILD_ARTIFACT",
+                    "检测到野临时文件命名模式，Zan 规范要求所有未落盘修改必须驻留 MemVfs，严禁在工程目录生成野文件。",
+                    line
+                ));
+            }
+
+            // 规则 7: [DATA007] 高密度扫描负载的测量建议
+            if (line.StartsWith("class ") || line.StartsWith("public class ") || line.StartsWith("struct ")) {
+                currentClassHeader = line;
+                entityStringFieldCount = 0;
+            }
+            if ((currentClassHeader.Contains("Model") || currentClassHeader.Contains("Entity") || currentClassHeader.Contains("Record")) &&
+                (line.Contains("public string ") || line.Contains("string "))) {
+                entityStringFieldCount++;
+                if (entityStringFieldCount >= 4) {
+                    report.AddFinding(new ReviewFinding(
+                        filePath, lineNum, "WARN", "DATA007_UNALIGNED_MODEL",
+                        "检测到实体模型中大量堆叠变长 string 字段 (已达 " + entityStringFieldCount + " 个)。若大量重复文本影响热路径，先测量实际内存和扫描成本，再评估分离冷字段或复用字符串。普通业务模型优先保持可读性。",
+                        line
+                    ));
+                    entityStringFieldCount = 0; // 避免重复泛滥报警
+                }
+            }
+
+            // 规则 6: [ARCH006] 单方法千行面条代码检测 (Monster Method 反模式)
+            bool isMethodDef = (line.Contains("public ") || line.Contains("private ") || line.Contains("static ") || line.Contains("void ")) &&
+                               line.Contains("(") && line.Contains(")") && !line.Contains(";") && !line.Contains("class ") && !line.Contains("delegate ");
+            if (isMethodDef && braceDepth <= 1 && currentMethodStartLine == 0) {
+                currentMethodStartLine = lineNum;
+                currentMethodSig = line;
+            }
+
+            for (int c = 0; c < line.Length; c++) {
+                if (line[c] == '{') braceDepth++;
+                else if (line[c] == '}') {
+                    braceDepth--;
+                    if (braceDepth <= 1 && currentMethodStartLine > 0) {
+                        if (production) RecordBody(lines, currentMethodStartLine, lineNum, filePath, seen, report);
+                        int methodLen = lineNum - currentMethodStartLine + 1;
+                        if (methodLen > 80) {
+                            report.AddFinding(new ReviewFinding(
+                                filePath, currentMethodStartLine, "WARN", "ARCH006_METHOD_OVERSIZED",
+                                "检测到超长面条方法 (达到 " + methodLen + " 行，上限 80 行)！方法过于臃肿，严禁通篇顺序硬编码，必须按照单一职责提取私有子方法或独立计算模块。",
+                                currentMethodSig
+                            ));
+                        }
+                        currentMethodStartLine = 0;
+                    }
+                }
+            }
+        }
+        if (checkName && primary.Length > 0 && braceDepth == 0) {
+            report.AddFinding(new ReviewFinding(filePath, primaryLine, "WARN", "ARCH012_TYPE_FILENAME",
+                "主类型 " + primary + " 与文件名不一致，建议使用 " + primary + ".zan 并核对路径引用。", primary));
+        }
+    }
+
+    // Count occurrences per file and rule. Moving old code must not create a new
+    // violation, while a second copy of a flagged statement must still be caught.
+    public ReviewReport AuditVfsDirtyFiles(MemVfs vfs, List<string> selected = null) {
+        ReviewReport result = new ReviewReport();
+        if (vfs == null) return result;
+        Dictionary<string, string> beforeBodies = new Dictionary<string, string>();
+        Dictionary<string, string> afterBodies = new Dictionary<string, string>();
+        List<string> paths = vfs.GetDirtyPaths();
+        paths.Sort();
+        foreach (string path in paths) {
+            if (selected != null && !selected.Contains(path)) continue;
+            string after = vfs.ReadText(path);
+            if (after == null) continue;
+            string before = vfs.OriginalText(path);
+            ReviewReport old = new ReviewReport();
+            ReviewReport current = new ReviewReport();
+            Inspect(path, before, old, beforeBodies);
+            Inspect(path, after, current, afterBodies);
+            Dictionary<string, int> counts = new Dictionary<string, int>();
+            foreach (ReviewFinding f in old.findings) {
+                string key = f.ruleId + "|" + f.snippet;
+                if (!counts.ContainsKey(key)) counts.Add(key, 0);
+                counts[key] = counts[key] + 1;
+            }
+            foreach (ReviewFinding f in current.findings) {
+                string key = f.ruleId + "|" + f.snippet;
+                if (counts.ContainsKey(key) && counts[key] > 0) { counts[key] = counts[key] - 1; continue; }
+                result.AddFinding(f);
+            }
+        }
+        return result;
+    }
+}

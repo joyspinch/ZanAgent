@@ -1,0 +1,13 @@
+public class SymbolDef {
+    public string kind;   // "type", "fn"
+    public string name;
+    public int line;
+    public string signature;
+
+    public SymbolDef(string kind, string name, int line, string signature) {
+        this.kind = kind;
+        this.name = name;
+        this.line = line;
+        this.signature = signature;
+    }
+}

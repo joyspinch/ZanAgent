@@ -1,0 +1,1946 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Zan Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="assets/zan.svg">
+  <script>
+    // Apply the desktop preference before loading styles or starting Monaco.
+    if (/^#theme=(light|dark)$/.test(location.hash)) {
+      document.documentElement.dataset.theme = location.hash.slice(7);
+    } else {
+      try {
+        if (localStorage.getItem('zan_workbench_theme') === 'light') document.documentElement.dataset.theme = 'light';
+      } catch (_) {}
+    }
+  </script>
+  <link rel="stylesheet" href="assets/monaco/vs/editor/editor.main.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- 顶部多行主导航与状态指示栏（彻底解决信息密度过高导致的挤压换行） -->
+  <header class="app-header app-header-container" data-zan-drag>
+    <!-- 第一行：品牌、工作区管理与全局窗口控制 -->
+    <div class="app-header-main" data-zan-drag>
+      <div class="header-left">
+        <div class="app-brand" data-no-drag title="Zan Workbench · LSP / DAP / Publish / Multi-Agent Team">
+          <img class="brand-icon" src="assets/zan.svg" alt="" width="24" height="24">
+          <span class="brand-title">Zan Workbench</span>
+        </div>
+
+        <!-- 工作区/项目切换器 -->
+        <div class="workspace-selector" data-no-drag>
+          <button id="btnToggleLeftSidebar" class="btn btn-xs btn-ghost" title="收起/展开左侧任务列表与文件树" style="padding: 2px 7px; font-size: 11px; color: var(--text-muted);">◨ 侧栏</button>
+          <button type="button" class="project-drawer-trigger" id="projectDrawerTrigger" aria-controls="projectDrawerPanel" aria-expanded="false" title="切换工程、新建或挂载目录">
+            <span class="proj-badge-icon" data-wb-icon="package" aria-hidden="true"></span>
+            <span class="proj-current-name" id="currentProjectBadge">主工程</span>
+            <span class="proj-caret">▾</span>
+          </button>
+          <button id="btnOpenCreateProjModal" class="btn btn-xs btn-ghost" title="从模板新建 Zan 工程">＋ 新建</button>
+          <select id="projectSelect" style="display: none;"></select>
+          <select id="headerProjectSelect" style="display: none;"></select>
+          
+          <!-- 精致工作区项目管理下拉面板 (Project Drawer) -->
+          <div class="project-drawer-panel" id="projectDrawerPanel" style="display: none;">
+            <div class="drawer-header">
+              <span class="drawer-title">工程 (<span id="projectCountTag">1</span>)</span>
+              <div style="display: flex; gap: 6px;">
+                <button class="btn btn-xs btn-primary" id="btnDrawerCreateProj">新建工程</button>
+                <button class="btn btn-xs btn-outline" id="btnDrawerAddProj">挂载目录</button>
+              </div>
+            </div>
+            <span class="font-mono drawer-path" id="topProjRoot" title="当前工程完整路径">-</span>
+            <div class="drawer-search-bar">
+              <input type="text" id="projectSearchInput" class="drawer-search-input" placeholder="输入关键字过滤工程名称或物理路径..." />
+            </div>
+            <div class="drawer-project-list" id="drawerProjectList">
+              <!-- 动态渲染项目列表卡片 (包含当前选中高亮、物理路径、卸载/移除按钮) -->
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 中间视窗模式切换 Tabs -->
+      <div class="header-center" data-no-drag>
+        <button class="mode-tab-btn active" id="btnModeEditor" title="Zan 多标签编码、VS 风格智能提示与 DAP 调试台">
+          <span>代码调试</span>
+        </button>
+        <button class="mode-tab-btn" id="btnModeDesigner" title="可视化 WinForms 风格窗口设计器 (拖拽控件、属性面板、实时生成 Zan.Gui 代码)">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M1.75 2h12.5c.966 0 1.75.784 1.75 1.75v8.5A1.75 1.75 0 0114.25 14H1.75A1.75 1.75 0 010 12.25v-8.5C0 2.784.784 2 1.75 2zM1.5 5.5v6.75c0 .138.112.25.25.25h12.5a.25.25 0 00.25-.25V5.5h-13zm0-1.75V4h13v-.25a.25.25 0 00-.25-.25H1.75a.25.25 0 00-.25.25z"/></svg>
+          <span>窗口设计</span>
+        </button>
+        <button class="mode-tab-btn" id="btnModeWorkbench" title="切换至 AI 对话与开发主视窗">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M2.75 2.5a.25.25 0 00-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 01.75.75v2.19l2.72-2.04a.75.75 0 01.45-.15h5.33a.25.25 0 00.25-.25v-7.5a.25.25 0 00-.25-.25H2.75zM1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0113.25 12H8.54l-3.59 2.693A.75.75 0 013.75 14v-2H2.75A1.75 1.75 0 011 10.25v-7.5z"/></svg>
+          <span>AI 助手</span>
+        </button>
+        <button class="mode-tab-btn" id="btnModeTopology" title="切换至任务进度路线图">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M5.5 2.5a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0zM15.5 2.5a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0zM10.5 13.5a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0zM3.83 4.5a3.99 3.99 0 003.34 2.5h1.66a3.99 3.99 0 003.34-2.5h-1.55a2.49 2.49 0 01-1.79 1.5H7.17a2.49 2.49 0 01-1.79-1.5H3.83zM7.25 8v3h1.5V8h-1.5z"/></svg>
+          <span>任务看板</span>
+        </button>
+      </div>
+
+      <!-- 右侧控制区 -->
+      <div class="header-right" data-no-drag>
+        <button id="btnToggleTheme" class="btn btn-xs btn-ghost theme-toggle-btn" title="切换亮色 / 暗色主题">暗色</button>
+        <button id="btnToggleRightSidebar" class="btn btn-xs btn-outline" title="收起/展开右侧代码变更 (Diff)">变更</button>
+        <button id="btnToggleWorker" class="btn btn-xs btn-outline" title="开启/暂停 AI 智能体后台自动执行">托管: OFF</button>
+        <button id="btnOpenLlmModal" class="btn btn-xs btn-ghost" aria-label="模型与团队" title="模型与团队设置" data-wb-icon="gear"></button>
+        <button id="btnTogglePipeline" class="btn btn-xs btn-ghost" title="展开/收起 AI 内部工具能力面板" style="display: none;">内部工具</button>
+        <button id="btnRefresh" class="btn btn-xs btn-ghost" aria-label="刷新状态" title="刷新状态">↻</button>
+        <div class="window-controls">
+          <button class="win-btn" id="btnMin" title="最小化">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+          </button>
+          <button class="win-btn" id="btnMax" title="最大化/还原">
+            <svg id="svgWinMax" width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" stroke="currentColor" stroke-width="1.2" fill="none" rx="1"/></svg>
+          </button>
+          <button class="win-btn close" id="btnClose" title="关闭">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 第二行：实时流动的 Agent 研发流水线状态条（清晰呈现当前所处开发环节与角色模型） -->
+    <div class="agent-flow-bar" id="agentFlowBar" data-no-drag data-stage="idle">
+      <div class="flow-pipeline-steps" id="flowPipelineSteps" title="点击切换到任务看板查看完整 DAG 拓扑">
+        <div class="flow-step" data-step="architect">
+          <span class="flow-dot"></span>
+          <span class="flow-step-icon" data-wb-icon="organization" aria-hidden="true"></span>
+          <span class="flow-step-label">架构规划</span>
+        </div>
+        <div class="flow-connector" data-conn="1"><span class="flow-stream"></span></div>
+        <div class="flow-step" data-step="coding">
+          <span class="flow-dot"></span>
+          <span class="flow-step-icon" data-wb-icon="device-desktop" aria-hidden="true"></span>
+          <span class="flow-step-label">沙箱开发</span>
+        </div>
+        <div class="flow-connector" data-conn="2"><span class="flow-stream"></span></div>
+        <div class="flow-step" data-step="testing">
+          <span class="flow-dot"></span>
+          <span class="flow-step-icon" data-wb-icon="beaker" aria-hidden="true"></span>
+          <span class="flow-step-label">测试门禁</span>
+        </div>
+        <div class="flow-connector" data-conn="3"><span class="flow-stream"></span></div>
+        <div class="flow-step" data-step="auditing">
+          <span class="flow-dot"></span>
+          <span class="flow-step-icon" data-wb-icon="search" aria-hidden="true"></span>
+          <span class="flow-step-label">独立审计</span>
+        </div>
+        <div class="flow-connector" data-conn="4"><span class="flow-stream"></span></div>
+        <div class="flow-step" data-step="committing">
+          <span class="flow-dot"></span>
+          <span class="flow-step-icon" data-wb-icon="save" aria-hidden="true"></span>
+          <span class="flow-step-label">原子落盘</span>
+        </div>
+      </div>
+      <div class="flow-live-status">
+        <span class="flow-role-pill" id="flowRolePill">待命中</span>
+        <span class="flow-detail-text" id="flowDetailText">研发团队已就绪 · 点击「托管」或在 AI 助手发起任务即可实时追踪全流程</span>
+        <button type="button" class="btn btn-xs btn-ghost flow-team-btn" id="btnFlowOpenTeam" title="查看与配置多模型团队分工">团队分工</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 第三行：Zan 官方工具链控制台 (按需折叠抽屉，默认隐身不占主舞台空间) -->
+  <div class="zan-pipeline-toolbar" id="zanPipelineToolbar" data-no-drag style="display: none;">
+    <!-- 第一排：AI 语言服务、生态与深度调试底座 -->
+    <div class="pipeline-toolbar-row">
+      <div class="pipeline-group">
+        <span class="pipeline-group-title">工程生态:</span>
+        <button id="btnZanScaffold" class="btn btn-xs btn-outline font-mono" title="从 SDK 或本地模板新建工程">脚手架</button>
+        <button id="btnZanApiSearch" class="btn btn-xs btn-outline font-mono" title="查阅 Zan 官方标准库与 SDK 符号真实签名 (zanc --api)">API 查阅</button>
+      </div>
+      <div class="pipeline-divider"></div>
+      <div class="pipeline-group">
+        <span class="pipeline-group-title">语言服务与调试底座:</span>
+        <button id="btnZanLsp" class="btn btn-xs btn-outline font-mono" title="官方语言服务协议符号查阅 (zan-lsp)">LSP 符号</button>
+        <button id="btnZanDebug" class="btn btn-xs btn-outline font-mono" title="原生调试与 GDB 崩溃源级堆栈溯源 (zan-dap / gdb)">GDB 调试</button>
+        <button id="btnZanLeaks" class="btn btn-xs btn-outline font-mono" title="ARC 静态内存泄漏与未释放对象扫描 (zanc --check-leaks)">内存检漏</button>
+        <button id="btnZanIr" class="btn btn-xs btn-outline font-mono" title="生成 LLVM IR 底层表示与内存布局 (zanc --emit-ir)">LLVM IR</button>
+      </div>
+      <div class="pipeline-right-hints">
+        <span style="color: var(--accent); font-size: 11px; font-weight: 500;">AI 智能体原生受控工具底座 (支持人工旁路点验)</span>
+      </div>
+    </div>
+
+    <!-- 第二排：质量验证、无头验收与构建交付 -->
+    <div class="pipeline-toolbar-row">
+      <div class="pipeline-group">
+        <span class="pipeline-group-title">质量与自愈:</span>
+        <button id="btnZanCheck" class="btn btn-xs btn-outline font-mono" title="Zan 官方编译器快速语法与类型检查 (zanc --gen-meta nul)">语法快检</button>
+        <button id="btnZanTest" class="btn btn-xs btn-outline font-mono" title="执行 tests/ 自动化单元测试套件">单元测试</button>
+        <button id="btnZanUiAccept" class="btn btn-xs btn-outline font-mono" title="对当前工程执行无头 GUI 仿真布局与 Web 探测验收 (/test ui, /test web)">自动化验收</button>
+      </div>
+      <div class="pipeline-divider"></div>
+      <div class="pipeline-group">
+        <span class="pipeline-group-title">构建交付:</span>
+        <button id="btnZanPack" class="btn btn-xs btn-outline font-mono" title="静态 Web 资源资产编译打包为 WebAssets.zan">资源打包</button>
+        <button id="btnZanBuild" class="btn btn-xs btn-primary font-mono" title="全量构建并发布原生二进制 (bin/*.exe)">构建发布</button>
+      </div>
+      <div class="pipeline-right-hints">
+        <span>终端快捷指令: <code class="font-mono">/lsp</code> · <code class="font-mono">/debug</code> · <code class="font-mono">/leaks</code> · <code class="font-mono">/heal</code> · <code class="font-mono">/review</code> · <code class="font-mono">/plan</code></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 三栏工作台主体 -->
+  <main class="harness-workbench">
+    <!-- 左侧栏：会话管理与 Todo 规划清单 -->
+    <aside class="sidebar-left">
+      <!-- 侧边栏模式切换 Tab -->
+      <div class="sidebar-tabs">
+        <button class="tab-btn active" id="tabNavTasks" data-tab="tasks">任务清单</button>
+        <button class="tab-btn" id="tabNavFiles" data-tab="files">文件树</button>
+        <button class="tab-btn" id="tabNavSessions" data-tab="sessions">会话历史</button>
+      </div>
+
+      <!-- 任务规划列表视图 -->
+      <div class="sidebar-view" id="viewTasks">
+        <div class="sub-bar">
+          <div class="filter-group">
+            <button class="filter-chip active" data-filter="all" title="查看全部任务">全部</button>
+            <button class="filter-chip" data-filter="P0" title="P0 阻塞级优先级">P0</button>
+            <button class="filter-chip" data-filter="P1" title="P1 核心功能">P1</button>
+            <button class="filter-chip" data-filter="P2" title="P2 次要支持">P2</button>
+          </div>
+          <div class="task-action-btns">
+            <button id="btnSyncTasksMd" class="btn btn-xs btn-outline font-mono" title="核对 TASKS.md 中的需求变更，同步本地进度">同步</button>
+            <button id="btnOpenNewTaskModal" class="btn btn-xs btn-primary font-mono" title="新建工程攻坚任务">+ 任务</button>
+          </div>
+        </div>
+        <div class="sidebar-search-box">
+          <input type="text" id="taskSearchInput" class="sidebar-search-input" placeholder="搜索编号、标题、需求或命令…" />
+        </div>
+
+        <div style="display:flex; align-items:center; flex-wrap:wrap; gap:5px 8px; padding:0 12px 8px; font-size:12px; color:var(--text-secondary);">
+          <label for="workerCount" title="当前应用会话生效，暂停托管后可调整。相同文件的任务会排队。">并发上限</label>
+          <select id="workerCount" class="form-control" style="width:auto; font-size:12px; padding:3px 5px;" title="内存紧张时建议选择 1 个">
+            <option value="1">1 个 · 省资源</option><option value="2" selected>2 个</option><option value="3">3 个</option><option value="4">4 个</option>
+          </select>
+          <label style="display:flex;align-items:center;gap:3px" title="根据整机 CPU 和可用内存调整下一批并发数，已开始的任务继续执行。关闭后按上限派发。"><input type="checkbox" id="workerAuto" checked autocomplete="off" />自动调节</label>
+          <span id="workerActivity" aria-live="polite" style="flex-basis:100%"></span>
+          <span id="workerResources" title="整机负载，仅在本机显示。CPU 需要两次采样。"></span>
+          <details id="workerCommands" style="flex-basis:100%;line-height:1.65" hidden>
+            <summary style="cursor:pointer" title="本次启动以来由 Agent 命令执行器管理的作业，包含测试和验收。统计不保存命令参数、文件路径和输出正文。">命令统计</summary>
+            <div id="workerCommandTotals" style="white-space:pre-line"></div>
+          </details>
+        </div>
+        <details id="taskTracking">
+          <summary aria-live="polite" title="项目总进度、需求变更与文档核对"></summary>
+          <div id="taskSyncNotice"></div>
+          <button class="btn btn-xs btn-outline" id="openTasksDocument" title="在编辑器中修改任务标题或下一行的需求说明，保存后点同步">打开 TASKS.md</button>
+          <div id="taskEvidence"></div>
+          <details id="taskAcceptance" hidden>
+            <summary></summary>
+            <div></div>
+          </details>
+          <div id="taskSyncPreview"></div>
+          <div id="taskReviewList"></div>
+          <button class="btn btn-xs btn-outline" id="findTaskDocuments">刷新关联文档</button>
+          <div id="taskDocuments"></div>
+        </details>
+        <div class="task-items-scroll" id="taskListContainer">
+          <!-- 动态渲染任务卡片 -->
+        </div>
+      </div>
+
+      <!-- 工程文件树视图 -->
+      <div class="sidebar-view" id="viewFiles" style="display: none;">
+        <div class="sub-bar">
+          <span class="view-title">工作区文件</span>
+          <div style="display: flex; gap: 4px;">
+            <button id="btnWorkspaceSymbols" class="btn btn-xs btn-outline" title="转到工作区符号 (Ctrl+T)">符号</button>
+            <button id="btnNewProjectFile" class="btn btn-xs btn-outline" title="添加新项 (Ctrl+Shift+A)">+ 新建</button>
+            <button id="btnRefreshFiles" class="btn btn-xs btn-outline">刷新</button>
+          </div>
+        </div>
+        <div id="newFileInlineBox" class="new-file-inline-box" style="display: none;">
+          <div class="new-item-types" aria-label="新建类型">
+            <button data-item-kind="class" aria-pressed="true">类</button>
+            <button data-item-kind="interface">接口</button>
+            <button data-item-kind="window" id="btnNewGuiForm" title="创建 .zan 窗口类与 .html 视图">窗口</button>
+            <button data-item-kind="folder">目录</button>
+            <button data-item-kind="file">空文件</button>
+          </div>
+          <input type="text" id="newFilePathInput" class="sidebar-search-input font-mono" aria-label="新建项的工程相对路径" autocomplete="off" />
+          <div id="newItemPreview" role="status"></div>
+          <div class="new-item-actions">
+            <button id="btnNewFileCancel" class="btn btn-xs btn-ghost">取消</button>
+            <button id="btnNewFileCreate" class="btn btn-xs btn-primary">创建</button>
+          </div>
+        </div>
+        <div id="solutionBar" hidden><label for="solutionTarget">活动项目</label>
+          <select id="solutionTarget" aria-label="切换活动项目" title="切换文件树、符号索引、Agent 和构建调试目标"></select>
+          <button type="button" id="btnSolution" class="btn btn-xs btn-outline" title="配置联合启动和查看项目依赖">联合启动</button>
+        </div>
+        <dialog id="solutionDialog" aria-labelledby="solutionTitle">
+          <header><h2 id="solutionTitle">联合启动</h2><button class="btn btn-ghost" id="solutionClose" aria-label="关闭">✕</button></header>
+          <p>选择“运行”后可上移调整顺序。活动项目可选“调试”，最后启动，调试结束时一起停止。</p>
+          <div id="solutionRows"></div>
+          <footer><span role="status" id="solutionHint"></span>
+            <button type="button" class="btn btn-danger" id="solutionStop" hidden>全部停止</button>
+            <button type="button" class="btn btn-primary" id="solutionStart">启动所选</button>
+          </footer>
+        </dialog>
+        <div class="sidebar-search-box">
+          <button id="btnLocateFile" class="btn btn-xs btn-outline" title="在文件树中定位当前文件" aria-label="定位当前文件" data-wb-icon="target"></button>
+          <button id="btnFollowFile" class="btn btn-xs btn-outline" title="自动跟踪当前文件" aria-label="自动跟踪当前文件" aria-pressed="true" data-wb-icon="sync"></button>
+          <input type="text" id="fileTreeSearch" class="sidebar-search-input" placeholder="输入关键字过滤工作区文件..." />
+        </div>
+        <div class="file-tree-scroll file-tree-container" id="projectFilesList">
+          <!-- 动态渲染多层级折叠展开树形工程文件 -->
+        </div>
+      </div>
+
+      <!-- 会话历史视图 -->
+      <div class="sidebar-view" id="viewSessions" style="display: none;">
+        <div class="sub-bar">
+          <span class="view-title">交互式会话记录</span>
+          <button id="btnNewSession" class="btn btn-xs btn-outline">+ 新会话</button>
+        </div>
+        <section class="chat-storage" aria-label="会话存储">
+          <div class="storage-row"><strong>自动记忆已关闭</strong><button type="button" class="btn btn-xs btn-outline" id="btnTemporary">+ 临时会话</button></div>
+          <div class="storage-row"><span>工程对话记录</span><span id="historyUsage"></span></div>
+          <progress id="historyMeter" value="0" max="1" aria-label="工程对话记录占用"></progress>
+          <div id="historyCurrent"></div>
+          <div class="storage-row">
+            <button type="button" class="btn btn-xs btn-outline" id="btnForget">忘记上文</button>
+            <button type="button" class="btn btn-xs btn-outline" id="btnClearHistory">清空当前记录</button>
+          </div>
+          <details><summary>模型能看到什么？</summary>
+            <p>只沿用本次打开后的近期对话。忘记上文或重启后，旧对话仅供查看。你可以单独引用自己的原话。任务要求和本轮工具结果仍会提供给模型。</p>
+            <p>普通会话精简保存，单条正文最多 4 KiB。临时会话不保存对话。任务、工作流和 AI 使用统计单独管理。</p>
+          </details>
+        </section>
+        <div class="sidebar-search-box">
+          <input type="text" id="sessionSearchInput" class="sidebar-search-input" placeholder="按标题或会话记录过滤..." />
+        </div>
+        <div class="session-list-scroll" id="sessionListContainer">
+          <!-- 动态渲染会话条目 -->
+        </div>
+      </div>
+    </aside>
+
+    <!-- 中部主工作台：支持【代码调试台】【AI 助手】【任务看板】三大舞台 -->
+    <section class="main-session-viewport" id="chatDropZone">
+      <!-- 舞台 0: 轻量多标签 Zan 编码与 LSP/DAP 调试台 -->
+      <div id="editorWorkbenchStage" class="workbench-substage editor-workbench-stage">
+        <div class="editor-topbar">
+          <div class="editor-navigation-strip">
+            <div class="editor-history" role="group" aria-label="代码导航">
+              <button id="btnNavBack" type="button" aria-label="后退" title="后退 (Alt+←)" data-wb-icon="arrow-left" disabled></button>
+              <button id="btnNavForward" type="button" aria-label="前进" title="前进 (Alt+→)" data-wb-icon="arrow-right" disabled></button>
+              <button id="btnNavigationHistory" type="button" aria-label="导航历史" title="导航历史和上次编辑位置" aria-controls="navigationMenu" aria-expanded="false" aria-haspopup="menu" data-wb-icon="chevron-down" disabled></button>
+            </div>
+            <button type="button" id="ideLauncher" title="命令、工程替换与编辑设置 (Ctrl+Q)" aria-haspopup="dialog"><span data-wb-icon="search" aria-hidden="true"></span>命令</button>
+            <div class="editor-tabs-bar" id="editorTabsBar">
+              <div class="editor-tabs-placeholder">从左侧文件树选择文件开始编码</div>
+            </div>
+          </div>
+          <div class="editor-actions-bar" role="group" aria-label="编辑与调试">
+            <button id="lspStatusBadge" class="lsp-status-pill lsp-off" title="点击启动/重新预热 zan-lsp" data-wb-icon="circle-filled"> LSP 未启动</button>
+            <button id="btnEditorSave" class="btn btn-xs btn-outline" title="保存当前文件 (Ctrl+S)"><span data-wb-icon="save" aria-hidden="true"></span> 保存</button>
+            <button id="btnEditorReferences" class="btn btn-xs btn-outline" title="查找所有引用 (Shift+F12) · Alt+单击或 Alt+Shift+F12 预览"><span data-wb-icon="references" aria-hidden="true"></span> 引用</button>
+            <button id="btnProjectMap" class="btn btn-xs btn-outline" title="项目调用图与代码热点 (Alt+Shift+G)"><span data-wb-icon="type-hierarchy" aria-hidden="true"></span> 项目图谱</button>
+            <button id="btnSwitchCompanion" class="btn btn-xs btn-outline" style="display: none;" title="一键切换伴生视图 (.zan ↔ .html) (Option+O)">⇄ 伴生</button>
+            <button id="btnBuildCheck" class="btn btn-xs btn-outline" title="执行语法与类型检查 (zanc --gen-meta nul)"><span data-wb-icon="tools" aria-hidden="true"></span> 检查</button>
+            <button id="btnRunProject" class="btn btn-xs btn-primary" title="构建并运行当前 Zan 工程"><span data-wb-icon="play" aria-hidden="true"></span> 运行</button>
+            <button id="btnDebugProject" class="btn btn-xs btn-outline" title="调试 (F5) · 切换断点 (F9) · 停止 (Shift+F5)"><span data-wb-icon="debug" aria-hidden="true"></span> 调试</button>
+            <button id="btnToggleAiAssist" class="btn btn-xs btn-outline" title="按需呼出轻量 AI 辅助与 API 知识库抽屉">AI 辅助</button>
+            <button type="button" id="btnEditorMore" class="btn btn-xs btn-ghost" aria-controls="editorMore" aria-expanded="false" title="编辑、工作流与发布">更多 ▾</button>
+            <div id="editorMore" class="editor-more" role="group" aria-label="更多编辑和工程命令" hidden>
+              <button id="btnEditorSaveAll" class="btn btn-xs btn-outline" title="保存所有已修改的文件 (Ctrl+Shift+S)">全部保存</button>
+              <button id="btnEditorFormat" class="btn btn-xs btn-outline" title="调用 LSP 格式化代码"><span data-wb-icon="symbol-method" aria-hidden="true"></span> 格式化</button>
+              <button id="btnEditorDefinition" class="btn btn-xs btn-outline" title="跳转到定义 (F12 / Ctrl+Click) · Alt+单击或 Alt+F12 预览"><span data-wb-icon="go-to-file" aria-hidden="true"></span> 定义</button>
+              <button id="btnOpenInDesigner" class="btn btn-xs btn-outline" title="在可视化窗口设计器中打开/定位当前控件 (Option+Shift+D)">可视化设计</button>
+              <button id="btnLocalAgent" class="btn btn-xs btn-outline" title="录制、回放与 AI 使用记录">工作流</button>
+              <button id="btnProjectConfig" class="btn btn-xs btn-outline" title="工程配置与签名证书 (zan.proj)"><span data-wb-icon="gear" aria-hidden="true"></span> 配置</button>
+              <button id="btnHttpRefs" hidden class="btn btn-xs btn-outline" title="查找跨项目 HTTP 请求与服务端处理方法 (Alt+Shift+J)">跨项目接口</button>
+              <button id="btnZanPkgMgr" class="btn btn-xs btn-outline" title="浏览 SDK、共享包和工程依赖">依赖包</button>
+              <button id="btnPublishProject" class="btn btn-xs btn-outline" title="打开发布工作室 (多平台交叉编译 / .zrp 加密 / macOS .app / 签名)"><span data-wb-icon="package" aria-hidden="true"></span> 发布</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="editorDebugBar" class="editor-debug-bar" style="display: none;">
+          <span id="debugStatusText" class="debug-status-text font-mono">调试未启动</span>
+          <div class="debug-bar-actions">
+            <button id="btnDbgContinue" class="btn btn-xs btn-primary" title="继续执行 (F5)"><span data-wb-icon="debug-continue" aria-hidden="true"></span> 继续</button>
+            <button id="btnDbgNext" class="btn btn-xs btn-outline" title="单步跳过 (F10)"><span data-wb-icon="debug-step-over" aria-hidden="true"></span> 单步</button>
+            <button id="btnDbgStepIn" class="btn btn-xs btn-outline" title="步入函数 (F11)"><span data-wb-icon="debug-step-into" aria-hidden="true"></span> 步入</button>
+            <button id="btnDbgStepOut" class="btn btn-xs btn-outline" title="跳出函数"><span data-wb-icon="debug-step-out" aria-hidden="true"></span> 步出</button>
+            <button id="btnDbgPause" class="btn btn-xs btn-outline" title="暂停执行"><span data-wb-icon="debug-pause" aria-hidden="true"></span> 暂停</button>
+            <button id="btnDbgAnalyze" disabled class="btn btn-xs btn-outline" title="先在本地选择要交给 Agent 的信息">分析暂停现场</button>
+            <button id="btnDbgRestart" disabled class="btn btn-xs btn-outline" title="保存全部修改并编译，成功后从入口重启，原变量值会丢失 (Ctrl+Shift+F5)">保存并重启</button>
+            <button id="btnDbgStop" class="btn btn-xs btn-danger" title="结束调试会话"><span data-wb-icon="debug-stop" aria-hidden="true"></span> 停止</button>
+          </div>
+        </div>
+
+        <div class="editor-main-split">
+          <div class="editor-body-wrap">
+            <div id="editorEmptyState" class="editor-empty-state">
+              <div class="editor-empty-title">Zan 编码与调试工作台 (Monaco + zan-lsp)</div>
+              <div class="editor-empty-sub">在左侧「文件树」点击任意 .zan 文件，即可体验 Monaco 语义着色、智能补全、悬停签名、F12 跳转、F2 重命名、Quick Fix 与断点调试。</div>
+            </div>
+            <div id="editorSurfaceWrap" class="editor-surface-wrap" style="display: none;">
+              <nav id="zanNavigation" class="zan-navigation" aria-label="当前文件导航" hidden>
+                <select id="zanTypeSelect" aria-label="转到类型"></select>
+                <select id="zanMemberSelect" aria-label="转到成员"></select>
+                <button id="zanPrevMember" title="上一个成员 (Ctrl+Alt+PageUp)" aria-label="上一个成员">↑</button>
+                <button id="zanNextMember" title="下一个成员 (Ctrl+Alt+PageDown)" aria-label="下一个成员">↓</button>
+              </nav>
+              <nav id="mdBar" aria-label="Markdown 视图" hidden>
+                <div role="group" aria-label="阅读与编辑">
+                  <button data-view="source">源码</button>
+                  <button data-view="split">分屏</button>
+                  <button data-view="preview" title="切换源码与预览 (Ctrl+Shift+V)">预览</button>
+                  <button data-view="note" hidden title="按开发任务的读取规则查看当前磁盘上的 AGENTS.md 节选">AI 节选</button>
+                </div>
+                <select id="mdOutline" aria-label="跳到标题" hidden></select>
+                <span id="mdStatus" role="status"></span>
+              </nav>
+              <div id="editorPanes">
+                <div id="monacoEditorContainer" class="monaco-editor-container"></div>
+                <article id="mdPreview" tabindex="0" aria-label="Markdown 预览" hidden>
+                  <div id="mdBody"></div>
+                </article>
+              </div>
+            </div>
+          </div>
+
+          <aside id="editorAiDrawer" class="editor-ai-drawer" style="display: none;">
+            <div class="ai-drawer-header">
+              <span class="ai-drawer-title">轻量 AI 辅助 &amp; API 速查</span>
+              <button id="btnCloseAiDrawer" class="btn btn-xs btn-ghost" title="收起抽屉">×</button>
+            </div>
+            <div id="aiContextBadges" class="ai-context-badges font-mono"></div>
+          <div class="architecture-controls">
+            <label><input type="checkbox" id="assistArchitecture" autocomplete="off" /> 附带项目架构</label>
+            <label title="允许本次提问追加最多 4 轮模型请求，只提供静态签名、文件路径和位置。取消附带项目架构后关闭。"><input type="checkbox" id="assistGraphLookup" autocomplete="off" disabled /> 允许追查调用</label>
+            <button id="assistArchitecturePreview" class="btn btn-xs btn-ghost" title="在本地查看调用关系和源码位置">预览摘要</button>
+          </div>
+            <div class="ai-quick-actions">
+              <button class="btn btn-xs btn-outline ai-quick-btn" data-action="fix_diags" title="带当前文件与 LSP 诊断提问修复">诊断修复</button>
+              <button class="btn btn-xs btn-outline ai-quick-btn" data-action="explain" title="带光标周边代码提问解释">解释代码</button>
+              <button class="btn btn-xs btn-outline ai-quick-btn" data-action="api" title="带 symbols.json/gallery.json 推荐写法">查 API</button>
+            </div>
+            <div class="ai-knowledge-box">
+              <div class="ai-knowledge-bar">
+                <input id="aiKnowledgeInput" type="text" class="form-control font-mono" placeholder="离线速查 symbols.json / gallery.json..." />
+                <button id="btnAiKnowledgeSearch" class="btn btn-xs btn-outline">检索</button>
+              </div>
+              <div id="aiKnowledgeResults" class="ai-knowledge-results"></div>
+            </div>
+            <div id="aiAssistOutput" class="ai-assist-output">
+              <div class="drawer-empty">按需提问：将自动注入当前源码、zan-lsp 诊断与 symbols.json / gallery.json 命中上下文。</div>
+            </div>
+            <div class="ai-assist-composer">
+              <textarea id="aiAssistPrompt" rows="2" class="form-control" placeholder="输入问题（Enter 发送，Shift+Enter 换行）..."></textarea>
+              <div class="ai-assist-composer-foot">
+                <button id="btnAiOpenConfig" class="btn btn-xs btn-ghost" title="打开模型与 API Key 配置">配置密钥</button>
+                <button id="btnAiAssistSend" class="btn btn-xs btn-primary">发送</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <div class="editor-statusbar">
+          <div class="editor-status-left">
+            <button id="editorRecovery" hidden></button>
+            <span id="editorStatusCursor" class="font-mono" title="点击或按 Ctrl+G 跳转到指定行" style="cursor: pointer;">Ln -, Col -</span>
+            <button id="editorStatusDiags" class="font-mono" title="打开问题诊断 (Ctrl+Shift+M)">错误 0 · 警告 0</button>
+            <span id="editorStatusBps" title="F9 切换当前行断点，点击查看所有断点" class="font-mono">● 0 断点</span>
+          </div>
+          <div class="editor-status-right">
+            <span id="editorStatusPackages" hidden></span>
+            <span id="editorStatusSdk" hidden>SDK 索引中</span>
+            <span id="editorStatusLang" class="font-mono">Zan</span>
+            <span class="font-mono">UTF-8</span>
+            <span class="font-mono editor-key-hints" title="Ctrl+P 文件 · Ctrl+T 符号 · Ctrl+. 快速修复 · Alt+←/→ 导航 · F2 重命名 · F12 定义 · Shift+F12 引用">Ctrl+P 文件 · Ctrl+T 符号 · Ctrl+. 快速修复 · Alt+←/→ 导航 · F2 重命名 · F12 定义 · Shift+F12 引用</span>
+          </div>
+        </div>
+
+        <div id="editorBottomDrawer" class="editor-bottom-drawer">
+          <div class="editor-drawer-header">
+            <div class="editor-drawer-tabs">
+              <button class="editor-drawer-tab active" data-dtab="problems">问题诊断 (<span id="editorProblemsCount">0</span>)</button>
+              <button class="editor-drawer-tab" data-dtab="symbols" title="浏览工程类型和成员 (Ctrl+Alt+C)">符号 / 类视图</button>
+              <button class="editor-drawer-tab" data-dtab="relations" title="显示光标处的调用层次和实现 (Alt+Shift+H)">代码关系</button>
+              <button class="editor-drawer-tab" data-dtab="references" title="查看最近一次查找的引用 (Shift+F12)">引用 (<span id="referenceCount">0</span>)</button>
+              <button class="editor-drawer-tab" data-dtab="changes" title="跟踪改动范围、逐项核对或交给 Agent">改动清单 (<span id="changeCount">0</span>)</button>
+              <button class="editor-drawer-tab" data-dtab="search">搜索 (<span id="editorSearchCount">0</span>)</button>
+              <button class="editor-drawer-tab" data-dtab="breakpoints" title="断点窗口 (Ctrl+Alt+B)">断点</button>
+              <button class="editor-drawer-tab" data-dtab="debug">调用栈与变量</button>
+              <button class="editor-drawer-tab" data-dtab="output">运行与调试输出</button>
+            </div>
+            <button id="btnToggleEditorDrawer" class="btn btn-xs btn-ghost">▾ 收起</button>
+          </div>
+          <div id="editorDrawerBody" class="editor-drawer-body">
+            <div id="editorProblemsList" class="editor-drawer-pane">
+              <div class="problem-tools">
+                <button class="btn btn-xs btn-ghost" id="problemPrev" title="上一个问题 (Shift+F8)">↑ 上一个</button>
+                <button class="btn btn-xs btn-ghost" id="problemNext" title="下一个问题 (F8)">↓ 下一个</button>
+                <label><input type="checkbox" id="problemErrorsOnly"> 仅错误</label>
+                <label><input type="checkbox" id="problemCurrentOnly"> 当前文件</label>
+                <label><input type="checkbox" id="problemInline" checked> 行尾提示</label>
+                <label title="自动检查已保存的工程，包含未打开的源文件"><input type="checkbox" id="problemProject" checked> 工程诊断</label>
+                <button class="btn btn-xs btn-ghost" id="problemRecheck" title="重新检查已保存的工程">重新检查</button>
+                <span id="problemProjectState" role="status"></span>
+                <span id="problemSummary" role="status"></span>
+              </div>
+              <div id="problemRows"></div>
+              <details id="problemExtra" hidden>
+                <summary></summary>
+                <div class="problem-extra-list"></div>
+              </details>
+            </div>
+            <div id="editorSymbolsPanel" style="display: none;">
+              <div class="class-toolbar">
+                <button id="symbolFile" aria-pressed="true">当前文件</button>
+                <button id="symbolProject" aria-pressed="false" title="Ctrl+Alt+C">工程类视图</button>
+                <input id="classFilter" type="search" placeholder="筛选命名空间、类型、成员或路径" aria-label="筛选工程类型与成员" hidden />
+                <span id="classCount" hidden></span>
+                <button id="classLocate" title="定位光标所在类型" hidden>定位当前类型</button>
+              </div>
+              <div id="editorSymbolsList" class="editor-drawer-pane"></div>
+              <div id="classView" hidden>
+                <div id="classTypes" aria-label="命名空间与类型"></div>
+                <div id="classMembers" aria-label="声明与成员"></div>
+              </div>
+            </div>
+            <div id="editorRelations" class="editor-drawer-pane" style="display: none;"></div>
+            <section id="editorReferencePanel" aria-label="查找所有引用" style="display: none;">
+              <div class="reference-tools">
+                <button id="referenceTarget" class="font-mono" disabled>查找所有引用</button>
+                <span id="referenceSummary" role="status"></span>
+                <input id="referenceFilter" type="search" placeholder="筛选文件、调用者或源码" aria-label="筛选引用" />
+                <select id="referenceAccess" hidden aria-label="按读写类型筛选引用" title="读取和写入均包含读写位置，未分类的引用仅在全部中显示">
+                  <option value="">全部引用</option><option value="read">含读取</option>
+                  <option value="write">含写入</option><option value="readWrite">同时读写</option>
+                </select>
+                <button id="referencePrev" title="上一处引用 (Shift+F4)" aria-label="上一处引用">↑</button>
+                <button id="referenceNext" title="下一处引用 (F4)" aria-label="下一处引用">↓</button>
+                <button id="referenceFold" title="折叠或展开全部文件">折叠</button>
+                <button id="referenceCollect" title="把定义和筛选后的引用加入改动清单">加入清单</button>
+                <button id="referenceRefresh" title="重新查找当前面板中的符号">刷新</button>
+              </div>
+              <div id="editorReferenceResults"></div>
+            </section>
+            <section id="changePanel" aria-label="改动清单" style="display:none">
+              <div class="change-tools">
+                <input id="changeGoal" type="text" placeholder="这次要完成什么？" aria-label="改动目标" maxlength="300" autocomplete="off" />
+                <button id="changeAdd" class="btn btn-xs btn-outline">＋ 当前文件</button>
+                <button id="changeImpact" class="btn btn-xs btn-outline" title="从光标处收集定义、直接使用及上游调用">＋ 影响范围</button>
+                <button id="changeFind" class="btn btn-xs btn-outline" title="从现有实体、表或字段找跨层候选">跨层查找</button>
+                <button id="changeCheck" class="btn btn-xs btn-outline" title="使用工程现有的编译检查">编译检查</button>
+                <button id="changeTask" class="btn btn-xs btn-primary" title="在任务向导中确认范围，手动提交">交给 Agent</button>
+              </div>
+              <div class="change-tools change-summary">
+                <span id="changeProgress" role="status"></span>
+                <button id="changeBaseline" class="btn btn-xs btn-outline" title="仅在内存记录必改文件的当前磁盘内容">记录基线</button>
+                <button id="changeCompare" class="btn btn-xs btn-outline" title="比较必改文件当前的磁盘内容，不改变人工核对状态">检查改动</button>
+                <label><input type="checkbox" id="changePending"> 只看待核对</label>
+                <button id="changeNext" title="下一项 F4，上一项 Shift+F4" class="btn btn-xs btn-ghost">下一项 ↓</button>
+                <button id="changeClear" class="btn btn-xs btn-ghost" title="清空当前清单，保留所有文件">清空</button>
+              </div>
+              <div id="changeRows"></div>
+            </section>
+            <div id="editorSearchPanel" class="editor-drawer-pane editor-search-panel" style="display: none;">
+              <div class="editor-project-search-bar">
+                <input id="editorProjectSearchInput" type="text" class="form-control font-mono" placeholder="输入关键字在当前工作区全局搜索 (Ctrl+Shift+F)..." />
+                <button id="btnProjectSearchRun" class="btn btn-xs btn-outline">搜索</button>
+                <button id="openBatch" class="btn btn-xs btn-outline" title="在 Zan 源文件中查找替换 (Ctrl+Shift+H)">替换</button>
+              </div>
+              <div id="editorSearchResults" class="editor-search-results">
+                <div class="drawer-empty">按 Ctrl+Shift+F 进行全局文本搜索</div>
+              </div>
+            </div>
+            <div id="editorBreakpointPanel" class="editor-drawer-pane" style="display:none"></div>
+            <div id="editorDebugPanel" class="editor-drawer-pane editor-debug-panel" style="display: none;">
+              <div class="debug-col">
+                <div class="debug-col-title">调用栈 (Call Stack)</div>
+                <div id="debugFramesList" class="debug-col-list"><div class="drawer-empty">未命中断点</div></div>
+              </div>
+              <div class="debug-col">
+                <div class="debug-col-title">局部变量 <span class="debug-hint">双击 int 值修改</span></div>
+                <div id="debugLocalsList" class="debug-col-list"><div class="drawer-empty">暂无变量</div></div>
+              </div>
+              <div class="debug-col debug-eval-col">
+                <div class="debug-col-title">监视与求值 (Watch)</div>
+                <div class="debug-eval-row">
+                  <input id="debugEvalInput" type="text" class="form-control font-mono" placeholder="输入表达式，回车求值" />
+                  <button id="btnDebugEval" class="btn btn-xs btn-outline">求值</button>
+                  <button id="btnDebugWatch" class="btn btn-xs btn-outline" title="添加到监视 (Ctrl+Enter)">监视</button>
+                </div>
+                <div id="debugEvalResult" class="debug-eval-result font-mono"></div>
+                <div id="debugWatchList" class="debug-col-list"></div>
+              </div>
+            </div>
+            <div id="editorRunOutput" class="editor-drawer-pane" style="display: none;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 舞台 1: 深度交互式 Agent 攻坚会话流 -->
+      <div id="sessionWorkbenchStage" class="workbench-substage" style="display: none;">
+        <!-- 当前任务/会话上下文顶栏 -->
+        <div class="session-header-bar">
+          <div class="session-info-left">
+            <span class="task-seq-badge" id="activeTaskIdTag"></span>
+            <div class="session-title-wrap">
+              <h1 class="session-title-text" id="activeTaskTitle">任务调度中心就绪</h1>
+              <div class="session-meta-sub">
+                <span class="meta-chip" id="activeTaskPriBadge"></span>
+                <span class="meta-chip" id="activeTaskStateBadge"></span>
+                <span class="meta-chip probe-chip" id="activeTaskProbeBadge" style="display: none; cursor: pointer;" title="任务已关联自动化测试">包含自动化测试</span>
+                <code id="activeTaskProbeCmd" style="display: none;"></code>
+              </div>
+            </div>
+          </div>
+
+          <div class="session-actions-right" style="display: flex; align-items: center; gap: 8px;">
+            <button id="btnAbortTask" class="btn btn-xs btn-danger" style="display: none;" title="立即中止当前执行或推理">中止任务</button>
+            <button id="btnRunProbe" class="btn btn-xs btn-outline font-mono" style="display: none;" title="运行该任务绑定的自动化测试">运行测试</button>
+
+            <!-- 更多会话管理操作下拉菜单 -->
+            <div class="session-more-dropdown" style="position: relative; display: inline-block;">
+              <button id="btnSessionMore" class="btn btn-xs btn-outline" title="更多会话与灾备选项" style="padding: 2px 8px; font-weight: 700; font-family: monospace;">···</button>
+              <div id="sessionMoreMenu" class="session-more-menu-panel" style="display: none; position: absolute; right: 0; top: 100%; margin-top: 4px; z-index: 100; min-width: 165px; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 6px; box-shadow: var(--shadow-popover); padding: 4px;">
+                <button id="btnHistoryPanel" class="dropdown-item-btn btn btn-xs">对话记录与记忆</button>
+                <button id="btnLocalUsage" class="dropdown-item-btn btn btn-xs">本地工作流与 AI 记录</button>
+                <button id="btnForkSession" class="dropdown-item-btn" style="width: 100%; text-align: left; padding: 6px 10px; background: transparent; border: none; color: var(--text-primary); font-size: 11px; cursor: pointer; border-radius: 4px; display: flex; align-items: center; gap: 6px;" title="分叉会话：基于当前上下文分支创建新探索会话">分叉探索分支</button>
+                <button id="btnResetContext" class="dropdown-item-btn" style="width: 100%; text-align: left; padding: 6px 10px; background: transparent; border: none; color: var(--text-primary); font-size: 11px; cursor: pointer; border-radius: 4px; display: flex; align-items: center; gap: 6px;" title="后续请求不再沿用之前的对话">忘记上文，保留记录</button>
+                <div style="height: 1px; background: var(--border-subtle); margin: 3px 0;"></div>
+                <button id="btnRollbackReset" class="dropdown-item-btn" style="width: 100%; text-align: left; padding: 6px 10px; background: transparent; border: none; color: var(--amber); font-size: 11px; cursor: pointer; border-radius: 4px; display: flex; align-items: center; gap: 6px;" title="灾难回滚：放弃所有未提交内存脏页并将上下文彻底重置">灾难重置回滚</button>
+              </div>
+            </div>
+
+            <span class="token-meter" id="tokenUsageBadge">Tokens: 0</span>
+          </div>
+        </div>
+
+        <details id="taskRequirements" hidden style="flex: none; margin: 4px 16px; color: var(--text-secondary); font-size: 12px;">
+          <summary style="cursor: pointer; padding: 5px 0;">功能要求与验收标准</summary>
+          <div style="white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; max-height: 24vh; overflow: auto; color: var(--text-primary);"></div>
+        </details>
+        <!-- 任务关联子步骤里程碑管道 (Milestone Stepper) -->
+        <div class="session-stepper-container" id="sessionStepperBar">
+          <!-- 动态渲染 4 阶段关联步骤节点 -->
+        </div>
+
+        <!-- 消息流容器 -->
+        <div class="transcript-view">
+          <div class="session-messages-flow" id="contextMessagesList" tabindex="0" role="region" aria-label="会话消息"></div>
+          <button type="button" class="btn btn-xs btn-outline" id="chatLatest" hidden>↓ 回到最新</button>
+        </div>
+
+        <!-- 底部交互式指令输入编辑器 -->
+        <div class="session-composer">
+          <div id="chatStorageNotice" role="status" hidden></div>
+          <div id="pauseAttachment" hidden>
+            <div class="storage-row"><strong id="pauseAttachmentTitle" role="status"></strong>
+              <button id="backToPause" class="btn btn-xs btn-ghost">返回调试</button>
+              <button id="removePause" class="btn btn-xs btn-outline">移除现场</button>
+            </div>
+            <pre id="pauseAttachmentText"></pre>
+          </div>
+          <div id="historyQuote" hidden>
+            <div class="storage-row"><strong id="historyQuoteTitle"></strong><button class="btn btn-xs btn-outline" id="cancelQuote">取消引用</button></div>
+            <div id="historyQuoteText"></div>
+          </div>
+          <!-- @ 智能上下文补全悬浮弹窗 (Mention Popup) -->
+          <div id="mentionPopup" class="mention-popup" style="display: none;">
+            <div class="mention-popup-header">
+              <span class="mention-popup-title">引用工程上下文 (@)</span>
+              <span class="mention-popup-hint">↑↓ 导航 / Enter 选取 / Esc 退出</span>
+            </div>
+            <ul id="mentionList" class="mention-list">
+              <!-- 动态填充文件与任务推荐项 -->
+            </ul>
+          </div>
+
+          <div id="skillChoice" hidden>
+            <button type="button" class="btn btn-xs btn-ghost" id="skillChoiceText" aria-haspopup="dialog"></button><button type="button" class="btn btn-xs btn-ghost" id="removeSkill" aria-label="移除本次技能">×</button>
+          </div>
+
+          <!-- 附件暂存预览条 -->
+          <div id="attachmentPreviewBar" class="composer-attachment-bar" style="display: none;">
+            <div id="attachmentChipList" class="attachment-chip-group"></div>
+            <button id="btnClearAttachment" class="btn btn-xs btn-ghost">清空</button>
+          </div>
+
+          <div class="architecture-controls">
+            <label title="将当前项目架构摘要附带到提问或启动托管后的首个任务"><input type="checkbox" id="taskArchitecture" autocomplete="off" /> 附带项目架构</label>
+            <label title="允许本次提问或启动托管后的首个任务追加最多 4 轮模型请求，只提供静态签名、文件路径和位置。取消附带项目架构后关闭。"><input type="checkbox" id="taskGraphLookup" autocomplete="off" disabled /> 允许追查调用</label>
+            <button id="taskArchitecturePreview" class="btn btn-xs btn-ghost" title="在本地查看调用关系和源码位置">预览摘要</button>
+          </div>
+          <!-- 富输入框区域 -->
+          <div class="composer-input-row">
+            <input type="file" id="taskFileInput" style="display: none;" multiple accept="image/*,.txt,.zan,.json,.md,.cs,.ts,.js,.rs,.go,.c,.cpp,.h,.py,.toml,.yaml" />
+            <button id="btnAttachFile" class="btn btn-composer-icon" title="附加截图或代码文件">+</button>
+            <button type="button" id="btnComposerMenu" class="btn btn-xs btn-ghost" aria-expanded="false" aria-controls="slashPopup" title="工具与技能（输入 / 或按 Ctrl+/）">工具与技能 ▾</button>
+            <section id="slashPopup" class="mention-popup" hidden aria-label="工具与技能">
+              <input type="search" id="composerSearch" autocomplete="off" spellcheck="false" aria-label="搜索工具、技能、工作流和指令" placeholder="搜索工具、技能、工作流和指令" />
+              <div id="composerGroups" role="group" aria-label="筛选类型">
+                <button type="button" data-group="">全部</button><button type="button" data-group="工具">工具</button>
+                <button type="button" data-group="技能">技能</button><button type="button" data-group="工作流">工作流</button><button type="button" data-group="指令">指令</button>
+              </div>
+              <ul id="slashList" class="mention-list" role="listbox" aria-label="匹配项"></ul>
+              <div id="composerHint" role="status"></div>
+            </section>
+            <textarea id="taskMessageInput" rows="1" placeholder="告诉 AI 智能体你想实现什么（如：开发音乐播放器、修复报错、优化样式，Enter 发送）..." class="composer-textarea"></textarea>
+            <button id="btnSendTaskMsg" class="btn btn-send">发送</button>
+          </div>
+
+          <div class="composer-footer-hints">
+            <div class="composer-model-switch-bar">
+              <span class="model-switch-label">模式:</span>
+              <div class="custom-select-wrapper">
+                <select id="personaSelect" class="context-model-dropdown" data-placement="top" title="选择智能体开发工作模式" style="max-width: 140px;">
+                  <option value="fullstack">全自动开发 (推荐)</option>
+                  <option value="architect">架构规划与规范</option>
+                  <option value="tdd">自动化测试与修复</option>
+                  <option value="refactor">代码重构与清理</option>
+                </select>
+              </div>
+              <span class="model-switch-label">模型:</span>
+              <div class="custom-select-wrapper">
+                <select id="contextModelSelect" class="context-model-dropdown" data-placement="top" title="当前用于开发与推理的主模型">
+                  <option value="deepseek-reasoner">DeepSeek-Reasoner</option>
+                  <option value="deepseek-chat">DeepSeek-V3</option>
+                </select>
+              </div>
+              <!-- 识图与生图设为后台全局默认自动路由，不在底栏占位挤压空间 -->
+              <select id="visionModelSelect" style="display: none;"></select>
+              <select id="imageModelSelect" style="display: none;"></select>
+            </div>
+            <button id="btnFooterLlmConfig" class="btn btn-xs btn-ghost" title="管理模型与服务商" style="margin-left: auto; padding: 2px 8px; font-size: 11px; color: var(--text-muted); display: inline-flex; align-items: center; gap: 4px;">服务商与模型</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 舞台 2: 全景工程全貌拓扑与调用链关系图谱 (Full-Bleed Stage) -->
+      <div id="topologyWorkbenchStage" class="workbench-substage" style="display: none;">
+        <!-- 拓扑舞台顶栏：健康指标卡与控制条 -->
+        <div class="topo-stage-topbar">
+          <div class="topo-topbar-left">
+            <div class="topo-stage-title-wrap">
+              <span class="topo-stage-icon" id="topoStageIcon" data-wb-icon="list-tree" aria-hidden="true"></span>
+              <h2 class="topo-stage-title" id="topoStageTitle">项目任务路线图与依赖看板</h2>
+            </div>
+            <div class="topo-mode-segmented">
+              <button id="btnTopoModeTasks" class="topo-mode-btn active" title="查看工程所有任务推进次序">任务推进流程</button>
+              <button id="btnTopoModeModules" class="topo-mode-btn" title="查看工程源码模块依赖架构">源码模块依赖</button>
+              <button id="btnTopoProjectMap" class="topo-mode-btn" title="查看已索引的 Zan 源码调用与静态热点">项目图谱</button>
+            </div>
+          </div>
+
+          <div class="topo-topbar-right">
+            <div class="topo-controls-group">
+              <button id="btnTopoResetView" class="btn btn-xs btn-outline" title="自适应居中并复位视角">↺ 视角复位</button>
+              <button id="btnAiPlanDag" class="btn btn-xs btn-primary-soft" title="由 AI 基于项目现有源码解构与规划待办任务">智能规划任务</button>
+              <button id="btnRefreshTopology" class="btn btn-xs btn-primary">刷新图谱</button>
+              <button id="btnTopoToggleParticles" style="display: none;"></button>
+              <span id="topoPerfStats" style="display: none;"></span>
+              <span id="topoZoomTag" class="font-mono text-muted" style="font-size: 11px; padding: 0 4px;">100%</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 任务健康度数据卡栏 -->
+        <div class="topo-metrics-strip">
+          <div class="topo-metric-pill">
+            <span class="metric-label">总任务:</span>
+            <strong class="text-accent font-mono" id="topoMetricTotalTasks">—</strong>
+          </div>
+          <div class="topo-metric-pill">
+            <span class="metric-label">已完成:</span>
+            <strong class="text-success font-mono" id="topoMetricCompleted">—</strong>
+          </div>
+          <div class="topo-metric-pill">
+            <span class="metric-label">进行中:</span>
+            <strong class="text-warning font-mono" id="topoMetricRunning">—</strong>
+          </div>
+          <div class="topo-metric-pill">
+            <span class="metric-label">阻塞或待复核</span>
+            <strong class="text-danger font-mono" id="topoMetricBlocked">—</strong>
+          </div>
+          <div class="topo-legend-strip">
+            <span class="legend-chip"><span class="legend-dot" style="background: var(--accent);"></span> 界面层</span>
+            <span class="legend-chip"><span class="legend-dot" style="background: var(--green);"></span> 业务核心</span>
+            <span class="legend-chip"><span class="legend-dot" style="background: var(--amber);"></span> 数据存储</span>
+            <span class="legend-chip"><span class="legend-dot" style="background: var(--purple);"></span> AI 智能</span>
+            <span class="legend-chip"><span class="legend-dot" style="background: var(--pink);"></span> 系统工具</span>
+          </div>
+        </div>
+
+        <!-- 真正全屏大画布：宽广、支持无限平移与缩放的关系网络 -->
+        <div class="topo-stage-canvas-area" id="topologyContainer">
+          <canvas id="topoCanvasFull"></canvas>
+
+          <!-- 浮动节点详情审查浮窗 (可钻取与一键攻坚) -->
+          <div class="topo-floating-inspector" id="topoNodeInspector" style="display: none;">
+            <div class="inspector-header">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span class="inspector-node-dot" id="inspNodeDot"></span>
+                <strong class="inspector-node-title" id="inspectorNodeTitle">-</strong>
+                <span class="module-layer-chip" id="inspectorNodeLayer">-</span>
+              </div>
+              <button class="overlay-close" id="btnCloseTopoInspector" onclick="const p=document.getElementById('topoNodeInspector');if(p)p.style.display='none';if(window.topoGraphState)window.topoGraphState.selectedNode=null;" title="关闭审查面板">&times;</button>
+            </div>
+            <div class="inspector-body">
+              <div class="inspector-role" id="inspectorNodeDesc">-</div>
+              <div class="inspector-file font-mono" id="inspectorNodeFile">-</div>
+              <div class="inspector-edges" id="inspectorNodeEdges"></div>
+            </div>
+            <div class="inspector-footer">
+              <button class="btn btn-xs btn-primary" id="btnInspJumpToChat">在工作台中攻坚此模块</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 模式四：可视化窗口设计器 (Visual Form Designer) -->
+      <div id="designerWorkbenchStage" class="workbench-substage designer-workbench-stage" style="display: none;"></div>
+    </section>
+
+    <!-- 右侧检查栏：Diff 审查、实时终端与产物清单 (Inspector) -->
+    <aside class="sidebar-right">
+      <!-- 检查栏切换 Tab -->
+      <div class="inspector-tabs">
+        <button class="inspector-tab active" data-pane="diff">代码修改 (Diff)</button>
+        <button class="inspector-tab" data-pane="code">源码阅读 (Code)</button>
+        <button class="inspector-tab" data-pane="console">运行日志 (Logs)</button>
+        <button id="btnCloseInspector" class="inspector-tab-close" title="收起检查栏，全屏展现工作台" style="margin-left: auto; background: transparent; border: none; color: var(--text-muted); cursor: pointer; padding: 0 10px; font-size: 15px; line-height: 1; display: flex; align-items: center;">»</button>
+      </div>
+
+      <!-- 变更审查面板 -->
+      <div class="inspector-pane" id="paneDiff">
+        <div class="inspector-subbar">
+          <div class="stat-counts">
+            <span>待保存文件: <strong id="vfsDirtyCount">0</strong></span>
+            <span>已选 <strong id="vfsSelectedCount">0</strong> 项</span>
+          </div>
+          <div style="display: flex; gap: 4px;">
+            <button id="btnCreateCheckpoint" class="btn btn-xs btn-outline" title="创建备份检查点">创建备份</button>
+            <button id="btnCommitSelected" disabled class="btn btn-xs btn-primary" title="将当前修改应用到本地磁盘">✓ 保存修改</button>
+            <button id="btnRefreshDiff" class="btn btn-xs btn-outline">刷新</button>
+          </div>
+        </div>
+
+        <div class="diff-files-summary">
+          <div class="summary-header" style="display: flex; justify-content: space-between; align-items: center;">
+            <span>勾选要保存的修改</span>
+            <div>
+              <button class="btn btn-xs btn-ghost" id="btnSelectAllDiff" disabled>全选</button>
+              <button class="btn btn-xs btn-outline" id="btnReviewSelected" disabled>检查所选</button>
+            </div>
+          </div>
+          <ul id="dirtyFilesList" class="diff-files-ul"></ul>
+        </div>
+
+        <div id="draftReview" role="status" aria-live="polite" hidden></div>
+        <div class="diff-viewer-wrapper">
+          <div class="diff-viewer-toolbar">
+            <div class="diff-toolbar-left">
+              <span class="diff-file-tag font-mono" id="diffCurrentFile">工作区全部修改</span>
+              <span class="diff-stat-badge diff-stat-add" id="diffStatAdd">+0</span>
+              <span class="diff-stat-badge diff-stat-del" id="diffStatDel">-0</span>
+            </div>
+            <div class="diff-toolbar-right">
+              <div class="diff-mode-segmented">
+                <button id="btnDiffSideBySide" class="diff-mode-btn active" title="左右双栏并排对比">并排</button>
+                <button id="btnDiffUnified" class="diff-mode-btn" title="单栏内联合并对比">内联</button>
+              </div>
+            </div>
+          </div>
+          <div id="diffViewerContainer" class="diff-viewer-container">
+            <pre id="unifiedDiffCode" class="diff-code-viewer" style="display: none;">暂无文件修改 (工作区整洁)</pre>
+            <div id="diffTableWrapper" class="diff-table-wrapper">
+              <div class="diff-empty-hint">暂无文件修改 (工作区整洁)</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 源码阅读与实时分析面板 -->
+      <div class="inspector-pane" id="paneCode" style="display: none;">
+        <div class="inspector-subbar">
+          <div class="code-viewer-path-bar" style="display: flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;">
+            <span class="file-tree-badge" id="codeViewerBadge">FILE</span>
+            <span class="view-title font-mono" id="codeViewerFilePath" style="font-size: 11px; color: var(--text-primary);">-</span>
+          </div>
+          <div style="display: flex; gap: 4px; flex-shrink: 0;">
+            <button id="btnCopyCode" class="btn btn-xs btn-outline" title="复制源码到剪贴板">复制</button>
+            <button id="btnQuoteToChat" class="btn btn-xs btn-primary" title="将此文件作为上下文引用至会话">引用提问</button>
+          </div>
+        </div>
+        <div class="code-viewer-container" id="codeViewerContainer">
+          <div class="code-viewer-loading" id="codeViewerLoading" style="display: none; padding: 20px; text-align: center; color: var(--text-muted); font-size: 12px;">正在读取源码...</div>
+          <div class="code-viewer-scroll" id="codeViewerScroll">
+            <div class="code-gutter" id="codeGutter"></div>
+            <pre class="code-content" id="codeContent"><code id="codeText">// 请在左侧文件树选择文件进行源码阅读</code></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- 实时终端面板 -->
+      <div class="inspector-pane" id="paneConsole" style="display: none;">
+        <div class="inspector-subbar">
+          <span class="view-title">内核事件与探针输出流</span>
+          <button id="btnClearConsole" class="btn btn-xs btn-ghost">清屏</button>
+        </div>
+        <div class="console-output-box" id="kernelLogsList"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- 模态框：新建开发任务 (Requirement Genesis & Clarification Guide) -->
+  <div id="modalNewTask" class="modal-backdrop" style="display: none;">
+    <div class="modal-dialog" style="width: 700px; max-width: 95vw; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header" style="flex-shrink: 0;">
+        <div>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <h3 style="margin: 0; font-size: 15px;">新建开发任务</h3>
+            <span class="meta-badge badge-blue">托管开发</span>
+          </div>
+          <span style="font-size: 11px; color: var(--text-muted); display: block; margin-top: 3px;">功能要求和验收标准会保存在项目任务清单中，供开发与审查使用。</span>
+        </div>
+        <button class="btn-close-modal" id="btnCloseNewTaskModal">&times;</button>
+      </div>
+
+      <div class="modal-body" style="flex: 1; overflow-y: auto; padding: 16px 20px;">
+        <!-- 模块一：领域工程预设选择器 -->
+        <div style="margin-bottom: 12px;">
+          <label style="font-size: 11px; color: var(--text-muted); display: block; margin-bottom: 6px;">从模板开始（会替换下面的任务内容）</label>
+          <div class="domain-preset-chips" id="domainPresetChips">
+            <button type="button" class="domain-chip" data-domain="gui">原生桌面 GUI</button>
+            <button type="button" class="domain-chip" data-domain="server">Web 服务端与 API</button>
+            <button type="button" class="domain-chip" data-domain="game">实时游戏/物理仿真</button>
+            <button type="button" class="domain-chip" data-domain="cli">系统工具/控制台 CLI</button>
+          </div>
+        </div>
+
+        <!-- 模块二：需求澄清结构化三问 -->
+        <div class="form-group" style="margin-bottom: 12px;">
+          <label style="font-size: 12px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
+            <span>任务目标</span>
+            <span style="font-weight: 400; font-size: 11px; color: var(--accent);">* 必填</span>
+          </label>
+          <textarea maxlength="500" id="reqGoal" class="form-control" rows="2" placeholder="例如：我想做一个支持本地播放列表、音频波形动画与歌词滚动的桌面音乐播放器..."></textarea>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 12px;">
+          <label style="font-size: 12px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
+            <span>功能要求</span>
+            <span style="font-weight: 400; font-size: 11px; color: var(--text-muted);">启发：界面、交互、持久化、性能边界</span>
+          </label>
+          <textarea id="reqFeatures" class="form-control" rows="3" placeholder="例如：&#10;1. 支持拖拽本地 MP3 音频进列表，双击切歌&#10;2. 包含播放/暂停、进度滑块、音量调节&#10;3. 窗口底部有随音乐节奏跳动的实时波形频谱&#10;4. 纯本地轻量运行，不依赖第三方云端服务"></textarea>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 14px;">
+          <label style="font-size: 12px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
+            <span>验收标准</span>
+            <span style="font-weight: 400; font-size: 11px; color: var(--text-muted);">用文字说明预期行为</span>
+          </label>
+          <input type="text" id="reqAcceptance" class="form-control" placeholder="例如：编译生成 bin/MusicPlayer.exe，具备 UiDriver 无头仿真验收与单测全绿" />
+        </div>
+
+        <div class="form-group" style="margin-bottom: 14px; display: grid; gap: 6px;">
+          <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer;">
+            <input id="taskCombined" type="checkbox" style="accent-color: var(--accent);" />
+            <span>同时修改业务代码和测试</span>
+          </label>
+          <span style="font-size: 11px; color: var(--text-muted);">更新的测试须用 zan-test-source 链接本次修改的 src/ 业务源码，并实际运行通过。</span>
+          <label for="taskWriteFiles" style="font-size:12px;font-weight:600;margin-top:4px;">必改文件（可选，逗号分隔）</label>
+          <input id="taskWriteFiles" type="text" class="form-control" placeholder="src/User.zan, src/UserStore.zan, tests/UserTests.zan" autocomplete="off" spellcheck="false" />
+          <span style="font-size:11px;color:var(--text-muted);">填写后只允许改动清单中的文件，漏改会阻止提交。支持 src、tests、web，相同文件的任务排队执行。</span>
+          <label for="newTaskProbe" style="font-size: 12px; font-weight: 600; margin-top: 4px;">额外验收命令（可选）</label>
+          <input id="newTaskProbe" type="text" class="form-control" placeholder="留空使用项目默认检查" autocomplete="off" spellcheck="false" />
+          <span style="font-size: 11px; color: var(--text-muted);">托管时会在项目目录执行此命令。请只填写可信命令。</span>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; font-size: 12px;">
+          <label for="newTaskPri">优先级</label>
+          <select id="newTaskPri" class="form-control" style="width: 104px;">
+            <option value="0">P0 高</option><option value="1" selected>P1 普通</option><option value="2">P2 低</option>
+          </select>
+          <label for="newTaskDeps">前置任务</label>
+          <input type="text" class="form-control" id="newTaskDeps" placeholder="可选，例如 1,2" style="flex: 1; min-width: 140px;" />
+        </div>
+        <!-- 触发 AI 深度推敲与规划动作 -->
+        <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(88, 166, 255, 0.08); border: 1px dashed rgba(88, 166, 255, 0.35); border-radius: 6px; padding: 10px 14px; margin-bottom: 14px;">
+          <div>
+            <div style="font-size: 12px; font-weight: 600; color: var(--text-primary);">预览任务计划</div>
+            <div style="font-size: 11px; color: var(--text-muted);">根据需求提示风险和建议步骤，保留你填写的验收命令。</div>
+          </div>
+          <button id="btnAiPlanSteps" class="btn btn-sm btn-primary" type="button" style="display: flex; align-items: center; gap: 6px; white-space: nowrap;">
+            <span>预览计划</span>
+          </button>
+        </div>
+
+        <!-- 首席架构师启发式评注四联卡片 (Architectural Critique & Spec Genesis) -->
+        <div id="wizardCritiqueBox" style="margin-bottom: 12px; display: none;">
+          <div style="font-size: 11px; font-weight: 600; color: var(--text-primary); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between;">
+            <span style="display: flex; align-items: center; gap: 6px;">
+              <span>首席架构师启发式评注与规格先行</span>
+              <span id="wizardCritiqueDomainBadge" class="badge" style="background: rgba(88, 166, 255, 0.15); color: var(--accent); font-size: 10px; font-family: var(--font-mono); padding: 1px 6px; border-radius: 4px;"></span>
+            </span>
+            <span style="font-size: 10px; color: var(--text-muted);">规范约束驱动 · 拒绝随意臆造</span>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px;">
+            <!-- 卡片 1: 潜在盲区与风险预警 -->
+            <div style="background: rgba(248, 81, 73, 0.06); border: 1px solid rgba(248, 81, 73, 0.25); border-radius: 6px; padding: 8px 10px;">
+              <div style="font-size: 11px; font-weight: 600; color: var(--red); margin-bottom: 4px; display: flex; align-items: center; gap: 4px;">
+                <span>潜在盲区与架构风险预警</span>
+              </div>
+              <ul id="wizardRisksList" style="margin: 0; padding-left: 14px; font-size: 10.5px; color: var(--text-secondary); line-height: 1.45;">
+              </ul>
+            </div>
+
+            <!-- 卡片 2: 行业级选型与权衡建议 -->
+            <div style="background: rgba(88, 166, 255, 0.06); border: 1px solid rgba(88, 166, 255, 0.25); border-radius: 6px; padding: 8px 10px;">
+              <div style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 4px; display: flex; align-items: center; gap: 4px;">
+                <span>行业级选型与权衡建议</span>
+              </div>
+              <ul id="wizardAdvisoryList" style="margin: 0; padding-left: 14px; font-size: 10.5px; color: var(--text-secondary); line-height: 1.45;">
+              </ul>
+            </div>
+          </div>
+
+          <!-- 卡片 3: 4 字节定长核心数据契约先行 -->
+          <div style="background: rgba(63, 185, 80, 0.06); border: 1px solid rgba(63, 185, 80, 0.25); border-radius: 6px; padding: 8px 10px;">
+            <div style="font-size: 11px; font-weight: 600; color: var(--green); margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between;">
+              <span style="display: flex; align-items: center; gap: 4px;">
+                <span>4 字节定长核心数据契约先行 (零内存碎片与连续缓存行对齐)</span>
+              </span>
+              <span style="font-size: 9.5px; color: var(--text-muted); font-family: var(--font-mono);">窄定长 + StringTable 附表分离</span>
+            </div>
+            <pre id="wizardDataContract" style="margin: 0; font-family: var(--font-mono); font-size: 10px; color: var(--blue); background: var(--bg-panel-tint); padding: 6px 8px; border-radius: 4px; overflow-x: auto; white-space: pre-wrap; line-height: 1.4;"></pre>
+          </div>
+        </div>
+
+        <!-- 关联性子步骤规划预览清单 (可执行 DAG 步骤与自动化测试门禁) -->
+        <div class="form-group" style="margin-bottom: 0;">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
+            <label style="font-size: 11px; font-weight: 600; color: var(--text-muted); margin-bottom: 0;">4 阶段可执行 DAG 执行流水线与客观验证门禁:</label>
+            <span id="wizardPlanMetaTag" style="font-size: 10px; color: var(--accent); font-family: var(--font-mono);">等待推导...</span>
+          </div>
+          <div class="wizard-steps-preview-box" id="wizardStepsPreview">
+            <!-- 动态渲染拆解步骤卡片 -->
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer" style="flex-shrink: 0;">
+        <button id="btnCancelNewTask" class="btn btn-ghost">取消</button>
+        <button id="btnSubmitNewTask" class="btn btn-primary" style="padding: 6px 18px; font-weight: 600;">创建任务</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：挂载新项目 -->
+  <div id="modalAddProj" class="modal-backdrop" style="display: none;">
+    <div class="modal-dialog" style="width: 520px; max-width: 95vw;">
+      <div class="modal-header">
+        <div>
+          <h3>挂载新工程目录</h3>
+          <span style="font-size: 11px; color: var(--text-muted);">直接拖拽本地项目文件夹投放，或点击打开系统目录选择器</span>
+        </div>
+        <button class="btn-close-modal" id="btnCloseAddProjModal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <!-- 拖拽投放与系统选择区域 -->
+        <div id="dropZoneAddProj" class="folder-drop-zone">
+          <div class="drop-zone-icon" data-wb-icon="folder" aria-hidden="true"></div>
+          <div class="drop-zone-text">将项目文件夹拖放到此处或点击选择</div>
+          <div class="drop-zone-sub">支持直接拖拽项目文件夹自动挂载</div>
+          <input type="file" id="folderPickerInput" webkitdirectory directory style="display: none;" />
+          <div id="dropSuccessInfo" style="display: none;" class="drop-success-badge">
+            ✓ 已识别: <strong id="dropDetectedName">-</strong> (<span id="dropDetectedPath">-</span>)
+          </div>
+        </div>
+
+        <div class="form-group" style="margin-top: 10px;">
+          <label>工程显示名称:</label>
+          <input type="text" id="newProjName" class="form-control" placeholder="例如: UserService" />
+        </div>
+        <div class="form-group">
+          <label>工程路径 (支持相对或绝对路径):</label>
+          <div style="display: flex; gap: 8px;">
+            <input type="text" id="newProjPath" class="form-control" style="flex: 1;" placeholder="例如: ./my-app 或 ../other-project" />
+            <button id="btnBrowseFolder" class="btn btn-sm btn-outline" type="button" title="打开 Zan 原生文件选择器">选择文件夹</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnCancelAddProj" class="btn btn-ghost">取消</button>
+        <button id="btnSubmitAddProj" class="btn btn-primary">确认挂载并切换工作区</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：可视化新建 Zan 工程向导 (官方模板确定性创建) -->
+  <div id="modalCreateProj" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="新建 Zan 工程" style="display: none;">
+    <div class="modal-dialog" style="width: 780px; max-width: 95vw; max-height: 88vh; display: flex; flex-direction: column;">
+      <div class="modal-header" style="flex-shrink: 0;">
+        <div>
+          <h3>新建 Zan 工程向导</h3>
+          <span id="tplSource" class="tpl-hint"></span>
+        </div>
+        <button class="btn-close-modal" id="btnCloseCreateProjModal">&times;</button>
+      </div>
+      <div class="modal-body" style="flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; min-height: 0;">
+        <div class="tpl-toolbar">
+          <input type="search" id="tplSearch" class="form-control" aria-label="搜索模板" placeholder="搜索名称、用途或模板 ID，例如 HTTP" />
+          <select class="form-control" id="tplCategory" aria-label="模板分类"></select>
+          <button type="button" id="tplRefresh" class="btn btn-sm btn-outline">刷新模板</button>
+        </div>
+        <div class="tpl-card-grid" id="tplCardGrid" aria-label="工程模板"></div>
+        <div id="tplSelection" class="tpl-hint" aria-live="polite"></div>
+
+        <!-- 项目基础参数表单 -->
+        <div class="create-proj-form-grid">
+          <div class="form-group" style="margin-bottom: 0;">
+            <label>工程名称</label>
+            <input type="text" id="createProjName" class="form-control font-mono" placeholder="例如: MyDesktopApp" value="MyZanApp" />
+          </div>
+          <div class="form-group" style="margin-bottom: 0;">
+            <label>存放父目录</label>
+            <div style="display: flex; gap: 6px;">
+              <input type="text" id="createProjParentDir" class="form-control font-mono" style="flex: 1;" placeholder="例如: D:/project" />
+              <button type="button" id="btnBrowseCreateParent" class="btn btn-sm btn-outline" title="选择存放父目录">选择</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--text-muted); background: var(--border-subtle); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border-subtle);">
+          <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text-primary);">
+            <input type="checkbox" id="chkCreateInitTests" checked style="accent-color: var(--accent);" />
+            <span>生成基础测试</span>
+          </label>
+          <span id="createProjPreviewPath" class="font-mono" style="color: var(--accent);">将创建于: -</span>
+        </div>
+      </div>
+      <div class="modal-footer" style="flex-shrink: 0;">
+        <span id="createProjError" style="color: var(--red); font-size: 11px; margin-right: auto;"></span>
+        <button type="button" id="btnCancelCreateProj" class="btn btn-ghost">取消</button>
+        <button type="button" id="btnSubmitCreateProj" class="btn btn-primary">创建并打开</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：现代化模型与供应商管理中心 (LLM Provider & Multi-Model Team Hub) -->
+  <div id="modalLlmConfig" class="modal-backdrop" style="display: none;">
+    <div class="modal-dialog modal-llm-spacious" style="width: 920px; max-width: 95vw; height: 660px; max-height: 92vh; display: flex; flex-direction: column;">
+      <div class="modal-header" style="flex-shrink: 0;">
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span style="font-size: 15px; font-weight: 600;">模型服务商与研发团队分工中心</span>
+          <div class="llm-modal-tabs" id="llmModalTabs">
+            <button type="button" class="llm-tab-btn active" data-llm-tab="providers">供应商与模型池</button>
+            <button type="button" class="llm-tab-btn" data-llm-tab="team">多模型团队分工 & 路由</button>
+          </div>
+        </div>
+        <button class="btn-close-modal" id="btnCloseLlmModal">&times;</button>
+      </div>
+
+      <!-- Tab 1: 供应商与模型池 -->
+      <div class="llm-hub-body" id="llmTabPaneProviders" style="flex: 1; display: flex; overflow: hidden; min-height: 0;">
+        <!-- 左侧供应商侧栏 -->
+        <div class="llm-hub-sidebar" style="width: 220px; background: var(--bg-panel-tint); border-right: 1px solid var(--border-subtle); display: flex; flex-direction: column; flex-shrink: 0;">
+          <div style="padding: 10px 14px 6px; font-size: 11px; font-weight: 600; color: var(--text-muted); text-transform: uppercase;">
+            模型供应商列表
+          </div>
+          <div class="llm-provider-list" id="llmProviderList" style="flex: 1; overflow-y: auto; padding: 4px 8px; display: flex; flex-direction: column; gap: 4px;">
+            <!-- 动态渲染供应商卡片项: DeepSeek, OpenAI, Anthropic, Ollama, Qwen, Custom -->
+          </div>
+          <div style="padding: 8px 10px; border-top: 1px solid var(--border-subtle);">
+            <button type="button" id="btnAddNewProvider" class="btn btn-xs btn-outline" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 4px;">
+              <span>+ 添加自定义供应商</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 右侧当前供应商配置区 -->
+        <div class="llm-hub-content" id="llmHubContent" style="flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px;">
+          <!-- 头部：供应商标题、状态与测试连接 -->
+          <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-subtle); padding-bottom: 12px;">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span id="curProviderIcon" style="font-size: 24px;" data-wb-icon="server" aria-hidden="true"></span>
+              <div>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                  <strong id="curProviderTitle" style="font-size: 15px; color: var(--text-primary);">DeepSeek 官方</strong>
+                  <span id="curProviderBadge" class="meta-badge badge-green">已就绪</span>
+                </div>
+                <div id="curProviderDesc" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">国内顶尖深度推理与通用编码大模型</div>
+              </div>
+            </div>
+            <button type="button" id="btnTestProviderConn" class="btn btn-xs btn-outline" style="display: flex; align-items: center; gap: 6px;">
+              <span>测试网络连接</span>
+            </button>
+          </div>
+
+          <!-- 凭据表单 (Base URL & API Key) -->
+          <div class="form-group" style="margin-bottom: 0;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+              <label style="font-size: 11px; color: var(--text-muted); font-weight: 600;">API Base URL:</label>
+              <button type="button" id="btnResetBaseUrl" class="btn-text-link" style="font-size: 11px; color: var(--accent); background: none; border: none; cursor: pointer; padding: 0;">恢复官方推荐地址</button>
+            </div>
+            <input type="text" id="inputProviderUrl" class="form-control font-mono" placeholder="https://api.deepseek.com/v1" />
+          </div>
+
+          <div class="form-group" style="margin-bottom: 0;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+              <label style="font-size: 11px; color: var(--text-muted); font-weight: 600;">API Key 访问密钥:</label>
+              <span style="font-size: 10px; color: var(--text-muted);">本地加密隔离存储，杜绝外泄</span>
+            </div>
+            <div style="display: flex; gap: 6px;">
+              <input type="password" id="inputProviderKey" class="form-control font-mono" placeholder="sk-..." style="flex: 1;" />
+              <button type="button" id="btnToggleKeyVisible" class="btn btn-xs btn-outline" title="显示/隐藏密钥" aria-label="显示密钥" data-wb-icon="eye"></button>
+            </div>
+          </div>
+
+          <!-- 模型启用清单 (直观 Checkbox + 角色徽标，无需手动算 Token 或写能力字符串) -->
+          <div style="margin-top: 6px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 6px;">
+              <span style="font-size: 12px; font-weight: 600; color: var(--text-secondary);" title="勾选以启用模型，支持针对每个模型单独配置上下文长度与多模态识图特性">可用模型与能力配置:</span>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <button type="button" id="btnPullRemoteModels" class="btn btn-xs btn-primary" title="根据当前 API Base URL 与 Key，一键拉取云端/本地线上所有可用模型列表并自动推断能力" style="display: flex; align-items: center; gap: 4px; font-weight: 500; padding: 3px 8px;">
+                  <span>一键拉取线上模型</span>
+                </button>
+                <button type="button" id="btnQuickAddModel" class="btn btn-xs btn-ghost" style="color: var(--accent);" title="手动登记未收录的自定义或私有模型">+ 登记新模型</button>
+              </div>
+            </div>
+
+            <!-- 快速加模型的小表单 (默认折叠) -->
+            <div id="formQuickAddModel" style="display: none; background: var(--bg-panel-tint); border: 1px dashed var(--accent); border-radius: 6px; padding: 10px; margin-bottom: 10px;">
+              <div style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 6px;">+ 添加新模型到当前供应商</div>
+              <div style="display: grid; grid-template-columns: 1fr 1fr 100px; gap: 8px; margin-bottom: 8px;">
+                <input type="text" id="quickModelId" class="form-control" placeholder="模型真实 ID (如 deepseek-v3)" title="调用 API 时的实际模型标识" />
+                <input type="text" id="quickModelName" class="form-control" placeholder="显示名称 (可选)" title="界面显示的友好名称" />
+                <select id="quickModelCat" class="form-control" title="模型主要分类">
+                  <option value="dev">开发推理</option>
+                  <option value="vision">视觉识图</option>
+                  <option value="image_gen">图像生成</option>
+                </select>
+              </div>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; background: var(--border-subtle); padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border-subtle);">
+                <div style="display: flex; align-items: center; gap: 12px; font-size: 11px;">
+                  <div style="display: flex; align-items: center; gap: 6px;">
+                    <span style="color: var(--text-muted);" title="最大上下文窗口（Token），超长触发自动压缩">上下文长度:</span>
+                    <select id="quickModelCtx" class="form-control" style="height: 24px; padding: 1px 6px; font-size: 11px; width: 90px;" title="选择此模型的上下文容量">
+                      <option value="32768">32K</option>
+                      <option value="65536">64K</option>
+                      <option value="131072" selected>128K</option>
+                      <option value="204800">200K</option>
+                      <option value="1000000">1M</option>
+                    </select>
+                  </div>
+                  <label style="display: flex; align-items: center; gap: 5px; cursor: pointer; color: var(--text-primary);" title="勾选后表示模型具备视觉理解能力，带图提示词可调用此模型">
+                    <input type="checkbox" id="quickModelVision" style="accent-color: var(--accent);" />
+                    <span>支持识图能力</span>
+                  </label>
+                </div>
+                <div style="display: flex; justify-content: flex-end; gap: 6px;">
+                  <button type="button" id="btnCancelQuickModel" class="btn btn-xs btn-ghost">取消</button>
+                  <button type="button" id="btnConfirmQuickModel" class="btn btn-xs btn-primary">确认添加</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="llm-model-checklist" id="llmModelChecklist" style="display: flex; flex-direction: column; gap: 6px;">
+              <!-- 动态渲染当前供应商模型列表 -->
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: 多模型研发团队分工与全局兜底路由（宽敞不挤压） -->
+      <div class="llm-team-pane" id="llmTabPaneTeam" style="display: none; flex: 1; overflow-y: auto; padding: 18px 22px; min-height: 0;">
+        <div class="team-pane-banner">
+          <div>
+            <div style="font-size: 14px; font-weight: 600; color: var(--text-primary);">多模型协作团队分工矩阵（Orchestrator-Workers + Independent Evaluator）</div>
+            <div style="font-size: 12px; color: var(--text-secondary); margin-top: 3px;">强推理模型负责架构规划、疑难升级与独立审计验收；高性价比模型负责并发沙箱开发与回归测试；进度/DAG/熔断由引擎确定性零 Token 保障。</div>
+          </div>
+          <div class="team-toggles-row">
+            <label class="team-toggle-chip" title="门禁通过后由独立审计官隔离上下文审查 Diff 与契约，不合格自动退回返工">
+              <input type="checkbox" id="chkIndependentAudit" checked style="accent-color: var(--accent);" />
+              <span>启用独立审计验收</span>
+            </label>
+            <label class="team-toggle-chip" title="开发员连续失败 2 次时自动升级由架构师强模型介入会诊">
+              <input type="checkbox" id="chkArchEscalation" checked style="accent-color: var(--accent);" />
+              <span>连续失败升级架构师</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="team-cards-2col">
+          <div class="team-role-card">
+            <div class="team-role-card-head">
+              <span class="team-role-icon" data-wb-icon="organization" aria-hidden="true"></span>
+              <div>
+                <div class="team-role-title">架构师 (Architect)</div>
+                <div class="team-role-sub">需求拆解 DAG 拓扑 · 连续失败会诊排障</div>
+              </div>
+              <span class="meta-badge badge-blue">推荐强推理</span>
+            </div>
+            <select id="roleArchitectSelect" class="form-control team-role-select"></select>
+          </div>
+
+          <div class="team-role-card">
+            <div class="team-role-card-head">
+              <span class="team-role-icon" data-wb-icon="device-desktop" aria-hidden="true"></span>
+              <div>
+                <div class="team-role-title">开发员 (Coder)</div>
+                <div class="team-role-sub">独立 MemVfs 沙箱并发编码 · 最小局部置换</div>
+              </div>
+              <span class="meta-badge badge-green">推荐高性价比</span>
+            </div>
+            <select id="roleCoderSelect" class="form-control team-role-select"></select>
+          </div>
+
+          <div class="team-role-card">
+            <div class="team-role-card-head">
+              <span class="team-role-icon" data-wb-icon="beaker" aria-hidden="true"></span>
+              <div>
+                <div class="team-role-title">测试员 (Tester)</div>
+                <div class="team-role-sub">自动承接测试/验收类任务 · 确定性门禁回归</div>
+              </div>
+              <span class="meta-badge badge-green">快速精准</span>
+            </div>
+            <select id="roleTesterSelect" class="form-control team-role-select"></select>
+          </div>
+
+          <div class="team-role-card">
+            <div class="team-role-card-head">
+              <span class="team-role-icon" data-wb-icon="search" aria-hidden="true"></span>
+              <div>
+                <div class="team-role-title">独立审计官 (Auditor)</div>
+                <div class="team-role-sub">上下文隔离审 Diff + 门禁证据 · 不合格退回返工</div>
+              </div>
+              <span class="meta-badge badge-blue">推荐强模型</span>
+            </div>
+            <select id="roleAuditorSelect" class="form-control team-role-select"></select>
+          </div>
+        </div>
+
+        <div class="team-fallback-section">
+          <div style="font-size: 12.5px; font-weight: 600; color: var(--text-primary); margin-bottom: 10px;">全局默认兜底模型路由（未单独指定角色时自动回退）</div>
+          <div class="team-fallback-grid">
+            <div class="team-fallback-item">
+              <label>默认开发推理模型:</label>
+              <select id="globalDevModelSelect" class="form-control"></select>
+            </div>
+            <div class="team-fallback-item">
+              <label>默认视觉识图模型:</label>
+              <select id="defaultVisionModelSelect" class="form-control"></select>
+            </div>
+            <div class="team-fallback-item">
+              <label>默认图像生成模型:</label>
+              <select id="defaultImageModelSelect" class="form-control"></select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 底部操作栏：清爽简洁不拥挤 -->
+      <div class="modal-footer llm-modal-footer-clean" style="flex-shrink: 0;">
+        <span style="font-size: 11.5px; color: var(--text-muted); margin-right: auto;">修改模型启用状态后，可在「多模型团队分工」页签中即时分配角色模型</span>
+        <button type="button" id="btnCancelLlmConfig" class="btn btn-ghost">关闭</button>
+        <button type="button" id="btnSaveLlmConfig" class="btn btn-primary">保存并生效</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Zan 生态官方包管理对话框 -->
+  <div id="modalPkgMgr" class="modal-backdrop" style="display: none;">
+    <div class="modal-dialog" style="width: 780px; max-width: 95vw; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header" style="flex-shrink: 0;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span style="font-size: 16px; font-weight: 600;">依赖包</span>
+          <span class="meta-badge badge-green font-mono" id="pkgCurrentProjBadge">工程: -</span>
+          <span class="meta-badge font-mono" id="pkgInstalledCountBadge">已安装: 0</span>
+        </div>
+        <button class="btn-close-modal" id="btnClosePkgMgrModal">&times;</button>
+      </div>
+      <div class="modal-body" style="flex: 1; overflow-y: auto; padding: 14px 18px;">
+        <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+          <input type="text" id="pkgSearchInput" class="form-control font-mono" placeholder="搜索 SDK 和共享包" style="flex: 1;">
+          <button id="btnRefreshPackages" class="btn btn-sm btn-outline font-mono">刷新</button>
+        </div>
+
+        <div id="pkgRoots" class="font-mono"></div>
+        <div id="pkgInstallStatusBox" style="display: none; padding: 8px 12px; margin-bottom: 12px; border-radius: 4px; font-family: monospace; font-size: 11px;"></div>
+
+        <div style="margin-bottom: 16px;">
+          <div style="font-size: 12px; font-weight: 600; color: var(--text-muted); margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">工程内的包</div>
+          <div id="installedPkgList" style="display: flex; flex-direction: column; gap: 6px; min-height: 40px;">
+            <div style="color: var(--text-muted); font-size: 11px; padding: 8px; background: var(--bg-panel-tint); border-radius: 4px;">当前工程暂未安装任何 .zan-packages/ 扩展包。</div>
+          </div>
+        </div>
+
+        <div>
+          <div style="font-size: 12px; font-weight: 600; color: var(--text-muted); margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">可直接引用的包</div>
+          <div id="availablePkgList" style="display: flex; flex-direction: column; gap: 6px;">
+            <div style="color: var(--text-muted); font-size: 11px; padding: 8px;">正在加载包目录…</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer" style="flex-shrink: 0; justify-content: space-between;">
+        <div style="font-size: 11px; color: var(--text-muted);">
+          共享包可直接使用。如需随工程保存副本，点击“复制到工程”。
+        </div>
+        <button id="btnClosePkgMgrModal2" class="btn btn-sm btn-outline">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="ideHub" aria-label="工作台命令和设置">
+    <header>
+      <nav aria-label="工具切换"><button data-tool="commands">命令</button><button data-tool="replace">工程替换</button><button data-tool="signature">新增参数</button><button data-tool="options">编辑设置</button></nav>
+      <button id="hubExit" title="关闭 (Esc)" aria-label="关闭">×</button>
+    </header>
+    <section data-view="commands">
+      <input id="commandQuery" type="text" class="form-control" placeholder="查找命令或快捷键，试试“引用”或 F12" role="combobox" aria-label="搜索命令" aria-controls="commandResults" aria-expanded="true" autocomplete="off">
+      <div id="commandResults" role="listbox" aria-label="可用命令"></div>
+      <footer><span id="commandCount"></span><span>↑ ↓ 选择　Enter 执行　Esc 关闭</span></footer>
+    </section>
+    <section data-view="options" hidden>
+      <template id="projectLocationOptions">
+        <h3>新建工程的默认父目录</h3>
+        <div class="project-location-options">
+          <input type="text" id="preferredProjects" class="form-control font-mono" aria-label="新建工程的默认父目录" placeholder="留空时使用上次位置或文档下的 ZanProjects">
+          <button type="button" id="saveProjectsDir" class="btn btn-xs btn-outline">保存目录</button>
+          <button type="button" id="clearProjectsDir" class="btn btn-xs btn-outline">自动选择</button>
+        </div>
+      </template>
+      <div id="ideOptions"></div>
+      <footer><span id="optionsStatus" role="status">修改立即生效，保存在本机</span><button id="resetOptions" class="btn btn-xs btn-outline">恢复默认</button></footer>
+    </section>
+    <section data-view="replace" hidden>
+      <form id="batchForm">
+        <div id="signatureFields" hidden>
+          <strong id="signatureTarget"></strong>
+          <div class="batch-fields">
+            <label>参数类型<select class="form-control" id="signatureType"><option>int</option><option>bool</option><option>string</option></select></label>
+            <label>新增参数名<input class="form-control font-mono" id="signatureName" placeholder="例如 quantity" autocomplete="off"></label>
+            <label>所有调用处追加的值<input class="form-control font-mono" id="signatureValue" value="1" autocomplete="off"></label>
+          </div>
+        </div>
+        <div class="batch-fields" id="literalFields">
+          <label>查找<input id="batchQuery" class="form-control font-mono" required autocomplete="off"></label>
+          <label>替换为<input id="batchText" class="form-control font-mono" placeholder="留空则删除匹配内容" autocomplete="off"></label>
+          <label>路径包含<input id="batchFilter" class="form-control font-mono" placeholder="全部已索引 .zan 文件" autocomplete="off"></label>
+        </div>
+        <div class="batch-flags">
+          <label><input type="checkbox" id="batchCase" checked>区分大小写</label>
+          <label><input type="checkbox" id="batchWord">全字匹配</label>
+          <label><input type="checkbox" id="batchCode" checked>跳过注释与字符串</label>
+        </div>
+        <div id="batchPreview" aria-label="分文件修改预览"></div>
+        <footer><span role="status" id="batchStatus"></span><button type="submit" class="btn btn-sm btn-primary" id="batchSubmit">预览修改</button></footer>
+      </form>
+    </section>
+  </dialog>
+  <dialog id="extractDialog" aria-labelledby="extractTitle">
+    <form id="extractForm">
+      <header><h2 id="extractTitle"></h2><span id="extractFile" class="font-mono"></span></header>
+      <div class="extract-input">
+        <label for="extractName" id="extractLabel">名称</label>
+        <input class="font-mono" id="extractName" type="text" spellcheck="false" autocomplete="off" aria-describedby="extractMessage" />
+      </div>
+      <div id="extractPreview" class="font-mono" role="region" aria-label="代码修改预览" tabindex="0"></div>
+      <footer>
+        <span id="extractMessage" role="status"></span>
+        <button id="extractCancel" type="button" class="btn btn-md btn-outline">取消</button>
+        <button id="extractApply" type="submit" class="btn btn-md btn-primary">应用重构</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Quick Open 快速文件跳转弹窗 (Ctrl+P) -->
+  <div id="quickOpenModal" class="quick-open-backdrop" style="display: none;">
+    <div class="quick-open-box" role="dialog" aria-modal="true" aria-label="快速跳转">
+      <div class="quick-open-input-wrap">
+        <span class="quick-open-icon" data-wb-icon="search" aria-hidden="true"></span>
+        <span id="quickOpenMode" class="quick-open-kind">文件</span>
+        <input id="quickOpenInput" type="text" class="quick-open-input font-mono" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="quickOpenList" />
+        <span class="quick-open-hint">Esc 关闭</span>
+      </div>
+      <div id="quickOpenFilters" role="group" aria-label="符号类别" hidden>
+        <button data-group="">全部</button><button data-group="type">类型</button><button data-group="method">方法</button><button data-group="property">属性</button><button data-group="field">字段</button>
+      </div>
+      <div id="quickOpenList" role="listbox" aria-label="搜索结果" class="quick-open-list"></div>
+      <div id="quickOpenPreview" aria-label="声明预览" hidden></div>
+      <div class="quick-open-footer">
+        <span id="quickOpenCount" role="status"></span>
+        <button id="quickOpenPrev" title="上一页 (PageUp)" hidden>上一页</button>
+        <button id="quickOpenNext" title="下一页 (PageDown)" hidden>下一页</button>
+        <span class="quick-open-hint">↑↓ 选择 · Enter 打开</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 发布工作室模态框 (Publish Studio, ported from ide_zan) -->
+  <div id="modalPublishStudio" class="modal-backdrop" style="display: none;">
+    <div class="modal-dialog publish-studio-dialog">
+      <div class="modal-header" style="flex-shrink: 0;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span style="font-size: 16px; font-weight: 600;">发布打包工作室 (Publish Studio)</span>
+          <span class="meta-badge badge-blue font-mono" id="pubProjNameBadge">-</span>
+          <span class="meta-badge font-mono" id="pubProjVersionBadge">v1.0.0</span>
+        </div>
+        <button class="btn-close-modal" id="btnClosePubModal">&times;</button>
+      </div>
+      <div class="modal-body publish-studio-body">
+        <div class="pub-meta-strip">
+          <div class="pub-meta-item"><span class="pub-meta-label">入口:</span> <code id="pubEntryLabel" class="font-mono">-</code></div>
+          <div class="pub-meta-item"><span class="pub-meta-label">输出目录:</span> <code id="pubOutDirLabel" class="font-mono">publish/</code></div>
+          <button id="btnPubOpenOutDir" class="btn btn-xs btn-outline" type="button">打开输出目录</button>
+          <button id="btnPubOpenConfig" class="btn btn-xs btn-outline" type="button" style="margin-left: auto;">工程与签名配置...</button>
+        </div>
+
+        <div class="pub-section">
+          <div class="pub-section-head">
+            <span class="pub-section-title">目标平台矩阵</span>
+            <div class="pub-preset-btns">
+              <button type="button" class="btn btn-xs btn-ghost pub-preset-btn" data-preset="host">仅本机</button>
+              <button type="button" class="btn btn-xs btn-ghost pub-preset-btn" data-preset="desktop">全选桌面</button>
+              <button type="button" class="btn btn-xs btn-ghost pub-preset-btn" data-preset="mobile">全选移动</button>
+              <button type="button" class="btn btn-xs btn-ghost pub-preset-btn" data-preset="all">全部平台</button>
+            </div>
+          </div>
+          <div id="pubTargetsGrid" class="pub-targets-grid"></div>
+        </div>
+
+        <div class="pub-section">
+          <div class="pub-section-head">
+            <span class="pub-section-title">构建模式、打包与安全选项</span>
+          </div>
+          <div class="pub-options-grid">
+            <label class="pub-check-item"><input type="checkbox" id="pubOptDebug"> <span>Debug 发布模式 (-g 含调试符号)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="pubOptSingleFile"> <span>单文件独立打包 (--embed 皮肤与资源)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="pubOptPackAssets"> <span>加密资源打包 (assets.zrp + AssetPack.zan)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="pubOptStrictMem"> <span>严格内存安全 (--arc-guard --check-leaks)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="pubOptStripSymbols"> <span>剥离调试符号 (--strip-symbols)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="pubOptHideDiags"> <span>隐藏诊断信息 (--hide-diagnostics)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="pubOptObfStrings"> <span>字符串加密混淆 (--obfuscate-strings)</span></label>
+          </div>
+        </div>
+
+        <div class="pub-signing-summary" id="pubSigningSummary"></div>
+
+        <div class="pub-progress-wrap">
+          <div class="pub-progress-bar"><div id="pubProgressFill" class="pub-progress-fill" style="width: 0%;"></div></div>
+          <span id="pubProgressText" class="font-mono pub-progress-text">就绪</span>
+        </div>
+
+        <div id="pubArtifactsBox" class="pub-artifacts-box" style="display: none;">
+          <div class="pub-section-title" style="margin-bottom: 6px;">生成产物</div>
+          <div id="pubArtifactsList" class="pub-artifacts-list"></div>
+        </div>
+
+        <div id="pubStudioLog" class="pub-studio-log font-mono"></div>
+      </div>
+      <div class="modal-footer" style="flex-shrink: 0; justify-content: space-between;">
+        <span style="font-size: 11px; color: var(--text-muted);">Release 模式默认启用 --publish --no-runtime-checks，自动处理 macOS .app/.icns/.tar.gz</span>
+        <div style="display: flex; gap: 8px;">
+          <button id="btnPubCloseFooter" class="btn btn-sm btn-ghost">关闭</button>
+          <button id="btnPubStop" class="btn btn-sm btn-danger" style="display: none;">停止发布</button>
+          <button id="btnPubStartNow" class="btn btn-sm btn-primary">开始发布</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 工程与签名配置模态框 (ConfigWindow, ported from ide_zan) -->
+  <div id="modalProjectConfig" class="modal-backdrop" style="display: none;">
+    <div class="modal-dialog project-config-dialog">
+      <div class="modal-header" style="flex-shrink: 0;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span style="font-size: 16px; font-weight: 600;">工程与签名配置 (zan.proj)</span>
+          <span class="meta-badge badge-blue font-mono" id="cfgProjNameBadge">-</span>
+        </div>
+        <button class="btn-close-modal" id="btnCloseCfgModal">&times;</button>
+      </div>
+      <div class="cfg-tabs-bar">
+        <button type="button" class="cfg-tab-btn active" data-cfgtab="basic">基础与编译</button>
+        <button type="button" class="cfg-tab-btn" data-cfgtab="assets">皮肤与资源</button>
+        <button type="button" class="cfg-tab-btn" data-cfgtab="security">安全加固</button>
+        <button type="button" class="cfg-tab-btn" data-cfgtab="signing">签名证书 (Android/iOS/鸿蒙/Win)</button>
+      </div>
+      <div class="modal-body project-config-body">
+        <div class="cfg-tab-pane" id="cfgPaneBasic">
+          <div class="cfg-grid-2">
+            <div class="form-group"><label>工程名称:</label><input id="cfgName" type="text" class="form-control font-mono" readonly /></div>
+            <div class="form-group"><label>版本号 (version):</label><input id="cfgVersion" type="text" class="form-control font-mono" placeholder="1.0.0" /></div>
+            <div class="form-group"><label>入口文件 (entry):</label><input id="cfgEntry" type="text" class="form-control font-mono" readonly /></div>
+            <div class="form-group"><label>工程类型 (type):</label><input id="cfgType" type="text" class="form-control font-mono" readonly /></div>
+          </div>
+          <div class="form-group"><label>Bundle ID / 包名 (bundleId):</label><input id="cfgBundleId" type="text" class="form-control font-mono" placeholder="com.company.app" /></div>
+          <div class="form-group">
+            <label>应用图标 (.ico，自动生成 Windows 图标与 macOS .icns):</label>
+            <div style="display: flex; gap: 8px;">
+              <input id="cfgIcon" type="text" class="form-control font-mono" style="flex: 1;" placeholder="assets/app.ico" />
+              <button id="btnPickIconFile" type="button" class="btn btn-sm btn-outline">浏览 .ico</button>
+            </div>
+          </div>
+          <div class="cfg-checks-grid">
+            <label class="pub-check-item"><input type="checkbox" id="cfgSingleFile"> <span>单文件模式 (内嵌皮肤与资源)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="cfgPubDebug"> <span>默认以 Debug 模式发布</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="cfgStrictMem"> <span>严格内存安全 (--arc-guard --check-leaks)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="cfgDenyWarn"> <span>将警告视为错误 (--deny-warnings)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="cfgMacMulti"> <span>macOS 允许应用多开 (Helpers/AppCore.app)</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="cfgStaticLib"> <span>输出为静态库 (.lib / .a)</span></label>
+          </div>
+          <div class="cfg-grid-2" style="margin-top: 10px;">
+            <div class="form-group"><label>构建前钩子 (preBuild):</label><input id="cfgPreBuild" type="text" class="form-control font-mono" placeholder="可选命令..." /></div>
+            <div class="form-group"><label>发布前钩子 (prePublish):</label><input id="cfgPrePublish" type="text" class="form-control font-mono" placeholder="可选命令..." /></div>
+          </div>
+        </div>
+
+        <div class="cfg-tab-pane" id="cfgPaneAssets" style="display: none;">
+          <div class="cfg-card">
+            <label class="pub-check-item" style="font-weight: 600;"><input type="checkbox" id="cfgPackAssets"> <span>启用资源加密打包 (.zrp + 自动生成 src/AssetPack.zan)</span></label>
+            <div class="cfg-hint">启用后将生成 256 位随机密钥分片并写入 zan.proj，发布时把 assets/ 与链接资源打入加密 assets.zrp。</div>
+            <div id="cfgResourceStats" class="cfg-hint font-mono" style="margin-top: 6px;">资源文件: 0 · 链接资源: 0</div>
+          </div>
+          <div class="cfg-card">
+            <label class="pub-check-item" style="font-weight: 600;"><input type="checkbox" id="cfgSkinsEnabled"> <span>GUI 工程附带额外主题皮肤</span></label>
+            <div class="cfg-hint">默认包含 dark/light 基准皮肤；勾选以下额外皮肤将在运行与发布时一并打包。</div>
+            <div id="cfgSkinsList" class="cfg-skins-grid"></div>
+          </div>
+        </div>
+
+        <div class="cfg-tab-pane" id="cfgPaneSecurity" style="display: none;">
+          <div class="cfg-card">
+            <div class="cfg-card-title">Release 代码与资产加固选项</div>
+            <label class="pub-check-item"><input type="checkbox" id="cfgSecStrip"> <span>剥离调试符号表 (--strip-symbols) — 减小体积并隐藏函数名</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="cfgSecHide"> <span>隐藏运行时诊断与路径 (--hide-diagnostics) — 防止泄漏源码结构</span></label>
+            <label class="pub-check-item"><input type="checkbox" id="cfgSecObf"> <span>字符串常量加密混淆 (--obfuscate-strings) — 防止明文 strings 逆向</span></label>
+          </div>
+        </div>
+
+        <div class="cfg-tab-pane" id="cfgPaneSigning" style="display: none;">
+          <div class="cfg-card">
+            <div class="cfg-card-title">Android APK 签名 (apksigner / keytool)</div>
+            <div class="form-group">
+              <label>Keystore 路径 (.jks / .keystore):</label>
+              <div style="display: flex; gap: 8px;">
+                <input id="cfgAndroidKs" type="text" class="form-control font-mono" style="flex: 1;" placeholder="留空使用调试证书" />
+                <button type="button" class="btn btn-xs btn-outline cfg-pick-btn" data-purpose="android_keystore" data-ext="jks;keystore" data-title="选择 Android Keystore">浏览</button>
+              </div>
+            </div>
+            <div class="cfg-grid-2">
+              <div class="form-group"><label>Key Alias:</label><input id="cfgAndroidAlias" type="text" class="form-control font-mono" /></div>
+              <div class="form-group"><label>Keystore 密码:</label><input id="cfgAndroidPass" type="password" class="form-control font-mono" /></div>
+            </div>
+          </div>
+
+          <div class="cfg-card">
+            <div class="cfg-card-title">iOS IPA 签名</div>
+            <div class="cfg-grid-2">
+              <div class="form-group"><label>开发者证书名 (ZAN_IOS_CERT):</label><input id="cfgIosCert" type="text" class="form-control font-mono" placeholder="Apple Distribution: ..." /></div>
+              <div class="form-group">
+                <label>描述文件 (.mobileprovision):</label>
+                <div style="display: flex; gap: 8px;">
+                  <input id="cfgIosProfile" type="text" class="form-control font-mono" style="flex: 1;" />
+                  <button type="button" class="btn btn-xs btn-outline cfg-pick-btn" data-purpose="ios_profile" data-ext="mobileprovision" data-title="选择 iOS 描述文件">浏览</button>
+                </div>
+              </div>
+              <div class="form-group"><label>iOS Bundle ID:</label><input id="cfgIosBundleId" type="text" class="form-control font-mono" /></div>
+              <div class="form-group"><label>iOS 显示名称:</label><input id="cfgIosName" type="text" class="form-control font-mono" /></div>
+            </div>
+          </div>
+
+          <div class="cfg-card">
+            <div class="cfg-card-title">HarmonyOS 鸿蒙 HAP 签名</div>
+            <div class="cfg-grid-2">
+              <div class="form-group">
+                <label>签名证书 (.cer):</label>
+                <div style="display: flex; gap: 8px;">
+                  <input id="cfgOhosCert" type="text" class="form-control font-mono" style="flex: 1;" />
+                  <button type="button" class="btn btn-xs btn-outline cfg-pick-btn" data-purpose="ohos_cert" data-ext="cer" data-title="选择鸿蒙签名证书">浏览</button>
+                </div>
+              </div>
+              <div class="form-group">
+                <label>Profile (.p7b):</label>
+                <div style="display: flex; gap: 8px;">
+                  <input id="cfgOhosProfile" type="text" class="form-control font-mono" style="flex: 1;" />
+                  <button type="button" class="btn btn-xs btn-outline cfg-pick-btn" data-purpose="ohos_profile" data-ext="p7b" data-title="选择鸿蒙 Profile">浏览</button>
+                </div>
+              </div>
+              <div class="form-group"><label>Key Alias:</label><input id="cfgOhosAlias" type="text" class="form-control font-mono" /></div>
+              <div class="form-group"><label>Key Pass:</label><input id="cfgOhosPass" type="password" class="form-control font-mono" /></div>
+            </div>
+          </div>
+
+          <div class="cfg-card">
+            <div class="cfg-card-title">Windows Authenticode 签名</div>
+            <div class="cfg-grid-2">
+              <div class="form-group">
+                <label>代码签名证书 (.pfx / .p12):</label>
+                <div style="display: flex; gap: 8px;">
+                  <input id="cfgWinCert" type="text" class="form-control font-mono" style="flex: 1;" />
+                  <button type="button" class="btn btn-xs btn-outline cfg-pick-btn" data-purpose="windows_cert" data-ext="pfx;p12" data-title="选择 Windows 代码签名证书">浏览</button>
+                </div>
+              </div>
+              <div class="form-group"><label>证书密码:</label><input id="cfgWinPass" type="password" class="form-control font-mono" /></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer" style="flex-shrink: 0; justify-content: space-between;">
+        <span id="cfgSaveMsg" class="font-mono" style="font-size: 11px; color: var(--text-muted);"></span>
+        <div style="display: flex; gap: 8px;">
+          <button id="btnCfgClose" class="btn btn-sm btn-ghost">取消</button>
+          <button id="btnCfgSave" class="btn btn-sm btn-primary">保存配置到 zan.proj</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="sdkPreview" aria-labelledby="sdkTitle">
+    <header>
+      <strong id="sdkTitle"></strong><span id="sdkOrigin">SDK 只读</span>
+      <div id="sdkLocation" class="font-mono"></div>
+      <button type="button" id="sdkClose">返回编辑器　Esc</button>
+    </header>
+    <div id="sdkSource"></div>
+  </dialog>
+
+  <dialog id="pausePreview" aria-labelledby="pauseTitle">
+    <header><strong id="pauseTitle">分析暂停现场</strong><button id="pauseClose" class="btn btn-xs btn-ghost" aria-label="关闭预览">×</button></header>
+    <section>
+      <p>选择要附带的局部整数，最多 12 个。默认只附带项目内的调用栈，▶ 标记当前帧。</p>
+      <div id="pauseLocals"></div>
+      <label><input id="pauseSource" type="checkbox" autocomplete="off"> 附带当前帧附近的磁盘源码（最多 5 行）</label>
+    </section>
+    <pre id="pauseText" aria-live="polite"></pre>
+    <footer><span>当前仅本地预览。点击聊天框的“发送”后，问题和上方内容才会交给配置的模型。请检查源码中的敏感信息。</span>
+      <button id="pauseAttach" class="btn btn-sm btn-primary" disabled>带到 Agent 提问</button></footer>
+  </dialog>
+  <dialog id="architecturePreview" aria-labelledby="architectureTitle">
+    <header><strong id="architectureTitle">项目架构摘要</strong><span id="architectureSize"></span>
+      <button id="architectureClose" class="btn btn-xs btn-ghost" aria-label="关闭摘要">×</button></header>
+    <details id="graphInspector">
+      <summary>本地查调用 · 无需模型</summary>
+      <div class="graph-query-controls">
+        <select id="graphKind" aria-label="查询关系">
+          <option value="impact">跨文件影响</option><option value="callers">谁调用它</option><option value="callees">它调用谁</option>
+          <option value="accesses">字段和属性读写</option><option value="writes">只看写入</option><option value="reads">只看读取</option>
+          <option value="callbacks">事件与委托</option><option value="path">最短调用链</option><option value="definition">查定义</option>
+          <option value="implementations">实现方法</option><option value="bases">基类与接口方法</option>
+        </select>
+        <input type="search" id="graphSymbol" aria-label="方法、字段或属性" list="graphMethodOptions" placeholder="方法名或签名" />
+        <input type="search" id="graphTarget" aria-label="终点方法" list="graphMethodOptions" placeholder="终点方法" hidden />
+        <datalist id="graphMethodOptions"></datalist>
+        <button id="graphFind" class="btn btn-xs btn-outline">查询</button>
+        <button id="graphNext" class="btn btn-xs btn-ghost" hidden>下一页</button>
+      </div>
+      <pre class="font-mono" id="graphResult" tabindex="0" aria-live="polite"></pre>
+    </details>
+    <pre id="architectureText" class="font-mono" tabindex="0"></pre>
+    <footer><span id="architectureHint" role="status"></span>
+      <button id="architectureCopy" class="btn btn-xs btn-outline">复制摘要</button>
+      <button id="architectureUse" class="btn btn-xs btn-primary">带到 AI 助手</button></footer>
+  </dialog>
+
+  <dialog id="httpPanel" aria-labelledby="httpTitle">
+    <header><h2 id="httpTitle">跨项目 HTTP 接口</h2><span id="httpStats" role="status"></span>
+      <button class="btn btn-xs btn-outline" id="httpRefresh" title="忽略缓存，重新分析源码">刷新</button>
+      <button class="btn btn-ghost" id="httpClose" aria-label="关闭接口面板">✕</button>
+    </header>
+    <div class="http-tools">
+      <input type="search" id="httpQuery" aria-label="查找接口" placeholder="查找路径、方法、字段或文件…" autocomplete="off">
+      <select id="httpFilter" aria-label="按匹配情况筛选"><option value="">所有接口</option><option value="tracked">跟踪中</option><option value="pending">待核对</option><option value="fields">字段待核对</option><option value="names">字段名差异</option><option value="docs">文档字段待核对</option><option value="tests">有关联测试</option><option value="matched">静态匹配</option><option value="multiple">多个候选</option><option value="verb">方法不同</option><option value="missing">未找到服务端</option><option value="unused">未找到请求</option></select>
+    </div>
+    <div class="http-body"><nav id="httpList" aria-label="接口列表"></nav><section id="httpDetail" aria-label="接口定义和请求位置"></section></div>
+    <footer><span id="httpHint" role="status"></span><button class="btn btn-xs btn-outline" id="httpTrack" aria-pressed="false" disabled>跟踪接口</button><button class="btn btn-xs btn-primary" id="httpAi" title="只将所选接口和位置填入草稿，不自动发送">带到 AI 草稿</button></footer>
+  </dialog>
+
+  <dialog id="projectMap" aria-labelledby="mapTitle">
+    <header class="map-tools">
+      <strong id="mapTitle">项目图谱</strong>
+      <div class="map-switch"><button id="mapCalls" aria-pressed="true">调用结构</button><button id="mapHeat" aria-pressed="false">代码热点</button></div>
+      <select id="mapLevel" aria-label="分析粒度"><option value="method">按方法</option><option value="file">按文件</option></select>
+      <select id="mapLayout" aria-label="调用图布局"><option value="auto">自动布局</option><option value="network">二维网络</option><option value="layers">分层调用图</option><option value="radial">环形聚焦</option><option value="matrix">调用矩阵</option></select>
+      <button id="mapHttpRefs" hidden title="按 HTTP 方法和路径查看请求与服务端位置">跨项目接口</button>
+      <button id="mapCross" aria-pressed="false" title="仅统计调用者和被调用者不在同一文件的调用位置">仅跨文件</button>
+      <input id="mapQuery" type="search" aria-label="查找方法、文件或库调用" placeholder="查找方法、文件、库调用…" autocomplete="off">
+      <button id="mapHome" title="清除筛选并查看整个项目">全项目</button>
+      <button id="mapRefresh" title="重新读取工程文件并保留未保存的编辑">刷新</button>
+      <button id="mapExport" title="保存当前视图的完整矢量图">导出 SVG</button>
+      <button id="mapClose" aria-label="关闭项目图谱" title="关闭 (Esc)">×</button>
+    </header>
+    <div class="map-stats"><span id="mapSummary" role="status"></span><span id="mapLegend"></span></div>
+    <div class="map-body">
+      <section id="mapSurface" aria-label="项目关系画布">
+        <div id="mapViewport" tabindex="0"><div id="mapDrawing"></div></div>
+        <div id="mapEmpty" hidden></div>
+        <div class="map-zoom"><button id="mapLess" aria-label="缩小">−</button><button id="mapFit" title="适应窗口">100%</button><button id="mapMore" aria-label="放大">＋</button></div>
+      </section>
+      <div id="mapInfo" aria-label="符号与调用位置"></div>
+    </div>
+    <footer><span id="mapScope"></span><span>静态分析 · 仅统计已解析的调用位置，不代表运行次数或耗时</span></footer>
+  </dialog>
+
+  <div id="navigationMenu" role="menu" aria-label="导航历史" hidden></div>
+  <div id="tabMenu" role="menu" class="tree-menu" hidden></div>
+  <dialog id="recoveryDialog" aria-labelledby="recoveryTitle">
+    <strong id="recoveryTitle">本地代码草稿</strong>
+    <p>未保存的 .zan 源码以明文暂存在本机用户目录。每个工程最多 32 份，每份最多 1 MiB。恢复后仍需手动保存。</p>
+    <label><input type="checkbox" id="recoveryEnabled"> 为当前工程备份草稿（关闭后停止更新，保留已有副本）</label>
+    <select id="recoveryList" aria-label="可恢复的草稿"></select>
+    <textarea id="recoveryPreview" class="font-mono" readonly spellcheck="false" aria-label="草稿预览"></textarea>
+    <div id="recoveryNotice" role="status"></div>
+    <footer>
+      <button id="recoveryDelete" class="btn btn-outline">删除副本</button>
+      <button id="recoveryRestore" class="btn btn-primary">恢复到编辑器</button>
+      <button id="recoveryClose" class="btn btn-outline" autofocus>关闭</button>
+    </footer>
+  </dialog>
+  <dialog id="tabCloseDialog" aria-labelledby="tabCloseTitle" aria-describedby="tabCloseHint">
+    <strong id="tabCloseTitle">关闭前保存更改？</strong>
+    <div id="tabCloseHint" role="status"></div>
+    <ul id="tabCloseList"></ul>
+    <footer>
+      <button id="tabCloseSave" class="btn btn-primary">保存并关闭</button>
+      <button id="tabCloseDiscard" class="btn btn-outline">放弃更改</button>
+      <button id="tabCloseCancel" class="btn btn-outline">取消</button>
+    </footer>
+  </dialog>
+  <div id="treeMenu" role="menu" class="tree-menu" hidden></div>
+  <div id="treeNewMenu" role="menu" aria-label="新建" class="tree-menu" hidden></div>
+  <div id="treeNotice" role="status" hidden></div>
+  <dialog id="treeFileDialog" aria-labelledby="treeFileTitle">
+    <form id="treeFileForm">
+      <strong id="treeFileTitle"></strong>
+      <div id="treeFileTarget"></div>
+      <input id="treeFilePath" class="sidebar-search-input font-mono" aria-label="新的工程相对路径" autocomplete="off" />
+      <div id="treeFileHint" role="alert"></div>
+      <footer><button type="button" class="btn btn-outline" id="treeFileCancel">取消</button>
+        <button type="submit" class="btn btn-primary" id="treeFileApply"></button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="impactLookup" aria-labelledby="impactTitle">
+    <strong id="impactTitle">跨层查找</strong>
+    <span>查当前项目已保存的文件，不含独立子项目。输入已有实体、表名、字段或接口，最多 6 个词，用逗号分隔。</span>
+    <form id="impactForm">
+      <input id="impactTerms" class="form-control" placeholder="例如 User, users, /api/users" aria-label="跨层查找关键词" maxlength="580" autocomplete="off" autofocus>
+      <button class="btn btn-sm btn-outline" id="impactRun">查找</button>
+    </form>
+    <label><input id="impactField" type="checkbox"> 追踪首个字段 · 例如 RewardPoints, User, users，兼查下划线写法和 Markdown</label>
+    <div role="status" id="impactStatus"></div>
+    <div id="impactResults"></div>
+    <footer><span>按路径分类的文本候选，加入后仅供参考。</span>
+      <button id="impactCancel" class="btn btn-sm btn-ghost">取消</button>
+      <button id="impactApply" class="btn btn-sm btn-primary" disabled>加入清单</button>
+    </footer>
+  </dialog>
+
+  <script src="zan-bridge.js"></script>
+  <script src="assets/monaco/vs/loader.js"></script>
+  <script src="zan-markdown.js"></script>
+  <script src="zan-relations.js"></script>
+  <script src="zan-map-viewport.js"></script>
+  <script src="zan-project-map.js"></script>
+  <script src="zan-architecture.js"></script>
+  <script src="zan-actions.js"></script>
+  <script src="zan-refactor.js"></script>
+  <script src="zan-builtins.js"></script>
+  <script src="zan-intellisense.js"></script>
+  <script src="zan-workspace.js"></script>
+  <script src="zan-commands.js"></script>
+  <script src="zan-packages.js"></script>
+  <script src="zan-documents.js"></script>
+  <script src="zan-diagnostics.js"></script>
+  <script src="zan-references.js"></script>
+  <script src="zan-changes.js"></script>
+  <script src="zan-debug.js"></script>
+  <script src="zan-tabs.js"></script>
+  <script src="zan-recovery.js"></script>
+  <script src="zan-history.js"></script>
+  <script src="zan-quick-open.js"></script>
+  <dialog id="taskPlanDialog" aria-labelledby="taskPlanHeading">
+    <header><strong id="taskPlanHeading">规划任务</strong><button id="taskPlanClose" class="btn btn-xs btn-outline">取消</button></header>
+    <label for="taskPlanGoal">需求目标</label>
+    <textarea id="taskPlanGoal" rows="3" autofocus></textarea>
+    <p id="taskPlanNotice" role="status"></p>
+    <ol id="taskPlanRows"></ol>
+    <footer><button id="taskPlanGenerate" class="btn btn-sm btn-primary">生成预览</button>
+      <button id="taskPlanApply" class="btn btn-sm btn-primary" hidden>确认应用</button></footer>
+  </dialog>
+  <dialog id="skillPreview" aria-labelledby="skillPreviewHeading">
+    <header><strong id="skillPreviewHeading"></strong><button id="skillPreviewClose" type="button" class="btn btn-xs btn-outline" autofocus>关闭</button></header>
+    <p>本地预览当前磁盘上的项目约定和所选技能。发送时会重新读取，并按问题自动补充其他规范。</p>
+    <pre id="skillPreviewText" tabindex="0"></pre>
+  </dialog>
+  <dialog id="localAgent" aria-labelledby="laHeading">
+    <div class="la-bar"><strong id="laHeading">本地工作流</strong>
+      <button id="laEditor" class="btn btn-xs btn-outline">编排与回放</button><button id="laUsage" class="btn btn-xs btn-outline">AI 与工具记录</button>
+      <button id="laContext" class="btn btn-xs btn-outline">请求上下文</button>
+      <button id="laClose" class="btn btn-xs btn-outline" style="margin-left:auto">关闭</button>
+    </div>
+    <section id="laRecipes">
+      <div class="la-bar"><select id="laLibrary" aria-label="工程工作流"></select><button id="laNew" class="btn btn-xs btn-outline">新建</button><button id="laRecord" class="btn btn-xs btn-outline">开始录制</button><button id="laJson" class="btn btn-xs btn-outline">导入 / 导出 JSON</button></div>
+      <div class="la-bar"><input id="laName" aria-label="工作流名称" maxlength="64" placeholder="工作流名称"><button id="laSave" class="btn btn-xs btn-outline" title="将步骤和参数模板保存到工程 .zan/local-agent/workflows.json">保存到工程</button><button id="laRemove" class="btn btn-xs btn-outline">删除</button></div>
+      <button id="laCancelJson" class="btn btn-xs btn-outline" hidden>放弃 JSON 编辑</button>
+      <textarea id="laSource" spellcheck="false" hidden aria-label="工作流 JSON"></textarea>
+      <div id="laFields">
+        <div id="laSteps"></div>
+        <div id="laAdd" class="la-bar"></div>
+        <div id="laVariables" class="la-bar"></div>
+        <p>在文本中写 ${name} 可设置运行参数。录制会追加打开、搜索、格式化和检查操作。编辑需确认，保存文件由你决定。</p>
+      </div>
+      <div class="la-bar"><button id="laRun" class="btn btn-xs btn-primary">回放</button><button id="laStep" class="btn btn-xs btn-outline">单步</button><button id="laStop" class="btn btn-xs btn-outline" disabled>本步后停止</button><button id="laReset" class="btn btn-xs btn-outline">回到开头</button><span id="laProgress"></span></div>
+      <pre id="laOutput"></pre>
+    </section>
+    <section id="laHistory" hidden>
+      <div class="la-bar"><button id="laRefresh" class="btn btn-xs btn-outline">刷新</button><button id="laPause" class="btn btn-xs btn-outline">暂停记录</button><button id="laClear" class="btn btn-xs btn-outline">清空记录</button></div>
+      <p>本工程的近期记录，仅保留调用元数据。令牌按模型返回值统计，缺失部分单列为估算。点击工具汇总可筛选。</p>
+      <div id="laTotals"></div><div id="laSuggestions" class="la-bar"></div><div id="laRuns"></div><div id="laStats" class="la-bar"></div><div id="laEvents"></div>
+    </section>
+    <section id="laContexts" hidden aria-label="请求上下文">
+      <div class="la-bar">
+        <select id="laRequest" aria-label="选择模型请求"></select>
+        <button id="laReload" class="btn btn-xs btn-outline">刷新</button>
+      </div>
+      <p id="laScope"></p>
+      <div id="laDetail" hidden>
+        <div id="laRunTotal"></div>
+        <h3 id="laCallTitle"></h3>
+        <div id="laCallUsage"></div>
+        <p id="laSizes"></p>
+        <h3>上下文来源</h3>
+        <div id="laParts"></div>
+      </div>
+      <p>仅保留本次启动的来源与用量，不保存正文。行号对应当时的读取范围，点击路径打开当前版本。失败的请求可能未送达。</p>
+    </section>
+    <div id="laNotice" role="status" aria-live="polite"></div>
+  </dialog>
+  <script src="zan-workflow.js"></script>
+  <script src="zan-local-agent.js"></script>
+  <script src="editor.js"></script>
+  <script src="zan-layout.js"></script>
+  <script src="designer.js"></script>
+  <script src="zan-file-tree.js"></script>
+  <script src="zan-transcript.js"></script>
+  <script src="zan-composer-menu.js"></script>
+  <script src="zan-tree-menu.js"></script>
+  <script src="zan-http-database.js"></script>
+  <script src="zan-http-models.js"></script>
+  <script src="zan-http-fields.js"></script>
+  <script src="zan-http-references.js"></script>
+  <script src="zan-http-review.js"></script>
+  <script src="zan-http-panel.js"></script>
+  <script src="zan-solution.js"></script>
+  <script src="zan-task-impact.js"></script>
+  <script src="zan-task-tracking.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

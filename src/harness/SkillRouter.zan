@@ -1,0 +1,68 @@
+using System;
+using System.Collections.Generic;
+
+public class SkillRouter {
+    private static bool Has(string source, string words) {
+        foreach (string word in words.Split("|")) {
+            if (source.Contains(word)) return true;
+        }
+        return false;
+    }
+
+    // Keep the primary domain for the scheduler. Prompts and tool selection use all matches.
+    public static string DetectDomain(string taskTitle, string taskScope) {
+        return Domains(taskTitle, taskScope, "")[0];
+    }
+
+    public static List<string> Domains(string title, string scope, string preferred) {
+        string text = ((title != null ? title : "") + " " + (scope != null ? scope : "")).ToLower();
+        List<string> result = new List<string>();
+        if (preferred != null && preferred.Length > 0 && preferred != "general") result.Add(preferred);
+        if (Has(text, "migrat|convert|replica|porting|port to|迁移|移植|复刻")) Include(result, "migration");
+        if (Has(text, "debug|crash|leak|dump|0xc0000005|exc_bad_access|stacktrace|segfault|崩溃|泄漏|排查|堆栈")) Include(result, "debug");
+        if (Has(text, "game|fps|frame time|framebuffer|hud|physics|trajectory|render|sprite|rpg|roguelike|游戏|帧循环|弹道|背包|玩家|关卡|存档|棋牌|卡牌|战棋|玩法")) Include(result, "game");
+        if (Has(text, "gui|webview|listview|window|forms|form.zan|css|html|button|layout|component|界面|视窗|布局|按钮|交互|列表|表单|表格|编辑器|背包|菜单|导图|画布|焦点|快捷键|拖拽|控件|面板|cad|mindmap|office") || text.Trim() == "ui" || text.Trim() == "form" || text.Trim() == "view" || text.Trim() == "frame" || text.StartsWith("ui ") || text.Contains(" ui ") || text.Contains("ui界面")) Include(result, "gui");
+        if (Has(text, "server|http|api|endpoint|url|controller|控制器|/admin/|database|sql|query|cache|服务|路由|联网|接口|数据库|后端")) Include(result, "server");
+        if (Has(text, "model|schema|record|struct|table|entity|stringpool|模型|数据表|表名|列名|字段映射|定长|对齐|附表|存档|持久化|库存|单据|订单|crm|erp|wms|mes系统")) Include(result, "data");
+        if (Has(text, "性能|延迟|内存|大数据|万行|万条|卡顿|帧率|吞吐|performance|latency|benchmark|p99|p95|fps|优化|虚拟化")) Include(result, "performance");
+        if (Has(text, "web页面|网页|前端|css|html|浏览器|zan.web")) Include(result, "web");
+        if (result.Count == 0) result.Add("general");
+        return result;
+    }
+
+    private static void Include(List<string> items, string item) {
+        if (!items.Contains(item)) items.Add(item);
+    }
+
+    public static List<string> Skills(List<string> domains) {
+        List<string> names = new List<string>();
+        names.Add("product-quality");
+        names.Add("quality-assurance");
+        bool interactive = domains.Contains("gui") || domains.Contains("game") || domains.Contains("web");
+        if (interactive) names.Add("interaction-design");
+        if (domains.Contains("performance") || domains.Contains("game")) names.Add("performance-engineering");
+        if (domains.Contains("game")) names.Add("game-dev");
+        if (domains.Contains("web")) names.Add("web-design");
+        if (domains.Contains("gui") && !domains.Contains("web")) names.Add("gui-design");
+        if (domains.Contains("server")) names.Add("server-dev-standards");
+        if (domains.Contains("data")) names.Add("data-modeling");
+        if (domains.Contains("server") && domains.Contains("data")) names.Add("server-db-design");
+        if (domains.Contains("debug")) names.Add("zan-debugging");
+        if (domains.Contains("migration")) names.Add("app-migration");
+        return names;
+    }
+
+    // A small offline fallback and a checklist shared by the developer and independent reviewer.
+    public static string Checks(List<string> domains) {
+        string checks = "[验收] 从已有入口核对用户任务、预期结果和失败恢复。按本次证据区分已通过、未通过、未验证和不适用。";
+        checks += " 目录按领域和职责分级，文件名与主类型同名，独立类型分文件，partial 用 类型.职责.zan。由入口反查实现，改名同步检查引用和测试。";
+        if (domains.Contains("gui") || domains.Contains("web")) checks += " 实际输入检查焦点、反馈和失败后数据保留。GUI 使用标准组件，禁止自绘。";
+        if (domains.Contains("game")) checks += " 游戏试玩输入、反馈、结算与重开，区分规则断言和主观手感。";
+        if (domains.Contains("server")) checks += " 从 HTTP 动词和 URL 对照路由定位目录、文件、类和方法，沿实际调用追到 DAO、实体、表名和列名。以显式映射为准，保留兼容契约，禁止猜测单复数。核对接口响应、失败重试与实际副作用。";
+        if (domains.Contains("data")) checks += " 核对业务字段到存储字段的对应关系、保存重开、数据一致性与兼容性。";
+        if (domains.Contains("performance") || domains.Contains("game")) checks += " 按目标设备和负载对比基线、尾延迟或帧时间，未实测不得声称提速。";
+        if (domains.Contains("debug")) checks += " 用最小复现验证根因和回归。";
+        if (domains.Contains("migration")) checks += " 对照迁移前后输入输出和边界行为。";
+        return checks;
+    }
+}

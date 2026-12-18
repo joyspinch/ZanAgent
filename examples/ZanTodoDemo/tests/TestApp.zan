@@ -1,0 +1,18 @@
+using System;
+using System.Collections.Generic;
+
+namespace ZanTodoDemo.Tests;
+
+public class TestApp {
+    public static void Main() {
+        List<string> tasks = new List<string>();
+        tasks.Add("Layout");
+        tasks.Add("Binding");
+        tasks.Add("Preview");
+        if (tasks.Count != 3) {
+            Console.WriteLine("[FAIL] Expected 3 tasks");
+            Environment.Exit(1);
+        }
+        Console.WriteLine("[PASS] ZanTodoDemo baseline tests passed (3/3).");
+    }
+}

@@ -1,0 +1,127 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Request-local metadata. Never retain the message, selected code or tool output.
+// One instance per loop, including graph follow-ups, independent of shared drivers.
+public class RequestContextTrace {
+    internal string session;
+    internal string channel;
+    internal int run;
+    internal int turn = 1;
+    internal int graph = 0;
+    internal int task = 0;
+    internal JsonValue parts = JsonValue.NewArray();
+    private List<string> ranges = new List<string>();
+    private JsonValue pending = JsonValue.NewArray();
+    private JsonValue previous = JsonValue.NewArray();
+    private JsonValue older = JsonValue.NewArray();
+    private int dropped = 0;
+
+    public RequestContextTrace(string channel, string session, int task) {
+        this.channel = channel;
+        this.session = session;
+        this.task = task;
+        AgentActivity.BeginTrace(this);
+    }
+
+    internal void Add(string kind, int bytes, string path = "", int line = 0, bool cut = false, int last = 0) {
+        if (bytes <= 0) return;
+        if (this.parts.Count() >= 64) { this.dropped++; return; }
+        JsonValue part = JsonValue.NewObject();
+        part.PutStr("kind", kind);
+        part.PutInt("bytes", bytes);
+        AddLocation(part, path, line);
+        if (last > 0) part.PutInt("last", last);
+        if (cut) part.PutBool("cut", true);
+        this.parts.Append(part);
+    }
+
+    private static void AddLocation(JsonValue item, string path, int line) {
+        if (path == null || path.Length == 0 || path.Length > 320) return;
+        string name = path.Replace('\\', '/');
+        if (name.Contains(":") || name.StartsWith("/") || ("/" + name + "/").Contains("/../") || name.Contains("\n") || name.Contains("\r")) return;
+        item.PutStr("path", name);
+        if (line > 0) item.PutInt("line", line);
+    }
+
+    internal void Read(string path, int first, int last, int limit, bool reused, bool refresh) {
+        if (this.pending.Count() >= 32) { this.dropped++; return; }
+        JsonValue item = JsonValue.NewObject();
+        item.PutStr("kind", "read");
+        AddLocation(item, path, first);
+        if (last > 0) item.PutInt("last", last);
+        string key = path + "\n" + first + "+" + limit;
+        if (this.ranges.Contains(key)) item.PutBool("repeat", true);
+        else if (this.ranges.Count < 256 && path.Length <= 320) this.ranges.Add(key);
+        if (reused) item.PutBool("reused", true);
+        if (refresh) item.PutBool("refresh", true);
+        this.pending.Append(item);
+    }
+
+    internal void Feedback(string tool, int offset, int bytes, bool cut) {
+        JsonValue item = null;
+        if (tool == "mem_read" && this.pending.Count() > 0) {
+            JsonValue tail = this.pending.At(this.pending.Count() - 1);
+            if (!tail.Has("bytes") && tail.Str("kind", "") == "read") item = tail;
+        }
+        if (item == null) {
+            if (this.pending.Count() >= 32) { this.dropped++; return; }
+            item = JsonValue.NewObject();
+            item.PutStr("kind", "tool");
+            item.PutStr("tool", AgentActivity.ToolLabel(tool));
+            this.pending.Append(item);
+        }
+        item.PutInt("offset", offset);
+        item.PutInt("bytes", bytes);
+        if (cut) item.PutBool("cut", true);
+    }
+
+    private void Include(JsonValue items) {
+        for (int i = 0; i < items.Count(); i++) {
+            JsonValue item = items.At(i);
+            if (this.parts.Count() < 64) this.parts.Append(item);
+            else this.dropped++;
+        }
+    }
+
+    // Match the byte boundary of the two short observations retained by the loop.
+    internal void NextTurn(int number, bool feedback, int prefixBytes) {
+        this.turn = number;
+        this.graph = 0;
+        this.parts = JsonValue.NewArray();
+        Include(this.older);
+        Include(this.previous);
+        if (!feedback) return;
+        Include(this.pending);
+        this.older = this.previous;
+        this.previous = JsonValue.NewArray();
+        for (int i = 0; i < this.pending.Count(); i++) {
+            JsonValue item = this.pending.At(i);
+            int remaining = prefixBytes - item.Int("offset", 0);
+            if (remaining <= 0) break;
+            JsonValue copy = JsonValue.Parse(item.ToJson());
+            if (copy == null) { this.dropped++; continue; }
+            copy.PutBool("carried", true);
+            if (remaining < item.Int("bytes", 0)) {
+                copy.Set("bytes", JsonValue.NewInt(remaining));
+                if (!copy.Has("cut")) copy.PutBool("cut", true);
+            }
+            this.previous.Append(copy);
+        }
+        this.pending = JsonValue.NewArray();
+    }
+
+    internal string Snapshot(JsonValue row, int messageBytes, int toolBytes) {
+        row.PutStr("channel", this.channel);
+        row.PutInt("run", this.run);
+        row.PutInt("turn", this.turn);
+        row.PutInt("graph", this.graph);
+        row.Set("task", JsonValue.NewInt(this.task));
+        row.PutInt("messages", messageBytes);
+        row.PutInt("tools", toolBytes);
+        row.PutInt("omitted", this.dropped);
+        row.Put("parts", this.parts);
+        return row.ToJson();
+    }
+}

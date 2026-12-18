@@ -1,0 +1,544 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// One project, one accepted disk snapshot. Never rebuild an existing ledger from an edit.
+internal class TaskDocument {
+    private string root;
+    private string path;
+    private object guard = new object();
+    private string baseline = "";
+    private string notice = "";
+    private long nextCheck = 0;
+    private long stamp = 0;
+    private bool recentWrite = false;
+    private long size = 0;
+    private List<string> lines;
+    private Dictionary<int, TaskRecord> entries;
+    private Dictionary<int, int> starts;
+    private Dictionary<int, int> ends;
+    private string conflict = "TASKS.md 有外部修改，请点同步核对。已保留本地进度。";
+    private List<TaskRecord> pendingPlan;
+    private string planToken = "";
+    private int planRevision;
+    private int planSequence;
+
+    internal TaskDocument(string root) {
+        this.root = root;
+        path = root + "/TASKS.md";
+        if (!File.Exists(path) && File.Exists(root + "/tasks.md")) path = root + "/tasks.md";
+    }
+
+    private string Read() {
+        if (Pal.FileSystem.IsReparsePoint(path)) throw new IOException("不支持链接形式的任务清单");
+        if (!File.Exists(path)) return "";
+        if (File.GetSize(path) > 2097152) throw new IOException("TASKS.md 超过 2 MiB，请分拆后同步");
+        string text = File.ReadAllText(path);
+        if (text == null || text.Trim().Length == 0) throw new IOException("TASKS.md 为空或读取失败，请恢复文件后同步");
+        return text;
+    }
+
+    private void Parse(string text) {
+        lines = text.Split('\n');
+        starts = new Dictionary<int, int>();
+        ends = new Dictionary<int, int>();
+        entries = new Dictionary<int, TaskRecord>();
+        int taskCount = 0;
+        string fence = "";
+
+        for (int i = 0; i < lines.Count; i++) {
+            string line = lines[i].Trim();
+            if (fence.Length > 0) {
+                if (line.StartsWith(fence) && line.Replace(fence.Substring(0, 1), "").Length == 0) fence = "";
+                continue;
+            }
+            if (line.StartsWith("```") || line.StartsWith("~~~")) {
+                int width = 3;
+                while (width < line.Length && line[width] == line[0]) width++;
+                fence = line.Substring(0, width);
+                continue;
+            }
+            if (!line.StartsWith("- [")) continue;
+
+            int start = i;
+            int state = 0;
+            int progress = 0;
+            string rem = "";
+
+            if (line.StartsWith("- [x]") || line.StartsWith("- [X]")) {
+                state = 3; // COMPLETED
+                progress = 100;
+                rem = line.Substring(5).Trim();
+            } else if (line.StartsWith("- [/]") || line.StartsWith("- [>]") || line.StartsWith("- [-]")) {
+                state = 2; // RUNNING
+                progress = 50;
+                rem = line.Substring(5).Trim();
+            } else if (line.StartsWith("- [?]")) {
+                state = 4;
+                rem = line.Substring(5).Trim();
+            } else if (line.StartsWith("- [!]")) {
+                state = 5; // FAILED
+                progress = 0;
+                rem = line.Substring(5).Trim();
+            } else if (line.StartsWith("- [ ]")) {
+                state = 0; // READY
+                progress = 0;
+                rem = line.Substring(5).Trim();
+            } else {
+                throw new IOException("无法识别任务标记，请检查第 " + (i + 1) + " 行");
+            }
+
+            if (rem.Length == 0) throw new IOException("请填写第 " + (i + 1) + " 行的任务标题");
+
+            taskCount++;
+            int taskId = taskCount;
+            int priority = 1;
+            string title = rem;
+            string probe = "";
+            string deps = "";
+
+            // 兼容早期没有编号的任务行。
+            if (title.StartsWith("T-") || title.StartsWith("t-")) {
+                int colonIdx = title.IndexOf(':');
+                if (colonIdx <= 2) throw new IOException("请检查任务编号和冒号");
+                taskId = TaskScheduler.ParseTaskId(title.Substring(2, colonIdx - 2));
+                title = title.Substring(colonIdx + 1).Trim();
+            }
+
+            // 提取优先级: (P0), (P1), (P2)
+            if (title.Contains("(P0)") || title.Contains("[P0]")) priority = 0;
+            else if (title.Contains("(P2)") || title.Contains("[P2]")) priority = 2;
+            else if (title.Contains("(P1)") || title.Contains("[P1]")) priority = 1;
+
+            // 提取依赖: (deps: 1,2) 或 (依赖: 1,2)
+            int depIdx = title.IndexOf("deps:");
+            if (depIdx < 0) depIdx = title.IndexOf("依赖:");
+            if (depIdx >= 0) {
+                int depStart = depIdx + (title.IndexOf("deps:") >= 0 ? 5 : "依赖:".Length);
+                int depEnd = title.IndexOf(")", depStart);
+                if (depEnd < 0) depEnd = title.IndexOf("]", depStart);
+                if (depEnd > depStart) {
+                    deps = title.Substring(depStart, depEnd - depStart).Trim();
+                } else {
+                    deps = title.Substring(depStart).Trim();
+                }
+            }
+
+            // 提取门禁探针: (probe: ...)
+            int probeIdx = title.IndexOf("probe:");
+            if (probeIdx >= 0) {
+                int pStart = probeIdx + 6;
+                int pEnd = title.LastIndexOf(")");
+                if (pEnd < pStart) pEnd = title.LastIndexOf("]");
+                if (pEnd > pStart) {
+                    probe = title.Substring(pStart, pEnd - pStart).Trim();
+                }
+            }
+
+            // 保留方法签名及普通括号，只剥离台账生成的尾部元数据。
+            string[] tags = new string[] { " (probe:", " (deps:", " (依赖:" };
+            for (int k = 0; k < tags.Length; k++) {
+                int at = title.LastIndexOf(tags[k]);
+                if (at > 0 && title.EndsWith(")")) title = title.Substring(0, at).Trim();
+            }
+            if (title.EndsWith(" (P0)") || title.EndsWith(" (P1)") || title.EndsWith(" (P2)")) {
+                title = title.Substring(0, title.Length - 5).Trim();
+            }
+
+            // 依赖状态约束: 若有前置依赖且前置未全过，标为 BLOCKED (4)
+            if (state == 0 && deps.Length > 0) {
+                state = 4;
+            }
+
+            string requirements = "";
+            string writeFiles = "";
+            if (i + 1 < lines.Count && lines[i + 1].StartsWith("  @writes ")) {
+                i++;
+                writeFiles = lines[i].Substring(10).Trim();
+                if (writeFiles.Length == 0 || writeFiles.Contains("|")) writeFiles = "!invalid";
+            }
+            while (i + 1 < lines.Count && lines[i + 1].StartsWith("  > ")) {
+                i++;
+                if (requirements.Length > 0) requirements += "\n";
+                requirements += lines[i].Substring(4).Replace("\r", "");
+            }
+            if (taskId < 1 || entries.ContainsKey(taskId) || title.Length == 0 || taskCount > 4096) throw new IOException("任务编号重复、无效或任务过多，请检查第 " + (start + 1) + " 行");
+            TaskRecord item = new TaskRecord(taskId, priority, state, progress, 0, title, probe, deps);
+            item.writeFiles = writeFiles;
+            item.requirements = requirements.Replace("\t", "    ").Trim();
+            if (line.StartsWith("- [?]")) item.review = "请核对原任务";
+            entries.Add(taskId, item);
+            starts.Add(taskId, start);
+            ends.Add(taskId, i);
+        }
+        if (fence.Length > 0) throw new IOException("TASKS.md 中代码块未闭合，请检查后重新同步");
+        if (text.Length > 0 && taskCount == 0) throw new IOException("未找到有效任务，已保留本地进度。请恢复清单后同步。");
+    }
+
+    private void Accept(string text) {
+        baseline = text;
+        notice = "";
+        stamp = File.Exists(path) ? FileInfo.GetLastWriteTime(path) : 0;
+        size = File.Exists(path) ? File.GetSize(path) : 0;
+        recentWrite = stamp >= DateTime.UtcNow().epochMs / 1000 - 2;
+        nextCheck = 0;
+    }
+
+    internal string Status(bool verify = false) {
+        lock (guard) { return Check(verify); }
+    }
+
+    private string Check(bool verify) {
+        long now = DateTime.UtcNow().epochMs;
+        if ((verify || now >= nextCheck) && notice.Length == 0) {
+            nextCheck = now + 1200;
+            try {
+                bool exists = File.Exists(path);
+                if (verify || exists != (baseline.Length > 0) || (exists && (File.GetSize(path) != size || FileInfo.GetLastWriteTime(path) != stamp || recentWrite))) {
+                    if (Read() != baseline) notice = conflict;
+                    recentWrite = stamp >= now / 1000 - 2;
+                }
+            } catch (Exception ex) { notice = ex.Message; }
+        }
+        return notice;
+    }
+
+    private string Mark(TaskRecord task) {
+        if (task.review.Length > 0) return "?";
+        if (task.state == 3) return "x";
+        if (task.state == 2) return "/";
+        if (task.state == 5) return "!";
+        return " ";
+    }
+
+    private string Format(TaskRecord t) {
+        string md = "- [" + Mark(t) + "] T-" + (t.id < 10 ? "0" + t.id : "" + t.id) + ": " + t.title + " (P" + t.priority + ")";
+        if (t.dependencies.Length > 0) md += " (deps: " + t.dependencies + ")";
+        if (t.probeCommand.Length > 0 && !t.probeCommand.StartsWith("echo ")) md += " (probe: " + t.probeCommand + ")";
+        if (t.writeFiles.Length > 0) md += "\n  @writes " + t.writeFiles;
+        if (t.requirements.Length > 0) md += "\n  > " + t.requirements.Replace("\n", "\n  > ");
+        return md + "\n";
+    }
+
+    // Only change status characters in existing entries. Keep notes, original commands and line endings.
+    private string Render(List<TaskRecord> tasks, string text, bool replace) {
+        string newline = text.Contains("\r\n") ? "\r\n" : "\n";
+        StringBuilder tail = new StringBuilder();
+        if (replace) {
+            foreach (int key in starts.Keys) {
+                for (int j = starts[key]; j <= ends[key]; j++) lines[j] = null;
+            }
+        }
+        foreach (TaskRecord t in tasks) {
+            if (!replace && starts.ContainsKey(t.id)) {
+                int at = starts[t.id];
+                string original = lines[at];
+                int offset = original.IndexOf("- [") + 3;
+                lines[at] = original.Substring(0, offset) + Mark(t) + original.Substring(offset + 1);
+            } else tail.Append(Format(t).Replace("\n", newline));
+        }
+        List<string> kept = new List<string>();
+        foreach (string line in lines) if (line != null) kept.Add(line);
+        string body = string.Join("\n", kept);
+        if (text.Length == 0) body = "# 任务清单与交付台账 (TASKS.md)\n\n> [x] 完成 · [?] 待复核 · [!] 失败 · [/] 执行中\n\n";
+        string extra = tail.ToString();
+        if (extra.Length > 0 && !body.EndsWith("\n")) body += newline;
+        return body + extra;
+    }
+
+    private void Write(string before, string after) {
+        if (after.Length > 2097152) throw new IOException("任务清单超过 2 MiB");
+        if (after != before) {
+            string temp = path + "." + DateTime.UtcNow().epochMs + ".tmp";
+            if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("任务清单正在写入，请重试");
+            try {
+                File.WriteAllText(temp, after);
+                if (File.ReadAllText(temp) != after) throw new IOException("写入内容不完整，已保留原文件");
+                if (Read() != before) throw new IOException(conflict);
+                File.Move(temp, path, before.Length > 0);
+            } finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+        if (Read() != after) throw new IOException("TASKS.md 写入后校验失败，请重新同步");
+        Accept(after);
+    }
+
+    // Keep only the latest preview in this workspace. The client can confirm
+    // its token but cannot supply replacement task records or commands.
+    internal string PreviewPlan(ProjectInstance project, List<TaskRecord> tasks, int revision) {
+        lock (guard) {
+            if (project.ledger.Revision() != revision || Check(true).Length > 0)
+                throw new IOException("规划期间任务已变化，请重新规划");
+            JsonValue result = JsonValue.NewObject();
+            JsonValue rows = JsonValue.NewArray();
+            foreach (TaskRecord task in tasks) {
+                JsonValue row = JsonValue.NewObject();
+                row.PutInt("id", task.id);
+                row.PutStr("title", task.title);
+                row.PutInt("priority", task.priority);
+                row.PutStr("requirements", task.requirements);
+                row.PutStr("deps", task.dependencies);
+                row.PutStr("writeFiles", task.writeFiles);
+                rows.Append(row);
+            }
+            planSequence++;
+            planToken = Hex.Encode(Sha256.Hash(root + "\n" + project.id + "\n" + revision + "/" + planSequence + "/" + DateTime.UtcNow().epochMs + rows.ToJson()));
+            pendingPlan = tasks;
+            planRevision = revision;
+            result.PutBool("ok", true);
+            result.PutInt("previous", project.ledger.GetAllTasks().Count);
+            result.PutStr("token", planToken);
+            result.Put("rows", rows);
+            return result.ToJson();
+        }
+    }
+
+    internal int CommitPlan(ProjectInstance project, string token) {
+        lock (guard) {
+            if (pendingPlan == null || token.Length == 0 || token != planToken)
+                throw new IOException("规划预览已失效，请重新规划");
+            List<TaskRecord> tasks = pendingPlan;
+            pendingPlan = null;
+            planToken = "";
+            if (Check(true).Length > 0) throw new IOException(conflict);
+            Parse(baseline);
+            string next = Render(tasks, baseline, true);
+            if (next.Length > 2097152) throw new IOException("任务清单超过 2 MiB");
+            Parse(next);
+            if (entries.Keys.Count != tasks.Count || Changes(tasks).Keys.Count > 0)
+                throw new IOException("新清单无法按原样读回，请核对任务格式");
+            project.ledger.ReplacePlan(tasks, planRevision, this, next);
+            return tasks.Count;
+        }
+    }
+
+    // CommitPlan holds the document guard throughout the ledger replacement.
+    internal void InstallPlan(string markdown) { Write(baseline, markdown); }
+
+    internal void Publish(ZanLedger ledger, bool replace = false) {
+        lock (guard) {
+            try {
+                List<TaskRecord> tasks = ledger.GetAllTasks();
+                if (tasks.Count == 0) return;
+                ledger.EnsureSaved();
+                string text = Read();
+                if (notice.Length > 0) return;
+                if (text != baseline) { notice = conflict; return; }
+                Parse(text);
+                Write(text, Render(tasks, text, replace || ledger.replacingPlan));
+                ledger.replacingPlan = false;
+            } catch (Exception ex) { notice = "任务清单未同步。" + ex.Message; }
+        }
+    }
+
+    // Validate the whole file before touching the WAL, including on restart.
+    internal bool Load(ZanLedger ledger) {
+        try {
+            List<TaskRecord> tasks = ledger.GetAllTasks();
+            foreach (TaskRecord task in tasks) if (task.state == 2) ledger.UpdateTaskState(task.id, 5, 0, 0);
+            string text = Read();
+            if (text.Length == 0 && tasks.Count == 0) return false;
+            Parse(text);
+            if (tasks.Count == 0) {
+                string target = Directory.Exists(root + "/src") ? "src" : "src/App.zan";
+                string fallback = "zanc " + target + " --auto-stdlib" + ZanSdkLocator.PkgDirArg() + " --check-only";
+                foreach (int id in entries.Keys) {
+                    TaskRecord t = entries[id];
+                    ledger.RegisterTask(id, t.priority, t.title, t.probeCommand.Length > 0 ? t.probeCommand : fallback, t.dependencies, t.requirements, t.writeFiles);
+                    ledger.UpdateTaskState(id, t.state == 2 ? 5 : t.state, t.state == 3 ? 100 : 0, 0);
+                    if (t.review.Length > 0) ledger.ReviewTask(id, t.review);
+                }
+                tasks = ledger.GetAllTasks();
+            }
+            ledger.EnsureSaved();
+            if (Changes(tasks).Keys.Count > 0 || Render(tasks, text, false) != text) notice = conflict;
+            else Accept(text);
+        } catch (Exception ex) { notice = ex.Message; }
+        return true;
+    }
+
+    private Dictionary<int, string> Changes(List<TaskRecord> tasks) {
+        Dictionary<int, string> reasons = new Dictionary<int, string>();
+        Dictionary<string, int> files = new Dictionary<string, int>();
+        int found = 0;
+        foreach (TaskRecord t in tasks) {
+            if (!entries.ContainsKey(t.id)) continue;
+            found++;
+            TaskRecord item = entries[t.id];
+            if (item.title != t.title && item.probeCommand.Length == 0) item.probeCommand = t.probeCommand;
+            if (item.priority != t.priority || item.writeFiles != t.writeFiles || item.dependencies != t.dependencies ||
+                (item.probeCommand.Length > 0 && item.probeCommand != t.probeCommand) ||
+                RoleModelRouter.CombinedTask(t) != RoleModelRouter.CombinedTask(item) ||
+                (item.title != t.title && RoleModelRouter.ClassifyTaskRole(item) != RoleModelRouter.ClassifyTaskRole(t))) {
+                throw new IOException("任务 #" + t.id + " 的优先级、范围、依赖、角色或命令不一致。请恢复原设置，变更范围请新建任务。");
+            }
+            if (item.title == t.title && item.requirements == t.requirements) continue;
+            if (item.title.Length > 500 || item.requirements.Length > 12500) throw new IOException("任务 #" + t.id + " 需求过长");
+            reasons.Add(t.id, "需求变更");
+            foreach (string file in t.writeFiles.Split(',')) {
+                string key = file.Trim().Replace("\\", "/").ToLower();
+                if (key.Length > 0 && !files.ContainsKey(key)) files.Add(key, t.id);
+            }
+        }
+        if (found != entries.Keys.Count) throw new IOException("发现账本中不存在的编号。请核对编号，新增任务请使用「+ 任务」。");
+        if (files.Keys.Count > 0) foreach (TaskRecord task in tasks) {
+            if (reasons.ContainsKey(task.id)) continue;
+            foreach (string path in task.writeFiles.Split(',')) {
+                string key = path.Trim().Replace("\\", "/").ToLower();
+                if (!files.ContainsKey(key)) continue;
+                reasons.Add(task.id, "与 #" + files[key] + " 共用 " + path);
+                break;
+            }
+            // Another task can compile or read this file without owning its write scope.
+            TaskEvidence proof = task.evidence;
+            if (reasons.ContainsKey(task.id) || proof == null || task.state != 3) continue;
+            foreach (string path in proof.files.Keys) {
+                string key = path.ToLower();
+                if (!files.ContainsKey(key)) continue;
+                reasons.Add(task.id, "验收记录涉及 #" + files[key] + " 的 " + path);
+                break;
+            }
+        }
+        Propagate(tasks, reasons);
+        return reasons;
+    }
+
+    private void Propagate(List<TaskRecord> tasks, Dictionary<int, string> reasons) {
+        if (reasons.Keys.Count == 0) return;
+        Dictionary<int, List<int>> children = new Dictionary<int, List<int>>();
+        foreach (TaskRecord t in tasks) {
+            foreach (string dep in t.dependencies.Split(',')) {
+                int parent = TaskScheduler.ParseTaskId(dep);
+                if (parent <= 0) continue;
+                if (!children.ContainsKey(parent)) children.Add(parent, new List<int>());
+                children[parent].Add(t.id);
+            }
+        }
+        List<int> queue = reasons.Keys;
+        for (int i = 0; i < queue.Count; i++) {
+            int parent = queue[i];
+            if (!children.ContainsKey(parent)) continue;
+            foreach (int child in children[parent]) {
+                if (reasons.ContainsKey(child)) continue;
+                reasons.Add(child, "依赖 #" + parent);
+                queue.Add(child);
+            }
+        }
+    }
+
+    internal bool Invalidate(ProjectInstance project, Dictionary<int, TaskEvidence> before, Dictionary<int, TaskEvidence> after, Dictionary<int, string> reasons) {
+        lock (guard) {
+            ZanLedger ledger = project.ledger;
+            foreach (int id in before.Keys) {
+                TaskRecord task = ledger.GetTask(id);
+                if (task == null || task.state != 3 || task.evidence != before[id]) reasons.Remove(id);
+            }
+            if (reasons.Keys.Count == 0) return false;
+            Propagate(ledger.GetAllTasks(), reasons);
+            foreach (int id in reasons.Keys) {
+                TaskRecord task = ledger.GetTask(id);
+                if (task == null) continue;
+                bool direct = after.ContainsKey(id);
+                string reason = reasons[id];
+                if (task.review.Length > 0) {
+                    if (!direct) continue;
+                    if (task.review.Contains("需求变更")) reason = "需求变更 · " + reason;
+                }
+                ledger.ReviewTask(id, reason, null, direct ? after[id] : null);
+            }
+            project.scheduler.RefreshDag();
+        }
+        Publish(project.ledger);
+        return true;
+    }
+
+    internal string Sync(ProjectInstance project, JsonValue req) {
+        project.verification.Check();
+        lock (guard) {
+            JsonValue reply = JsonValue.NewObject();
+            try {
+                ZanLedger ledger = project.ledger;
+                string text = Read();
+                Parse(text);
+                List<TaskRecord> tasks = ledger.GetAllTasks();
+                if (tasks.Count == 0) throw new IOException("还没有可同步的任务");
+                Dictionary<int, string> reasons = Changes(tasks);
+                string mode = req.Str("mode", "preview");
+                StringBuilder signature = new StringBuilder();
+                signature.Append(text);
+                foreach (TaskRecord current in tasks) signature.Append("\n" + current.id + "/" + current.updatedAtMs + "/" + current.reviewVersion + "/" + current.state);
+                string token = Hex.Encode(Sha256.Hash(signature.ToString()));
+                JsonValue rows = JsonValue.NewArray();
+                TaskRegression regression = new TaskRegression();
+                foreach (TaskRecord t in tasks) {
+                    bool present = entries.ContainsKey(t.id);
+                    if (!reasons.ContainsKey(t.id) && present && Mark(entries[t.id]) == Mark(t)) continue;
+                    JsonValue row = JsonValue.NewObject();
+                    row.PutInt("id", t.id);
+                    row.PutStr("reason", reasons.ContainsKey(t.id) ? reasons[t.id] : (present ? "按本地进度更新标记" : "补回本地任务"));
+                    if (present) row.PutInt("line", starts[t.id] + 1);
+                    bool direct = reasons.ContainsKey(t.id) && reasons[t.id] == "需求变更";
+                    if (direct) {
+                        row.PutStr("before", t.title + "\n" + t.requirements);
+                        row.PutStr("after", entries[t.id].title + "\n" + entries[t.id].requirements);
+                    }
+                    if (mode == "preview" && reasons.ContainsKey(t.id)) {
+                        row.Put("regression", regression.Preview(t, direct ? entries[t.id] : null));
+                    }
+                    rows.Append(row);
+                }
+                if (mode == "preview" && rows.Count() > 0) {
+                    notice = conflict;
+                    reply.PutBool("ok", true);
+                    reply.PutStr("token", token);
+                    reply.Put("rows", rows);
+                    return reply.ToJson();
+                }
+                if (mode == "apply" && req.Str("token", "") != token) throw new IOException("预览后任务或文件又有变化，请重新同步");
+                if (Read() != text) throw new IOException(conflict);
+                if (mode == "confirm" || mode == "retry") {
+                    if (rows.Count() > 0 || text != baseline) throw new IOException(conflict);
+                    int id = req.Int("id", 0);
+                    TaskRecord reviewed = ledger.GetTask(id);
+                    if (reviewed == null || reviewed.review.Length == 0 || req.Int("version", -1) != reviewed.reviewVersion) {
+                        reply.PutBool("ok", false);
+                        reply.PutStr("error", "复核版本已变化，请刷新后重试");
+                        return reply.ToJson();
+                    }
+                    if (mode == "confirm" && reviewed.state == 3 && !project.scheduler.AreDependenciesSatisfied(reviewed)) {
+                        return "{\"ok\":false,\"error\":\"请先复核并完成前置任务，再保留下游结果\"}";
+                    }
+                    if (mode == "confirm" && reviewed.evidence != null) {
+                        TaskEvidence proof = reviewed.evidence;
+                        foreach (string path in proof.files.Keys) {
+                            if (proof.files[path] == "!") return "{\"ok\":false,\"error\":\"文件无法核对，请恢复后再确认\"}";
+                        }
+                    }
+                    TaskEvidence verified = req.Has("testedRun") ? project.recheck.VerifiedResult(reviewed, req.Str("testedRun", "")) : null;
+                    if (req.Has("testedRun") && verified == null) {
+                        return "{\"ok\":false,\"error\":\"复测结果已失效，请重新运行\"}";
+                    }
+                    if (mode == "confirm") ledger.ReviewTask(id, "", null, verified);
+                    else if (!project.scheduler.RetryTask(id, reviewed.reviewVersion)) return "{\"ok\":false,\"error\":\"任务状态已变化，请重新核对\"}";
+                } else if (mode == "apply") {
+                    foreach (int key in reasons.Keys) {
+                        ledger.ReviewTask(key, reasons[key], entries.ContainsKey(key) ? entries[key] : null);
+                    }
+                } else if (mode != "preview") throw new IOException("无效的同步方式");
+                project.scheduler.RefreshDag();
+                ledger.EnsureSaved();
+                Write(text, Render(tasks, text, false));
+                reply.PutBool("ok", true);
+                reply.PutStr("msg", reasons.Keys.Count > 0 ? "已同步，" + reasons.Keys.Count + " 项需复核" : "任务进度与 TASKS.md 已同步");
+            } catch (Exception ex) {
+                notice = ex.Message;
+                reply.PutBool("ok", false);
+                reply.PutStr("error", notice);
+            }
+            return reply.ToJson();
+        }
+    }
+}

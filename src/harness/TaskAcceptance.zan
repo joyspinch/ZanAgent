@@ -1,0 +1,320 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// A header is an explicit reference to a requirement, never proof that an assertion ran.
+internal sealed class TaskAcceptance {
+    private int id;
+    private Dictionary<int, bool> marked = new Dictionary<int, bool>();
+
+    internal string Summary() {
+        int missing = criteria.Count - marked.Keys.Count;
+        return "需求标记 " + marked.Keys.Count + "/" + criteria.Count + (missing > 0 ? " · " + missing + " 条需求未匹配到标记" : "");
+    }
+    internal List<string> criteria = new List<string>();
+    internal Dictionary<string, int> positions = new Dictionary<string, int>();
+
+    internal TaskAcceptance(TaskRecord task) {
+        id = task.id;
+        foreach (string source in task.requirements.Split('\n')) {
+            string text = source.Trim();
+            if (text.Length == 0 || text == "【功能要求】" || text == "【验收标准】") continue;
+            if (positions.ContainsKey(text)) positions[text] = -2;
+            else positions.Add(text, criteria.Count);
+            criteria.Add(text);
+        }
+        if (criteria.Count == 0) {
+            criteria.Add(task.title.Trim());
+            positions.Add(criteria[0], 0);
+        }
+    }
+
+    internal string diagnostic = "";
+    internal bool wordingReview = false;
+    private bool stale = false;
+    internal string signature = "";
+    internal string assertionHash = "";
+    internal string bindingHash = "";
+    internal TaskCheckLinks checks;
+    private int firstLine = 1;
+    private Dictionary<string, int> active;
+
+    // Read the original and current headers with the same rules. Original lines never
+    // count towards the current task and may refer to criteria that no longer exist.
+    private int Header(string source, string path, JsonValue claims, Dictionary<string, int> keys, bool original) {
+        if (source == null || !source.Contains("// zan-accept:")) return 0;
+        int bad = 0;
+        int start = 0;
+        for (int line = 1; start < source.Length; line++) {
+            int end = source.IndexOf('\n', start);
+            if (end < 0) end = source.Length;
+            string text = source.Substring(start, end - start).Trim();
+            start = end + 1;
+            if (text.Length == 0) continue;
+            if (!text.StartsWith("//")) break;
+            if (!text.StartsWith("// zan-accept:")) continue;
+            string body = text.Substring("// zan-accept:".Length).Trim();
+            int split = body.IndexOf(' ');
+            string key = split < 0 ? body : body.Substring(0, split);
+            if (!key.StartsWith("T-") || TaskScheduler.ParseTaskId(key) != id) continue;
+            string requirement = split < 0 ? "" : body.Substring(split + 1).Trim();
+            if (!Claim(requirement, line, path, claims, keys, original, "") && bad == 0) bad = line;
+        }
+        return bad;
+    }
+
+    private bool Claim(string requirement, int line, string path, JsonValue claims, Dictionary<string, int> keys, bool original, string name) {
+        string hash = Hex.Encode(Sha256.Hash(requirement));
+        if (!keys.ContainsKey(hash)) {
+            if (keys.Keys.Count >= 256) throw new IOException("单个测试的需求标记超过 256 项，请拆分测试文件");
+            if (keys.Keys.Count == 0 && !original) firstLine = line;
+            keys.Add(hash, line);
+        }
+        if (original) return true;
+        int at = positions.ContainsKey(requirement) ? positions[requirement] : -1;
+        if (at >= 0 && !marked.ContainsKey(at)) marked.Add(at, true);
+        if (claims != null) {
+            if (claims.Count() >= 256) throw new IOException("本批测试标记过多，请拆分测试文件");
+            JsonValue row = JsonValue.NewObject();
+            row.PutInt("index", at);
+            row.PutStr("path", path);
+            row.PutInt("line", line);
+            if (name.Length > 0) {
+                row.PutStr("check", name);
+                row.PutInt("conditionLine", line + 1);
+            }
+            if (at < 0) row.PutStr("text", ContextEntry.Prefix(requirement, 320));
+            claims.Append(row);
+        }
+        return at >= 0;
+    }
+
+    private void IndexCriteria() {
+        if (active != null) return;
+        active = new Dictionary<string, int>();
+        foreach (string text in positions.Keys) active.Add(Hex.Encode(Sha256.Hash(text)), positions[text]);
+    }
+
+    internal int MarkerIndex(string hash) {
+        IndexCriteria();
+        return active.ContainsKey(hash) ? active[hash] : -1;
+    }
+
+    // Signature = code digest followed by the sorted set of this task's marker digests.
+    // Only a previously marked entry can lose a link. New and legacy tests stay usable.
+    internal int Scan(string source, string path, JsonValue claims = null, TaskEvidence proof = null, string original = null, JsonValue locations = null, TaskTestInputs inputs = null) {
+        stale = false;
+        wordingReview = false;
+        diagnostic = "";
+        signature = "";
+        assertionHash = "";
+        bindingHash = "";
+        checks = null;
+        firstLine = 1;
+        Dictionary<string, int> keys = new Dictionary<string, int>();
+        int bad = Header(source, path, claims, keys, false);
+        int assertionLine = 0;
+        TaskCheckLinks links = new TaskCheckLinks(id);
+        bool inlineChecks = source != null && source.Contains("// zan-check:");
+        if (original != null && original.Contains("// zan-test-input:")) {
+            TaskTestInputs priorInputs = new TaskTestInputs(original);
+            foreach (string prior in priorInputs.resources) {
+                if (inputs != null && inputs.resources.Contains(prior)) continue;
+                diagnostic = "缺少原有 zan-test-input 声明 " + prior + "，迁移测试请先人工核对。";
+                return 1;
+            }
+        }
+        bool reads = inputs != null && inputs.resources.Count > 0;
+        if ((keys.Keys.Count > 0 || inlineChecks || reads) && (bad == 0 || locations != null)) {
+            TaskAssertions current = new TaskAssertions(source, inlineChecks ? links : null, reads ? inputs : null);
+            if (reads) {
+                inputs.ValidateReads();
+                if (inputs.errorLine > 0) { diagnostic = inputs.error; return inputs.errorLine; }
+            }
+            bindingHash = links.Snapshot();
+            if (links.errorLine > 0) { diagnostic = links.error; return links.errorLine; }
+            if (bindingHash.Length > 0 || reads) checks = links;
+            foreach (int at in links.names.Keys) {
+                if (!Claim(links.requirements[at], at - 1, path, claims, keys, false, links.names[at]) && bad == 0) bad = at - 1;
+            }
+            if (keys.Keys.Count > 0) {
+                List<string> ordered = keys.Keys;
+                ordered.Sort();
+                signature = current.codeHash + string.Join("", ordered);
+                assertionHash = current.digest;
+                if (current.locations.Count > 0) assertionLine = current.locations[0];
+                if (locations != null) {
+                    JsonValue file = JsonValue.NewObject();
+                    JsonValue lines = JsonValue.NewArray();
+                    foreach (int at in current.locations) lines.AppendInt(at);
+                    file.PutStr("path", path);
+                    file.Put("lines", lines);
+                    file.PutBool("more", current.more);
+                    locations.Append(file);
+                }
+            }
+        }
+        if (bad > 0) {
+            stale = true;
+            diagnostic = "zan-accept 或 zan-check 标记与当前需求不匹配或存在重名，请核对需求和断言。";
+            return bad;
+        }
+        string previous = "";
+        string priorConditions = "";
+        string priorBindings = "";
+        if (proof != null && proof.baselines.ContainsKey(path)) {
+            previous = proof.baselines[path];
+            if (proof.assertions.ContainsKey(path)) priorConditions = proof.assertions[path];
+            if (proof.bindings.ContainsKey(path)) priorBindings = proof.bindings[path];
+        }
+        else if (original != null && (original.Contains("// zan-accept:") || original.Contains("// zan-check:"))) {
+            Dictionary<string, int> prior = new Dictionary<string, int>();
+            Header(original, path, null, prior, true);
+            if (prior.Keys.Count > 0 || original.Contains("// zan-check:")) {
+                TaskCheckLinks oldLinks = new TaskCheckLinks(id);
+                TaskAssertions before = new TaskAssertions(original, oldLinks);
+                priorBindings = oldLinks.Snapshot();
+                foreach (int at in oldLinks.names.Keys) Claim(oldLinks.requirements[at], at - 1, path, null, prior, true, oldLinks.names[at]);
+                if (prior.Keys.Count > 0) {
+                    previous = before.codeHash + string.Join("", prior.Keys);
+                    priorConditions = before.digest;
+                }
+            }
+        }
+        if (previous.Length == 0 || (signature == previous && priorConditions == assertionHash && bindingHash == priorBindings)) return 0;
+        IndexCriteria();
+        bool lost = false;
+        for (int i = 64; i < previous.Length; i += 64) {
+            string hash = previous.Substring(i, 64);
+            if (keys.ContainsKey(hash)) continue;
+            lost = true;
+            if (active.ContainsKey(hash)) {
+                int index = active[hash];
+                string label = index < 0 ? "重名需求" : ContextEntry.Prefix(criteria[index], 160);
+                diagnostic = "缺少原有需求标记「" + label + "」。请核对断言并恢复标记，若测试已迁移请重新完整验收。";
+                return firstLine;
+            }
+        }
+        if (signature.Length > 0 && priorConditions.Length > 0 && assertionHash.Length == 0) {
+            diagnostic = "未找到上次识别到的断言条件。请检查是否误删断言或将失败退出码改为 0，若改用其他测试写法请人工核对。";
+            return firstLine;
+        }
+        if (priorBindings.Length > 0 && bindingHash != priorBindings) {
+            links.Compare(priorBindings, firstLine);
+            if (links.errorLine > 0) {
+                diagnostic = links.error;
+                wordingReview = links.reviewable;
+                return links.errorLine;
+            }
+        }
+        if (!lost) return 0;
+        if (signature.Length == 0) {
+            diagnostic = "该任务的需求标记已全部移除，请核对断言并补上当前标记，或重新完整验收。";
+            return 1;
+        }
+        if (signature.Substring(0, 64) != previous.Substring(0, 64)) {
+            if (assertionHash.Length == 0 || assertionHash != priorConditions) return 0;
+            wordingReview = true;
+            diagnostic = "需求标记已变，识别到的断言条件未变化。请核对预期值和输入，若通过变量或辅助方法间接调整，请人工复核。";
+            return assertionLine;
+        }
+        wordingReview = true;
+        diagnostic = "需求标记已替换或减少，测试代码未变化。请核对并更新断言，若仅调整措辞可人工复核。";
+        foreach (string key in keys.Keys) if (!previous.Substring(64).Contains(key)) return keys[key];
+        return firstLine;
+    }
+
+    // Fetch only the selected task's recorded inputs. Never take executable paths from the caller.
+    internal static string Inspect(ProjectInstance project, JsonValue req) {
+        if (req == null || project.id != req.Str("project", "") || project.rootPath != req.Str("root", "") ||
+            AgentEngine.projectMgr.GetActiveProject() != project) throw new IOException("工程已切换");
+        TaskRecord task = project.ledger.GetTask(req.Int("id", -1));
+        if (task == null || task.reviewVersion != req.Int("version", -1) || req.Str("revision", "") != "" + task.updatedAtMs) throw new IOException("任务已变化，请刷新");
+        TaskEvidence proof = task.evidence;
+        TaskAcceptance map = new TaskAcceptance(task);
+        int offset = req.Int("offset", 0);
+        int count = proof == null || proof.limited ? 0 : proof.tests.Count;
+        if (offset < 0 || offset > count) throw new IOException("复核范围已变化");
+        JsonValue result = JsonValue.NewObject();
+        if (offset == 0) {
+            JsonValue rows = JsonValue.NewArray();
+            foreach (string item in map.criteria) rows.AppendStr(item);
+            result.Put("criteria", rows);
+            JsonValue files = JsonValue.NewArray();
+            if (proof != null) foreach (string path in proof.files.Keys) {
+                JsonValue file = JsonValue.NewObject();
+                file.PutStr("path", path);
+                file.PutStr("group", ChangeImpact.Category(path));
+                file.PutBool("missing", proof.files[path].Length != 64);
+                files.Append(file);
+            }
+            result.Put("files", files);
+        }
+        JsonValue claims = JsonValue.NewArray();
+        JsonValue locations = JsonValue.NewArray();
+        JsonValue warnings = JsonValue.NewArray();
+        JsonValue skipped = JsonValue.NewArray();
+        JsonValue connections = JsonValue.NewArray();
+        int next = offset;
+        int bytes = 0;
+        while (next < count && next < offset + 8 && bytes < 393216) {
+            string path = proof.tests[next++];
+            string content = null;
+            try {
+                WorkbenchRouter.ValidateProjectItemPath(project.rootPath, path, false);
+                string full = project.rootPath + "/" + path;
+                if (File.Exists(full) && File.GetSize(full) <= 2097152) content = File.ReadAllText(full);
+            } catch (Exception ex) { content = null; }
+            if (content != null) bytes += content.Length;
+            if (content == null || !proof.files.ContainsKey(path) || Hex.Encode(Sha256.Hash(content)) != proof.files[path]) {
+                skipped.AppendStr(path);
+                continue;
+            }
+            TaskTestInputs declared = new TaskTestInputs(content);
+            if (declared.errorLine > 0) {
+                JsonValue invalid = JsonValue.NewObject();
+                invalid.PutStr("path", path);
+                invalid.PutInt("line", declared.errorLine);
+                invalid.PutStr("message", declared.error);
+                warnings.Append(invalid);
+                continue;
+            }
+            int first = claims.Count();
+            int line = map.Scan(content, path, claims, proof, null, locations, declared);
+            if (!declared.Describe(path, proof, connections) && declared.errorLine == 0) {
+                JsonValue mismatch = JsonValue.NewObject();
+                mismatch.PutStr("path", path);
+                mismatch.PutInt("line", 1);
+                mismatch.PutStr("message", "测试关联的源码或资源清单已变化，请重新完整验收。");
+                warnings.Append(mismatch);
+            }
+            if (line == 0 && task.state == 3 && task.review.Length == 0 && proof.reachedAll &&
+                proof.bindings.ContainsKey(path) && map.bindingHash == proof.bindings[path]) {
+                for (int i = first; i < claims.Count(); i++) {
+                    JsonValue claim = claims.At(i);
+                    if (claim.Int("conditionLine", 0) > 0) claim.PutBool("reached", true);
+                }
+            }
+            if (line > 0 && !map.stale) {
+                JsonValue issue = JsonValue.NewObject();
+                issue.PutStr("path", path);
+                issue.PutInt("line", line);
+                issue.PutStr("message", map.diagnostic);
+                warnings.Append(issue);
+            }
+        }
+        if (AgentEngine.projectMgr.GetActiveProject() != project || task != project.ledger.GetTask(task.id) || proof != task.evidence ||
+            task.reviewVersion != req.Int("version", -1) || req.Str("revision", "") != "" + task.updatedAtMs) throw new IOException("任务已变化，请刷新");
+        result.PutBool("ok", true);
+        result.Put("claims", claims);
+        result.Put("warnings", warnings);
+        result.Put("locations", locations);
+        result.Put("connections", connections);
+        result.Put("skipped", skipped);
+        result.PutInt("next", next < count ? next : -1);
+        result.PutInt("total", count);
+        return result.ToJson();
+    }
+}

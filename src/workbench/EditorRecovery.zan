@@ -1,0 +1,153 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// Local recovery copies only. No workspace writes and no history of saved versions.
+public class EditorRecovery {
+    static object gate = new object();
+
+    static bool IsHex(string id, int length) {
+        if (id.Length != length) return false;
+        for (int i = 0; i < id.Length; i++) {
+            char c = id[i];
+            if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return false;
+        }
+        return true;
+    }
+
+    static bool ValidPath(string path) {
+        return path.Length > 4 && path.Length <= 1024 && path == path.Trim() && path.ToLower().EndsWith(".zan") &&
+            !path.StartsWith("/") && !path.Contains("\\") && !path.Contains(":") && !path.Contains("..") &&
+            !path.StartsWith("./") && !path.Contains("/./") && !path.Contains("//");
+    }
+
+    static JsonValue Read(string file, string root, string id) {
+        if (!File.Exists(file) || Pal.FileSystem.IsReparsePoint(file) || FileInfo.GetLength(file) > 1048576) return null;
+        string raw = File.ReadAllText(file);
+        if (raw == null || raw.Length < 66) return null;
+        string body = raw.Substring(65);
+        if (Hex.Encode(Sha256.Hash(body)) != raw.Substring(0, 64)) return null;
+        JsonValue doc = JsonValue.Parse(body);
+        if (doc == null || doc.Str("root", "") != root || doc.Str("id", "") != id ||
+            !ValidPath(doc.Str("path", "")) || !IsHex(doc.Str("base", "").ToLower(), 64)) return null;
+        JsonValue content = doc.Get("content");
+        if (content == null || !content.IsString()) return null;
+        doc.PutStr("version", raw.Substring(0, 64));
+        return doc;
+    }
+
+    static string ListDrafts(string dir, string root) {
+        JsonValue items = JsonValue.NewArray();
+        int damaged = 0;
+        if (Directory.ExistsOnDisk(dir)) {
+            long cutoff = DateTime.UtcNow().epochMs / 1000 - 86400;
+            foreach (string file in Directory.GetFiles(dir)) {
+                string name = Path.GetFileName(file);
+                if (name.Length < 38) continue;
+                string id = name.Substring(0, 32);
+                if (!IsHex(id, 32)) continue;
+                if (name == id + ".draft.part" && !Pal.FileSystem.IsReparsePoint(file)) {
+                    long modified = FileInfo.GetLastWriteTime(file);
+                    if (modified > 0 && modified < cutoff) File.Delete(file);
+                }
+                if (name != id + ".draft") continue;
+                try {
+                    JsonValue doc = Read(file, root, id);
+                    if (doc == null) { damaged++; continue; }
+                    JsonValue item = JsonValue.NewObject();
+                    item.PutStr("id", id);
+                    item.PutStr("path", doc.Str("path", ""));
+                    item.PutStr("version", doc.Str("version", ""));
+                    item.PutStr("time", doc.Str("time", ""));
+                    items.Append(item);
+                } catch (Exception ex) { damaged++; }
+            }
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", true);
+        result.PutBool("disabled", File.Exists(dir + "/disabled"));
+        result.PutInt("damaged", damaged);
+        result.Put("items", items);
+        return result.ToJson();
+    }
+
+    static string Store(string dir, string file, string root, string id, JsonValue req) {
+        string path = req.Str("path", "");
+        JsonValue content = req.Get("content");
+        if (!ValidPath(path) || content == null || !content.IsString() || !IsHex(req.Str("base", "").ToLower(), 64)) return "{\"ok\":false}";
+        if (File.Exists(dir + "/disabled")) return "{\"ok\":false,\"error\":\"当前工程已关闭草稿保护\"}";
+        Directory.CreateDirectoryRecursive(dir);
+        if (!File.Exists(file) && Directory.GetFiles(dir, "*.draft").Count >= 32)
+            return "{\"ok\":false,\"error\":\"当前工程已有 32 份草稿，请先处理旧草稿\"}";
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutStr("id", id);
+        doc.PutStr("root", root);
+        doc.PutStr("path", path);
+        doc.PutStr("base", req.Str("base", ""));
+        doc.PutStr("content", req.Str("content", ""));
+        doc.PutStr("time", "" + DateTime.UtcNow().epochMs);
+        string body = doc.ToJson();
+        string version = Hex.Encode(Sha256.Hash(body));
+        string raw = version + "\n" + body;
+        string stage = file + ".part";
+        if (Pal.FileSystem.IsReparsePoint(stage)) return "{\"ok\":false}";
+        try {
+            File.WriteAllText(stage, raw);
+            if (File.GetSize(stage) > 1048576) return "{\"ok\":false,\"error\":\"单份草稿超过 1 MiB\"}";
+            if (File.ReadAllText(stage) != raw || WorkbenchRouter.GetActiveProjectRoot() != root) return "{\"ok\":false}";
+            File.Move(stage, file, true);
+            return "{\"ok\":true,\"version\":\"" + version + "\"}";
+        } finally {
+            if (File.Exists(stage)) File.Delete(stage);
+        }
+    }
+
+    static string Run(JsonValue req, string root, string dir) {
+        string op = req.Str("op", "");
+        if (op == "list") return ListDrafts(dir, root);
+        if (op == "configure") {
+            string setting = dir + "/disabled";
+            if (Pal.FileSystem.IsReparsePoint(setting)) return "{\"ok\":false}";
+            if (req.Bool("disabled", false)) {
+                Directory.CreateDirectoryRecursive(dir);
+                File.WriteAllText(setting, "1");
+            } else if (File.Exists(setting)) File.Delete(setting);
+            return ListDrafts(dir, root);
+        }
+        string id = req.Str("id", "");
+        if (!IsHex(id, 32)) return "{\"ok\":false}";
+        string file = dir + "/" + id + ".draft";
+        if (Pal.FileSystem.IsReparsePoint(file)) return "{\"ok\":false}";
+        if (op == "put") return Store(dir, file, root, id, req);
+        if (op == "drop" && !File.Exists(file)) return "{\"ok\":true}";
+        JsonValue doc = Read(file, root, id);
+        if (doc == null || doc.Str("version", "") != req.Str("version", ""))
+            return "{\"ok\":false,\"error\":\"草稿已变化，请刷新后重试\"}";
+        if (op == "drop") {
+            File.Delete(file);
+            return "{\"ok\":true}";
+        }
+        if (op != "get") return "{\"ok\":false}";
+        doc.PutBool("ok", true);
+        return doc.ToJson();
+    }
+
+    internal static string Handle(JsonValue req) {
+        try {
+            lock (gate) {
+                string root = WorkbenchRouter.GetActiveProjectRoot();
+                string settings = ProjectLocations.SettingsFile();
+                if (settings == "" || root == "" || req.Str("expectedRoot", "") != root) return "{\"ok\":false}";
+                string parent = Path.GetDirectoryName(settings) + "/recovery";
+                string dir = parent + "/" + Hex.Encode(Sha256.Hash(root));
+                if (Pal.FileSystem.IsReparsePoint(parent) || Pal.FileSystem.IsReparsePoint(dir)) return "{\"ok\":false}";
+                string result = Run(req, root, dir);
+                if (WorkbenchRouter.GetActiveProjectRoot() == root) return result;
+            }
+        } catch (Exception ex) {}
+        return "{\"ok\":false,\"error\":\"无法访问本地草稿，请检查用户目录或磁盘空间\"}";
+    }
+}

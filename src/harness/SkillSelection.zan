@@ -1,0 +1,67 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+
+// One request owns its SDK excerpt. Project notes never register menu actions.
+public class SkillSelection {
+    public string name = "";
+    public string path = "";
+    public string text = "";
+    public bool trimmed = false;
+
+    private static bool Valid(string id) {
+        if (id == null || id.Length == 0 || id.Length > 64) return false;
+        for (int i = 0; i < id.Length; i++) {
+            if (!"abcdefghijklmnopqrstuvwxyz0123456789-_".Contains(id.Substring(i, 1))) return false;
+        }
+        return true;
+    }
+
+    public static JsonValue Catalog(string sdk) {
+        JsonValue result = JsonValue.NewArray();
+        if (sdk == null || sdk.Length == 0) return result;
+        List<string> seen = new List<string>();
+        foreach (string folder in new string[] { "ai/skills", "tools/ai_pack/skills" }) {
+            try {
+                string root = sdk;
+                bool skip = false;
+                foreach (string part in folder.Split("/")) {
+                    root += "/" + part;
+                    if (Pal.FileSystem.IsReparsePoint(root)) { skip = true; break; }
+                }
+                if (skip || !Directory.Exists(root)) continue;
+                foreach (string id in Directory.GetDirectories(root)) {
+                    if (seen.Count >= 96) return result;
+                    string dir = root + "/" + id;
+                    if (!Valid(id) || seen.Contains(id) || Pal.FileSystem.IsReparsePoint(dir)) continue;
+                    string file = dir + "/SKILL.md";
+                    if (Pal.FileSystem.IsReparsePoint(file) || !File.Exists(file)) continue;
+                    long size = File.GetSize(file);
+                    if (size <= 0 || size > 131072) continue;
+                    seen.Add(id);
+                    result.Append(JsonValue.NewStr(id));
+                }
+            } catch (Exception ex) {}
+        }
+        return result;
+    }
+
+    public static SkillSelection Read(string sdk, string id) {
+        if (!Valid(id)) return null;
+        foreach (string folder in new string[] { "ai/skills", "tools/ai_pack/skills" }) {
+            string relative = folder + "/" + id + "/SKILL.md";
+            bool cut = false;
+            string body = QualityGuide.ReadNote(sdk, relative, 1450, out cut);
+            if (body.Length == 0) continue;
+            SkillSelection selection = new SkillSelection();
+            selection.name = id;
+            selection.path = relative;
+            selection.text = body;
+            selection.trimmed = cut;
+            return selection;
+        }
+        return null;
+    }
+}

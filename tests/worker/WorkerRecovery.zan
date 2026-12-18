@@ -1,0 +1,252 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// One invocation per command. Only the disposable profile and project survive a restart.
+public class WorkerRecovery {
+    private static void Check(bool ok, string message) {
+        if (!ok) {
+            Console.WriteLine("[FAIL] recovery " + message);
+            Environment.Exit(1);
+        }
+    }
+
+    private static JsonValue Batch(string root, JsonValue request) {
+        request.PutStr("expectedRoot", root);
+        JsonValue reply = JsonValue.Parse(EditorSaveBatch.Handle(request));
+        Check(reply != null && reply.Has("ok"), "invalid batch reply");
+        return reply;
+    }
+
+    private static void RejectReentry(string root) {
+        MemVfs other = new MemVfs(root);
+        other.WriteText("src/second.txt", "second");
+        bool refused = false;
+        try { other.StageToDiskForProbe(); } catch (Exception ex) { refused = true; }
+        Check(refused && other.HasPendingChanges() && !File.Exists("src/second.txt"), "second probe must be refused");
+        refused = false;
+        try { other.CommitToDisk(); } catch (Exception ex) { refused = true; }
+        Check(refused && other.HasPendingChanges() && !File.Exists("src/second.txt"), "second commit must be refused");
+        JsonValue save = JsonValue.Parse("{\"op\":\"save\",\"files\":[{\"path\":\"src/second.txt\",\"content\":\"second\",\"expectedDigest\":\"missing\"}]}");
+        JsonValue reply = Batch(root, save);
+        Check(!reply.Bool("ok", true) && reply.Str("error", "") != "" && !File.Exists("src/second.txt"), "editor save must be refused");
+    }
+
+    private static void EditorWrite(string root, string path, string before, string after) {
+        JsonValue entry = JsonValue.NewObject();
+        entry.PutStr("path", path);
+        entry.PutStr("content", after);
+        entry.PutStr("expectedDigest", Hex.Encode(Sha256.Hash(before)));
+        JsonValue files = JsonValue.NewArray();
+        files.Append(entry);
+        JsonValue save = JsonValue.NewObject();
+        save.PutStr("op", "save");
+        save.Put("files", files);
+        JsonValue reply = Batch(root, save);
+        Check(reply.Bool("ok", false) && File.ReadAllText(path) == after, "editor save " + reply.ToJson());
+    }
+
+    private static void CheckStale(MemVfs draft) {
+        Check(draft.GetChangedPaths().Contains("src/draft.txt") && draft.ReadText("src/draft.txt") == "B" &&
+            File.ReadAllText("src/draft.txt") == "C" && !File.Exists("src/other.txt"), "preserve B in memory and C on disk");
+    }
+
+    private static void ReadBeforeEdit(ProjectInstance project) {
+        MemVfs draft = project.vfs;
+        string path = "src/read.txt";
+        string original = draft.ReadText(path);
+        if (original == null || original != "A") throw new IOException("expected A before editor save");
+        string proposal = original.Replace("A", "B");
+        EditorWrite(project.rootPath, path, original, "C");
+        bool refused = false;
+        try {
+            draft.WriteText(path, proposal);
+            draft.CommitToDisk();
+        } catch (Exception ex) { refused = true; }
+        Check(refused && File.ReadAllText(path) == "C" && !EditorSaveBatch.Pending(project.rootPath),
+            "stale first write after read A and editor save C, disk=" + File.ReadAllText(path));
+        // A conflict may be detected on mutation, or on publishing a retained draft.
+        if (draft.HasPendingChanges()) {
+            Check(draft.ReadText(path) == "B" && draft.DiscardDirtyFile(path), "discard only the stale proposal");
+        }
+        string fresh = draft.ReadText(path);
+        Check(fresh == "C", "explicit reread must see C");
+        draft.WriteText(path, fresh + "-revised");
+        Check(draft.CommitToDisk() == 1 && !draft.HasPendingChanges(), "publish after reread");
+    }
+
+    private static void PartialRollback(ProjectInstance project) {
+        MemVfs draft = project.vfs;
+        string x = "src/X.txt";
+        string y = "src/Y.txt";
+        // Clearing the entire snapshot stack would also lose the first edit of Y.
+        draft.WriteText(y, "first");
+        draft.Delete(x);
+        draft.CreateSnapshot();
+        draft.WriteText(y, "second");
+        JsonValue saved = JsonValue.Parse(AgentEngine.DispatchAction("commit_selected_files", x));
+        Check(saved.Bool("ok", false) && saved.Int("committed", 0) == 1 && !File.Exists(x) &&
+            !draft.GetChangedPaths().Contains(x) && draft.ReadText(y) == "second" && File.ReadAllText(y) == "original",
+            "commit X deletion only " + saved.ToJson());
+        Check(draft.Rollback(), "undo edit after snapshot");
+        Check(!File.Exists(x) && !draft.Exists(x) && !draft.GetChangedPaths().Contains(x),
+            "rollback resurrected committed deletion, changes=" + string.Join(",", draft.GetChangedPaths()));
+        Check(draft.GetChangedPaths().Count == 1 && draft.ReadText(y) == "first" &&
+            File.ReadAllText(y) == "original", "undo second edit without losing first edit of Y");
+        Check(draft.CommitToDisk() == 1 && !draft.HasPendingChanges(), "commit remaining Y independently");
+    }
+
+    private static void SharedDraft(ProjectInstance project) {
+        MemVfs draft = project.vfs;
+        string path = "src/draft.txt";
+        string reference = "src/read.txt";
+        Check(draft.ReadText(path) == "A" && draft.ReadText(reference) == "old", "shared draft baseline");
+        draft.WriteText(path, "B");
+        draft.WriteText("src/other.txt", "other");
+        EditorWrite(project.rootPath, path, "A", "C");
+        JsonValue selected = JsonValue.Parse(AgentEngine.DispatchAction("commit_selected_files", path));
+        Check(!selected.Bool("ok", true) && selected.Str("error", "").Contains(path), "stale selection " + selected.ToJson());
+        CheckStale(draft);
+        JsonValue all = JsonValue.Parse(AgentEngine.DispatchAction("commit_disk", ""));
+        Check(!all.Bool("ok", true) && all.Str("error", "").Contains(path), "stale commit " + all.ToJson());
+        CheckStale(draft);
+        bool refused = false;
+        try { draft.StageToDiskForProbe(); } catch (Exception ex) { refused = ex.Message.Contains(path); }
+        Check(refused && !EditorSaveBatch.Pending(project.rootPath), "stale probe");
+        CheckStale(draft);
+        EditorWrite(project.rootPath, reference, "old", "fresh");
+        JsonValue other = JsonValue.Parse(AgentEngine.DispatchAction("commit_selected_files", "src/other.txt"));
+        Check(other.Bool("ok", false) && other.Int("committed", 0) == 1 && draft.ReadText(path) == "B" &&
+            draft.GetChangedPaths().Count == 1 && File.ReadAllText(path) == "C", "unrelated selection " + other.ToJson());
+        Check(draft.DiscardDirtyFile(path) && draft.ReadText(path) == "C" && draft.ReadText(reference) == "fresh", "refresh clean files");
+        draft.WriteText("src/other.txt", "revised");
+        VfsStagedBackup probe = draft.StageToDiskForProbe();
+        Check(probe != null && File.ReadAllText("src/other.txt") == "revised", "clean dependency allows probe");
+        draft.RestoreAfterProbe(probe);
+        Check(File.ReadAllText("src/other.txt") == "other", "clean dependency rollback");
+        JsonValue committed = JsonValue.Parse(AgentEngine.DispatchAction("commit_disk", ""));
+        Check(committed.Bool("ok", false) && committed.Int("committed", 0) == 1 && !draft.HasPendingChanges(), "clean dependency allows full commit");
+    }
+
+    private static void WaitForParent(string dir) {
+        File.WriteAllText(dir + "/ready", "ready");
+        for (int i = 0; i < 3000; i++) {
+            if (File.Exists(dir + "/resume")) return;
+            Thread.Sleep(10);
+        }
+        Check(false, "parent did not resume");
+    }
+
+    private static JsonValue InspectProbe(string root) {
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("op", "inspect");
+        JsonValue info = Batch(root, req);
+        Check(info.Bool("ok", false) && info.Bool("pending", false) && info.Str("kind", "") == "probe" &&
+            !info.Bool("conflict", true) && info.Str("version", "") != "", "inspect peer probe " + info.ToJson());
+        return info;
+    }
+
+    private static void Peer(string dir, string root, JsonValue req) {
+        Check(EditorSaveBatch.Pending(root), "peer must see outstanding probe");
+        RejectReentry(root);
+        string op = req.Str("op", "");
+        Check(op == "restore" || op == "keep", "peer operation");
+        string version = req.Str("version", "");
+        Check(version != "", "peer needs a valid version");
+        JsonValue refused = Batch(root, req);
+        Check(!refused.Bool("ok", true) && refused.Str("error", "") != "" && EditorSaveBatch.Pending(root),
+            "peer " + op + " while owner alive " + refused.ToJson());
+        Check(EditorSaveBatch.AgentActive(root), "peer did not see live owner");
+        WaitForParent(dir);
+        // The same process must recover after the owner dies, without stale in-memory ownership.
+        JsonValue retry = InspectProbe(root);
+        Check(!EditorSaveBatch.AgentActive(root) && retry.Str("version", "") == version, "live request had a stale version");
+        req.PutStr("op", "restore");
+        JsonValue resolved = Batch(root, req);
+        Check(resolved.Bool("ok", false) && resolved.Bool("resolved", false) && !EditorSaveBatch.Pending(root),
+            "peer recovery after owner termination " + resolved.ToJson());
+    }
+
+    private static void VerifyDraft(MemVfs vfs) {
+        Check(vfs.HasPendingChanges() && vfs.ReadText("src/change.txt") == "agent" &&
+            vfs.ReadText("src/new.txt") == "new" && !vfs.Exists("src/remove.txt"), "draft lost after probe or failed commit");
+    }
+
+    private static void Agent(string dir, string root, string action) {
+        MemVfs vfs = new MemVfs(root);
+        vfs.trackOriginals = true;
+        if (action == "interrupt-commit") {
+            for (int i = 0; i < 180; i++) vfs.WriteText("src/item" + i + ".txt", "saved");
+            vfs.CommitToDisk();
+            Check(false, "missed partial commit");
+            return;
+        }
+        vfs.WriteText("src/change.txt", "agent");
+        vfs.WriteText("src/new.txt", "new");
+        vfs.Delete("src/remove.txt");
+        if (action == "commit" || action == "fail-commit") {
+            if (action == "fail-commit") {
+                bool failed = false;
+                try { vfs.CommitToDisk(); } catch (Exception ex) { failed = true; }
+                Check(failed && !EditorSaveBatch.Pending(root) && !EditorSaveBatch.AgentActive(root), "failed commit must roll back and release");
+                VerifyDraft(vfs);
+                WaitForParent(dir);
+            }
+            Check(vfs.CommitToDisk() == 3 && !vfs.HasPendingChanges(), "commit and clear draft");
+            return;
+        }
+        Check(action == "probe" || action == "manual", "unknown action");
+        VfsStagedBackup backup = vfs.StageToDiskForProbe();
+        Check(backup != null && EditorSaveBatch.AgentActive(root) && EditorSaveBatch.Pending(root), "live probe ownership");
+        RejectReentry(root);
+        Check(EditorSaveBatch.AgentActive(root), "nested attempt released active probe");
+        WaitForParent(dir);
+        bool conflict = false;
+        try { vfs.RestoreAfterProbe(backup); } catch (Exception ex) { conflict = true; }
+        Check(conflict == (action == "manual"), "unexpected restore outcome");
+        VerifyDraft(vfs);
+    }
+
+    public static void Run() {
+        string dir = Environment.GetEnvironmentVariable("ZAN_RECOVERY_CASE");
+        Check(dir != null && dir.Length > 0 && Directory.GetCurrentDirectory().Replace("\\", "/") == dir + "/project" &&
+            ProjectLocations.SettingsFile().Replace("\\", "/") == dir + "/local/ZanWorkbench/project-locations.json", "isolated project and profile required");
+        AgentEngine.Initialize();
+        string root = WorkbenchRouter.GetActiveProjectRoot();
+        if (Environment.GetEnvironmentVariable("ZAN_RECOVERY_PEER") == "1") {
+            Check(root == dir + "/project", "unexpected peer root");
+            dir += "/peer";
+        } else Check(root == dir + "/project" && !EditorSaveBatch.AgentActive(root), "unexpected root or stale owner");
+        JsonValue req = JsonValue.Parse(File.ReadAllText(dir + "/request.json"));
+        string action = req.Str("action", "");
+        JsonValue result = JsonValue.NewObject();
+        if (action == "read-before-edit") {
+            ReadBeforeEdit(AgentEngine.projectMgr.GetActiveProject());
+        } else if (action == "partial-rollback") {
+            PartialRollback(AgentEngine.projectMgr.GetActiveProject());
+        } else if (action == "peer") {
+            Peer(dir, root, req);
+        } else if (action == "shared") {
+            SharedDraft(AgentEngine.projectMgr.GetActiveProject());
+        } else if (action == "batch") {
+            result.Put("reply", Batch(root, req));
+        } else if (action == "blocked") {
+            Check(EditorSaveBatch.Pending(root), "pending save missing after restart");
+            RejectReentry(root);
+            result.Put("probe", JsonValue.Parse(AgentEngine.DispatchAction("run_task_probe", "1")));
+            result.Put("test", JsonValue.Parse(AgentEngine.DispatchAction("zan_test", "")));
+            // No tasks registered. Even a missing guard cannot dispatch model work.
+            result.Put("managed", JsonValue.Parse(AgentEngine.DispatchAction("start_autopilot", "")));
+            Check(!AgentEngine.autoWorkerEnabled && !AgentEngine.autopilotDaemonRunning &&
+                !AgentEngine.isWorkerTickRunning && !AgentEngine.isTaskRunning, "started work with pending save");
+        } else {
+            Check(!EditorSaveBatch.Pending(root), "unexpected initial journal");
+            Agent(dir, root, action);
+        }
+        Check(!EditorSaveBatch.AgentActive(root), "owner leaked");
+        result.PutBool("pending", EditorSaveBatch.Pending(root));
+        File.WriteAllText(dir + "/result.json", result.ToJson());
+    }
+}

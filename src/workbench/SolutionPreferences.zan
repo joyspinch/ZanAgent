@@ -1,0 +1,61 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+// A bounded list in the user profile survives changes of the local WebView port.
+// Only project names and startup settings are retained, never commands or debug expressions.
+public class SolutionPreferences {
+    static string Location() {
+        string path = ProjectLocations.SettingsFile();
+        return path.Length > 0 ? Path.GetDirectoryName(path) + "/solution-startup.json" : "";
+    }
+
+    static JsonValue Read(string file) {
+        try {
+            if (file.Length > 0 && File.Exists(file) && File.GetSize(file) < 1048576) {
+                JsonValue data = JsonValue.Parse(File.ReadAllText(file));
+                if (data != null && data.IsArray()) return data;
+            }
+        } catch (Exception ex) {}
+        return JsonValue.NewArray();
+    }
+
+    internal static string Load(JsonValue req) {
+        string root = req.Str("root", "");
+        string active = WorkbenchRouter.GetActiveProjectRoot();
+        if (req.Str("expectedRoot", "") != active || !SolutionProjects.AcceptRoot(root, active)) return "{}";
+        JsonValue data = Read(Location());
+        for (int i = 0; i < data.Count(); i++) {
+            JsonValue plan = data.At(i);
+            if (plan.Str("root", "") == root) return plan.ToJson();
+        }
+        return "{}";
+    }
+
+    internal static void Save(string root, List<SolutionTarget> targets) {
+        string file = Location();
+        if (file.Length == 0) return;
+        string tmp = file + "." + WebSecurity.GenerateToken();
+        try {
+            JsonValue items = JsonValue.NewArray();
+            foreach (SolutionTarget t in targets) items.Append(t.Settings());
+            JsonValue plan = JsonValue.NewObject();
+            plan.PutStr("root", root);
+            plan.Put("items", items);
+            JsonValue old = Read(file);
+            if (old.Count() > 0 && old.At(0).ToJson() == plan.ToJson()) return;
+            JsonValue data = JsonValue.NewArray();
+            data.Append(plan);
+            for (int i = 0; i < old.Count() && data.Count() < 20; i++) {
+                if (old.At(i).Str("root", "") != root) data.Append(old.At(i));
+            }
+            Directory.CreateDirectoryRecursive(Path.GetDirectoryName(file));
+            File.WriteAllText(tmp, data.ToJson());
+            File.Move(tmp, file, true);
+        } catch (Exception ex) {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) {}
+            WorkbenchRouter.OnRunOutput("[联合启动] 未能记住启动配置，本次启动不受影响。\n");
+        }
+    }
+}

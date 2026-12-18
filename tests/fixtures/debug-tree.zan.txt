@@ -1,0 +1,24 @@
+using System;
+class LineItem {
+    public int Units;
+}
+class Receipt {
+    public int Total;
+    public LineItem Item;
+}
+class App {
+    public static void Main() {
+        Receipt order = new Receipt();
+        order.Total = 36;
+        order.Item = new LineItem();
+        order.Item.Units = 3;
+        int[] prices = new int[3];
+        prices[0] = 5;
+        prices[1] = 12;
+        prices[2] = 19;
+        int adjustment = 1;
+        order.Total = order.Total + adjustment;
+        int amount = order.Total + prices[1];
+        Console.WriteLine(amount);
+    }
+}

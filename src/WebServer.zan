@@ -1,0 +1,283 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Json;
+using Zan.Net.Http;
+using Zan.Gui.WebView;
+
+public class WebServer {
+    static HttpServer server;
+    static string currentToken = "";
+    static int currentPort = 0;
+
+    // 开发模式状态：isDevMode 下优先从磁盘 webRoot 直读前端资产，
+    // 并由 WebDevWatch 监视变化自动刷新页面，跳过打包与重编译。
+    static bool devMode = false;
+    static string webRoot = "";
+    // 变化事件到达后的刷新倒计时（UI 定时器 tick 数），合并编辑器一次保存的连续写盘
+    static int reloadCountdown = 0;
+
+    public static void Stop() {
+        WebDevWatch.Stop();
+        if (server != null) server.Stop();
+    }
+
+    static async void WarmAsyncRuntime() {
+        await Task.Delay(1);
+    }
+
+    public static string StartAndVerify(bool isDevMode) {
+        devMode = isDevMode;
+        // Publish the complete read-only index and byte array before the first parallel GETs.
+        WebAssets.Init();
+
+        // 同步 Main() 进入 form.Run() 前必须先唤醒底层协程后台线程池与 kqueue/epoll 分片，
+        // 否则 HttpServer.Start() 注册的 AcceptAsync 无人轮询，macOS/Linux 上页面将永久白屏。
+        WarmAsyncRuntime();
+        Thread.Sleep(25);
+
+        // 生成 16 字节强随机十六进制 Session Token，用于全内存服务路由隔离
+        currentToken = WebSecurity.GenerateToken();
+
+        // Start is async. A failed bind can complete its task without throwing to
+        // this caller. Publish only a listener that has reached the accept loop.
+        int preferredPort = 0;
+        if (devMode) {
+            string setting = Environment.GetEnvironmentVariable("ZAN_DEV_PORT");
+            if (setting != null && setting.Length > 0) {
+                try { preferredPort = int.Parse(setting); } catch (Exception ignored) {}
+            }
+        }
+        currentPort = 0;
+        Random rnd = new Random();
+        for (int attempt = 0; attempt < 20; attempt++) {
+            int port = attempt == 0 && preferredPort >= 45000 && preferredPort < 60000 ? preferredPort : rnd.Between(45000, 60000);
+            server = new HttpServer("127.0.0.1", port);
+            try {
+                server.SetMaxRequestBytes(33554432);
+                server.OnRequest(HandleRequest);
+                server.Start();
+                if (server.IsRunning()) {
+                    currentPort = port;
+                    break;
+                }
+            } catch (Exception ex) {}
+            server.Dispose();
+            server = null;
+            if (devMode) Console.WriteLine("[zan-webapp] port unavailable, retrying: " + port);
+        }
+
+        if (currentPort == 0) {
+            throw new Exception("Failed to bind random loopback port");
+        }
+
+        string url = "http://127.0.0.1:" + currentPort.ToString() + "/" + currentToken + "/index.html";
+
+        // 开发模式：解析磁盘 webRoot 并启动递归监视（改前端无需重新打包编译）。
+        // 解析优先级与打包器 PackWeb 一致：wwwroot/ > web/dist/ > web/，
+        // 可用环境变量 ZAN_WEBROOT 显式覆盖；找不到磁盘目录则回退内嵌资产。
+        if (devMode) {
+            webRoot = ResolveWebRoot();
+            if (webRoot.Length > 0) {
+                WebDevWatch.Start(webRoot);
+                Console.WriteLine("[zan-webapp] dev webRoot: " + webRoot);
+            } else {
+                Console.WriteLine("[zan-webapp] dev: no disk webRoot found, serving embedded assets");
+            }
+        }
+
+        return url;
+    }
+
+    // 解析开发模式的磁盘 Web 根目录（支持任意工作目录或 Finder 双击启动，优先相对可执行文件目录探测），找不到回退内嵌资产。
+    static string ResolveWebRoot() {
+        string env = Environment.GetEnvironmentVariable("ZAN_WEBROOT");
+        if (env != null && env.Length > 0 && Directory.ExistsOnDisk(env)) {
+            return env;
+        }
+        List<string> candidates = new List<string>();
+        candidates.Add("wwwroot");
+        candidates.Add("web/dist");
+        candidates.Add("web");
+        try {
+            string exePath = Environment.ProcessPath;
+            if (exePath != null && exePath.Length > 0) {
+                string exeDir = Path.GetDirectoryName(exePath);
+                if (exeDir != null && exeDir.Length > 0) {
+                    candidates.Add(exeDir + "/web");
+                    candidates.Add(exeDir + "/../wwwroot");
+                    candidates.Add(exeDir + "/../web/dist");
+                    candidates.Add(exeDir + "/../web");
+                }
+            }
+        } catch (Exception ex) {}
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            if (Directory.ExistsOnDisk(candidates[i])) {
+                return candidates[i];
+            }
+        }
+        return "";
+    }
+
+    static async HttpResponse HandleRequest(HttpRequest req) {
+        string path = req.path;
+        // 门禁自身 fail-closed：token 未就绪/为空时 prefix 会退化成 "/"，
+        // 那等于放行一切——直接全部拒绝，绝不按空前缀匹配。
+        if (currentToken.Length == 0) {
+            return HttpResponse.NotFound();
+        }
+        string prefix = "/" + currentToken;
+
+        // 严格安全隔离：无对应动态 Token 路由一律拒绝
+        if (!path.StartsWith(prefix)) {
+            return HttpResponse.NotFound();
+        }
+
+        // 提取相对文件路径
+        string subPath = path.Substring(prefix.Length);
+        if (subPath == "" || subPath == "/") {
+            subPath = "/index.html";
+        }
+
+        // 本地服务探针自检
+        if (subPath == "/__health__") {
+            return HttpResponse.Ok("ready");
+        }
+
+        // 统一 HTTP RPC 网关：让独立浏览器标签页、内嵌调试器与本地客户端均可调用原生 AgentEngine
+        if (subPath == "/api/rpc" || subPath == "/api/action") {
+            string allowedOrigin = ResolveLoopbackCorsOrigin(req);
+            if (req.method == "OPTIONS") {
+                HttpResponse optResp = HttpResponse.Ok("");
+                ApplyLocalCorsHeaders(optResp, allowedOrigin);
+                return optResp;
+            }
+
+            string body = req.body != null ? req.body : "";
+            string method = "";
+            string paramPayload = "";
+            try {
+                JsonValue reqDoc = JsonValue.ParseLenient(body);
+                if (reqDoc != null && reqDoc.IsObject()) {
+                    method = reqDoc.Str("method", "");
+                    JsonValue pVal = reqDoc.Get("params");
+                    if (pVal != null && !pVal.IsNull()) {
+                        paramPayload = pVal.IsString() ? pVal.AsString("") : pVal.ToJson();
+                    }
+                }
+            } catch (Exception ex) {}
+
+            string resultJson = "null";
+            WebBridge bridge = WebBridge.Instance;
+            if (bridge != null) {
+                try {
+                    if (method == "browse_folder" || method == "wb_pick_project_file") {
+                        resultJson = bridge.RequestPicker(method, paramPayload);
+                    } else if (method == "__get_window_state") {
+                        resultJson = bridge.LastWindowState();
+                    } else {
+                        resultJson = bridge.ExecuteHandler(method, paramPayload);
+                    }
+                } catch (Exception ex) {
+                    JsonValue error = JsonValue.NewObject();
+                    error.PutBool("ok", false);
+                    error.PutStr("error", ex.Message);
+                    resultJson = error.ToJson();
+                }
+            }
+
+            HttpResponse apiResp = HttpResponse.Json(resultJson);
+            ApplyLocalCorsHeaders(apiResp, allowedOrigin);
+            return apiResp;
+        }
+
+        // 开发模式：优先磁盘直读（保存后刷新即生效，无需重新打包编译）。
+        // 规范化斜杠并拒绝含 .. 的路径防目录穿越；读取失败（正被写入等）回退内嵌资产。
+        string cleanSubPath = subPath.Replace("\\", "/");
+        if (devMode && webRoot.Length > 0 && !cleanSubPath.Contains("..")) {
+            string full = webRoot + cleanSubPath;
+            if (File.Exists(full)) {
+                try {
+                    byte[] diskData = File.ReadAllBytes(full);
+                    if (diskData != null) {
+                        string mime = GuessWebMime(full);
+                        HttpResponse diskResp = HttpResponse.Bytes(diskData, diskData.Length, mime);
+                        diskResp.SetHeader("Cache-Control", "no-cache");
+                        return diskResp;
+                    }
+                } catch (Exception ex) {
+                    // 读取失败，回退到内嵌资产
+                }
+            }
+        }
+
+        // 内存读取并解密静态资产（全内存流转，绝不落地磁盘）
+        WebAssetEntry entry = WebAssets.GetEntry(subPath);
+        if (entry == null) {
+            return HttpResponse.NotFound();
+        }
+
+        byte[] data = WebAssets.ReadAsset(subPath);
+        if (data == null) {
+            return HttpResponse.NotFound();
+        }
+
+        return HttpResponse.Bytes(data, data.Length, entry.mime);
+    }
+
+    // 开发模式自动刷新：由 WebBridge 的 UI 轮询定时器调用。
+    // 监视线程置脏后倒计约 250 ms 再刷新，合并编辑器一次保存的多次写盘。
+    public static void PollDevReload(WebViewBox box) {
+        if (!devMode) { return; }
+        if (reloadCountdown > 0) {
+            reloadCountdown = reloadCountdown - 1;
+            if (reloadCountdown == 0 && box != null) {
+                box.View().EvalAsync("if (window.zan?.window?.canReload?.() !== false) location.reload(); else window.showToast?.('有未保存的内容，已暂停界面热刷新。保存后可手动刷新。','warning');");
+            }
+        }
+        if (WebDevWatch.ConsumeDirty()) {
+            reloadCountdown = 5;
+        }
+    }
+
+    static string ResolveLoopbackCorsOrigin(HttpRequest req) {
+        if (req == null) return "";
+        string origin = req.GetHeader("Origin");
+        if (origin == null || origin.Length == 0) return "";
+        string lo = origin.ToLower();
+        if (lo == "http://127.0.0.1" || lo.StartsWith("http://127.0.0.1:") ||
+            lo == "http://localhost" || lo.StartsWith("http://localhost:") ||
+            lo == "https://127.0.0.1" || lo.StartsWith("https://127.0.0.1:") ||
+            lo == "https://localhost" || lo.StartsWith("https://localhost:")) {
+            return origin;
+        }
+        return "";
+    }
+
+    static void ApplyLocalCorsHeaders(HttpResponse resp, string allowedOrigin) {
+        if (resp == null) return;
+        if (allowedOrigin != null && allowedOrigin.Length > 0) {
+            resp.SetHeader("Access-Control-Allow-Origin", allowedOrigin);
+            resp.SetHeader("Vary", "Origin");
+            resp.SetHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
+            resp.SetHeader("Access-Control-Allow-Headers", "Content-Type");
+        }
+    }
+
+    static string GuessWebMime(string path) {
+        string lo = path != null ? path.ToLower() : "";
+        if (lo.EndsWith(".html") || lo.EndsWith(".htm")) { return "text/html; charset=utf-8"; }
+        if (lo.EndsWith(".js") || lo.EndsWith(".mjs")) { return "application/javascript; charset=utf-8"; }
+        if (lo.EndsWith(".css")) { return "text/css; charset=utf-8"; }
+        if (lo.EndsWith(".json")) { return "application/json; charset=utf-8"; }
+        if (lo.EndsWith(".svg")) { return "image/svg+xml"; }
+        if (lo.EndsWith(".png")) { return "image/png"; }
+        if (lo.EndsWith(".jpg") || lo.EndsWith(".jpeg")) { return "image/jpeg"; }
+        if (lo.EndsWith(".ico")) { return "image/x-icon"; }
+        if (lo.EndsWith(".ttf")) { return "font/ttf"; }
+        if (lo.EndsWith(".woff")) { return "font/woff"; }
+        if (lo.EndsWith(".woff2")) { return "font/woff2"; }
+        if (lo.EndsWith(".wasm")) { return "application/wasm"; }
+        return FileInfoEx.Mime(path);
+    }
+}

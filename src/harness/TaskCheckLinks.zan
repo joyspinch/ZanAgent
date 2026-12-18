@@ -1,0 +1,112 @@
+using System;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Security.Cryptography;
+
+// A name is local to one task and test entry. The ledger stores only fixed-size
+// triples of hashes (name, requirement, condition), independent of source order.
+internal sealed class TaskCheckLinks {
+    private int task;
+    internal Dictionary<int, string> names = new Dictionary<int, string>();
+    internal Dictionary<int, string> requirements = new Dictionary<int, string>();
+    private Dictionary<int, string> conditions = new Dictionary<int, string>();
+    private Dictionary<string, int> byName = new Dictionary<string, int>();
+    internal string error = "";
+    internal int errorLine = 0;
+    internal bool reviewable = false;
+
+    internal TaskCheckLinks(int id) { task = id; }
+
+    private void Fail(int at, string message) {
+        if (errorLine != 0) return;
+        errorLine = at;
+        error = message;
+    }
+
+    // Called only for standalone // comments found outside literals and block comments.
+    internal void Comment(string text, int at) {
+        if (!text.StartsWith("// zan-check:")) return;
+        string body = text.Substring("// zan-check:".Length).Trim();
+        int space = body.IndexOf(' ');
+        string key = space < 0 ? body : body.Substring(0, space);
+        if (!key.StartsWith("T-") || TaskScheduler.ParseTaskId(key) != task) return;
+        string rest = space < 0 ? "" : body.Substring(space + 1).Trim();
+        space = rest.IndexOf(' ');
+        if (space < 1 || space > 32) { Fail(at, "请在 zan-check 任务号后填写短名和单行需求原文。"); return; }
+        string name = rest.Substring(0, space);
+        for (int i = 0; i < name.Length; i++) {
+            char c = name[i];
+            if (c == '_' || c == '-' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) continue;
+            Fail(at, "zan-check 短名只支持英文字母、数字、下划线和连字符。");
+            return;
+        }
+        string hash = Hex.Encode(Sha256.Hash(name));
+        if (byName.ContainsKey(hash)) { Fail(at, "zan-check 短名「" + name + "」重复，请为每个断言使用独立短名。"); return; }
+        if (names.Keys.Count >= 64) { Fail(at, "同一入口中该任务的 zan-check 超过 64 条，请拆分测试。"); return; }
+        names.Add(at + 1, name);
+        requirements.Add(at + 1, rest.Substring(space + 1).Trim());
+        byName.Add(hash, at + 1);
+    }
+
+    // Byte ranges belong only to the exact source passed to Scan, never to the ledger.
+    internal Dictionary<int, int> starts = new Dictionary<int, int>();
+    internal Dictionary<int, int> ends = new Dictionary<int, int>();
+    internal Dictionary<int, bool> guards = new Dictionary<int, bool>();
+    internal void Condition(int at, string hash, bool leading, int start, int end, bool guard) {
+        if (!names.ContainsKey(at)) return;
+        if (!leading || conditions.ContainsKey(at)) { Fail(at, "请将 zan-check 对应的断言单独放在下一行。"); return; }
+        conditions.Add(at, hash);
+        starts.Add(at, start);
+        ends.Add(at, end);
+        guards.Add(at, guard);
+    }
+
+    internal string Snapshot() {
+        List<string> ordered = byName.Keys;
+        ordered.Sort();
+        StringBuilder result = new StringBuilder();
+        foreach (string key in ordered) {
+            int at = byName[key];
+            if (!conditions.ContainsKey(at)) {
+                Fail(at - 1, "zan-check「" + names[at] + "」的下一行没有识别到独立的断言或失败条件。");
+                continue;
+            }
+            result.Append(key).Append(Hex.Encode(Sha256.Hash(requirements[at]))).Append(conditions[at]);
+        }
+        return result.ToString();
+    }
+
+    internal void Compare(string prior, int fallback) {
+        if (errorLine != 0) return;
+        int unchanged = 0;
+        int swapped = 0;
+        Dictionary<int, string> old = new Dictionary<int, string>();
+        for (int i = 0; i < prior.Length; i += 192) {
+            string key = prior.Substring(i, 64);
+            if (!byName.ContainsKey(key)) {
+                Fail(fallback, "原有的 zan-check 已删除或改名，请恢复原短名并核对相应断言。迁移入口需重新完整验收。");
+                return;
+            }
+            int at = byName[key];
+            old.Add(at, prior.Substring(i + 128, 64));
+        }
+        // Reordering named checks is harmless. Swapping just the conditions can
+        // hide a stale assertion even if a third check changed in the same file.
+        for (int i = 0; i < prior.Length; i += 192) {
+            int at = byName[prior.Substring(i, 64)];
+            if (Hex.Encode(Sha256.Hash(requirements[at])) == prior.Substring(i + 64, 64)) continue;
+            if (conditions[at] == old[at]) unchanged = at;
+            else foreach (int other in old.Keys) {
+                if (conditions[other] == old[at] && conditions[at] == old[other]) swapped = at;
+            }
+        }
+        if (swapped > 0) {
+            Fail(swapped, "zan-check「" + names[swapped] + "」对应的需求已变，两个短名的断言条件互换了。请核对标记和预期值。");
+            return;
+        }
+        if (unchanged > 0) {
+            reviewable = true;
+            Fail(unchanged, "zan-check「" + names[unchanged] + "」对应的需求已变，断言条件未变化。请核对这条断言的输入和预期值。");
+        }
+    }
+}

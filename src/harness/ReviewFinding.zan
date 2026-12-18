@@ -1,0 +1,35 @@
+using System;
+
+public class ReviewFinding {
+    public string file;
+    public int line;
+    public string severity; // "BLOCK", "WARN", "INFO"
+    public string ruleId;
+    public string message;
+    public string snippet;
+
+    public ReviewFinding(string file, int line, string severity, string ruleId, string message, string snippet) {
+        this.file = file != null ? file : "";
+        this.line = line;
+        this.severity = severity != null ? severity : "WARN";
+        this.ruleId = ruleId != null ? ruleId : "";
+        this.message = message != null ? message : "";
+        this.snippet = snippet != null ? snippet : "";
+    }
+
+    public string ToJson() {
+        return "{" +
+            "\"file\":\"" + EscapeJson(this.file) + "\"," +
+            "\"line\":" + this.line + "," +
+            "\"severity\":\"" + this.severity + "\"," +
+            "\"ruleId\":\"" + this.ruleId + "\"," +
+            "\"message\":\"" + EscapeJson(this.message) + "\"," +
+            "\"snippet\":\"" + EscapeJson(this.snippet) + "\"" +
+            "}";
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
+    }
+}

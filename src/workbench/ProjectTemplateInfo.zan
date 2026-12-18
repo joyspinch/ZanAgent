@@ -1,0 +1,65 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+public class ProjectTemplateInfo {
+    public string id;
+    public string key;
+    public string origin;
+    public string category;
+    public string categoryName;
+    public string name;
+    public string description;
+    public string projType;
+    public string entry;
+    public string sourceEntry;
+    public string sourceDir;
+    public int order = 1000;
+
+    public static JsonValue ReadFields(string path) {
+        JsonValue fields = JsonValue.NewObject();
+        if (!File.Exists(path)) return fields;
+        List<string> lines = File.ReadAllText(path).Split('\n');
+        foreach (string line in lines) {
+            string s = line.Trim();
+            int eq = s.IndexOf("=");
+            if (eq < 1 || s.StartsWith("#") || s.StartsWith(";")) continue;
+            fields.PutStr(s.Substring(0, eq).Trim(), s.Substring(eq + 1).Trim());
+        }
+        return fields;
+    }
+
+    public ProjectTemplateInfo(string dir, string cat, string source) {
+        this.sourceDir = dir;
+        this.id = Path.GetFileName(dir);
+        this.origin = source;
+        this.category = cat;
+        this.key = source + "/" + cat + "/" + this.id;
+        JsonValue meta = ReadFields(dir + "/template.manifest");
+        JsonValue proj = ReadFields(dir + "/zan.proj");
+        this.categoryName = meta.Str("category.zh", meta.Str("category", cat));
+        this.name = meta.Str("name.zh", meta.Str("name", this.id));
+        this.description = meta.Str("desc.zh", meta.Str("desc", ""));
+        this.projType = proj.Str("type", meta.Str("type", cat));
+        this.sourceEntry = meta.Str("entry", "").Replace("\\", "/");
+        this.entry = proj.Str("entry", this.sourceEntry).Replace("\\", "/");
+        try { this.order = int.Parse(meta.Str("order", "1000")); } catch (Exception ex) {}
+    }
+
+    public JsonValue ToJsonValue() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("key", this.key);
+        o.PutStr("id", this.id);
+        o.PutStr("origin", this.origin);
+        o.PutStr("category", this.category);
+        o.PutStr("categoryName", this.categoryName);
+        o.PutStr("name", this.name);
+        o.PutStr("description", this.description);
+        o.PutStr("type", this.projType);
+        o.PutStr("entry", this.entry);
+        o.PutInt("order", this.order);
+        o.PutBool("builtin", false);
+        return o;
+    }
+}

@@ -1,0 +1,1432 @@
+using System;
+using System.IO;
+using System.Threading;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Run only through tests/agent.worker.cjs in a disposable project.
+public class WorkerIntegration {
+    private static void Require(bool ok, string label) {
+        if (!ok) {
+            Console.WriteLine("[FAIL] " + label);
+            Environment.Exit(1);
+        }
+        Console.WriteLine("[PASS] " + label);
+    }
+
+    private static int State(ProjectInstance project, int id) {
+        TaskRecord t = project.ledger.GetTask(id);
+        return t != null ? t.state : -1;
+    }
+
+    private static string Contexts(ProjectInstance project) {
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("project", project.id);
+        req.PutStr("session", project.activeSessionId);
+        req.PutStr("op", "contexts");
+        JsonValue result = JsonValue.Parse(AgentActivity.Handle(project, req.ToJson()));
+        Require(result != null && result.Bool("ok", false), "request metadata available");
+        return result.Str("rows", "");
+    }
+
+    private static void VerifyContexts(ProjectInstance project) {
+        string rows = Contexts(project);
+        Require(rows.Contains("\"channel\":\"auditor\"") && rows.Contains("\"task\":101") && rows.Contains("\"estimated\":true"), "review and developer trace");
+        Require(rows.Contains("\"kind\":\"diff\"") && rows.Contains("\"kind\":\"gate\""), "independent review inputs");
+        Require(rows.Contains("\"path\":\"src/App.zan\"") && rows.Contains("\"line\":3") && rows.Contains("\"last\":5") && rows.Contains("\"carried\":true"), "line ranges and carried read");
+        Require(!rows.Contains("WriteLine") && !rows.Contains("worker-fixture") && !rows.Contains("VERDICT"), "no tool or model body");
+        MemVfs mem = new MemVfs(project.rootPath);
+        LlmDriver driver = new LlmDriver(mem, project.rootPath);
+        driver.workerMode = true;
+        RequestContextTrace trace = new RequestContextTrace("chat", project.activeSessionId, 3);
+        string request = "{\"path\":\"src/App.zan\",\"fromLine\":3,\"maxLines\":60}";
+        string body = driver.DispatchTool("mem_read", request, trace);
+        trace.Feedback("mem_read", 0, body.Length, false);
+        string repeated = driver.DispatchTool("mem_read", request, trace);
+        trace.Feedback("mem_read", 240, repeated.Length, false);
+        trace.NextTurn(2, true, 40);
+        string pair = trace.Snapshot(JsonValue.NewObject(), 100, 20);
+        Require(pair.Contains("\"repeat\":true") && pair.Contains("\"reused\":true") && pair.Contains("\"last\":7"), "same range reuse, actual last line");
+        trace.NextTurn(3, false, 0);
+        string part = trace.Snapshot(JsonValue.NewObject(), 120, 20);
+        Require(part.Contains("\"cut\":true") && part.Contains("\"bytes\":40") && !part.Contains("reused"), "carried output clipped at byte budget");
+        AgentActivity.Forget(project.rootPath, "another-session");
+        AgentActivity.Model(project.rootPath, "check-isolation", "chat", 0, true, 1, 2, 3, 5, 0, trace, 20, 0);
+        Require(Contexts(project).Contains("check-isolation"), "other session clear preserves pending call");
+        AgentActivity.Forget(project.rootPath, project.activeSessionId);
+        AgentActivity.Model(project.rootPath, "late-call", "chat", 0, true, 1, 2, 3, 5, 0, trace, 20, 0);
+        string remaining = Contexts(project);
+        Require(!remaining.Contains("check-isolation") && !remaining.Contains("late-call") && remaining.Contains("auditor"), "no late or forgotten session, preserved project review");
+    }
+
+    private static void VerifyQuality(string server) {
+        List<string> mixed = SkillRouter.Domains("联网 RPG 游戏背包界面 存档 帧率", "src/*", "");
+        List<string> skills = SkillRouter.Skills(mixed);
+        Require(skills.Contains("game-dev") && skills.Contains("gui-design") && skills.Contains("server-dev-standards") &&
+            skills.Contains("performance-engineering") && skills.Contains("data-modeling"), "multiple independent skill matches");
+        Require(SkillRouter.DetectDomain("build report", "src/*") == "general", "avoid ui and port substring matches");
+        List<string> locate = SkillRouter.Domains("URL 定位控制器和字段映射", "", "");
+        Require(SkillRouter.Skills(locate).Contains("server-db-design") && SkillRouter.Checks(locate).Contains("表名和列名"), "trace route to mapped column");
+        Require(SkillRouter.Checks(SkillRouter.Domains("编辑器", "", "")).Contains("文件名与主类型同名"), "offline naming checklist");
+        CodeReviewer reviewer = new CodeReviewer();
+        ReviewReport audit = new ReviewReport();
+        reviewer.AuditSource("src/Crm/Customers.zan", "/*\npublic class Noise {}\n*/\npublic class Customers {}", audit);
+        reviewer.AuditSource("src/Crm/Customers.List.zan", "public partial class Customers {}", audit);
+        reviewer.AuditSource("src/main.zan", "public class Program {}", audit);
+        Require(audit.findings.Count == 0, "skip comments and allow partial and main");
+        reviewer.AuditSource("src/Crm/Misc.zan", "namespace Demo;\npublic sealed class Customers<T> {}", audit);
+        Require(audit.passed && audit.warnCount == 1 && audit.findings[0].ruleId == "ARCH012_TYPE_FILENAME" && audit.findings[0].line == 2 && audit.findings[0].message.Contains("Customers.zan"), "actionable file name warning");
+        string hint = QualityGuide.ProjectHint("fixture-sdk");
+        Require(hint.Contains("game") && hint.Contains("gui") && !hint.Contains("hidden-01"), "GUI template with game imports");
+        Require(SafeExec.IsWeakProbeCommand("zanc src -o bin/app.exe") && !SafeExec.IsWeakProbeCommand("zanc src -o bin/app.exe && bin/app.exe"), "compile versus compile and run");
+        RequestContextTrace trace = new RequestContextTrace("chat", "test", 0);
+        string refs = QualityGuide.Reference("missing-sdk", ".", skills, trace);
+        string parts = trace.parts.ToJson();
+        Require(parts.Contains("AGENTS.md") && parts.Contains(".agents/skills/game-dev/SKILL.md") && !parts.Contains("data-modeling") && !parts.Contains("local-"), "only included guidance references, without body");
+        Require(refs.Contains("local-skill-37") && refs.Contains("local-rule-73") && !refs.Contains("oversized-55"), "project fallback and size guard");
+        Require(QualityGuide.Reference("missing-sdk", "missing-project", skills) == "", "offline fallback");
+        Require(QualityGuide.Reference("fixture-sdk", "missing-project", skills).Contains("published-skill-81"), "installed SDK layout");
+        LlmDriver driver = new LlmDriver(new MemVfs("."), ".");
+        driver.Configure("fixture", server, "fixture");
+        string sys = driver.BuildSystemPrompt("自由探索", "src/*", null, true);
+        TaskContext ctx = new TaskContext(0);
+        string result = driver.RunAutonomousLoop(ctx, sys, "联网 RPG 游戏背包界面 存档 帧率", 5, "");
+        Require(result.StartsWith("ERROR:") && result.Contains("行为未验证"), "build-only cannot pass behavior");
+        Require(!driver.BuildChatMessagesJson("sys", "next", ctx.SnapshotEntries()).Contains("local-rule-73"), "project guidance not stored in history");
+        Require(SkillSelection.Catalog("fixture-sdk").ToJson() == "[\"product-quality\"]", "SDK metadata only");
+        SkillSelection pick = SkillSelection.Read("fixture-sdk", "product-quality");
+        string chosen = QualityGuide.Reference("fixture-sdk", ".", skills, null, pick);
+        Require(chosen.Split("published-skill-81").Count == 2, "explicit and automatic skill deduplicated");
+        Require(SkillSelection.Read("fixture-sdk", "../game-dev") == null && SkillSelection.Read("fixture-sdk", "game-dev") == null, "no project-only registration");
+        AgentEngine.Initialize();
+        ProjectInstance project = AgentEngine.projectMgr.GetActiveProject();
+        if (project == null) { Environment.Exit(1); return; }
+        project.GetActiveSessionContext();
+        JsonValue chat = JsonValue.NewObject();
+        chat.PutStr("projectId", project.id);
+        chat.PutStr("sessionId", project.activeSessionId);
+        chat.PutStr("message", "manual-guide-81");
+        chat.PutStr("skillId", "../game-dev");
+        Require(AgentEngine.DispatchAction("send_task_message", chat.ToJson()).Contains("技能不可用"), "invalid selection rejected before submission");
+        chat.Set("skillId", JsonValue.NewStr("zan-modeling"));
+        for (int n = 0; n < 2; n++) {
+            string payload = n == 0 ? chat.ToJson() : "after-guide-81";
+            Require(AgentEngine.DispatchAction("send_task_message", payload).Contains("ASYNC_STARTED"), "start chat");
+            for (int i = 0; i < 500 && AgentEngine.isTaskRunning; i++) Thread.Sleep(20);
+            Require(!AgentEngine.isTaskRunning, "chat completed");
+        }
+    }
+
+    private static void VerifyCommitReview(ProjectInstance project) {
+        CodeReviewer reviewer = new CodeReviewer();
+        MemVfs draft = project.vfs;
+        string original = File.ReadAllText("src/App.zan");
+        string probe = "Console.WriteLine(\"[probe] temporary\");";
+        string before = "/* example\n" + probe + "\n*/\n" + probe + "\n";
+        File.WriteAllText("src/Legacy.zan", before);
+        draft.WriteText("src/Legacy.zan", "// moved\n" + before + "Console.WriteLine(\"order accepted\");\n");
+        draft.WriteText("tests/Sample.zan", probe);
+        draft.WriteText("web/doc.js", "const example = `debugger;\\nconsole.log('[probe]');`; // debugger;\n/* debugger; */\nconsole.log('ready');");
+        Require(reviewer.AuditVfsDirtyFiles(draft).findings.Count == 0, "ignore existing, moved, quoted and test diagnostics");
+        draft.WriteText("src/Legacy.zan", before.Replace(probe, probe + " // retained"));
+        Require(reviewer.AuditVfsDirtyFiles(draft).blockCount == 0, "trailing comment does not turn an existing probe into a new one");
+        draft.WriteText("src/Legacy.zan", before.Replace("temporary", "changed"));
+        Require(reviewer.AuditVfsDirtyFiles(draft).blockCount == 1, "detect a changed probe with the same output function");
+        draft.WriteText("src/Legacy.zan", before + probe + "\n");
+        ReviewReport delta = reviewer.AuditVfsDirtyFiles(draft);
+        Require(!delta.passed && delta.blockCount == 1 && delta.findings[0].line == 5, "new occurrence of old probe is blocked at the added line");
+        draft.Rollback();
+        File.Delete("src/Legacy.zan");
+        draft.WriteText("server/src/App.zan", "server-side");
+        draft.WriteText("src/App.zan", "root-side");
+        Require(draft.GenerateFileDiff("src/App.zan").Contains("root-side") && draft.GenerateFileDiff("App.zan") == "", "prefer exact paths and reject ambiguous suffixes");
+        draft.Rollback();
+        string body = " {\nint subtotal = price * units;\nint discount = subtotal / 10;\nint total = subtotal - discount;\nreturn total;\n}\n";
+        draft.WriteText("src/Invoice.zan", "class Invoice {\npublic int Sum(int price, int units)" + body + "}\n");
+        draft.WriteText("src/Receipt.zan", "class Receipt {\npublic int Total(int price, int units)" + body + "}\n");
+        string findings = reviewer.AuditVfsDirtyFiles(draft).ToJson();
+        Require(findings.Contains("ARCH011_REUSE") && findings.Contains("src/Invoice.zan:2"), "identical nontrivial bodies link to reuse candidate");
+        draft.Rollback();
+        draft.WriteText("src/App.zan", original.Replace("Console.WriteLine(1);", "Console.WriteLine(1); " + probe));
+        draft.WriteText("web/page.js", "function render() {\n  debugger;\n}\n");
+        draft.WriteText("web/log.ts", "console.debug('sample');");
+        string reviewed = AgentEngine.DispatchAction("review_changes", "web/log.ts");
+        Require(reviewed.Contains("DBG010_LOG") && !reviewed.Contains("DBG009_PROBE") && !File.Exists("web/log.ts"), "preview is read-only and scoped");
+        Require(AgentEngine.DispatchAction("run_task_probe", "1").Contains("DBG009_PROBE") && draft.GetDirtyPaths().Count == 3,
+            "manual gate rejects probes before staging files or running the command");
+        Require(AgentEngine.DispatchAction("commit_disk", "").Contains("DBG008_BREAK") &&
+            AgentEngine.DispatchAction("send_task_message", "/commit").Contains("DBG009_PROBE"), "full and chat commits require clean drafts");
+        Require(AgentEngine.DispatchAction("commit_selected_files", "web/log.ts|./src/App.zan").Contains("\"blocked\":true") &&
+            File.ReadAllText("src/App.zan") == original && !File.Exists("web/log.ts") && draft.GetDirtyPaths().Count == 3, "mixed selection rejected without losing drafts");
+        Require(AgentEngine.DispatchAction("commit_selected_files", "{\"projectId\":\"stale\",\"paths\":\"web/log.ts\"}").Contains("\"ok\":false") &&
+            AgentEngine.DispatchAction("commit_selected_files", "").Contains("\"ok\":false") && !File.Exists("web/log.ts"), "reject stale or empty selections");
+        string selection = "{\"projectId\":\"" + project.id + "\",\"paths\":\"web/log.ts\",\"revision\":";
+        string stale = selection + draft.draftRevision + "}";
+        draft.WriteText("web/log.ts", "console.debug('updated');");
+        Require(AgentEngine.DispatchAction("commit_selected_files", stale).Contains("草稿已更新") && !File.Exists("web/log.ts"), "reject changed content with the same filename");
+        Require(AgentEngine.DispatchAction("commit_selected_files", selection + draft.draftRevision + "}").Contains("\"committed\":1") &&
+            File.Exists("web/log.ts") && !File.Exists("web/page.js") && draft.GetDirtyPaths().Count == 2, "warnings do not block unrelated selected files");
+        draft.Rollback();
+        File.Delete("web/log.ts");
+    }
+
+    private static void VerifyLinkedTests() {
+        MemVfs linked = new MemVfs(".");
+        linked.trackOriginals = true;
+        LlmDriver driver = new LlmDriver(linked, ".");
+        driver.workerMode = true;
+        Require(LlmDriver.ValidatePathGovernance("src/TemperatureTemplate.zan") == null &&
+            LlmDriver.ValidatePathGovernance("tests/ProbeTests.zan") == null &&
+            LlmDriver.ValidatePathGovernance("src/probe55.zan", false) == null, "real business and test names allowed");
+        Require(driver.DispatchTool("chunk_patch", "{\"path\":\"src/probe55.zan\",\"replace\":\"class Probe {}\"}").Contains("GOVERNANCE_BLOCKED") &&
+            LlmDriver.ValidatePathGovernance("tests/_scratch/foo.zan") != null && !linked.HasPendingChanges(), "reject new scratch files before staging");
+        Directory.CreateDirectory("web-child");
+        File.WriteAllText("web-child/package.json", "{}");
+        Require(driver.DispatchTool("mem_read", "{\"path\":\"web-child/package.json\"}").StartsWith("ERROR:") &&
+            driver.DispatchTool("chunk_patch", "{\"path\":\"web-child/app.js\",\"replace\":\"let x=0;\"}").Contains("GOVERNANCE_BLOCKED") &&
+            !linked.HasPendingChanges(), "explicit agent paths cannot cross the active project boundary");
+        File.WriteAllText("src/probe55.txt", "existing");
+        Require(TaskRecord.ParseWriteFiles("src/probe55.txt", false, linked) != null && TaskRecord.ParseWriteFiles("src/probe56.txt", false, linked) == null,
+            "maintain existing file without authorizing new scratch names");
+        File.Delete("src/probe55.txt");
+        string dir = SafeExec.CreateToolDirectory();
+        string other = SafeExec.CreateToolDirectory();
+        File.WriteAllText(dir + "/tree.json", "{}");
+        SafeExec.ReleaseToolDirectory(dir);
+        Require(!Directory.ExistsOnDisk(dir) && Directory.ExistsOnDisk(other), "tool cleanup is scoped to one invocation");
+        SafeExec.ReleaseToolDirectory(other);
+        Require(!ChunkPatch.ApplyPatch("aaa", "aa", "X").success, "reject overlapping matches");
+        string first = "{\"patches\":[{\"path\":\"src/New.zan\",\"replace\":\"class New {}\"},";
+        Require(driver.DispatchTool("batch_patch", first + "{\"path\":\"src/Bad.zan\"}]}").StartsWith("[BATCH ABORTED]") &&
+            driver.DispatchTool("batch_patch", first + "{\"path\":2,\"replace\":\"x\"}]}").StartsWith("[BATCH ABORTED]") &&
+            driver.DispatchTool("chunk_patch", "{\"path\":\"src/App.zan\",\"search\":\"App\"}").StartsWith("ERROR:") &&
+            driver.DispatchTool("mem_write", "{\"path\":\"src/App.zan\",\"content\":\"x\"}").StartsWith("ERROR:") &&
+            !linked.HasPendingChanges(), "malformed batch and implicit deletion leave workspace unchanged");
+        Require(RunPublishService.TestSources("// zan-test-source: src/../App.zan") == null, "reject invalid source declaration");
+        linked.WriteText("src/Price.zan", "class Price { public static int Calc() { return 1; } }\n");
+        linked.WriteText("tests/unit/PriceTests.zan", "// zan-test-source: src/Price.zan\nusing System;\nclass PriceTests { public static void Main() { if (Price.Calc() != 2) Environment.Exit(7); } }\n");
+        linked.WriteText("tests/unit/Helper.zan", "class Helper {}\n");
+        linked.WriteText("tests/other/PriceTests.zan", "using System; class Other { public static void Main() { Console.WriteLine(42); } }\n");
+        string failed = driver.DispatchTool("zan_test", "{\"filter\":\"tests/unit/PriceTests.zan\"}");
+        Console.WriteLine(failed);
+        Require(failed.Contains("\"exitCode\":7") && failed.Contains("\"total\":1"), "filtered test runs production method");
+        string patchResult = driver.DispatchTool("batch_patch", "{\"patches\":[{\"path\":\"src/Price.zan\",\"search\":\"Calc() { return 1;\",\"replace\":\"Sum() { return 2;\"},{\"path\":\"tests/unit/PriceTests.zan\",\"search\":\"Price.Calc()\",\"replace\":\"Price.Sum()\"}]}");
+        Console.WriteLine(patchResult);
+        Require(patchResult.StartsWith("BATCH_PATCH SUCCESS"), "production and test renamed together");
+        string passed = driver.DispatchTool("zan_test", "{}");
+        Console.WriteLine(passed);
+        Require(!Directory.ExistsOnDisk("build/tests"), "test binaries stay outside project on failure and success");
+        Require(LlmDriver.VerifiedResult("zan_test", passed) && passed.Contains("\"passed\":2") && !File.Exists("src/Price.zan") &&
+                !File.Exists("tests/unit/PriceTests.zan"), "nested suites with matching basenames pass and restore");
+    }
+
+    private static void CheckHistoryPages() {
+        TaskContext ctx = new TaskContext(0);
+        ctx.AddEntry("tool", "{\"status\":\"pending\",\"confirmId\":\"pending-1\"}", "ask_user_confirm");
+        JsonValue initial = JsonValue.Parse(ctx.ToJson(0, 0, "latest"));
+        string version = initial.Str("historyVersion", "");
+        Require(version.Length > 0 && ctx.ResolveConfirmation("different", true) == "", "history page version and stale confirmation");
+        ctx.AddEntry("user", "next", "");
+        string delta = ctx.ToJson(0, 0, "poll", version, 1);
+        Require(delta.Contains("next") && !delta.Contains("pending-1"), "poll returns only appended records");
+        Require(ctx.ResolveConfirmation("pending-1", false).Contains("pending-1") && ctx.ResolveConfirmation("pending-1", true) == "", "confirmation resolved exactly once");
+        JsonValue revised = JsonValue.Parse(ctx.ToJson(0, 0, "poll", version, 2));
+        Require(revised.Str("mode", "") == "latest" && revised.ToJson().Contains("resolved"), "decision invalidates the prior page");
+        version = revised.Str("historyVersion", "");
+        ctx.ForgetHistory();
+        JsonValue archived = JsonValue.Parse(ctx.ToJson(0, 0, "older", version, 1));
+        Require(archived.Str("mode", "") == "latest" && archived.Str("historyVersion", "") != version, "forget invalidates pages");
+        string body = "y";
+        for (int i = 0; i < 19; i++) body += body;
+        ctx.AddEntryWithAttachment("user", "photo1", "", "one", "image", body);
+        ctx.AddEntryWithAttachment("user", "photo2", "", "two", "image", body);
+        version = archived.Str("historyVersion", "");
+        JsonValue tail = JsonValue.Parse(ctx.ToJson(0, 0, "poll", version, 2));
+        Require(tail.Str("mode", "") == "latest" && tail.Int("offset", 0) == 3, "large tail starts a fresh page");
+        JsonValue older = JsonValue.Parse(ctx.ToJson(0, 0, "older", version, 3));
+        JsonValue newer = JsonValue.Parse(ctx.ToJson(0, 0, "newer", version, 2));
+        Require(older.Int("offset", 0) == 2 && older.ToJson().Contains("photo1") && !older.ToJson().Contains("photo2") &&
+            newer.ToJson().Contains("photo1") && !newer.ToJson().Contains("photo2"), "page large attachments once in either direction");
+        for (int i = 0; i < 10; i++) ctx.AddEntry("agent", "done", "");
+        Require(ctx.CompactContext(2, "", "") && ctx.ToJson(0, 0, "hold", version, 1).Contains("\"mode\":\"latest\""), "compaction invalidates scrollback");
+    }
+
+    private static void CheckHistory(string server) {
+        CheckHistoryPages();
+        string root = "history-fixture";
+        Directory.CreateDirectory(root);
+        ProjectInstance p = new ProjectInstance("demo", "History", root);
+        string wal = root + "/.zan/sessions.wal";
+        string dir = root + "/.zan/sessions/";
+        string before = File.ReadAllText(wal);
+        SessionRecord temp = p.CreateSession("private-title", 0, true);
+        TaskContext transient = p.GetActiveSessionContext();
+        transient.AddEntry("user", "private-body", "");
+        Require(!File.Exists(dir + temp.id + ".jsonl") && File.ReadAllText(wal) == before, "temporary chat writes neither title nor transcript");
+        SessionRecord saved = p.CreateSession("saved", 0);
+        string path = dir + saved.id + ".jsonl";
+        TaskContext ctx = p.GetActiveSessionContext();
+        ctx.AddEntry("user", "old-quote 中文", "");
+        ctx.AddEntryWithAttachment("user", "attachment", "", "private-name", "image", "private-image");
+        long stamp = ctx.entries[1].timestampMs;
+        ctx.AddEntry("agent", "<think>private-thought</think>old-guess", "");
+        ctx.AddEntry("tool", "private-tool", "mem_read");
+        ctx.AddEntry("agent", "private-args", "tool_call");
+        string stored = File.ReadAllText(path);
+        Require(stored.Contains("mem_read") && stored.Contains("old-guess") && !stored.Contains("private-") && !File.ReadAllText(wal).Contains("private-"), "minimal JSONL and temporary session omitted from index");
+        Require(saved.storedBytes == FileInfo.GetLength(path) && saved.messageCount == 5, "exact UTF-8 accounting");
+        ProjectInstance again = new ProjectInstance("demo", "History", root);
+        Require(again.sessionContexts.Count == 0 && again.historyBytes == saved.storedBytes, "lazy startup without transcript load");
+        TaskContext live = again.GetSessionContext(saved.id);
+        Require(live.GetEntryCount() == 6 && live.entries[1].archived && live.entries[1].timestampMs == stamp, "cold restart keeps display history with original timestamp");
+        string quote = live.ReviewedExcerpt("old-quote 中文", stamp);
+        Require(quote.Length > 0 && live.ReviewedExcerpt("old-guess", stamp).Length == 0 && live.ReviewedExcerpt("old-quote 中文", stamp + 1).Length == 0, "only matching user source is reviewable");
+        LlmDriver driver = new LlmDriver(again.vfs, root);
+        driver.Configure("fixture", server, "fixture");
+        string prompt = "history-probe";
+        live.AddEntry("user", prompt, "");
+        string body = driver.BuildChatMessagesJson("sys", prompt, live.SnapshotEntries());
+        Require(!body.Contains("old-") && !body.Contains("mem_read"), "saved history excluded by default");
+        string reply = driver.RunAutonomousLoop(live, "sys", prompt, 3, "", null, quote);
+        Require(reply.Contains("history-tested") && !File.ReadAllText(path).Substring(stored.Length).Contains("old-quote"), "one-shot excerpt sent only once and never appended to transcript");
+        live.ForgetHistory();
+        Require(!driver.BuildChatMessagesJson("sys", "fresh", live.SnapshotEntries()).Contains("history-probe"), "forget context without deleting transcript");
+        string big = "中文测量";
+        for (int i = 0; i < 10; i++) big += big;
+        Require(ContextEntry.Prefix("中文", 4) == "中" && ContextEntry.Prefix("A中文", 3) == "A", "UTF-8 boundaries");
+        for (int i = 0; i < 70; i++) live.AddEntry("user", big, "");
+        SessionRecord full = again.GetActiveSession();
+        Require(FileInfo.GetLength(path) <= ProjectInstance.SessionBudget && full != null && full.storageNotice.Length > 0, "capacity pauses writes");
+        live.CompactContext(4, "title", "clean");
+        Require(File.ReadAllText(path).StartsWith(stored) && live.ReviewedExcerpt("old-quote 中文", stamp) == quote, "compaction preserves display archives");
+        Require(again.ClearHistory(saved.id, false) && !File.Exists(path) && !File.ReadAllText(wal).Contains("old-quote") && again.historyBytes == 0, "clear transcript and index preview");
+        live.AddEntry("user", "late callback", "");
+        Require(!File.Exists(path), "old context cannot resurrect deleted history");
+        string block = "x";
+        for (int i = 0; i < 16; i++) block += block;
+        string other = dir + "sess_10000.jsonl";
+        for (int i = 0; i < 64; i++) File.AppendAllText(other, block);
+        again.GetActiveSessionContext().AddEntry("user", "over project budget", "");
+        Require(again.historyBytes == ProjectInstance.ProjectBudget && !File.Exists(path), "project cap counts existing transcripts and blocks new writes");
+    }
+
+    private static JsonValue PlanRequest(ProjectInstance project, string token = "", bool wrongProject = false, string mode = "") {
+        JsonValue request = JsonValue.NewObject();
+        request.PutStr("project", wrongProject ? "different" : project.id);
+        request.PutStr("root", project.rootPath);
+        request.PutStr("requirement", "plan-two-workers with-dependency " + mode);
+        request.PutStr("token", token);
+        return request;
+    }
+
+    private static void VerifyPlanning(ProjectInstance project) {
+        JsonValue request = PlanRequest(project);
+        string md = File.ReadAllText("TASKS.md");
+        string wal = File.ReadAllText(".zan/tasks.wal");
+        Require(AgentEngine.DispatchAction("plan_project_dag", "plan-two-workers").Contains("预览"), "no direct replacement");
+        Require(AgentEngine.DispatchAction("send_task_message", "/spec plan-two-workers").Contains("预览"), "no slash replacement");
+        JsonValue preview = JsonValue.Parse(AgentEngine.DispatchAction("preview_project_dag", request.ToJson()));
+        Require(preview != null && preview.Int("previous", 0) == 3 && preview.Get("rows")?.Count() == 2 &&
+            File.ReadAllText("TASKS.md") == md && File.ReadAllText(".zan/tasks.wal") == wal, "preview leaves files intact");
+        request = PlanRequest(project, preview.Str("token", ""), true);
+        Require(AgentEngine.DispatchAction("apply_project_dag", request.ToJson()).Contains("工程已切换"), "reject other workspace");
+        request = PlanRequest(project, preview.Str("token", ""));
+        project.ledger.UpdateTaskState(3, 3, 100, 0);
+        Require(AgentEngine.DispatchAction("apply_project_dag", request.ToJson()).Contains("进度已变化") &&
+            State(project, 3) == 3 && File.ReadAllText("TASKS.md") == md, "late progress wins over preview");
+        project.SyncTasksToMarkdown(project.rootPath);
+        md = File.ReadAllText("TASKS.md");
+        preview = JsonValue.Parse(AgentEngine.DispatchAction("preview_project_dag", request.ToJson()));
+        request = PlanRequest(project, preview.Str("token", ""));
+        File.Move(".zan/tasks.wal", ".zan/held.wal", false);
+        Directory.CreateDirectory(".zan/tasks.wal");
+        Require(AgentEngine.DispatchAction("apply_project_dag", request.ToJson()).Contains("\"ok\":false") &&
+            State(project, 3) == 3 && File.ReadAllText("TASKS.md") == md, "failed WAL replacement preserves prior plan");
+        Directory.Delete(".zan/tasks.wal");
+        File.Move(".zan/held.wal", ".zan/tasks.wal", false);
+        #if WINDOWS
+        wal = File.ReadAllText(".zan/tasks.wal");
+        preview = JsonValue.Parse(AgentEngine.DispatchAction("preview_project_dag", PlanRequest(project, "", false, "readonly-md").ToJson()));
+        request = PlanRequest(project, preview.Str("token", ""));
+        string rejected = AgentEngine.DispatchAction("apply_project_dag", request.ToJson());
+        Require(rejected.Contains("已恢复原账本") && File.ReadAllText(".zan/tasks.wal") == wal &&
+            State(project, 3) == 3 && File.ReadAllText("TASKS.md") == md, "read-only markdown rolls back WAL byte for byte " + rejected);
+        #endif
+        preview = JsonValue.Parse(AgentEngine.DispatchAction("preview_project_dag", request.ToJson()));
+        request = PlanRequest(project, preview.Str("token", ""));
+        string applied = AgentEngine.DispatchAction("apply_project_dag", request.ToJson());
+        Require(applied.Contains("\"count\":2") && project.ledger.GetTask(1) == null && State(project, 4) == 1 &&
+            State(project, 5) == 4 && project.ledger.GetTask(5)?.dependencies == "4", "fresh identities and remapped dependencies " + applied);
+        Require(AgentEngine.DispatchAction("apply_project_dag", request.ToJson()).Contains("失效"), "consumed token");
+        ProjectInstance restored = new ProjectInstance("reload", "reload", project.rootPath);
+        Require(restored.document.Status(true) == "" && restored.ledger.GetAllTasks().Count == 2 && State(restored, 5) == 4,
+            "replacement survives reload " + restored.document.Status());
+    }
+
+    private static void VerifyParallel(ProjectInstance project, string probe, LlmDriver tools) {
+        Require(AgentEngine.DispatchAction("set_worker_auto", "false").Contains("\"automatic\":false"), "manual parallel dispatch");
+        Require(AgentEngine.DispatchAction("set_worker_count", "5").Contains("false") &&
+            AgentEngine.DispatchAction("set_worker_count", "2").Contains("true") && AgentEngine.workerCount == 2, "worker limits");
+        Require(AgentEngine.DispatchAction("create_task", "{\"title\":\"bad\",\"writeFiles\":\"src/../web/a.js\"}").Contains("false"), "scope rejects traversal");
+        if (File.ReadAllText(".worker-fixture") == "mergeconflict") {
+            string resultPlan = AgentEngine.DispatchAction("plan_project_dag", "plan-two-workers");
+            TaskRecord planned = project.ledger.GetTask(1);
+            Require(resultPlan.Contains("\"count\":2") && planned != null && !planned.probeCommand.Contains("unexpected"), "planner generated two ready tasks and ignored model shell text");
+        } else {
+            Require(AgentEngine.DispatchAction("create_task", "{\"title\":\"parallel-A\",\"writeFiles\":\"src/App.zan\"}").Contains("true"), "first target");
+            Require(AgentEngine.DispatchAction("create_task", "{\"title\":\"parallel-B\",\"writeFiles\":\"src/Other.zan\"}").Contains("true"), "second target");
+        }
+        Require(AgentEngine.ApplyWorkerPlan(project, "bad", JsonValue.Parse("[{\"id\":1,\"title\":\"cycle\",\"deps\":\"1\"}]")) == 0 && project.ledger.GetTask(1)?.writeFiles == "src/App.zan", "reject cyclic plan before replacing tasks");
+        ZanLedger replay = new ZanLedger(project.rootPath + "/.zan");
+        Require(replay.GetTask(1)?.writeFiles == "src/App.zan" && project.TryLoadTasksFromMarkdown(project.rootPath) && project.ledger.GetTask(2)?.writeFiles == "src/Other.zan", "persisted write list");
+        project.ledger.RegisterTask(3, 1, "overlap", probe, "", "", "src/app.zan");
+        TaskRecord first = project.scheduler.PopNextReadyTask(1, "");
+        TaskRecord second = project.scheduler.PopNextReadyTask(2, "");
+        Require(first != null && second != null && first.id == 1 && second.id == 2 && project.scheduler.PopNextReadyTask(3, "") == null, "distinct leases and overlapping alias queued");
+        tools.workerScope = project.scheduler.ResolvePrimaryScope(first);
+        Require(tools.DispatchTool("chunk_patch", "{\"path\":\"src/Other.zan\",\"replace\":\"bad\"}").StartsWith("ERROR:"), "lease exact on edit");
+        MemVfs wrong = new MemVfs(".");
+        wrong.trackOriginals = true;
+        wrong.WriteText("src/App.zan", "wrong");
+        wrong.WriteText("src/Other.zan", "wrong");
+        Require(project.scheduler.CommitWorkerTask(1, 1, wrong) < 0, "lease exact on commit");
+        for (int i = 1; i <= 2; i++) { project.scheduler.FailAndQuarantineTask(i); project.scheduler.RetryTask(i); }
+        string result = AgentEngine.TickWorkerPool();
+        foreach (string log in AgentEngine.liveLogs) Console.WriteLine(log);
+        if (File.ReadAllText(".worker-fixture") == "mergeconflict") {
+            Require(((State(project, 1) == 3 && State(project, 2) == 5) || (State(project, 2) == 3 && State(project, 1) == 5)) && State(project, 3) == 1, "incompatible changes cannot both commit");
+            VerifyPlanning(project);
+            return;
+        }
+        Require(result.Contains("\"dispatched\":2") && State(project, 1) == 3 && State(project, 2) == 3 && State(project, 3) == 1, "two real workers committed and overlapping task stayed ready");
+    }
+
+    private static void VerifyResourceLimits() {
+        MemVfs v = new MemVfs(".");
+        v.trackOriginals = true;
+        LlmDriver driver = new LlmDriver(v, ".");
+        driver.workerMode = true;
+        Require(driver.DispatchTool("search_code", "{\"query\":\"WriteLine\",\"impact\":true}").Contains("src/App.zan:4") && !v.HasRead("src/App.zan"), "transient impact search");
+        MemVfs lookup = new MemVfs(".");
+        lookup.WriteText("src/Users.sql", "-- UserName\n-- 中😀 User");
+        lookup.WriteText("src/Other.zan", "class SuperUser { }");
+        JsonValue impact = ChangeImpact.Scan(lookup, "USER，Points", true);
+        JsonValue hits = impact.Get("hits");
+        Require(hits.Count() == 1 && hits.At(0).Int("line", 0) == 2 && hits.At(0).Int("column", 0) == 8 && hits.At(0).Str("name", "") == "User", "UTF16 candidate, word boundaries, draft overlay");
+        Require(!ChangeImpact.Scan(lookup, "a,b,c,d,e,f,g", true).Bool("ok", false), "bounded impact terms");
+        for (int n = 0; n < 180; n++) lookup.WriteText("src/Item" + n + ".zan", "class Entry { User user; }");
+        lookup.WriteText("web/users.js", "const id = user.id;");
+        lookup.WriteText("tests/Test.zan", "// User");
+        JsonValue crowded = ChangeImpact.Scan(lookup, "user", true);
+        string layers = ChangeImpact.Report(crowded);
+        Require(crowded.Bool("limited", false) && crowded.Get("hits").Count() == 160 && layers.Contains("web/users.js") && layers.Contains("tests/Test.zan") && layers.Contains("src/Users.sql"), "large result preserves minority layers");
+        Require(driver.DispatchTool("mem_read", "src/App.zan").Contains("WriteLine"), "initial file read");
+        string sub = "{\"path\":\"src/App.zan\",\"fromLine\":4,\"maxLines\":1}";
+        Require(driver.DispatchTool("mem_read", sub).StartsWith("[未变化]"), "full read covers smaller line range");
+        driver.ResetReadState();
+        Require(driver.DispatchTool("mem_read", "{\"path\":\"src/App.zan\",\"fromLine\":3,\"maxLines\":3}").Contains("WriteLine") &&
+            driver.DispatchTool("mem_read", sub).StartsWith("[未变化]"), "only contained ranges reused");
+        Require(driver.DispatchTool("mem_read", "src/App.zan").Contains("WriteLine"), "excerpt cannot replace whole file");
+        v.WriteText("src/new.txt", "second");
+        Require(driver.DispatchTool("mem_read", "src/App.zan").StartsWith("[未变化]") && driver.DispatchTool("mem_read", "{\"path\":\"src/App.zan\",\"refresh\":true}").Contains("WriteLine"), "other file edit preserves read and explicit refresh works");
+        v.WriteText("src/new.txt", "123");
+        Require(driver.DispatchTool("mem_read", "src/new.txt") == "123", "updated read");
+        int beforeUpdate = v.CreateSnapshot();
+        v.WriteText("src/new.txt", "456");
+        Require(driver.DispatchTool("mem_read", "src/new.txt") == "456" && v.MissingTargets("src/new.txt,src/App.zan") == "src/App.zan", "same length change and missing target");
+        Require(v.RestoreSnapshotAt(beforeUpdate) && driver.DispatchTool("mem_read", "src/new.txt") == "123", "rollback returns restored text");
+        File.WriteAllText("src/dependency.txt", "1");
+        v.ReadText("src/dependency.txt");
+        File.WriteAllText("src/dependency.txt", "2");
+        bool conflict = false;
+        try { v.CommitToDisk(); } catch (Exception ex) { conflict = true; }
+        Require(conflict && !File.Exists("src/new.txt"), "stale read dependency aborts write");
+        MemVfs reuse = new MemVfs(".");
+        reuse.trackOriginals = true;
+        reuse.WriteText("src/Second.zan", "class Other {\n    public static void Main() { }\n}");
+        RepoMap outline = new RepoMap(".");
+        outline.ScanWorkspace();
+        Require(outline.ReuseReview(reuse).Contains("src/App.zan:3"), "review points to existing matching signature");
+        string cmd = "node noise.cjs";
+        ExecResult outp = SafeExec.RunGateProbe(cmd, ".");
+        Console.WriteLine("noise bytes retained=" + outp.stdout.Length + " ms=" + outp.durationMs);
+        Require(outp.exitCode == 7 && outp.stdout.Length < 90000 && outp.stdout.Contains("HEAD中文") && outp.stdout.Contains("TAIL中文") && outp.stdout.Contains("TRUNCATED"), "bounded command output, UTF8 and exit code");
+    }
+
+    private static ExecResult Command(string mode, int timeoutMs) {
+        List<string> args = new List<string>();
+        args.Add("process.cjs");
+        args.Add(mode);
+        return SafeExec.Run("node", args, ".", timeoutMs);
+    }
+
+    private static void VerifyCommandLifetime() {
+        ExecResult silent = Command("silent", 1600);
+        Console.WriteLine("silent timeout ms=" + silent.durationMs + " " + silent.stderr);
+        Require(silent.timedOut && silent.exitCode == -1 && silent.durationMs >= 1500 && silent.durationMs < 4500 &&
+            !silent.stderr.Contains("not confirmed") && File.Exists("silent.child"), "silent process tree timeout confirmed");
+        ExecResult flood = Command("flood", 850);
+        Require(flood.timedOut && flood.stdout.Contains("TRUNCATED") && flood.stdout.Length < 90000 && flood.durationMs < 4000, "continuous output cannot postpone deadline");
+        string path = "src/App.zan";
+        string before = File.ReadAllText(path);
+        MemVfs vfs = new MemVfs(".");
+        vfs.trackOriginals = true;
+        vfs.WriteText(path, "// staged-only");
+        SafeExec.retainAbortSignal = true;
+        Require(Thread.Start(() => {
+            for (int i = 0; i < 500 && !File.Exists("cancel.child"); i++) Thread.Sleep(10);
+            SafeExec.abortRequested = true;
+        }), "start cancellation watcher");
+        ExecResult cancelled = SafeExec.RunGateProbeWithVfs("node process.cjs cancel", ".", vfs);
+        Console.WriteLine("cancel tree ms=" + cancelled.durationMs + " " + cancelled.stderr);
+        Require(cancelled.exitCode == -999 && cancelled.durationMs < 4500 && !cancelled.stderr.Contains("not confirmed") &&
+            File.Exists("cancel.child") && File.ReadAllText(path) == before, "cancel tree, restore staged file");
+        Require(Command("blocked", 3000).exitCode == -999 && !File.Exists("blocked.parent"), "cancelled batch never launches next command");
+        SafeExec.retainAbortSignal = false;
+        SafeExec.abortRequested = false;
+        ExecResult orphan = Command("orphan", 4000);
+        Require(orphan.IsSuccess() && File.Exists("orphan.child"), "normal shell exit also reaps descendants");
+        List<string> args = new List<string>();
+        args.Add("../process.cjs");
+        args.Add("stream");
+        int received = 0;
+        int broken = 0;
+        ExecResult stream = SafeExec.Run("node", args, "space 目录", 6000, (string chunk) => {
+            received += chunk.Length;
+            if (chunk.Replace("中", "").Length > 0) broken++;
+        });
+        Require(stream.IsSuccess() && received == 300000 && broken == 0 && stream.stdout.Length < 90000, "full UTF-8 stream independent of bounded diagnostics, Unicode cwd");
+        ExecResult both = SafeExec.RunGateProbe("node process.cjs merged", ".");
+        Require(both.exitCode == 7 && both.stdout.Contains("stdout-tail") && both.stdout.Contains("stderr-tail"), "final output, stderr and exit code preserved");
+        string counters = SafeExec.CommandStatsJson();
+        Console.WriteLine("command stats=" + counters);
+        JsonValue stats = JsonValue.ParseLenient(counters);
+        Require(stats.Int("active", -1) == 0 && stats.Int("peak", 0) == 1 && stats.Int("finished", 0) == 6 &&
+            stats.Int("timeouts", 0) == 2 && stats.Int("cancelled", 0) == 1 && stats.Int("failed", 0) == 1 &&
+            stats.Long("bytes", 0) > 300000 && !counters.Contains("process.cjs"), "session counters and privacy");
+    }
+
+    private static JsonValue RecheckRequest(ProjectInstance p, TaskRecord t, string mode, string ticket = "") {
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("project", p.id);
+        req.PutStr("root", p.rootPath);
+        req.PutStr("mode", mode);
+        req.PutInt("id", t.id);
+        req.PutInt("version", t.reviewVersion);
+        req.PutStr("entries", string.Join("\n", t.evidence.tests));
+        if (mode == "stop") req.PutStr("ticket", ticket);
+        if (mode == "confirm") req.PutStr("testedRun", ticket);
+        return req;
+    }
+
+    private static JsonValue WaitRecheck(ProjectInstance p, string state) {
+        for (int i = 0; i < 900 && p.recheck.Busy(); i++) Thread.Sleep(40);
+        string snapshot = p.recheck.Snapshot();
+        JsonValue row = JsonValue.Parse(snapshot);
+        Require(row != null && row.Str("state", "") == state, "expected " + state + " " + snapshot);
+        return row;
+    }
+
+    private static JsonValue InspectCriteria(ProjectInstance p, TaskRecord t, string project) {
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("project", project);
+        req.PutStr("root", p.rootPath);
+        req.PutInt("id", t.id);
+        req.PutInt("version", t.reviewVersion);
+        req.PutStr("revision", "" + t.updatedAtMs);
+        return JsonValue.Parse(AgentEngine.DispatchAction("inspect_task_acceptance", req.ToJson()));
+    }
+
+    private static void VerifyCriteria(ProjectInstance p, TaskRecord t, string path, string test) {
+        JsonValue current = InspectCriteria(p, t, p.id);
+        Require(current.Bool("ok", false) && current.Get("criteria")?.Count() == 2 && current.Get("claims")?.Count() == 1 &&
+            current.Get("claims")?.At(0)?.Int("index", -1) == 0 && current.Get("claims")?.At(0)?.Int("line", -1) == 3, "exact criterion and line, no foreign or body claims " + current.ToJson());
+        Require(current.Get("locations")?.At(0)?.Str("path", "") == path && current.Get("locations")?.At(0)?.Get("lines")?.ToJson() == "[4]", "marker and assertion have independent navigation targets");
+        Require(!InspectCriteria(p, t, "foreign").Bool("ok", false), "cannot inspect foreign task");
+        TaskRecord duplicate = new TaskRecord(1, 0, 0, 0, 0, "name", "", "");
+        duplicate.requirements = "收取 2 元\n收取 2 元";
+        TaskAcceptance ambiguous = new TaskAcceptance(duplicate);
+        Require(ambiguous.Scan(test, path) == 3, "duplicate criteria cannot claim two matches");
+        string stale = test.Replace("T-01 收取 2 元", "T-01 收取 3 元");
+        MemVfs draft = new MemVfs(p.rootPath);
+        draft.trackOriginals = true;
+        draft.acceptance = new TaskAcceptance(t);
+        draft.WriteText(path, stale);
+        JsonValue blocked = JsonValue.Parse(RunPublishService.RunDeterministicTestSync(p.rootPath, "", draft));
+        Require(!WorkerImpact.SuitePassed(blocked) && blocked.Get("details")?.At(0)?.Str("stage", "") == "requirements" &&
+            draft.testInputs == null && File.ReadAllText(path) == test, "stale draft declaration blocks initial suite and restores disk");
+        File.WriteAllText(path, stale);
+        JsonValue skipped = InspectCriteria(p, t, p.id);
+        Require(skipped.Get("skipped")?.Count() == 1 && skipped.Get("claims")?.Count() == 0, "do not attribute untracked bytes to previous run");
+        Require(p.verification.Check() && p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "start stale declaration");
+        JsonValue result = WaitRecheck(p, "failed");
+        Require(result.Str("failure", "") == path && result.Int("failureLine", 0) == 3 && result.Str("output", "").Contains("zan-accept"), "stale claim blocks otherwise passing test");
+        JsonValue old = InspectCriteria(p, t, p.id);
+        Require(old.Get("claims")?.At(0)?.Int("index", 0) == -1 && old.Get("claims")?.At(0)?.Str("text", "") == "收取 3 元", "show stale criterion");
+        File.WriteAllText(path, test);
+        p.verification.Check();
+    }
+
+    private static string ConditionHash(string source) {
+        TaskAssertions checks = new TaskAssertions(source);
+        return checks.digest;
+    }
+
+    private static void VerifyConditions(string path, string test, TaskEvidence proof) {
+        string both = "Require(Calc(3, 4) == 12, \"12\"); Assert(value, \"ok\", error);";
+        string moved = "Assert(value, \"new text\", other);\n Require( Calc(3, /* skip */ 4) == 12, \"ignored\");";
+        string series = "";
+        for (int i = 0; i < 18; i++) series += both + "\n";
+        TaskAssertions many = new TaskAssertions(series);
+        Require(many.more && many.locations.Count == 16 && many.locations[15] == 16 && many.digest == ConditionHash(both), "bounded distinct lines without dropping conditions");
+        string one = ConditionHash(both);
+        Require(one.Length == 64 && one == ConditionHash(moved) && one == ConditionHash(moved + both) && one != ConditionHash(both.Replace("== 12", "== 13")), "assertion order, duplicates, messages and nested arguments");
+        string equal = "Assert.AreEqual(\"http://host/\\\"/*x*/,\", actual(1,2), \"description\");";
+        string digest = ConditionHash(equal);
+        Require(digest.Length == 64 && digest == ConditionHash(equal.Replace("description", "updated")) && digest != ConditionHash(equal.Replace("actual(1,2)", "actual(1,3)")) && digest != ConditionHash(equal.Replace("host", "other")), "two comparison operands, escaped quotes and string expectations");
+        Require(ConditionHash("// Require(false);\n/* Assert(true); */ Console.WriteLine(\"if (x) Environment.Exit(7);\"); void Require(bool valid) {}") == "", "no assertions in strings, comments or method declarations");
+        string guard = ConditionHash("if (amount != 42) Environment.Exit(3);");
+        Require(guard != "" && guard == ConditionHash("if (amount != 42) { Console.WriteLine(99); Environment.Exit(7); }") && guard == ConditionHash("if (amount != 42) throw new Exception(\"failed\");"), "braced and inline failure guards ignore diagnostics");
+        Require(ConditionHash("if (ok) Report(); Environment.Exit(1);") == "" && ConditionHash("if (ok) Environment.Exit(0);") == "", "no unrelated exit or success exit as assertion");
+        TaskAssertions literalA = new TaskAssertions("a = \"//甲 /* */\";");
+        TaskAssertions literalB = new TaskAssertions("a = \"//乙 /* */\";");
+        TaskAssertions spaced = new TaskAssertions("a = \"x y\";");
+        TaskAssertions compact = new TaskAssertions("a = \"xy\";");
+        Require(literalA.codeHash != literalB.codeHash && spaced.codeHash != compact.codeHash, "string expectations retain whitespace and comment delimiters");
+        TaskRecord task = new TaskRecord(1, 0, 0, 0, 0, "收取 2 元", "", "");
+        TaskAcceptance map = new TaskAcceptance(task);
+        Require(map.Scan(test.Replace("Exit(7)", "Exit(0)"), path, null, proof) > 0 && map.diagnostic.Contains("未找到"), "neutralized failure caught even without marker change");
+        Require(map.Scan(test.Replace("if (Price.Calc()!=2) Environment.Exit(7);", ""), path, null, proof) > 0, "empty test body cannot replace marked assertion");
+        Require(map.Scan(test.Replace("if (Price", "Console.WriteLine(42); if (Price"), path, null, proof) == 0, "logging edit without changing requirements remains runnable");
+        List<string> fields = proof.BaselineField().Split('|');
+        TaskEvidence older = TaskEvidence.Decode(proof.Encode(true));
+        if (older == null) { Require(false, "missing evidence"); return; }
+        older.RestoreBaselines(fields[1]);
+        Require(!older.limited && older.assertions.Keys.Count == 0 && older.baselines[path] == proof.baselines[path] && map.Scan(test, path, null, older) == 0, "old marker-only WAL still supported");
+        TaskEvidence malformed = TaskEvidence.Decode(proof.Encode(true));
+        if (malformed == null) { Require(false, "missing evidence"); return; }
+        malformed.RestoreBaselines(fields[1], "[]");
+        Require(malformed.limited, "mismatched condition rows cannot be reassigned");
+    }
+
+    private static void VerifyMarkerChanges(ProjectInstance p, TaskRecord t, string path, string test) {
+        TaskEvidence proof = t.evidence;
+        Require(proof.baselines.ContainsKey(path) && proof.baselines[path].Length == 128, "suite saved code and one marker digest");
+        string old = proof.baselines[path];
+        string missing = test.Replace("// zan-accept: T-01 收取 2 元\n", "");
+        TaskEvidence legacy = TaskEvidence.Decode(proof.Encode(true));
+        TaskAcceptance map = new TaskAcceptance(t);
+        if (legacy == null) { Require(false, "legacy replay missing"); return; }
+        Require(legacy.tests.Count == 1 && map.Scan(missing, path, null, legacy) == 0, "legacy linked test without marker baseline remains runnable");
+        legacy.RestoreBaselines("[\"invalid\"]");
+        Require(legacy.limited, "corrupt baseline disables targeted execution");
+        string extended = "// zan-accept: T-01 显示金额\n" + test;
+        Require(map.Scan(extended, path, null, proof) == 0, "new marker for existing assertion allowed");
+        string both = map.signature;
+        Require(map.Scan(test.Replace("using System;", "// zan-accept: T-01 显示金额\nusing System;").Replace("外部任务", "另一任务").Replace("\n", "\r\n"), path) == 0 && map.signature == both, "order, foreign task and newlines ignored");
+        Require(map.Scan(test.Replace("Exit(7)", "Exit(8)"), path, null, null, extended) > 0 && map.diagnostic.Contains("显示金额"), "partial marker removal detected even with changed code");
+        Require(proof.assertions.ContainsKey(path) && proof.assertions[path] == ConditionHash(test), "suite saved the exact assertion digest");
+        VerifyConditions(path, test, proof);
+        MemVfs draft = new MemVfs(p.rootPath);
+        draft.trackOriginals = true;
+        draft.acceptance = new TaskAcceptance(t);
+        draft.WriteText(path, missing);
+        string blocked = RunPublishService.RunDeterministicTestSync(p.rootPath, "", draft);
+        Require(blocked.Contains("缺少原有需求标记") && draft.testInputs == null && File.ReadAllText(path) == test, "draft marker removal cannot pass");
+        draft.Delete(path);
+        Require(RunPublishService.RunDeterministicTestSync(p.rootPath, "", draft).Contains("不能删除") && File.Exists(path), "draft cannot drop the whole marked test");
+        File.WriteAllText(path, missing);
+        p.verification.Check();
+        JsonValue issues = InspectCriteria(p, t, p.id).Get("warnings");
+        Require(issues.Count() == 1 && issues.At(0).Str("message", "").Contains("收取 2 元") && issues.At(0).Int("line", 0) == 1, "lost marker surfaced before recheck");
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "start missing marker");
+        JsonValue lost = WaitRecheck(p, "failed");
+        Require(!lost.Bool("wordingReview", true) && lost.Str("output", "").Contains("缺少原有需求标记"), "removed marker blocks otherwise green test");
+        File.WriteAllText("TASKS.md", File.ReadAllText("TASKS.md").Replace("收取 2 元", "收取 3 元"));
+        JsonValue preview = JsonValue.Parse(p.document.Sync(p, JsonValue.NewObject()));
+        JsonValue apply = JsonValue.NewObject();
+        apply.PutStr("mode", "apply");
+        apply.PutStr("token", preview.Str("token", ""));
+        Require(p.document.Sync(p, apply).Contains("已同步") && t.requirements.Contains("收取 3 元"), "real sync changed the price");
+        string updated = test.Replace("收取 2 元", "收取 3 元");
+        string comment = updated.Replace("if (Price", "/* 新需求\n3 元 */ if   ( Price").Replace("!=2", " != 2") + "\n// revised";
+        File.WriteAllText(path, comment);
+        p.verification.Check();
+        ZanLedger replay = new ZanLedger(p.rootPath + "/.zan");
+        TaskRecord pending = replay.GetTask(1);
+        Require(pending != null && pending.evidence != null && pending.evidence.baselines.ContainsKey(path) && pending.evidence.baselines[path] == old && t.evidence.baselines[path] == old, "monitor and restart preserve prior acceptance");
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "start marker only edit");
+        JsonValue fail = WaitRecheck(p, "failed");
+        Require(fail.Bool("wordingReview", false) && fail.Int("failureLine", 0) == 3 && fail.Str("output", "").Contains("测试代码未变化"), "rewritten marker and comments cannot pass");
+        Require(p.document.Sync(p, RecheckRequest(p, t, "confirm", fail.Str("ticket", ""))).Contains("失效"), "marker only run has no passing ticket");
+        string logOnly = updated.Replace("if (Price", "Console.WriteLine(3);\nif (Price");
+        MemVfs changed = new MemVfs(p.rootPath);
+        changed.trackOriginals = true;
+        changed.acceptance = new TaskAcceptance(t);
+        File.WriteAllText(path, test);
+        changed.WriteText(path, logOnly);
+        string rejected = RunPublishService.RunDeterministicTestSync(p.rootPath, "", changed);
+        Require(rejected.Contains("断言条件未变化") && changed.testInputs == null && File.ReadAllText(path) == test, "worker cannot replace just log and marker");
+        File.WriteAllText(path, logOnly);
+        p.verification.Check();
+        JsonValue warnings = InspectCriteria(p, t, p.id).Get("warnings");
+        Require(warnings.Count() == 1 && warnings.At(0).Int("line", 0) == 5 && warnings.At(0).Str("message", "").Contains("断言条件未变化"), "panel points to unchanged assertion");
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "run old condition with unrelated log");
+        JsonValue unchanged = WaitRecheck(p, "failed");
+        Require(unchanged.Str("output", "").Contains("断言条件未变化") && unchanged.Int("failureLine", 0) == 5, "log change cannot certify an old assertion");
+        File.WriteAllText(path, updated.Replace("!=2", "!=3"));
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "run new assertion against old code");
+        Require(WaitRecheck(p, "failed").Str("output", "").Contains("ExitCode: 7"), "changed assertion actually fails on old implementation");
+        File.WriteAllText("src/Price.zan", File.ReadAllText("src/Price.zan").Replace("return 2", "return 3"));
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "run matching code and assertion");
+        JsonValue passed = WaitRecheck(p, "passed");
+        Require(t.evidence.baselines[path] == old && t.review.Length > 0, "passing alone cannot advance baseline");
+        Require(p.document.Sync(p, RecheckRequest(p, t, "confirm", passed.Str("ticket", ""))).Contains("已同步") && t.evidence.baselines[path] != old, "confirmed run advances baseline");
+        ZanLedger again = new ZanLedger(p.rootPath + "/.zan");
+        TaskRecord saved = again.GetTask(1);
+        if (saved == null) { Require(false, "missing confirmed task"); return; }
+        TaskAcceptance renewed = new TaskAcceptance(saved);
+        Require(saved.evidence.assertions.ContainsKey(path) && saved.evidence.assertions[path] == t.evidence.assertions[path] && saved.evidence.assertions[path] != proof.assertions[path], "confirmed assertion digest survives restart");
+        Require(saved.evidence.baselines[path] == t.evidence.baselines[path] && renewed.Scan(missing, path, null, saved.evidence) > 0 && renewed.diagnostic.Contains("收取 3 元"), "restored baseline protects revised requirement");
+    }
+
+    private static void VerifyFields() {
+        MemVfs v = new MemVfs(".");
+        v.trackOriginals = true;
+        v.WriteText("src/Account.zan", "// RewardPoints\r\nclass Account { public int RewardPoints; }");
+        v.WriteText("src/AccountApi.zan", "/* RewardPoints */\njson.PutInt(\"rewardPoints\", user.RewardPoints);");
+        v.WriteText("src/account.sql", "-- reward_points\r\n/*中😀*/ ALTER TABLE account ADD COLUMN \"reward_points\" INTEGER;\nUPDATE account SET reward_points=3;");
+        v.WriteText("web/account.ts", "// reward_points\nconst p = user?.rewardPoints ?? other['reward_points'];");
+        v.WriteText("tests/AccountTests.zan", "if (user.RewardPoints != 37) Environment.Exit(1);");
+        v.WriteText("Guide.md", "# 积分\n📦 `reward_points` 说明");
+        v.WriteText("src/False.zan", "// RewardPoints\nstring name = \"RewardPoints\"; /* reward_points */ int RewardPointsOld; int MyRewardPoints; int unused_reward_points;");
+        v.WriteText("src/False.sql", "-- reward_points\nSELECT 'reward_points', 'a''reward_points';");
+        v.WriteText("web/False.js", "const msg = `rewardPoints`; const example = 'reward_points';");
+        v.WriteText("src/Base.zan", "class Account { public int Balance; }");
+        JsonValue scan = ChangeImpact.Scan(v, "RewardPoints,Account", true, "", "", true);
+        JsonValue hits = scan.Get("hits");
+        string report = ChangeImpact.Report(scan);
+        Console.WriteLine(report);
+        Require(hits.Count() == 7 && !report.Contains("False") && report.Contains("src/Base.zan:1 仅关键词") && report.Contains("Guide.md:2 文档提及 reward_points@2:5"), "ignore comments, string samples and identifier prefixes");
+        Require(report.Contains("src/Account.zan:2 类型声明") && report.Contains("输出键、成员访问") && report.Contains("SQL 列、SQL 赋值") && report.Contains("界面成员、索引键"), "role hints and exact editor columns");
+        Require(ChangeImpact.Scan(v, "reward_points", true, "", "", true).Get("hits").Count() == 6 && !ChangeImpact.Scan(v, "Account.RewardPoints", true, "", "", true).Bool("ok", false), "reverse naming and invalid field");
+        Require(!ChangeImpact.Report(ChangeImpact.Scan(v, "reward_points", true)).Contains("Guide.md"), "ordinary search remains unchanged");
+        LlmDriver driver = new LlmDriver(v, ".");
+        Require(driver.DispatchTool("search_code", "{\"query\":\"RewardPoints\",\"impact\":true,\"field\":true,\"ext\":\".sql\"}").Contains("SQL 列"), "standalone field tool");
+        string repeated = "";
+        for (int n = 0; n < 15; n++) repeated += "o.rewardPoints++;";
+        v.WriteText("web/many.js", repeated);
+        JsonValue many = ChangeImpact.Scan(v, "RewardPoints", true, "", ".js", true).Get("hits").At(0);
+        Require(many.Bool("more", false) && many.Get("sites").Count() == 12, "bounded field locations");
+    }
+
+    private static void VerifyResources(ProjectInstance p) {
+        string path = "tests/DataTests.zan";
+        string sql = "src/values.sql";
+        string data = "tests/中文 值.json";
+        string header = "// zan-test-input: src/values.sql\n// zan-test-input: tests/中文 值.json\n";
+        string body = "using System; using System.IO; class DataTests { public static void Main() {\n" +
+            "// zan-check: T-01 data 数据正确\nif (File.ReadAllText(\"tests/中文 值.json\") != \"42\") Environment.Exit(2);\n" +
+            "if (File.ReadAllText(\"src/values.sql\") != \"SELECT 42\") Environment.Exit(3);\n} }";
+        string test = header + body;
+        Require(RunPublishService.TestSources(test) == "" && RunPublishService.TestSources("// zan-test-input: src/../users.sql") == null &&
+            RunPublishService.TestSources("// zan-test-input: src/App.zan") == null && RunPublishService.TestSources("// zan-test-input: C:/file.sql") == null, "input paths cannot supply compiler files or escape project");
+        Directory.CreateDirectory("tests");
+        File.WriteAllText(data, "42");
+        File.WriteAllText(sql, "SELECT 40");
+        File.WriteAllText(path, test);
+        p.ledger.ClearAllTasks();
+        p.ledger.RegisterTask(1, 1, "数据正确", "", "");
+        TaskRecord t = p.ledger.GetTask(1);
+        if (t == null) { Require(false, "missing data task"); return; }
+        MemVfs draft = new MemVfs(p.rootPath);
+        draft.trackOriginals = true;
+        draft.acceptance = new TaskAcceptance(t);
+        draft.WriteText(sql, "SELECT 42");
+        string full = RunPublishService.RunDeterministicTestSync(p.rootPath, "", draft);
+        Require(WorkerImpact.SuitePassed(JsonValue.Parse(full)) && full.Contains("readInputs") && !full.Contains("linkedSources") && full.Contains("\"reached\":1"), "resource alone selects nested bound checks " + full);
+        Require(!WorkerImpact.Evidence(draft, "zan_test " + full, null) && File.ReadAllText(sql) == "SELECT 40" && File.ReadAllText(path) == test, "input evidence is not a compiler link and leaves no instrumentation");
+        TaskEvidence proof = TaskEvidence.Capture(draft, "suite");
+        Require(proof.files.Keys.Count == 3 && proof.files.ContainsKey(data) && proof.tests.Count == 1 && proof.tests[0] == path, "unchanged fixture included without granting write scope");
+        draft.CommitToDisk();
+        p.ledger.SetState(1, 3, 100, 0, proof);
+        p.SyncTasksToMarkdown(p.rootPath);
+        ZanLedger again = new ZanLedger(p.rootPath + "/.zan");
+        TaskRecord saved = again.GetTask(1);
+        JsonValue links = JsonValue.NewArray();
+        TaskTestInputs parsed = new TaskTestInputs(test);
+        Require(saved != null && parsed.Describe(path, saved.evidence, links) && links.At(0).Get("inputs").Count() == 2, "resource declarations restored from recorded hashes");
+        File.WriteAllText(data, "43");
+        Require(p.verification.Check() && t.review.Contains(data) && File.ReadAllText("TASKS.md").Contains("[?]"), "unchanged input drift triggers review");
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true") && WaitRecheck(p, "failed").Str("output", "").Contains("ExitCode: 2"), "updated fixture fails real assertion");
+        File.WriteAllText(data, "42");
+        File.WriteAllText(path, body);
+        p.verification.Check();
+        Require(InspectCriteria(p, t, p.id).Get("connections").Count() == 0 && p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true") && WaitRecheck(p, "failed").Str("message", "").Contains("资源清单"), "removed declarations cannot reuse recorded evidence");
+        string fake = header + "// File.ReadAllText(\"src/values.sql\")\n" + body.Replace("File.ReadAllText(\"src/values.sql\")", "\"SELECT 42\"");
+        File.WriteAllText(path, fake);
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true") && WaitRecheck(p, "failed").Str("output", "").Contains("未找到 zan-test-input"), "comment is not a read");
+        string skipped = test.Replace("if (File.ReadAllText(\"src", "if (File.ReadAllText(\"tests/中文 值.json\") == \"42\") return;\nif (File.ReadAllText(\"src");
+        File.WriteAllText(path, skipped);
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "start skipped resource");
+        JsonValue failure = WaitRecheck(p, "failed");
+        Require(failure.Int("failureLine", 0) == 7 && failure.Str("output", "").Contains("未确认读取 zan-test-input「src/values.sql」") && !failure.Bool("wordingReview", true), "early return blocks resource verification");
+        File.WriteAllText(path, test);
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "start recovered resource");
+        JsonValue passed = WaitRecheck(p, "passed");
+        Require(p.document.Sync(p, RecheckRequest(p, t, "confirm", passed.Str("ticket", ""))).Contains("已同步") && t.evidence.kind == "targeted", "resource recheck confirms only after recovery");
+    }
+
+    private static void VerifyRecheck(ProjectInstance p) {
+        string path = "tests/unit/PriceTests.zan";
+        string source = "src/Price.zan";
+        string code = "class Price { public static int Calc() { return 2; } }";
+        string test = "// zan-test-source: src/Price.zan\n// zan-accept: T-010 外部任务\n// zan-accept: T-01 收取 2 元\nusing System; class PriceTests { public static void Main() { if (Price.Calc()!=2) Environment.Exit(7); } }\n// zan-accept: T-01 正文不生效";
+        p.ledger.ClearAllTasks();
+        p.ledger.RegisterTask(1, 1, "price", "echo never-run", "", "【功能要求】\n收取 2 元\n【验收标准】\n显示金额");
+        MemVfs draft = new MemVfs(p.rootPath);
+        draft.trackOriginals = true;
+        draft.acceptance = new TaskAcceptance(p.ledger.GetTask(1));
+        draft.WriteText(source, code);
+        draft.WriteText(path, test);
+        string result = RunPublishService.RunDeterministicTestSync(p.rootPath, "", draft);
+        Require(WorkerImpact.SuitePassed(JsonValue.Parse(result)), "initial suite " + result);
+        TaskEvidence proof = TaskEvidence.Capture(draft, "suite");
+        draft.CommitToDisk();
+        p.ledger.SetState(1, 3, 100, 0, proof);
+        p.SyncTasksToMarkdown(p.rootPath);
+        TaskRecord t = p.ledger.GetTask(1);
+        if (t == null) { Environment.Exit(1); return; }
+        Require(proof.tests.Count == 1 && proof.tests[0] == path && !p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "only a pending review can start");
+        VerifyCriteria(p, t, path, test);
+        File.WriteAllText("tests/unit/PriceTests.zan.extraTests.zan", "invalid");
+        File.WriteAllText(source, code.Replace("return 2", "return 3"));
+        p.verification.Check();
+        Require(t.evidence.files[source] == TaskEvidence.Disk(p.rootPath, source) && t.review.Length > 0, "delivery changed");
+        TaskEvidence legacy = TaskEvidence.Decode(proof.Encode(true).Replace("@" + proof.links[path], ""));
+        Require(legacy != null && legacy.tests.Count == 0 && legacy.files.Keys.Count == 2, "legacy evidence does not infer executable entries");
+        File.WriteAllText(path, "class Empty { public static void Main() {} }");
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "check missing source link");
+        Require(WaitRecheck(p, "failed").Str("message", "").Contains("关联的源文件已变更"), "dropping a source link cannot turn the run green");
+        File.WriteAllText(path, test);
+        p.verification.Check();
+        string start = RecheckRequest(p, t, "start").ToJson();
+        Require(!AgentEngine.DispatchAction("recheck_task", start.Replace(path, "tests/Other.zan")).Contains("true"), "request cannot expand scope");
+        Require(AgentEngine.DispatchAction("recheck_task", start).Contains("true"), "start failed test");
+        JsonValue fail = WaitRecheck(p, "failed");
+        Require(fail.Str("failure", "") == path && fail.Str("output", "").Contains("ExitCode: 7") && t.review.Length > 0, "failed test keeps review");
+        Require(p.document.Sync(p, RecheckRequest(p, t, "confirm", fail.Str("ticket", ""))).Contains("失效"), "cannot retain failed run");
+        File.WriteAllText(source, code);
+        p.verification.Check();
+        Require(!AgentEngine.DispatchAction("recheck_task", start).Contains("true"), "reject old version");
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "start exact test");
+        JsonValue success = WaitRecheck(p, "passed");
+        Require(success.Str("message", "").Contains("1/1 · 需求标记 1/2") && File.ReadAllText("TASKS.md").Contains("[?]"), "exact entry only and no auto-completion");
+        string ticket = success.Str("ticket", "");
+        JsonValue old = RecheckRequest(p, t, "confirm", ticket);
+        File.WriteAllText(path, test.Replace("using System;", "using System; using System.IO; using System.Threading;").Replace("if (Price", "File.WriteAllText(\".running\", \"yes\"); Thread.Sleep(12000); if (Price"));
+        Require(p.document.Sync(p, old).Contains("版本已变化"), "edit after pass blocks retention");
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "start cancellable test");
+        for (int i = 0; i < 500 && p.recheck.Busy() && !File.Exists(".running"); i++) Thread.Sleep(40);
+        Require(File.Exists(".running") && p.recheck.Busy(), "entered test " + p.recheck.Snapshot());
+        Require(!p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true") && !p.recheck.Request(RecheckRequest(p, t, "stop", ticket)).Contains("true"), "no overlap or stale stop");
+        foreach (string action in "get_diff,zan_test,zan_check,sync_tasks_md,review_changes,tick_worker_pool,resolve_user_confirm".Split(',')) {
+            Require(JsonValue.Parse(AgentEngine.DispatchAction(action, "")).Bool("busy", false), "busy feedback for " + action);
+        }
+        Require(p.recheck.Busy() && WorkbenchRouter.IsWorkspaceBusy(), "no blocked RPC behind running test");
+        string current = JsonValue.Parse(p.recheck.Snapshot()).Str("ticket", "");
+        Require(p.recheck.Request(RecheckRequest(p, t, "stop", current)).Contains("true"), "stop running test");
+        WaitRecheck(p, "cancelled");
+        Require(t.review.Length > 0 && !SafeExec.abortRequested, "cancel keeps pending review and does not abort other tasks");
+        File.WriteAllText(path, File.ReadAllText(path).Replace(".running", ".changing").Replace("12000", "600"));
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "run before external edit");
+        for (int i = 0; i < 500 && p.recheck.Busy() && !File.Exists(".changing"); i++) Thread.Sleep(40);
+        Require(p.recheck.Busy() && File.Exists(".changing"), "in flight before edit");
+        File.WriteAllText(source, code + " // external edit");
+        for (int i = 0; i < 500 && p.recheck.Busy(); i++) Thread.Sleep(40);
+        Require(!p.recheck.Busy() && !p.recheck.Snapshot().Contains("passed") && t.review.Length > 0, "reject edit while test is in flight");
+        File.WriteAllText(source, code);
+        File.WriteAllText(path, test);
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "restart after cancellation");
+        JsonValue finalRun = WaitRecheck(p, "passed");
+        p.vfs.WriteText(source, code + " // draft");
+        Require(p.document.Sync(p, RecheckRequest(p, t, "confirm", finalRun.Str("ticket", ""))).Contains("失效"), "draft after pass blocks retention");
+        p.vfs.DiscardDirtyFile(source);
+        Require(p.document.Sync(p, RecheckRequest(p, t, "confirm", finalRun.Str("ticket", ""))).Contains("已同步") && t.review.Length == 0, "retain explicit checked result");
+        ZanLedger replay = new ZanLedger(p.rootPath + "/.zan");
+        TaskRecord restored = replay.GetTask(1);
+        Require(restored != null && restored.evidence?.kind == "targeted" && restored.evidence?.tests.Count == 1 && restored.evidence.links[path] == proof.links[path] && !File.ReadAllText(".zan/tasks.wal").Contains("ExitCode"), "targeted evidence survives restart");
+        VerifyMarkerChanges(p, t, path, test);
+        VerifyDependentRecheck(p, test.Replace("!=2", "!=3"));
+        VerifyBoundChecks(p);
+    }
+
+    private static void VerifyBoundChecks(ProjectInstance p) {
+        string path = "tests/ChargesTests.zan";
+        string original = "// zan-test-source: src/Price.zan\n// zan-accept: T-03 单项收取 3 元\nusing System; class ChargesTests { public static void Main() {\n// zan-check: T-03 fee 单项收取 3 元\nif (Price.Calc()!=3) Environment.Exit(7);\n// zan-check: T-03 label 显示金额\nif (Price.Calc()<1) Environment.Exit(8);\n} }";
+        p.ledger.RegisterTask(3, 1, "收费", "", "", "单项收取 3 元\n显示金额");
+        TaskRecord t = p.ledger.GetTask(3);
+        if (t == null) { Require(false, "missing charges task"); return; }
+        MemVfs draft = new MemVfs(p.rootPath);
+        draft.trackOriginals = true;
+        draft.acceptance = new TaskAcceptance(t);
+        // A green exit cannot prove that an assertion inside an untaken branch ran.
+        string skipped = original.Replace("// zan-check: T-03 fee", "if (Price.Calc() == 0) {\n// zan-check: T-03 fee").Replace("Exit(7);", "Exit(7); }");
+        draft.WriteText(path, skipped);
+        string missed = RunPublishService.RunDeterministicTestSync(p.rootPath, "ChargesTests", draft);
+        JsonValue report = JsonValue.Parse(missed);
+        JsonValue row = report.Get("details")?.At(0);
+        Require(!WorkerImpact.SuitePassed(report) && row != null && row.Str("stage", "") == "coverage" && row.Int("line", 0) == 6 && row.Str("output", "").Contains("fee") && row.Int("exitCode", -1) == 0, "missed fee blocks a green exit " + missed);
+        Require(!File.Exists(path) && draft.ReadText(path) == skipped && draft.testInputs == null, "runtime check leaves draft and project untouched");
+        string repeated = "using System; class ChargesTests { static int count = 0; static int Next() { count++; return count; } static void Require(bool value) { if (!value) Environment.Exit(2); } public static void Main() {\n" +
+            "Console.Write(\"开始[\"); for (int j = 0; j < 4000; j++) Console.Write(\"abcdefghijklmnopqrstuvwxyz\");\n" +
+            "for (int i = 1; i <= 100; i++) {\n// zan-check: T-03 fee 单项收取 3 元\nif (Next() !=\n i) Environment.Exit(3);\n// zan-check: T-03 label 显示金额\nRequire(count == i); }\n" +
+            "for (int j = 0; j < 4000; j++) Console.Write(\"abcdefghijklmnopqrstuvwxyz\"); Console.Write(\"结尾[ZanCheck]\"); } }";
+        draft.WriteText(path, repeated.Replace("\n", "\r\n"));
+        string noisy = RunPublishService.RunDeterministicTestSync(p.rootPath, "ChargesTests", draft);
+        JsonValue summary = JsonValue.Parse(noisy);
+        JsonValue detail = summary.Get("details")?.At(0);
+        Require(WorkerImpact.SuitePassed(summary) && detail.Int("checks", 0) == 2 && detail.Int("reached", 0) == 2 && noisy.Contains("结尾[ZanCheck]") && noisy.Contains("开始["), "repeated direct and multiline checks run once per evaluation despite clipped output " + ContextEntry.Prefix(noisy, 600));
+        draft.WriteText(path, original);
+        string full = RunPublishService.RunDeterministicTestSync(p.rootPath, "", draft);
+        Require(WorkerImpact.SuitePassed(JsonValue.Parse(full)) && !full.Contains("ZanCheck") && full.Contains("\"reached\":2"), "initial multi-condition suite " + full);
+        TaskEvidence proof = TaskEvidence.Capture(draft, "suite");
+        draft.CommitToDisk();
+        p.ledger.SetState(3, 3, 100, 0, proof);
+        p.SyncTasksToMarkdown(p.rootPath);
+        Require(proof.reachedAll && !proof.Retain(false).reachedAll && InspectCriteria(p, t, p.id).ToJson().Contains("\"reached\":true"), "accepted entry has runtime evidence but manual retention does not");
+        File.WriteAllText("TASKS.md", File.ReadAllText("TASKS.md").Replace("单项收取 3 元", "单项收取 4 元"));
+        JsonValue preview = JsonValue.Parse(p.document.Sync(p, JsonValue.NewObject()));
+        JsonValue apply = JsonValue.NewObject();
+        apply.PutStr("mode", "apply");
+        apply.PutStr("token", preview.Str("token", ""));
+        Require(p.document.Sync(p, apply).Contains("已同步") && t.requirements.Contains("单项收取 4 元"), "sync price in multi-condition fixture");
+        string wrong = original.Replace("单项收取 3 元", "单项收取 4 元").Replace("<1", "<2");
+        File.WriteAllText(path, wrong);
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "run after changing only second assertion");
+        JsonValue bad = WaitRecheck(p, "failed");
+        Require(bad.Int("failureLine", 0) == 5 && bad.Str("output", "").Contains("fee"), "other assertion cannot certify revised fee");
+        JsonValue inspected = InspectCriteria(p, t, p.id);
+        Require(inspected.Get("warnings")?.At(0)?.Int("line", 0) == 5 && inspected.Get("claims")?.Count() == 3 && inspected.ToJson().Contains("\"conditionLine\":7"), "separate marker and condition links in panel");
+        TaskAcceptance map = new TaskAcceptance(t);
+        Require(map.Scan(wrong, path, null, null, original) == 5 && map.diagnostic.Contains("fee"), "staged edit checks matching assertion");
+        string swapped = wrong.Replace("!=3", "<1").Replace("<2", "!=3") + "\nRequire(true);";
+        Require(map.Scan(swapped, path, null, proof) == 5 && map.diagnostic.Contains("互换") && !map.wordingReview, "swapping assertions cannot certify revised fee");
+        string headerOnly = "// zan-accept: T-03 显示金额\n" + original.Replace("// zan-check: T-03 label 显示金额\n", "");
+        Require(map.Scan(wrong.Replace("// zan-check: T-03 label 显示金额\n", ""), path, null, null, headerOnly) > 0 && map.diagnostic.Contains("显示金额") && !map.wordingReview, "lost active claim takes priority over wording review");
+        string fixedTest = wrong.Replace("!=3", "!=4");
+        string headless = fixedTest.Replace("// zan-accept: T-03 单项收取 4 元\n", "");
+        Require(map.Scan(headless, path, null, proof) == 0 && map.bindingHash.Length == 384, "inline links can replace redundant header");
+        string binding = map.bindingHash;
+        TaskCheckRun split = new TaskCheckRun(map.checks);
+        string staged = split.Instrument(headless);
+        int begin = staged.IndexOf("[ZanCheck");
+        int end = staged.IndexOf(']', begin);
+        string tag = staged.Substring(begin, end - begin + 1);
+        string display = split.Filter("普通[ZanCheck-100]", false);
+        for (int i = 0; i < tag.Length; i++) display += split.Filter(tag.Substring(i, 1), false);
+        display += split.Filter(tag + "[结尾", false) + split.Filter("", true);
+        JsonValue collected = JsonValue.NewObject();
+        Require(display == "普通[ZanCheck-100][结尾" && split.Report(collected) == 6 && collected.Int("reached", 0) == 1, "split receipts, duplicate hits and bracketed logs");
+        string reordered = "// zan-check: T-03 label 显示金额\nif (Price.Calc()<2) Environment.Exit(8);\n// zan-check: T-03 fee 单项收取 4 元\nif (Price.Calc()!=4) Environment.Exit(7);";
+        Require(map.Scan(reordered.Replace("\n", "\r\n"), path, null, proof) == 0 && map.bindingHash == binding, "reordered lines and CRLF retain named links");
+        Require(map.Scan(fixedTest.Replace("T-03 label", "T-03 fee"), path) == 6 && map.diagnostic.Contains("重复"), "duplicate check name rejected");
+        Require(map.Scan(fixedTest.Replace("T-03 fee", "T-03 fee2"), path, null, proof) > 0 && !map.wordingReview, "cannot rename a prior link to avoid review");
+        Require(map.Scan(fixedTest.Replace("// zan-check: T-03 fee 单项收取 4 元\n", ""), path, null, proof) > 0 && !map.wordingReview, "header cannot conceal lost binding");
+        Require(map.Scan(fixedTest.Replace("if (Price.Calc()!=4)", "Console.WriteLine(1); if (Price.Calc()!=4)"), path) == 5, "binding requires a standalone assertion");
+        Require(map.Scan(fixedTest.Replace("if (Price.Calc()!=4)", "\nif (Price.Calc()!=4)"), path) == 4, "dangling marker cannot attach to a later statement");
+        Require(map.Scan("/*\n// zan-check: T-03 bad 不存在\n*/\nstring s = \"// zan-check: T-03 bad 不存在\";\n// zan-check: T-030 fee 其他\n" + fixedTest, path, null, proof) == 0 && map.bindingHash == binding, "comments, literals and foreign marker ignored");
+        Require(map.Scan("// zan-check: T-03 a 单项收取 4 元\nRequire(Get(4,2)==4, \"ok\");\n// zan-check: T-03 b 显示金额\nAssert.Equal(4, Get(4,2));", path) == 0 && map.bindingHash.Length == 384, "inline require and equal conditions");
+        List<string> fields = proof.BaselineField().Split('|');
+        string packed = proof.bindings[path];
+        TaskEvidence legacyChecks = TaskEvidence.Decode(proof.Encode(true));
+        if (legacyChecks == null) { Require(false, "missing legacy proof"); return; }
+        legacyChecks.RestoreBaselines(fields[1], fields[2], fields[3]);
+        Require(!legacyChecks.limited && !legacyChecks.reachedAll && legacyChecks.bindings[path] == packed, "legacy static bindings do not imply execution");
+        TaskEvidence damaged = TaskEvidence.Decode(proof.Encode(true));
+        if (damaged == null) { Require(false, "missing bound proof"); return; }
+        damaged.RestoreBaselines(fields[1], fields[2], fields[3].Replace(packed, packed + packed));
+        Require(damaged.limited, "duplicate binding keys cannot be restored");
+        TaskEvidence mismatched = TaskEvidence.Decode(proof.Encode(true));
+        if (mismatched == null) { Require(false, "missing bound evidence"); return; }
+        mismatched.RestoreBaselines(fields[1], fields[2], fields[3].Replace(packed.Substring(64, 64), packed.Substring(0, 64)));
+        Require(mismatched.limited, "bindings must belong to recorded criteria");
+        ZanLedger pending = new ZanLedger(p.rootPath + "/.zan");
+        TaskRecord prior = pending.GetTask(3);
+        Require(prior != null && map.Scan(wrong, path, null, prior.evidence) == 5, "restarted pending review retains individual assertions");
+        File.WriteAllText(path, headless);
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true") && WaitRecheck(p, "failed").Str("output", "").Contains("ExitCode: 7"), "corrected condition fails on unchanged implementation");
+        File.WriteAllText("src/Price.zan", File.ReadAllText("src/Price.zan").Replace("return 3", "return 4"));
+        p.verification.Check();
+        string early = headless.Replace("// zan-check: T-03 label", "if (Price.Calc() == 4) return;\n// zan-check: T-03 label");
+        File.WriteAllText(path, early);
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "recheck after early return");
+        JsonValue missedSecond = WaitRecheck(p, "failed");
+        Require(missedSecond.Int("failureLine", 0) == 7 && !missedSecond.Bool("wordingReview", true) && missedSecond.Str("output", "").Contains("label") && missedSecond.Str("output", "").Contains("1/2") && !missedSecond.Str("output", "").Contains("ZanCheck") && File.ReadAllText(path) == early && !t.evidence.reachedAll, "early return cannot certify the second requirement");
+        File.WriteAllText(path, headless);
+        p.verification.Check();
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "start updated bound checks");
+        JsonValue passed = WaitRecheck(p, "passed");
+        Require(passed.Str("message", "").Contains("需求标记 2/2") && passed.Str("message", "").Contains("已执行 2 条标记断言") && !t.evidence.reachedAll && t.evidence.bindings[path] == proof.bindings[path], "bound check baseline waits for review");
+        Require(p.document.Sync(p, RecheckRequest(p, t, "confirm", passed.Str("ticket", ""))).Contains("已同步"), "confirmed revised pair");
+        ZanLedger restored = new ZanLedger(p.rootPath + "/.zan");
+        TaskRecord saved = restored.GetTask(3);
+        Require(saved != null && saved.evidence.reachedAll && saved.evidence.bindings[path] == binding && !File.ReadAllText(".zan/tasks.wal").Contains("zan-check:"), "confirmed bound checks survive restart without test text");
+    }
+
+    private static void VerifyDependentRecheck(ProjectInstance p, string test) {
+        string first = "tests/PriceTests.zan";
+        string second = "tests/unit/PriceTests.zan.extraTests.zan";
+        p.ledger.RegisterTask(2, 1, "price tests", "", "1", "首项金额\n次项金额");
+        MemVfs draft = new MemVfs(p.rootPath);
+        draft.trackOriginals = true;
+        draft.acceptance = new TaskAcceptance(p.ledger.GetTask(2));
+        string firstText = "// zan-accept: T-02 首项金额\n" + test;
+        string secondText = "// zan-accept: T-02 次项金额\n" + test;
+        draft.WriteText(first, firstText);
+        draft.WriteText(second, secondText);
+        JsonValue full = JsonValue.Parse(RunPublishService.RunDeterministicTestSync(p.rootPath, "", draft));
+        Require(WorkerImpact.SuitePassed(full) && full.Int("passed", 0) == 3, "three entries in full suite");
+        TaskEvidence proof = TaskEvidence.Capture(draft, "suite");
+        Require(proof.tests.Count == 2 && proof.tests.Contains(first) && proof.tests.Contains(second), "only two changed tests recorded");
+        draft.CommitToDisk();
+        p.ledger.SetState(2, 3, 100, 0, proof);
+        p.SyncTasksToMarkdown(p.rootPath);
+        TaskRecord t = p.ledger.GetTask(2);
+        if (t == null) { Require(false, "missing dependent task"); return; }
+        File.WriteAllText(second, secondText.Replace("!=3", "!=4"));
+        p.verification.Check();
+        Require(t.reviewVersion == 1 && p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "start both entries");
+        JsonValue failure = WaitRecheck(p, "failed");
+        Require(failure.Str("message", "").Contains("1/2") && failure.Str("failure", "") == second, "one of two failures keeps task pending");
+        int before = t.reviewVersion;
+        File.WriteAllText(second, secondText);
+        p.verification.Check();
+        Require(t.reviewVersion == before + 1 && t.evidence.files[second] == TaskEvidence.Disk(p.rootPath, second), "repaired pair recorded exactly once");
+        string started = p.recheck.Request(RecheckRequest(p, t, "start"));
+        Require(started.Contains("true"), "rerun repaired pair " + started);
+        JsonValue result = WaitRecheck(p, "passed");
+        Require(result.Str("message", "").Contains("2/2"), "both entries passed");
+        JsonValue confirm = RecheckRequest(p, t, "confirm", result.Str("ticket", ""));
+        p.ledger.ReviewTask(1, "需求变更");
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("前置任务") && !p.recheck.Busy(), "pending dependency cannot start a test");
+        p.ledger.ReviewTask(1, "");
+        Require(p.document.Sync(p, confirm).Contains("失效") && t.review.Length > 0, "reconfirmed parent invalidates downstream result");
+
+        string normal = proof.tests[0];
+        string priority = proof.tests[1];
+        string label = priority == first ? "首项金额" : "次项金额";
+        string oldText = File.ReadAllText(normal);
+        File.WriteAllText(normal, oldText.Replace("!=3", "!=5"));
+        p.verification.Check();
+        string changed = File.ReadAllText("TASKS.md").Replace(label, "新金额");
+        File.WriteAllText("TASKS.md", changed);
+        JsonValue preview = JsonValue.Parse(p.document.Sync(p, JsonValue.NewObject()));
+        JsonValue plan = preview.Get("rows").At(0).Get("regression");
+        Require(plan.Int("count", 0) == 2 && plan.Int("priority", 0) == 1 && plan.Int("added", 0) == 1 && plan.Int("removed", 0) == 1 &&
+            plan.Int("missing", 0) == 1 && plan.Get("gaps").At(0).AsString("") == "新金额" && plan.Get("tests").At(1).Str("example", "") == label &&
+            File.ReadAllText("TASKS.md") == changed && !p.recheck.Busy(), "preview selects only obsolete marker without executing tests " + preview.ToJson());
+        JsonValue apply = JsonValue.NewObject();
+        apply.PutStr("mode", "apply");
+        apply.PutStr("token", preview.Str("token", ""));
+        Require(p.document.Sync(p, apply).Contains("已同步"), "apply new amount");
+        ZanLedger replay = new ZanLedger(p.rootPath + "/.zan");
+        TaskRecord recovered = replay.GetTask(2);
+        Require(recovered != null && TaskRegression.Order(new TaskAcceptance(recovered), recovered.evidence)[0] == priority, "rebuild priority after restart");
+        Require(p.recheck.Request(RecheckRequest(p, t, "start")).Contains("true"), "run changed requirements");
+        JsonValue failed = WaitRecheck(p, "failed");
+        Require(failed.Str("failure", "") == priority && failed.Str("message", "").Contains("0/2") && t.evidence.tests[0] == normal &&
+            t.evidence.tests[1] == priority, "priority failure first and independent failure still counted without mutating ledger order " + failed.ToJson());
+        File.WriteAllText(normal, oldText);
+        p.verification.Check();
+    }
+
+    private static void VerifyEvidence(ProjectInstance p) {
+        string path = "tests/unit/PriceTests.zan";
+        string test = File.ReadAllText(path);
+        p.ledger.RegisterTask(103, 1, "later", "", "102");
+        p.ledger.RegisterTask(104, 1, "independent", "", "");
+        p.scheduler.FinishManualTask(104);
+        p.SyncTasksToMarkdown(p.rootPath);
+        ProjectInstance restored = new ProjectInstance("proof", "proof", p.rootPath);
+        TaskRecord t = restored.ledger.GetTask(101);
+        if (t == null) { Environment.Exit(1); return; }
+        TaskEvidence proof = t.evidence;
+        Require(proof != null && proof.kind == "suite" && proof.files.ContainsKey(path) && proof.files.ContainsKey("src/Price.zan"), "linked test and delivery digests replayed " + t.ToJson(true));
+        Require(!restored.verification.Check(), "no drift after recovery");
+        MemVfs draft = new MemVfs(p.rootPath);
+        draft.trackOriginals = true;
+        draft.WriteText("src/Price.zan", File.ReadAllText("src/Price.zan") + " ");
+        List<string> links = new List<string>();
+        links.Add("src/Price.zan");
+        draft.testInputs = new TaskEvidence("suite");
+        draft.testInputs.BeforeCompile(draft, path, links);
+        draft.testInputs.revision = draft.draftRevision;
+        File.WriteAllText(path, test.Replace("Exit(7)", "Exit(9)"));
+        bool blocked = false;
+        try { TaskEvidence.Capture(draft, "suite"); } catch (Exception ex) { blocked = ex.Message.Contains("测试输入已变化"); }
+        Require(blocked, "linked input changed before commit");
+        Require(!restored.verification.Check(false, "src/Other.zan") && t.review.Length == 0, "targeted check skips other deliveries");
+        Require(restored.verification.Check() && t.review.Contains("测试文件") && t.reviewVersion == 1, "equal length external edit invalidates verification " + t.review);
+        Require(!restored.verification.Check() && t.reviewVersion == 1 && restored.ledger.GetTask(103)?.review == "依赖 #102" && restored.ledger.GetTask(104)?.review == "" && restored.scheduler.PopNextReadyTask(3, "") == null, "deduplication and downstream blocking");
+        Require(File.ReadAllText("TASKS.md").Contains("[?] T-101"), "markdown invalidation");
+        JsonValue confirm = JsonValue.Parse("{\"mode\":\"confirm\",\"id\":101,\"version\":1}");
+        File.WriteAllText(path, test);
+        Require(restored.document.Sync(restored, confirm).Contains("版本已变化") && t.reviewVersion == 2, "reject confirm after second edit");
+        confirm = JsonValue.Parse("{\"mode\":\"confirm\",\"id\":101,\"version\":2}");
+        Require(restored.document.Sync(restored, confirm).Contains("已同步") && t.evidence?.kind == "manual" && !restored.verification.Check(), "manual retention cannot claim suite success");
+        string code = File.ReadAllText("src/Price.zan");
+        File.Delete("src/Price.zan");
+        ProjectInstance again = new ProjectInstance("proof", "proof", p.rootPath);
+        Require(again.verification.Check() && again.ledger.GetTask(101)?.review.Contains("删除") == true, "detect deleted delivery after restart");
+        File.WriteAllText("src/Price.zan", code);
+        Require(!File.ReadAllText(".zan/tasks.wal").Contains("class PriceTests"), "no code bodies persisted");
+    }
+
+    private static void VerifySync() {
+        ProjectInstance untouched = new ProjectInstance("sync", "Sync", ".");
+        Require(untouched.ledger.GetAllTasks().Count == 0 && untouched.GetActiveSession()?.taskId == 0 &&
+            !File.Exists("TASKS.md") && !File.Exists(".zan/tasks.wal"), "opening a project keeps its task list empty");
+        Require(AgentEngine.DecomposeRequirementToDag(untouched, "计价") == 0 && !File.Exists(".zan/tasks.wal"), "offline planning does not invent tasks");
+        string before = "# 交付记录\r\n```md\r\n- [ ] T-01: 文档示例\r\n```\r\n- [x] T-01: 计价 (P0)\r\n  @writes src/App.zan\r\n  > 旧规则\r\n- [x] T-02: 订单 (deps: 1)\r\n- [ ] T-03: 导出 (依赖: 2)\r\n- [x] T-04: 历史\r\n  @writes src/App.zan\r\n- [x] T-05: 独立任务\r\n保留说明\r\n";
+        before = before.Replace("保留说明", "- [x] T-06: 消费端\r\n- [x] T-07: 消费端报表 (deps: T-06)\r\n- [x] T-10: 同名前缀\r\n  @writes src/App.zan.extra\r\n保留说明");
+        File.WriteAllText("TASKS.md", before);
+        ProjectInstance p = new ProjectInstance("sync", "Sync", ".");
+        Require(p.document.Status() == "" && State(p, 3) == 1, "initial ledger " + p.document.Status());
+        Require(AgentEngine.DecomposeRequirementToDag(p, "新的计价") == 0 && p.ledger.GetAllTasks().Count == 8 &&
+            State(p, 1) == 3 && File.ReadAllText("TASKS.md") == before, "offline planning preserves the actual ledger and markdown");
+        TaskEvidence input = new TaskEvidence("suite");
+        input.files.Add("src/App.zan", TaskEvidence.Disk(".", "src/App.zan"));
+        p.ledger.SetState(6, 3, 100, 0, input);
+        File.Move(".zan/tasks.wal", ".zan/held.wal", false);
+        Directory.CreateDirectory(".zan/tasks.wal");
+        p.ledger.UpdateTaskState(5, 3, 100, 0);
+        p.SyncTasksToMarkdown(".");
+        Require(p.document.Status().Contains("账本写入失败") && File.ReadAllText("TASKS.md") == before, "failed WAL write reported and markdown intact");
+        Directory.Delete(".zan/tasks.wal");
+        File.Move(".zan/held.wal", ".zan/tasks.wal", false);
+        Require(p.document.Sync(p, JsonValue.NewObject()).Contains("已同步") && File.ReadAllText(".zan/tasks.wal").Contains("RECOVER|5|"), "retry persists progress after WAL recovery");
+        string edit = before.Replace("旧规则", "新规则");
+        File.WriteAllText("TASKS.md", edit);
+        p.SyncTasksToMarkdown(".");
+        Require(p.document.Status().Length > 0 && File.ReadAllText("TASKS.md") == edit, "preserved external edit");
+        JsonValue req = JsonValue.NewObject();
+        JsonValue preview = JsonValue.Parse(p.document.Sync(p, req));
+        Require(preview.Bool("ok", false) && preview.Get("rows").Count() == 6, "preview direct, downstream and shared file " + preview.ToJson());
+        Require(preview.ToJson().Contains("验收记录涉及 #1 的 src/App.zan") && preview.ToJson().Contains("依赖 #6") &&
+            !preview.ToJson().Contains("同名前缀") && preview.ToJson().Contains("\"count\":0"), "tracked input without write scope and its downstream included");
+        TaskRegression sample = new TaskRegression();
+        TaskRecord duplicate = new TaskRecord(6, 1, 3, 100, 0, "消费端", "", "");
+        duplicate.requirements = "【验收标准】\n金额\n金额\n说明";
+        TaskRecord consumer = p.ledger.GetTask(6);
+        JsonValue ambiguous = sample.Preview(consumer, duplicate);
+        Require(ambiguous.Int("ambiguous", 0) == 2 && ambiguous.Int("missing", 0) == 3 && ambiguous.Int("added", 0) == 2, "duplicate criteria are not treated as verified");
+        TaskRecord overflow = new TaskRecord(8, 1, 3, 100, 0, "超限", "", "");
+        overflow.evidence = new TaskEvidence("suite");
+        overflow.evidence.limited = true;
+        overflow.evidence.tests.Add("tests/SkipTests.zan");
+        JsonValue limited = sample.Preview(overflow, null);
+        Require(limited.Bool("limited", false) && limited.Get("tests").Count() == 0, "limited evidence cannot offer executable targets");
+        for (int k = 0; k < 126; k++) sample.Preview(consumer, null);
+        Require(sample.Preview(consumer, null).Bool("skipped", false), "bounded preview explicitly reports incomplete analysis");
+        req.PutStr("mode", "apply");
+        req.PutStr("token", preview.Str("token", ""));
+        File.WriteAllText("TASKS.md", edit + "next");
+        Require(p.document.Sync(p, req).Contains("预览后") && p.ledger.GetTask(1)?.requirements == "旧规则", "stale preview rejected");
+        File.WriteAllText("TASKS.md", edit);
+        string result = p.document.Sync(p, req);
+        Require(result.Contains("已同步") && p.ledger.GetTask(1)?.requirements == "新规则", "applied requirement " + result);
+        Require(p.scheduler.PopNextReadyTask(1, "") == null && State(p, 1) == 3 && State(p, 3) == 4, "review holds dependent task without rerun");
+        string accepted = File.ReadAllText("TASKS.md");
+        Require(accepted.Contains("- [?] T-01") && accepted.Contains("- [x] T-05") && accepted.EndsWith("保留说明\r\n"), "preserved CRLF, manual notes and independent completion");
+        ProjectInstance again = new ProjectInstance("sync", "Sync", ".");
+        Require(again.document.Status() == "" && again.ledger.GetTask(2)?.review == "依赖 #1", "review survives restart " + again.document.Status());
+        Require(again.ledger.GetTask(6)?.review.Contains("验收记录") == true && again.ledger.GetTask(7)?.review == "依赖 #6" && again.ledger.GetTask(10)?.review == "", "input impact survives restart and exact paths exclude prefix matches");
+        JsonValue early = JsonValue.Parse("{\"mode\":\"confirm\",\"id\":2,\"version\":1}");
+        Require(again.document.Sync(again, early).Contains("前置任务") && again.ledger.GetTask(2)?.reviewVersion == 1, "retention requires a current parent");
+        req = JsonValue.NewObject();
+        req.PutStr("mode", "confirm");
+        req.PutInt("id", 1);
+        req.PutInt("version", 1);
+        Require(again.document.Sync(again, req).Contains("已同步") && again.ledger.GetTask(1)?.review == "", "confirm retains completion");
+        Require(again.document.Sync(again, req).Contains("版本已变化"), "duplicate confirmation rejected");
+        req = JsonValue.NewObject();
+        req.PutInt("version", 1);
+        req.PutStr("mode", "retry");
+        req.PutInt("id", 2);
+        string previousWal = File.ReadAllText(".zan/tasks.wal");
+        Require(again.document.Sync(again, req).Contains("已同步") && State(again, 2) == 1, "explicit retry returns ready");
+        string appended = File.ReadAllText(".zan/tasks.wal").Substring(previousWal.Length);
+        Require(appended.StartsWith("UPDATE|2|1|0|") && !appended.Contains("REVIEW|2|"), "retry logs pending without transient completion");
+        JsonValue plain = JsonValue.NewObject();
+        File.WriteAllText("TASKS.md", accepted.Replace("src/App.zan", "src/Other.zan"));
+        Require(again.document.Sync(again, plain).Contains("范围") && again.ledger.GetTask(1)?.writeFiles == "src/App.zan", "no scope expansion");
+        File.WriteAllText("TASKS.md", accepted + "- [ ] T-01: 冲突");
+        Require(again.document.Sync(again, plain).Contains("重复"), "duplicate rejected");
+        File.WriteAllText("TASKS.md", "");
+        ProjectInstance empty = new ProjectInstance("sync", "Sync", ".");
+        Require(empty.document.Status().Length > 0 && State(empty, 1) == 3 && empty.ledger.GetAllTasks().Count == 8, "empty markdown never clears WAL");
+    }
+
+    public static void Main() {
+        string server = Environment.GetEnvironmentVariable("LLM_BASE_URL");
+        Require(server != null && server.StartsWith("http://127.0.0.1:") && File.Exists(".worker-fixture"), "isolated fixture");
+        if (File.ReadAllText(".worker-fixture") == "recovery") { WorkerRecovery.Run(); return; }
+        if (File.ReadAllText(".worker-fixture") == "fields") { VerifyFields(); return; }
+        if (File.ReadAllText(".worker-fixture") == "process") { VerifyCommandLifetime(); return; }
+        if (File.ReadAllText(".worker-fixture") == "publish") {
+            string root = Directory.GetCurrentDirectory().Replace("\\", "/");
+            string host = PublishConfigService.HostTargetId();
+            string path = root + "/publish/" + host + "/Demo" + ZanSdkLocator.ExeExt();
+            string good = File.ReadAllText("src/App.zan");
+            Directory.CreateDirectoryRecursive(Path.GetDirectoryName(path));
+            File.WriteAllText(path, "previous");
+            File.WriteAllText("src/App.zan", "class Broken {");
+            JsonValue failed = JsonValue.Parse(RunPublishService.RunDeterministicPublishSync(root, host, false, false, true, true));
+            Require(!failed.Bool("ok", true) && failed.Get("outputs").Count() == 0 && File.ReadAllText(path) == "previous", "worker retained previous binary");
+            File.WriteAllText("src/App.zan", good);
+            string result = RunPublishService.RunDeterministicPublishSync(root, host, false, false, true, true);
+            Require(JsonValue.Parse(result).Bool("ok", false), "worker published after recovery " + result);
+            return;
+        }
+        if (File.ReadAllText(".worker-fixture") == "quality") { VerifyQuality(server); return; }
+        if (File.ReadAllText(".worker-fixture") == "sync") { VerifySync(); return; }
+        if (File.ReadAllText(".worker-fixture") == "stale") {
+            string packages = ZanSdkLocator.ResolvePackagesDir();
+            Require(packages != null && packages.Length > 0 && Directory.ExistsOnDisk(packages) &&
+                ZanSdkLocator.PkgDirArg().Contains(" --pkg-dir " + SafeExec.EscapeArgument(packages)),
+                "SDK package path survives argument generation");
+        }
+        AgentEngine.Initialize();
+        AgentEngine.workerCount = 1;
+        ProjectInstance project = AgentEngine.projectMgr.GetActiveProject();
+        if (project == null) { Environment.Exit(1); return; }
+        if (File.ReadAllText(".worker-fixture") == "resources") { VerifyResources(project); return; }
+        if (File.ReadAllText(".worker-fixture") == "recheck") { VerifyRecheck(project); return; }
+        if (File.ReadAllText(".worker-fixture") == "points") {
+            project.ledger.ClearAllTasks();
+            string created = AgentEngine.DispatchAction("create_task", "{\"title\":\"增加用户积分\",\"acceptance\":\"逐项检查 DbParams 参数顺序、写入列和读回列，用不同的值验证保存后重新读取。\",\"combined\":true,\"writeFiles\":\"src/User.zan,src/UserApi.zan,src/users.sql,web/users.js,tests/UserTests.zan\"}");
+            Require(created.Contains("\"taskId\":1"), "points task created");
+            Console.WriteLine(AgentEngine.TickWorkerPool());
+            Require(State(project, 1) == 3, "points verified and committed");
+            TaskRecord result = project.ledger.GetTask(1);
+            if (result == null) { Environment.Exit(1); return; }
+            JsonValue rows = JsonValue.Parse(result.ToJson(true)).Get("impactRows");
+            Require(rows.Count() == 5 && !result.ToJson().Contains("impactRows"), "only selected task includes impact details");
+            for (int i = 0; i < 5; i++) {
+                Require(rows.At(i).Bool("changed", false), "actual final change");
+                Require(rows.At(i).Str("test", "?") == (i == 2 || i == 3 ? "" : "tests/UserTests.zan"), "direct compiler inputs only");
+            }
+            Require(rows.At(1).Str("fieldHint", "").Contains("输出键") && rows.At(2).Str("fieldHint", "").Contains("SQL 列") && rows.At(3).Str("fieldHint", "").Contains("界面成员"), "selected task only shows draft field roles");
+            Require(rows.At(2).Str("readBy", "") == "tests/UserTests.zan" && rows.At(3).Str("readBy", "") == "", "runtime SQL read distinct from unverified JS");
+            JsonValue inspection = InspectCriteria(project, result, project.id);
+            Require(inspection.Get("files")?.Count() == 5 && inspection.Get("connections")?.At(0)?.Get("inputs")?.Count() == 3 && inspection.ToJson().Contains("\"read\":true") && inspection.ToJson().Contains("\"readLine\":12"), "five-layer evidence includes only three direct inputs " + inspection.ToJson());
+            Require(!File.ReadAllText(".zan/tasks.wal").Contains("impactRows"), "no progress stream in WAL");
+            project.ledger.UpdateTaskState(1, 2, 10, 2);
+            Require(result.impactRows == "[]", "new lease clears old evidence");
+            MemVfs scratch = new MemVfs(project.rootPath);
+            scratch.trackOriginals = true;
+            WorkerImpact checkList = new WorkerImpact(project.ledger, 1, 2, "src/User.zan,src/sub/User.zan");
+            string before = scratch.ReadText("src/User.zan");
+            scratch.WriteText("src/User.zan", before + " ");
+            checkList.Refresh(scratch, "");
+            Require(checkList.progress.Contains("1/2，待改 src/sub/User.zan"), "full path distinguishes names");
+            string passed = "zan_test {\"ok\":true,\"total\":1,\"passed\":1,\"failed\":0,\"details\":[{\"file\":\"tests/UserTests.zan\",\"stage\":\"run\",\"exitCode\":0,\"ok\":true,\"linkedSources\":\"src/User.zan\"}]}";
+            checkList.Refresh(scratch, passed);
+            Require(!checkList.combinedPassed && checkList.audit.Contains("直接链接于 tests/UserTests.zan"), "unchanged linked test provides evidence but cannot satisfy combined task");
+            checkList.Refresh(scratch, passed.Replace("\"total\":1", "\"total\":2"));
+            Require(!checkList.audit.Contains("直接链接于 tests/UserTests.zan"), "incomplete results removed");
+            checkList.Refresh(scratch, passed);
+            scratch.WriteText("src/User.zan", before);
+            checkList.Refresh(scratch, "");
+            Require(checkList.progress.Contains("0/2") && !checkList.audit.Contains("直接链接于 tests/UserTests.zan") && !scratch.HasEffectiveChanges(), "reverting clears progress");
+            project.ledger.WorkerProgress(1, 1, "[]");
+            Require(result.impactRows != "[]", "other worker cannot replace progress");
+            return;
+        }
+        RepoMap map = new RepoMap(".");
+        map.ScanWorkspace();
+        Require(map.fileMaps.Count == 1 && map.fileMaps[0].relativePath == "src/App.zan", "repository map uses project relative paths");
+        project.ledger.ClearAllTasks();
+        if (File.ReadAllText(".worker-fixture") == "success") {
+            WorkerBudget budget = new WorkerBudget();
+            Require(budget.Decide(4, 95, 30, 4096, true) == 1, "CPU pressure");
+            Require(budget.Decide(4, 20, 40, 4096, true) == 1 && budget.Decide(4, 21, 41, 4096, true) == 2, "two samples per recovery step");
+            Require(budget.Decide(4, 10, 71, 550, true) == 1 && budget.Decide(4, 95, 96, 100, false) == 4, "low free memory and manual override");
+            Require(budget.Decide(4, 81, 50, 4096, true) == 2 && budget.Decide(1, 10, 30, 4096, true) == 1, "moderate pressure and user cap");
+            Require(budget.Decide(3, -1, -1, -1, true) == 3, "unknown samples");
+            #if WINDOWS
+            WorkerBudget nativeBudget = new WorkerBudget();
+            nativeBudget.NextBatch(4);
+            Thread.Sleep(1050);
+            string sample = nativeBudget.Json(4);
+            Console.WriteLine("system sample=" + sample);
+            JsonValue measured = JsonValue.ParseLenient(sample);
+            Require(measured.Int("cpu", -1) >= 0 && measured.Int("cpu", -1) <= 100 && measured.Int("memory", -1) >= 0 && measured.Int("freeMb", -1) >= 0, "native counters");
+            #endif
+            CheckHistory(server);
+            VerifyCommitReview(project);
+            string noTests = AgentEngine.DispatchAction("zan_test", "");
+            Require(noTests.Contains("\"ok\":false") && noTests.Contains("未找到 tests/"), "missing suite reported without success");
+        }
+        string probe = SafeExec.EscapeArgument(AgentEngine.ResolveZancPath()) + " src --check-only --auto-stdlib" + ZanSdkLocator.PkgDirArg();
+        MemVfs scratch = new MemVfs(".");
+        scratch.trackOriginals = true;
+        scratch.WriteText("tests/OnlyMemory.zan", "using System;\nclass Check { public static void Main() { Console.WriteLine(42); } }\n");
+        LlmDriver tools = new LlmDriver(scratch, ".");
+        tools.workerMode = true;
+        Require(tools.DispatchTool("search_code", "{\"dir\":\"tests\",\"query\":\"WriteLine\"}").Contains("OnlyMemory.zan:2"), "search memory-only file");
+        Require(tools.DispatchTool("mem_read", "{\"path\" : \"tests/OnlyMemory.zan\",\"fromLine\" : 2,\"maxLines\" : 1}").StartsWith("2: class"), "read by line");
+        Require(tools.DispatchTool("mem_read", ".zan/local-agent/usage.jsonl").StartsWith("ERROR:") &&
+            tools.DispatchTool("list_files", ".zan").StartsWith("ERROR:"), "internal activity is excluded from model file tools");
+        Require(tools.DispatchTool("mem_read", "../README.md").StartsWith("ERROR:"), "workspace boundary");
+        Require(tools.DispatchTool("zan_publish", "{}").StartsWith("ERROR:"), "no direct publishing");
+        Require(tools.DispatchTool("zan_templates_list", "{}").StartsWith("ERROR:") && tools.DispatchTool("zan_project_create", "{}").StartsWith("ERROR:"), "no scaffolding outside worker scope");
+        string tests = tools.DispatchTool("zan_test", "{}");
+        Console.WriteLine(tests);
+        Require(LlmDriver.VerifiedResult("zan_test", tests) && !File.Exists("tests/OnlyMemory.zan"), "compile and run new in-memory tests, restore disk");
+        Require(!LlmDriver.VerifiedResult("zan_test", "{\"ok\":true,\"total\":0,\"failed\":0,\"passed\":0}") &&
+                !LlmDriver.VerifiedResult("zan_build", "{\"ok\":false,\"data\":{\"ok\":true}}") &&
+                !LlmDriver.VerifiedResult("zan_build", "{\"ok\":true,\"mode\":\"check\",\"exitCode\":0}"), "reject empty suite, nested ok and check-only");
+        Require(!RoleModelRouter.ParseAuditVerdict("").approved && !RoleModelRouter.ParseAuditVerdict("unknown VERDICT: APPROVE").approved &&
+                RoleModelRouter.ParseAuditVerdict("```json\n{\"verdict\":\"APPROVE\"}\n```").approved, "strict verdict");
+        MemVfs conflict = new MemVfs(".");
+        conflict.trackOriginals = true;
+        conflict.WriteText("src/conflict.txt", "agent");
+        File.WriteAllText("src/conflict.txt", "external");
+        bool rejected = false;
+        try { conflict.CommitToDisk(); } catch (Exception ex) { rejected = true; }
+        Require(rejected && File.ReadAllText("src/conflict.txt") == "external" && conflict.HasPendingChanges(), "external change protected");
+        MemVfs staged = new MemVfs(".");
+        staged.WriteText("src/conflict.txt", "probe");
+        VfsStagedBackup save = staged.StageToDiskForProbe();
+        File.WriteAllText("src/conflict.txt", "concurrent");
+        bool interrupted = false;
+        try { staged.RestoreAfterProbe(save); } catch (Exception ex) { interrupted = true; }
+        Require(interrupted && File.ReadAllText("src/conflict.txt") == "concurrent", "preserve edits during probe");
+        MemVfs broken = new MemVfs(".");
+        broken.Delete("src/original.txt");
+        broken.WriteText("src/conflict.txt/impossible.txt", "bad");
+        bool restored = false;
+        try { broken.CommitToDisk(); } catch (Exception ex) { restored = true; }
+        Require(restored && File.Exists("src/original.txt") && File.ReadAllBytes("src/original.txt").Length == 6 && broken.HasPendingChanges(), "partial failure restores BOM and retains dirty pages");
+        string scenario = File.ReadAllText(".worker-fixture");
+        if (scenario == "parallel" || scenario == "mergeconflict") { VerifyParallel(project, probe, tools); return; }
+        if (scenario == "success") {
+            VerifyResourceLimits();
+            VerifyLinkedTests();
+            project.ledger.RegisterTask(103, 0, "bad dependency", probe, "12bad");
+            project.scheduler.RefreshDag();
+            Require(State(project, 103) == 4, "malformed dependencies block dispatch");
+        }
+        bool newTest = scenario == "newtest";
+        if (scenario == "gatefix" || scenario == "gatefail") {
+            probe = SafeExec.EscapeArgument(AgentEngine.ResolveZancPath()) + " src --auto-stdlib" + ZanSdkLocator.PkgDirArg() + " -o bin/verify.exe && bin/verify.exe";
+            AgentEngine.roleRouter.architectEscalationEnabled = false;
+        }
+        bool combined = scenario == "combined" || scenario == "incomplete";
+        string title = combined ? "[src+tests] 实现价格计算并补测试" : (newTest ? "添加单元测试" : "update value");
+        if (scenario == "combined") {
+            project.ledger.RegisterTask(100, 0, "seed", probe, "");
+            project.scheduler.FinishManualTask(100);
+            string created = AgentEngine.DispatchAction("create_task", "{\"title\":\"实现价格计算\",\"combined\":true,\"features\":\"价格 | 数量\\nprice-rule-51\",\"acceptance\":\"bin/price.exe 返回 2\"}");
+            Require(created.Contains("\"taskId\":101"), "structured wizard creation");
+            TaskRecord record = project.ledger.GetTask(101);
+            ZanLedger replayed = new ZanLedger(project.rootPath + "/.zan");
+            if (record == null) { Environment.Exit(1); return; }
+            TaskRecord fromWal = replayed.GetTask(101);
+            Require(fromWal != null && record.requirements.Contains("价格 | 数量\nprice-rule-51") && !record.probeCommand.Contains("price.exe") &&
+                fromWal.Brief() == record.Brief(), "requirements survive WAL without becoming executable");
+            Require(project.TryLoadTasksFromMarkdown(project.rootPath), "reload tasks");
+            TaskRecord fromMd = project.ledger.GetTask(101);
+            Require(fromMd != null && fromMd.Brief() == record.Brief(), "requirements survive markdown round trip");
+        } else if (scenario == "rework") project.ledger.RegisterTask(101, 0, title, probe, "", "acceptance-marker-83", "src/App.zan");
+        else project.ledger.RegisterTask(101, 0, title, probe, "");
+        project.ledger.RegisterTask(102, 0, "dependent", probe, "101");
+        TaskRecord lease = project.scheduler.PopNextReadyTask(1, "");
+        Require(lease != null && !project.scheduler.RetryTask(101), "running lease cannot be reset");
+        if (combined) {
+            Require(project.scheduler.IsPathLeaseLocked("tests/unit/PriceTests.zan", 2) &&
+                project.scheduler.IsPathLeaseLocked("src/Price.zan", 2) && !project.scheduler.IsPathLeaseLocked("web/app.js", 2), "combined task owns both leases");
+            tools.workerScope = project.scheduler.ResolvePrimaryScope(lease);
+            Require(tools.DispatchTool("chunk_patch", "{\"path\":\"web/app.js\",\"replace\":\"x\"}").StartsWith("ERROR:"), "combined task remains scoped");
+        }
+        ExecResult check = project.scheduler.VerifyTaskWithVfs(101, project.vfs, probe);
+        if (!check.IsSuccess()) Console.WriteLine(check.Summarize());
+        Require((newTest ? check.exitCode == -2 : check.IsSuccess()) && State(project, 101) == 2 && State(project, 102) != 1 && project.scheduler.IsPathLeaseLocked(newTest ? "tests/Price.zan" : "src/App.zan", 2), "probe preserves lease and dependencies");
+        project.scheduler.FailAndQuarantineTask(101);
+        project.scheduler.RetryTask(101);
+        if (scenario == "pending") project.vfs.WriteText("src/App.zan", "unsaved");
+        if (scenario == "graph" || scenario == "cancel") {
+            string attachment = "{\"architecture\":\"Zan 静态调用图 worker-fixture\",\"architectureRoot\":\"" + WorkbenchRouter.GetActiveProjectRoot() +
+                "\",\"architectureIndex\":[{\"symbol\":\"App.Main()\",\"file\":\"src/App.zan\",\"line\":3,\"column\":24,\"callers\":[1,5,10,0,6,10]}," +
+                "{\"symbol\":\"Use.Run()\",\"file\":\"src/Use.zan\",\"line\":4,\"column\":12,\"callers\":[2,7,20,2,8,20,0,4,4]}," +
+                "{\"symbol\":\"Test.Check()\",\"file\":\"tests/Check.zan\",\"line\":5,\"column\":12}]}";
+            string started = AgentEngine.DispatchAction("start_autopilot", scenario == "graph" ? attachment : "");
+            Require(started.Contains("\"ok\":true"), "start daemon");
+            for (int i = 0; i < 1200; i++) {
+                if (State(project, 101) == 3 || State(project, 101) == 5 || File.Exists(".cancel")) break;
+                Thread.Sleep(50);
+            }
+            AgentEngine.DispatchAction("stop_autopilot", "");
+            for (int i = 0; i < 200 && AgentEngine.autopilotDaemonRunning; i++) Thread.Sleep(50);
+            Require(!AgentEngine.autopilotDaemonRunning, "stop daemon");
+        } else {
+            Console.WriteLine(AgentEngine.TickWorkerPool());
+        }
+        foreach (string line in AgentEngine.liveLogs) Console.WriteLine(line);
+        bool done = newTest || scenario == "reviewfix" || scenario == "success" || scenario == "rework" || scenario == "graph" || scenario == "suite" || scenario == "batch" || scenario == "gatefix" || scenario == "testfix" || scenario == "combined";
+        Require(State(project, 101) == (done ? 3 : 5), "worker state " + scenario);
+        Require((State(project, 102) == 1) == done && !project.scheduler.IsPathLeaseLocked(newTest ? "tests/Price.zan" : "src/App.zan", 2), "release dependencies after commit only");
+        if (scenario == "success") {
+            VerifyContexts(project);
+            string root = Path.GetFullPath(".").Replace('\\', '/');
+            LlmDriver free = new LlmDriver(new MemVfs(root), root);
+            Require(free.DispatchTool("zan_templates_list", "{}").Contains("sdk/console/console"), "free chat discovers template keys");
+            JsonValue createArgs = JsonValue.NewObject();
+            createArgs.PutStr("name", "ExampleRelease");
+            createArgs.PutStr("parentDir", root);
+            createArgs.PutStr("template", "sdk/console/console");
+            createArgs.PutBool("initTests", false);
+            string createdProject = free.DispatchTool("zan_project_create", createArgs.ToJson());
+            Require(!File.Exists("ExampleRelease/tests/test_smoke.zan"), "free chat respects initTests false");
+            Require(createdProject.Contains("\"ok\":true") && File.ReadAllText("ExampleRelease/zan.proj").Contains("capabilities"), "new release project declares capabilities");
+            ExecResult release = SafeExec.RunGateProbe("zanc src --auto-stdlib --package-project ." + ZanSdkLocator.PkgDirArg() + " --publish -O2 -o Example.exe", root + "/ExampleRelease");
+            Console.WriteLine(release.Summarize());
+            Require(release.IsSuccess() && File.Exists("ExampleRelease/Example.exe"), "publish newly scaffolded console app");
+            TaskRecord downstream = project.ledger.GetTask(102);
+            string brief = project.scheduler.DependencyBrief(downstream);
+            Console.WriteLine(brief);
+            Require(brief.Contains("src/App.zan:4") && brief.Contains("独立审查通过") && !brief.Contains("WriteLine"), "handoff describes changed positions only");
+            string saved = File.ReadAllText("src/App.zan");
+            File.WriteAllText("src/App.zan", "external");
+            Require(project.scheduler.DependencyBrief(downstream).Contains("文件已变化"), "stale handoff does not report outdated line");
+            File.WriteAllText("src/App.zan", saved);
+            Require(project.scheduler.RetryTask(101) && State(project, 102) == 4, "reopening upstream blocks ready dependent");
+            project.scheduler.FinishManualTask(101);
+            TaskRecord child = project.scheduler.PopNextReadyTask(2, "");
+            MemVfs draft = new MemVfs(".");
+            draft.trackOriginals = true;
+            draft.WriteText("src/Downstream.zan", "class Downstream {}");
+            Require(child != null && child.id == 102 && project.scheduler.RetryTask(101) &&
+                project.scheduler.CommitWorkerTask(102, 2, draft) < 0 && !File.Exists("src/Downstream.zan"), "recheck dependencies before committing active worker");
+        }
+        if (scenario == "combined") {
+            string result = AgentEngine.DispatchAction("zan_test", "");
+            Require(LlmDriver.VerifiedResult("zan_test", result) && result.Contains("tests/unit/PriceTests.zan"), "desktop runs the same linked suite");
+        }
+        if (scenario == "batch") VerifyEvidence(project);
+        if (scenario == "pending") Require(project.vfs.ReadText("src/App.zan") == "unsaved", "pending edit survives");
+    }
+}

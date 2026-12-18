@@ -1,0 +1,93 @@
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Threading;
+using System.Diagnostics;
+using Zan.Json;
+
+// Check the saved compilation target without changing the active build, logs,
+// editor documents, or output executable. Keep one bounded job per workbench.
+public class ProjectDiagnostics {
+    static object gate = new object();
+    static int serial;
+    static string jobRoot = "";
+    static bool running;
+    // A second window can start its pass before the previous client polls.
+    static Dictionary<int, string> completed = new Dictionary<int, string>();
+
+    public static string Request(string root, int ticket) {
+        string dir = LspClient.NormalizePath(root);
+        if (dir.Length == 0) return Failure("尚未打开工程");
+        JsonValue response = JsonValue.NewObject();
+        lock (gate) {
+            if (ticket > 0) {
+                if (dir != jobRoot) return Failure("工程检查已失效");
+                if (completed.ContainsKey(ticket)) return completed[ticket];
+                if (ticket != serial || !running) return Failure("工程检查已失效");
+            } else {
+                if (running) return "{\"busy\":true}";
+                serial = serial + 1;
+                if (dir != jobRoot) completed = new Dictionary<int, string>();
+                jobRoot = dir;
+                if (serial > 4) completed.Remove(serial - 4);
+                running = true;
+                Thread.Start(Worker);
+            }
+            response.PutInt("ticket", serial);
+            response.PutBool("pending", true);
+        }
+        return response.ToJson();
+    }
+
+    static string Failure(string message) {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutBool("ok", false);
+        obj.PutStr("error", message);
+        return obj.ToJson();
+    }
+
+    static void Worker() {
+        string root = "";
+        lock (gate) { root = jobRoot; }
+        string data = "";
+        try { data = Check(root); }
+        catch (Exception ex) { data = Failure("工程检查中断：" + ex.Message); }
+        lock (gate) {
+            completed[serial] = data;
+            running = false;
+        }
+    }
+
+    static string Check(string root) {
+        List<string> args = RunPublishService.BuildDeterministicArgs(root, "", "check", "");
+        if (args.Count == 0) return Failure("未找到工程入口，请检查 zan.proj 和 src 目录");
+        args.Add("--diagnostics-format=jsonl");
+        ProcessSpawn proc = ProcessSpawn.SpawnManaged(ZanSdkLocator.ResolveZancPath(), args, root);
+        if (proc == null) return Failure("无法启动 zanc");
+        StringBuilder output = new StringBuilder();
+        long started = Environment.TickCount64;
+        int code = -258;
+        try {
+            while (true) {
+                if (Environment.TickCount64 - started > 90000 || output.Length > 2097152) {
+                    proc.Kill();
+                    proc.WaitExitCode(400);
+                    return Failure(output.Length > 2097152 ? "工程诊断输出超过 2 MB" : "工程检查超过 90 秒");
+                }
+                string chunk = proc.ReadAvailable(32768);
+                if (chunk != null && chunk.Length > 0) {
+                    output.Append(chunk);
+                } else {
+                    if (code != -258) break;
+                    code = proc.WaitExitCode(30);
+                }
+            }
+        } finally { proc.Close(); }
+        JsonValue reply = JsonValue.NewObject();
+        reply.PutBool("ok", true);
+        reply.PutStr("root", root);
+        reply.PutInt("exitCode", code);
+        reply.PutStr("output", output.ToString());
+        return reply.ToJson();
+    }
+}

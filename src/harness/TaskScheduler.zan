@@ -1,0 +1,510 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Security.Cryptography;
+
+// In-process handoff. Keep positions and fingerprints only, never file bodies.
+internal class WorkerHandoff {
+    internal TaskRecord task;
+    internal string checks;
+    internal List<string> paths = new List<string>();
+    internal List<int> lines = new List<int>();
+    internal List<string> fingerprints = new List<string>();
+
+    internal WorkerHandoff(TaskRecord owner, MemVfs changes, bool suite, bool audited) {
+        this.task = owner;
+        this.checks = (suite ? "测试通过" : "构建通过，未发现测试") + (audited ? "，独立审查通过" : "");
+        foreach (string path in changes.GetChangedPaths()) {
+            if (paths.Count >= 12) break;
+            if (!path.EndsWith(".zan") || path.Length > 220 || path.Contains("\n") || path.Contains("\r")) continue;
+            int line = changes.FirstChangedLine(path);
+            if (line <= 0) continue;
+            string text = changes.ReadText(path);
+            if (text == null || text.Length > 1048576) continue;
+            paths.Add(path);
+            lines.Add(line);
+            fingerprints.Add(Hex.Encode(Sha256.Hash(text)));
+        }
+    }
+
+    internal string Describe(string root) {
+        string summary = "\n#" + task.id + " " + checks;
+        for (int i = 0; i < paths.Count; i++) {
+            string full = root + "/" + paths[i];
+            bool current = File.Exists(full) && File.GetSize(full) <= 1048576 &&
+                Hex.Encode(Sha256.Hash(File.ReadAllText(full))) == fingerprints[i];
+            summary += "\n- " + paths[i] + (current ? ":" + lines[i] : "（文件已变化，请重新定位）");
+        }
+        return summary;
+    }
+}
+
+public class TaskScheduler {
+    private Dictionary<int, WorkerHandoff> handoffs = new Dictionary<int, WorkerHandoff>();
+
+    internal string DependencyBrief(TaskRecord task) {
+        if (task == null || task.dependencies == null || task.dependencies.Trim().Length == 0) return "";
+        string text = "";
+        try {
+            lock (this.schedulerLock) {
+                foreach (string raw in task.dependencies.Split(',')) {
+                    int id = ParseTaskId(raw);
+                    if (!this.handoffs.ContainsKey(id)) continue;
+                    WorkerHandoff handoff = this.handoffs[id];
+                    TaskRecord owner = this.ledger.GetTask(id);
+                    if (owner == null || owner.state != 3 || owner.review.Length > 0 || owner.evidence?.kind == "manual" || owner.evidence?.kind == "targeted" || handoff.task != owner) continue;
+                    lock (SafeExec.vfsProbeLock) { text += handoff.Describe(this.workspaceRoot); }
+                    if (text.Length >= 2400) break;
+                }
+            }
+        } catch (Exception ex) { return ""; }
+        if (text.Length == 0) return "";
+        return "\n【前置任务交接】以下为文件位置数据，请用 mem_read 和 search_code 复核实现和调用点。" + text;
+    }
+
+    private ZanLedger ledger;
+    private Dictionary<string, int> activePathLeases; // Key=NormalizedPath, Value=WorkerId
+    private Dictionary<int, List<string>> taskLeasedFiles; // Key=TaskId, Value=List<Path>
+    private string workspaceRoot;
+    private MemVfs vfs;
+    private object schedulerLock = new object();
+
+    public TaskScheduler(ZanLedger ledger, string workspaceRoot) {
+        this.ledger = ledger;
+        this.activePathLeases = new Dictionary<string, int>();
+        this.taskLeasedFiles = new Dictionary<int, List<string>>();
+        this.workspaceRoot = workspaceRoot != null ? workspaceRoot : ".";
+        this.vfs = null;
+    }
+
+    public TaskScheduler(ZanLedger ledger, string workspaceRoot, MemVfs vfs) {
+        this.ledger = ledger;
+        this.activePathLeases = new Dictionary<string, int>();
+        this.taskLeasedFiles = new Dictionary<int, List<string>>();
+        this.workspaceRoot = workspaceRoot != null ? workspaceRoot : ".";
+        this.vfs = vfs;
+    }
+
+    public void SetVfs(MemVfs vfs) {
+        this.vfs = vfs;
+    }
+
+    // 1. 刷新拓扑依赖状态机 (Topological Refresh, 线程安全)
+    // 注意：state == 5 (FAILED 熔断隔离态) 绝不会被自动重新晋升为 READY，杜绝无限重试死循环
+    public void RefreshDag() {
+        lock (this.schedulerLock) {
+            RefreshDagUnlocked();
+        }
+    }
+
+    private void RefreshDagUnlocked() {
+        List<TaskRecord> allTasks = this.ledger.GetAllTasks();
+
+        for (int i = 0; i < allTasks.Count; i++) {
+            TaskRecord task = allTasks[i];
+            if (task.state == 0 || task.state == 1 || task.state == 4) {
+                if (task.review.Length == 0 && AreDependenciesSatisfied(task)) {
+                    // 所有前置均通过门禁，晋升为 READY
+                    if (task.state != 1) this.ledger.UpdateTaskState(task.id, 1, 0, 0);
+                } else if (task.state != 4) {
+                    // 存在前置依赖未满足，标定为 BLOCKED 阻塞态
+                    this.ledger.UpdateTaskState(task.id, 4, 0, 0);
+                }
+            }
+        }
+    }
+
+    // 2. 检查依赖是否完全满足 (全部处于 COMPLETED 态)
+    internal bool AreDependenciesSatisfied(TaskRecord task) {
+        if (task.dependencies == null || task.dependencies.Trim().Length == 0) {
+            return true; // 无依赖，直接就绪
+        }
+
+        List<string> depParts = task.dependencies.Split(',');
+        for (int i = 0; i < depParts.Count; i++) {
+            string rawDep = depParts[i].Trim();
+            if (rawDep.Length == 0) continue;
+
+            int depId = ParseTaskId(rawDep);
+            if (depId < 0) return false;
+
+            TaskRecord depTask = this.ledger.GetTask(depId);
+            if (depTask == null || depTask.state != 3 || depTask.review.Length > 0) { // 3 = COMPLETED
+                return false; // 有依赖未完成
+            }
+        }
+        return true;
+    }
+
+    // 3. 解析任务影响的文件列表 (用于排他租约锁精准裁决)
+    public List<string> ResolveTaskFileScopes(TaskRecord task) {
+        List<string> scopes = new List<string>();
+        if (task == null) return scopes;
+        if (task.writeFiles.Length > 0) {
+            string valid = TaskRecord.ParseWriteFiles(task.writeFiles, RoleModelRouter.CombinedTask(task), this.vfs);
+            if (valid == null || valid.Length == 0 || valid != task.writeFiles) scopes.Add("!invalid");
+            else foreach (string file in valid.Split(',')) scopes.Add(file);
+        } else if (RoleModelRouter.CombinedTask(task)) {
+            scopes.Add("src/*");
+            scopes.Add("tests/*");
+        } else {
+            scopes.Add(RoleModelRouter.ClassifyTaskRole(task) == "tester" ? "tests/*" : "src/*");
+        }
+        return scopes;
+    }
+
+    private static bool OverlappingPaths(string first, string second) {
+        string a = first.Replace('\\', '/').ToLower();
+        string b = second.Replace('\\', '/').ToLower();
+        while (a.StartsWith("./")) a = a.Substring(2);
+        while (b.StartsWith("./")) b = b.Substring(2);
+        return a == b || a == "*" || b == "*" ||
+            (a.EndsWith("/*") && b.StartsWith(a.Substring(0, a.Length - 1))) ||
+            (b.EndsWith("/*") && a.StartsWith(b.Substring(0, b.Length - 1)));
+    }
+
+    private bool HasConflict(string path, int workerId) {
+        foreach (string key in this.activePathLeases.Keys) {
+            if (this.activePathLeases[key] != workerId && OverlappingPaths(path, key)) return true;
+        }
+        return false;
+    }
+
+    public bool CanAcquireTaskLease(TaskRecord task, int workerId) {
+        foreach (string path in ResolveTaskFileScopes(task)) {
+            if (HasConflict(path, workerId)) return false;
+        }
+        return true;
+    }
+
+    public void AcquireTaskLease(TaskRecord task, int workerId) {
+        lock (this.schedulerLock) {
+            AcquireTaskLeaseUnlocked(task, workerId);
+        }
+    }
+
+    private void AcquireTaskLeaseUnlocked(TaskRecord task, int workerId) {
+        if (task == null) return;
+        List<string> scopes = ResolveTaskFileScopes(task);
+        for (int i = 0; i < scopes.Count; i++) {
+            string p = scopes[i];
+            if (this.activePathLeases.ContainsKey(p)) {
+                this.activePathLeases[p] = workerId;
+            } else {
+                this.activePathLeases.Add(p, workerId);
+            }
+        }
+
+        if (this.taskLeasedFiles.ContainsKey(task.id)) {
+            this.taskLeasedFiles[task.id] = scopes;
+        } else {
+            this.taskLeasedFiles.Add(task.id, scopes);
+        }
+    }
+
+    public void ReleaseTaskLease(int taskId) {
+        lock (this.schedulerLock) {
+            ReleaseTaskLeaseUnlocked(taskId);
+        }
+    }
+
+    private void ReleaseTaskLeaseUnlocked(int taskId) {
+        if (this.taskLeasedFiles.ContainsKey(taskId)) {
+            List<string> files = this.taskLeasedFiles[taskId];
+            for (int i = 0; i < files.Count; i++) {
+                if (this.activePathLeases.ContainsKey(files[i])) {
+                    this.activePathLeases.Remove(files[i]);
+                }
+            }
+            this.taskLeasedFiles.Remove(taskId);
+        }
+    }
+
+    // 4. 提取下一个最优就绪任务 (线程安全，支持文件级并发调度)
+    public TaskRecord PopNextReadyTask(int workerId, string targetPathScope) {
+        lock (this.schedulerLock) {
+            // A sibling may already be probing in this batch. Only an unresolved
+            // journal prevents leasing another independent task.
+            if (SafeExec.WorkspaceBlock(this.workspaceRoot) == SafeExec.RecoveryRequired) return null;
+            RefreshDagUnlocked();
+
+            List<TaskRecord> allTasks = this.ledger.GetAllTasks();
+            TaskRecord bestCandidate = null;
+
+            for (int i = 0; i < allTasks.Count; i++) {
+                TaskRecord t = allTasks[i];
+                if (t.state != 1 || t.review.Length > 0) continue; // 必须是 READY
+
+                if (ResolvePrimaryScope(t) == "!invalid") {
+                    this.ledger.UpdateTaskState(t.id, 5, 0, 0);
+                    continue;
+                }
+                if (!CanAcquireTaskLease(t, workerId)) {
+                    continue;
+                }
+
+                if (bestCandidate == null) {
+                    bestCandidate = t;
+                } else if (t.priority < bestCandidate.priority) {
+                    bestCandidate = t;
+                }
+            }
+
+            if (bestCandidate != null) {
+                AcquireTaskLeaseUnlocked(bestCandidate, workerId);
+                this.ledger.UpdateTaskState(bestCandidate.id, 2, 10, workerId); // 2 = RUNNING
+            }
+
+            return bestCandidate;
+        }
+    }
+
+    private static bool IsExplicitAcceptanceTask(TaskRecord t) {
+        if (t == null || t.title == null) return false;
+        string low = t.title.ToLower();
+        return low.Contains("单元测试") || low.Contains("验收") || low.Contains("端到端") ||
+               low.Contains("集成") || low.Contains("发布") || low.Contains("e2e") ||
+               low.Contains("acceptance") || low.Contains("test suite") || low.Contains("release");
+    }
+
+    private string ResolveBehavioralUpgradeProbe(MemVfs activeVfs) {
+        string zanc = SafeExec.EscapeArgument(ZanSdkLocator.ResolveZancPath());
+        string ext = ZanSdkLocator.ExeExt();
+        string pkgArg = ZanSdkLocator.PkgDirArg();
+        bool hasTestApp = (activeVfs != null && activeVfs.Exists("tests/TestApp.zan")) || File.Exists(this.workspaceRoot + "/tests/TestApp.zan");
+        if (hasTestApp) {
+            return zanc + " tests/TestApp.zan --auto-stdlib" + pkgArg + " -o bin/tests" + ext + " && bin/tests" + ext;
+        }
+        bool hasVerifyAll = (activeVfs != null && activeVfs.Exists("tests/verify_phase_all.zan")) || File.Exists(this.workspaceRoot + "/tests/verify_phase_all.zan");
+        if (hasVerifyAll) {
+            return zanc + " tests/verify_phase_all.zan --auto-stdlib" + pkgArg + " -o bin/verify_phase_all" + ext + " && bin/verify_phase_all" + ext;
+        }
+        return "";
+    }
+
+    // 5. 门禁验证与任务完成流转：只有 ExitCode == 0 且通过验收强度门禁才允许 COMPLETED！
+    public ExecResult VerifyAndCompleteTask(int taskId, string targetPathScope) {
+        return VerifyAndCompleteTaskWithVfs(taskId, targetPathScope, this.vfs);
+    }
+
+    public ExecResult VerifyAndCompleteTaskWithVfs(int taskId, string targetPathScope, MemVfs customVfs) {
+        ExecResult result = VerifyTaskWithVfs(taskId, customVfs, null);
+        if (result.WorkspaceBlocked()) return result;
+        TaskRecord task = this.ledger.GetTask(taskId);
+        if (task != null) FinalizeTaskCheck(taskId, targetPathScope, result.IsSuccess(), task.progress);
+        return result;
+    }
+
+    // Worker 验证阶段保留租约与 RUNNING，直到审计及写盘成功才发布完成事件。
+    public ExecResult VerifyTaskWithVfs(int taskId, MemVfs customVfs, string resolvedProbe) {
+        return VerifyTaskWithVfs(taskId, customVfs, resolvedProbe, false);
+    }
+
+    internal ExecResult VerifyTaskWithVfs(int taskId, MemVfs customVfs, string resolvedProbe, bool suitePassed) {
+        TaskRecord t = this.ledger.GetTask(taskId);
+        if (t == null) {
+            return new ExecResult(-1, "", "Task not found: " + taskId, false, 0);
+        }
+
+        string cmd = t.probeCommand != null ? t.probeCommand.Trim() : "";
+        if (resolvedProbe != null) cmd = resolvedProbe.Trim();
+        string cmdLow = cmd.ToLower();
+        // 严禁空探针、echo 占位、git status/diff 假通过任何任务
+        if (cmd.Length == 0 || cmdLow == "echo" || cmdLow.StartsWith("echo ") ||
+            cmdLow == "git status" || cmdLow.StartsWith("git status ") ||
+            cmdLow == "git diff" || cmdLow.StartsWith("git diff ")) {
+            string err = "[ACCEPTANCE_GATE_REJECTED] 禁止使用占位/只读命令 ('" + cmd + "') 作为验收门禁！";
+            return new ExecResult(-2, "", err, false, 0);
+        }
+
+        // 若任务属于测试/验收/集成/发布级任务，不允许仅凭 --gen-meta nul 语法检查放行
+        if (IsExplicitAcceptanceTask(t) && SafeExec.IsWeakProbeCommand(cmd) && !suitePassed) {
+            string upgraded = ResolveBehavioralUpgradeProbe(customVfs);
+            if (upgraded.Length == 0) {
+                string err = "[ACCEPTANCE_GATE_REJECTED] 验收/测试/发布类任务禁止仅用弱语法检查 ('" + cmd + "') 假通关，请编写 tests/TestApp.zan 或配置真实构建/行为测试探针。";
+                return new ExecResult(-2, "", err, false, 0);
+            }
+            cmd = upgraded;
+        }
+
+        return SafeExec.RunGateProbeWithVfs(cmd, this.workspaceRoot, customVfs);
+    }
+
+    public void FinishManualTask(int taskId) { FinishManualTask(taskId, null); }
+
+    internal void FinishManualTask(int taskId, TaskEvidence proof) {
+        lock (this.schedulerLock) {
+            this.ledger.SetState(taskId, 3, 100, 0, proof);
+            ReleaseTaskLeaseUnlocked(taskId);
+            RefreshDagUnlocked();
+        }
+    }
+
+    private int commitRevision = 0;
+    internal int CurrentRevision() {
+        lock (this.schedulerLock) { return this.commitRevision; }
+    }
+
+    // The initial dispatch check can predate a long model run. Recheck its actual ancestors.
+    internal bool CurrentDependencies(TaskRecord task, List<string> revisions = null) {
+        List<TaskRecord> queue = new List<TaskRecord>();
+        Dictionary<int, bool> seen = new Dictionary<int, bool>();
+        queue.Add(task);
+        for (int i = 0; i < queue.Count; i++) {
+            foreach (string dep in queue[i].dependencies.Split(',')) {
+                if (dep.Trim().Length == 0) continue;
+                int id = ParseTaskId(dep);
+                if (seen.ContainsKey(id)) continue;
+                seen.Add(id, true);
+                TaskRecord parent = ledger.GetTask(id);
+                if (parent == null || parent.state != 3 || parent.review.Length > 0) return false;
+                if (revisions != null) revisions.Add(id + "/" + parent.reviewVersion + "/" + parent.updatedAtMs);
+                TaskEvidence proof = parent.evidence;
+                if (proof != null) {
+                    foreach (string path in proof.files.Keys) {
+                        if (TaskEvidence.Disk(workspaceRoot, path) != proof.files[path]) return false;
+                    }
+                }
+                queue.Add(parent);
+            }
+        }
+        return true;
+    }
+
+    public int CommitWorkerTask(int taskId, int worker, MemVfs changes) {
+        return CommitWorkerTask(taskId, worker, changes, false, false, -1);
+    }
+
+    internal int CommitWorkerTask(int taskId, int worker, MemVfs changes, bool suite, bool audited, int testedRevision) {
+        lock (this.schedulerLock) {
+            if (testedRevision >= 0 && testedRevision != this.commitRevision) return -2;
+            if (SafeExec.abortRequested || !this.taskLeasedFiles.ContainsKey(taskId) ||
+                this.ledger.SnapshotWorkerTask(taskId, worker) == null) return -1;
+            TaskRecord owner = this.ledger.GetTask(taskId);
+            if (owner == null || owner.review.Length > 0 || !AreDependenciesSatisfied(owner)) return -1;
+            string leased = string.Join(",", this.taskLeasedFiles[taskId]);
+            if (leased != ResolvePrimaryScope(owner) || changes.MissingTargets(owner.writeFiles).Length > 0) return -1;
+            List<string> paths = changes.GetChangedPaths();
+            List<string> pending = this.vfs != null ? this.vfs.GetChangedPaths() : new List<string>();
+            foreach (string page in pending) if (changes.HasRead(page)) return -1;
+            for (int i = 0; i < paths.Count; i++) {
+                if (!WatchdogEngine.AllowsPath(leased, paths[i])) return -1;
+                string path = paths[i].ToLower();
+                for (int k = 0; k < pending.Count; k++) {
+                    if (pending[k].ToLower() == path) return -1;
+                }
+                if (HasConflict(path, worker)) return -1;
+            }
+            if (paths.Count == 0) return -1;
+            WorkerHandoff handoff = null;
+            if (testedRevision >= 0) {
+                try { handoff = new WorkerHandoff(owner, changes, suite, audited); } catch (Exception ex) {}
+            }
+            TaskEvidence proof = null;
+            int committed = 0;
+            lock (SafeExec.vfsProbeLock) {
+                if (EditorSaveBatch.Pending(this.workspaceRoot)) return -1;
+                if (SafeExec.abortRequested || !changes.HasEffectiveChanges()) return -1;
+                if (!CurrentDependencies(owner)) throw new IOException("前置任务的交付文件或验收已变化，请先复核");
+                if (testedRevision >= 0) proof = TaskEvidence.Capture(changes, suite ? "suite" : "build");
+                committed = changes.CommitToDisk();
+            }
+            if (committed <= 0) return -1;
+            this.commitRevision++;
+            if (this.handoffs.ContainsKey(taskId)) this.handoffs.Remove(taskId);
+            if (handoff != null) this.handoffs.Add(taskId, handoff);
+            this.ledger.SetState(taskId, 3, 100, 0, proof);
+            ReleaseTaskLeaseUnlocked(taskId);
+            RefreshDagUnlocked();
+            return committed;
+        }
+    }
+
+    private void FinalizeTaskCheck(int taskId, string targetPathScope, bool passed, int currentProgress) {
+        lock (this.schedulerLock) {
+            if (passed) {
+                this.ledger.UpdateTaskState(taskId, 3, 100, 0); // 3 = COMPLETED
+            } else {
+                this.ledger.UpdateTaskState(taskId, 4, currentProgress, 0); // 4 = BLOCKED
+            }
+            ReleaseTaskLeaseUnlocked(taskId);
+            if (passed) {
+                RefreshDagUnlocked();
+            }
+        }
+    }
+
+    // 熔断隔离失败任务：标记为 5 (FAILED)，释放租约，防止 RefreshDag 无限死循环重放
+    public void FailAndQuarantineTask(int taskId) {
+        lock (this.schedulerLock) {
+            TaskRecord t = this.ledger.GetTask(taskId);
+            if (t == null) return;
+            this.ledger.UpdateTaskState(taskId, 5, t.progress, 0); // 5 = FAILED
+            ReleaseTaskLeaseUnlocked(taskId);
+        }
+    }
+
+    // 人工/指令显式重试任务：解除 FAILED/BLOCKED 隔离态并重新计算 DAG
+    public bool RetryTask(int taskId) { return RetryTask(taskId, -1); }
+
+    internal bool RetryTask(int taskId, int reviewVersion) {
+        lock (this.schedulerLock) {
+            TaskRecord t = this.ledger.GetTask(taskId);
+            if (t == null || t.state == 2) return false;
+            if (reviewVersion < 0 ? t.review.Length > 0 : (t.review.Length == 0 || t.reviewVersion != reviewVersion)) return false;
+            ReleaseTaskLeaseUnlocked(taskId);
+            if (this.handoffs.ContainsKey(taskId)) this.handoffs.Remove(taskId);
+            this.ledger.SetState(taskId, 0, 0, 0, null, reviewVersion >= 0);
+            RefreshDagUnlocked();
+            return true;
+        }
+    }
+
+    // 根据任务声明推导受控作用域（避免测试/根配置任务被硬编码 src/* 误判越界）
+    public string ResolvePrimaryScope(TaskRecord task) {
+        List<string> scopes = ResolveTaskFileScopes(task);
+        return string.Join(",", scopes);
+    }
+
+    // 路径租约锁逻辑 (兼容旧接口, 线程安全)
+    public bool IsPathLeaseLocked(string path, int currentWorkerId) {
+        lock (this.schedulerLock) {
+            return HasConflict(path, currentWorkerId);
+        }
+    }
+
+    public void AcquirePathLease(string path, int workerId) {
+        lock (this.schedulerLock) {
+            if (this.activePathLeases.ContainsKey(path)) {
+                this.activePathLeases[path] = workerId;
+            } else {
+                this.activePathLeases.Add(path, workerId);
+            }
+        }
+    }
+
+    public void ReleasePathLease(string path) {
+        lock (this.schedulerLock) {
+            if (this.activePathLeases.ContainsKey(path)) {
+                this.activePathLeases.Remove(path);
+            }
+        }
+    }
+
+    internal static int ParseTaskId(string str) {
+        if (str == null) return -1;
+        string s = str.Trim().ToUpper();
+        if (s.StartsWith("T-")) {
+            s = s.Substring(2);
+        }
+        if (s.Length == 0) return -1;
+        int value = 0;
+        for (int i = 0; i < s.Length; i++) {
+            if (s[i] < '0' || s[i] > '9') return -1;
+            int digit = s[i] - '0';
+            if (value > (2147483647 - digit) / 10) return -1;
+            value = value * 10 + digit;
+        }
+        return value;
+    }
+}

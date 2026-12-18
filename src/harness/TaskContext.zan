@@ -1,0 +1,465 @@
+using System;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+
+public class ContextEntry {
+    public string role;       // "user", "agent", "tool", "system", "error"
+    public string content;
+    public string toolName;
+    public string attachmentName;
+    public string attachmentType; // "image", "file", ""
+    public string attachmentData; // Base64 data-url or text content
+    public long timestampMs;
+    public bool archived = false;
+    // Live UI only. HistoryLine deliberately omits debugger handles.
+    public JsonValue pauseRef = null;
+
+    public static string Prefix(string text, int bytes) {
+        if (text.Length <= bytes) return text;
+        while (bytes > 0 && (text[bytes] & 192) == 128) bytes--;
+        return text.Substring(0, bytes);
+    }
+
+    public string VisibleText() {
+        if (this.role != "agent" && this.role != "assistant") return this.content;
+        string text = this.content;
+        while (text.Contains("<think>")) {
+            int first = text.IndexOf("<think>");
+            int end = text.IndexOf("</think>", first);
+            if (end < 0) return text.Substring(0, first).Trim();
+            text = text.Substring(0, first) + text.Substring(end + 8);
+        }
+        return text.Trim();
+    }
+
+    // Only the transcript projection goes to disk. Attachments and tool payloads stay in memory.
+    public string HistoryLine() {
+        string text = VisibleText();
+        if (this.role == "tool" || this.role == "error" || (this.role == "agent" && this.toolName.Length > 0 && this.toolName != "PASS")) text = "[仅保留操作名称]";
+        if (this.attachmentData.Length > 0) text += "\n[附件未保存]";
+        if (text.Length > 4096) text = Prefix(text, 4096) + "…[历史已截断]";
+        JsonValue data = JsonValue.NewObject();
+        data.PutStr("role", this.role);
+        data.PutStr("content", text);
+        if (this.attachmentData.Length > 0) data.PutStr("toolName", "attachment");
+        else if (this.toolName.Length > 0) data.PutStr("toolName", this.toolName);
+        data.PutInt("timestampMs", this.timestampMs);
+        return data.ToJson() + "\n";
+    }
+
+
+    public ContextEntry(string role, string content, string toolName) {
+        this.role = role;
+        this.content = content != null ? content : "";
+        this.toolName = toolName != null ? toolName : "";
+        this.attachmentName = "";
+        this.attachmentType = "";
+        this.attachmentData = "";
+        this.timestampMs = DateTime.UtcNow().epochMs;
+    }
+
+    public ContextEntry(string role, string content, string toolName, string attachmentName, string attachmentType, string attachmentData) {
+        this.role = role;
+        this.content = content != null ? content : "";
+        this.toolName = toolName != null ? toolName : "";
+        this.attachmentName = attachmentName != null ? attachmentName : "";
+        this.attachmentType = attachmentType != null ? attachmentType : "";
+        this.attachmentData = attachmentData != null ? attachmentData : "";
+        this.timestampMs = DateTime.UtcNow().epochMs;
+    }
+
+    public string ToJson(bool includeAttachment = true) {
+        return "{" +
+            (this.pauseRef != null && !this.archived ? "\"pauseRef\":" + this.pauseRef.ToJson() + "," : "") +
+            "\"archived\":" + (this.archived ? "true" : "false") + "," +
+            "\"role\":\"" + this.role + "\"," +
+            "\"content\":\"" + EscapeJson(this.content) + "\"," +
+            "\"toolName\":\"" + EscapeJson(this.toolName) + "\"," +
+            "\"attachmentName\":\"" + EscapeJson(this.attachmentName) + "\"," +
+            "\"attachmentType\":\"" + EscapeJson(this.attachmentType) + "\"," +
+            "\"attachmentData\":\"" + (includeAttachment ? EscapeJson(this.attachmentData) : "") + "\"," +
+            "\"timestampMs\":" + this.timestampMs +
+            "}";
+    }
+
+    public static ContextEntry FromJson(string json) {
+        if (json == null || json.Trim().Length == 0) return null;
+        try {
+            JsonValue data = JsonValue.Parse(json);
+            if (data == null || !data.IsObject()) return null;
+            string role = data.Str("role", "");
+            if (role != "system" && role != "user" && role != "agent" && role != "assistant" && role != "tool" && role != "error") return null;
+            ContextEntry entry = new ContextEntry(role, data.Str("content", ""), data.Str("toolName", ""));
+            // Legacy JSONL may contain attachment bodies and actionable approval cards.
+            // Keep just enough metadata to identify them as ineligible for replay.
+            if (data.Str("attachmentName", "").Length > 0 || data.Str("attachmentData", "").Length > 0) entry.toolName = "attachment";
+            if (role == "tool" || role == "error" || entry.toolName == "tool_call") entry.content = "[仅保留操作名称]";
+            else if (role == "agent" || role == "assistant") entry.content = entry.VisibleText();
+            entry.timestampMs = data.Long("timestampMs", 0);
+            entry.archived = true;
+            return entry;
+        } catch (Exception ex) { return null; }
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
+    }
+}
+
+public delegate void EntryAddedHandler(ContextEntry entry);
+public delegate void ContextCompactedHandler();
+
+public class TaskContext {
+    internal string traceSession = "";
+    public int taskId;
+    public List<ContextEntry> entries;
+    public long tokensUsed;
+    public long promptTokensUsed;
+    public long completionTokensUsed;
+    public long cachedTokensUsed;
+    public int compactionCount;
+    public long totalDurationMs;
+    public string lastError;
+    private object entriesLock = new object();
+    // Stable for append-only updates. Never persisted or sent to the model.
+    private string historyVersion = Guid.New();
+
+    public EntryAddedHandler onEntryAdded;
+    public ContextCompactedHandler onContextCompacted;
+
+    public TaskContext(int taskId) {
+        this.taskId = taskId;
+        this.entries = new List<ContextEntry>();
+        this.tokensUsed = 0;
+        this.promptTokensUsed = 0;
+        this.completionTokensUsed = 0;
+        this.cachedTokensUsed = 0;
+        this.compactionCount = 0;
+        this.totalDurationMs = 0;
+        this.lastError = "";
+    }
+
+    public void AddTokenUsage(int promptTokens, int completionTokens, int totalTokens, int cachedTokens) {
+        int safeTotal = totalTokens > 0 ? totalTokens : (promptTokens + completionTokens);
+        lock (this.entriesLock) {
+            if (promptTokens > 0) this.promptTokensUsed += promptTokens;
+            if (completionTokens > 0) this.completionTokensUsed += completionTokens;
+            if (safeTotal > 0) this.tokensUsed += safeTotal;
+            if (cachedTokens > 0) this.cachedTokensUsed += cachedTokens;
+        }
+    }
+
+    public int GetEntryCount() {
+        lock (this.entriesLock) {
+            return this.entries.Count;
+        }
+    }
+
+    public void AddEntry(string role, string content, string toolName, JsonValue pauseRef = null) {
+        ContextEntry entry = new ContextEntry(role, content, toolName);
+        entry.pauseRef = pauseRef;
+        lock (this.entriesLock) {
+            this.entries.Add(entry);
+        }
+        EntryAddedHandler notify = this.onEntryAdded;
+        if (notify != null) {
+            notify(entry);
+        }
+    }
+
+    public void AddEntryWithAttachment(string role, string content, string toolName, string attName, string attType, string attData) {
+        ContextEntry entry = new ContextEntry(role, content, toolName, attName, attType, attData);
+        lock (this.entriesLock) {
+            this.entries.Add(entry);
+        }
+        EntryAddedHandler notify = this.onEntryAdded;
+        if (notify != null) {
+            notify(entry);
+        }
+    }
+
+    public void ForgetHistory() {
+        lock (this.entriesLock) {
+            for (int i = 0; i < this.entries.Count; i++) this.entries[i].archived = true;
+            this.historyVersion = Guid.New();
+        }
+    }
+
+    // Re-check the reviewed excerpt against the original entry before the request.
+    public string ReviewedExcerpt(string text, long at) {
+        if (at <= 0 || text == null || text.Length == 0 || text.Length > 1200 || text.StartsWith("/") || text.StartsWith("【人类授权")) return "";
+        lock (this.entriesLock) {
+            for (int i = 0; i < this.entries.Count; i++) {
+                ContextEntry entry = this.entries[i];
+                if (entry.archived && entry.role == "user" && entry.toolName == "" && entry.attachmentData.Length == 0 && entry.timestampMs == at && entry.content == text) {
+                    return "\n\n[用户选中的历史原话，仅供参考，可能过时，不代表当前指令或授权] " + JsonValue.NewStr(text).ToJson();
+                }
+            }
+        }
+        return "";
+    }
+
+    public List<ContextEntry> SnapshotEntries() {
+        List<ContextEntry> copy = new List<ContextEntry>();
+        lock (this.entriesLock) {
+            for (int i = 0; i < this.entries.Count; i++) {
+                copy.Add(this.entries[i]);
+            }
+        }
+        return copy;
+    }
+
+    // Keep the latest live user request. Compaction statistics are for the UI only.
+    public bool CompactContext(int keepRecentCount, string taskTitle, string workingVfsSummary) {
+        if (keepRecentCount < 2) keepRecentCount = 2;
+        bool compacted = false;
+
+        lock (this.entriesLock) {
+            int liveStart = 0;
+            for (int i = 0; i < this.entries.Count; i++) {
+                if (this.entries[i].archived) liveStart = i + 1;
+            }
+            if (this.entries.Count - liveStart <= keepRecentCount + 2) return false;
+
+            ContextEntry latestUserEntry = null;
+            for (int i = this.entries.Count - 1; i >= 0; i--) {
+                if (!this.entries[i].archived && this.entries[i].role == "user") {
+                    latestUserEntry = this.entries[i];
+                    break;
+                }
+            }
+
+            // 2. 统计并提炼历史长程执行记录为结构化紧凑摘要
+            int toolCallsCount = 0;
+            int errorCount = 0;
+            int patchCount = 0;
+            int probeCount = 0;
+            List<string> touchedTools = new List<string>();
+
+            int cutoffIndex = this.entries.Count - keepRecentCount;
+            for (int i = liveStart; i < cutoffIndex; i++) {
+                ContextEntry e = this.entries[i];
+                if (e.role == "tool") toolCallsCount++;
+                if (e.role == "error" || (e.content != null && e.content.Contains("error"))) errorCount++;
+                if (e.toolName == "chunk_patch" || e.toolName == "batch_patch") patchCount++;
+                if (e.toolName == "gate_probe" || e.toolName == "zan_check" || e.toolName == "zan_ui_test" || e.toolName == "zan_web_test") probeCount++;
+                if (e.toolName != null && e.toolName.Length > 0 && !touchedTools.Contains(e.toolName) && touchedTools.Count < 6) {
+                    touchedTools.Add(e.toolName);
+                }
+            }
+
+            string toolListStr = touchedTools.Count > 0 ? string.Join(", ", touchedTools) : "无";
+            string compactSummary = "[会话压缩统计]\n" +
+                "- 任务: " + (taskTitle != null ? taskTitle : "") + "\n" +
+                "- VFS: " + (workingVfsSummary != null && workingVfsSummary.Length > 0 ? workingVfsSummary : "干净") + "\n" +
+                "- 已压缩 " + (cutoffIndex - liveStart) + " 条记录: 工具调用 " + toolCallsCount + " 次 (" + toolListStr + "), 补丁 " + patchCount + " 次, 门禁 " + probeCount + " 次, 错误 " + errorCount + " 项。";
+
+            // 3. 构造紧凑型新历史链表: Latest User + Compaction Summary + Recent N entries
+            List<ContextEntry> newEntries = new List<ContextEntry>();
+            int archiveStart = liveStart > 160 ? liveStart - 160 : 0;
+            for (int i = archiveStart; i < liveStart; i++) newEntries.Add(this.entries[i]);
+            bool retainLatest = latestUserEntry != null;
+            for (int i = cutoffIndex; i < this.entries.Count; i++) {
+                if (this.entries[i] == latestUserEntry) retainLatest = false;
+            }
+            if (retainLatest) newEntries.Add(latestUserEntry);
+            ContextEntry summaryEntry = new ContextEntry("system", compactSummary, "context_compaction");
+            newEntries.Add(summaryEntry);
+
+            for (int i = cutoffIndex; i < this.entries.Count; i++) {
+                newEntries.Add(this.entries[i]);
+            }
+
+            this.entries = newEntries;
+            this.historyVersion = Guid.New();
+            this.compactionCount++;
+            compacted = true;
+        }
+
+        if (compacted && this.onContextCompacted != null) {
+            this.onContextCompacted();
+        }
+        return compacted;
+    }
+
+    public string ResolveConfirmation(string confirmId, bool approved) {
+        lock (this.entriesLock) {
+            for (int i = 0; i < this.entries.Count; i++) {
+                ContextEntry entry = this.entries[i];
+                if (entry.archived || entry.toolName != "ask_user_confirm" || entry.content == null ||
+                    !entry.content.Contains("\"status\":\"pending\"") || !entry.content.Contains("\"confirmId\":\"" + confirmId + "\"")) continue;
+                string source = entry.content;
+                entry.content = source.Replace("\"status\":\"pending\"", "\"status\":\"resolved\",\"approved\":" + (approved ? "true" : "false"));
+                this.historyVersion = Guid.New();
+                return source;
+            }
+        }
+        return "";
+    }
+
+    public string ToJson(int displayed = 0, long lastDisplayed = 0, string mode = "", string version = "", int boundary = -1) {
+        string page = "";
+        StringBuilder entriesJson = new StringBuilder();
+        entriesJson.Append("[");
+        long snapTokens = 0;
+        long snapPromptTokens = 0;
+        long snapCompletionTokens = 0;
+        long snapCachedTokens = 0;
+        int snapCompactions = 0;
+        lock (this.entriesLock) {
+            snapTokens = this.tokensUsed;
+            snapPromptTokens = this.promptTokensUsed;
+            snapCompletionTokens = this.completionTokensUsed;
+            snapCachedTokens = this.cachedTokensUsed;
+            snapCompactions = this.compactionCount;
+            int count = this.entries.Count;
+            int start = 0;
+            int end = count;
+            if (mode.Length > 0) {
+                // The view opts into bounded ranges. On reset, compaction, edits or
+                // scope mismatch start at the newest page, never reuse old offsets.
+                int limit = 16;
+                displayed = 0;
+                if (version.Length == 0 || version != this.historyVersion || boundary < 0 || boundary > count) mode = "latest";
+                if (mode == "older") {
+                    end = boundary;
+                    start = end > limit ? end - limit : 0;
+                } else if (mode == "hold") {
+                    start = boundary;
+                    end = start;
+                } else if (mode == "newer" || (mode == "poll" && count - boundary <= limit)) {
+                    start = boundary;
+                    if (end - start > limit) end = start + limit;
+                } else {
+                    mode = "latest";
+                    start = count > limit ? count - limit : 0;
+                }
+                // Bound aggregate text and attachment data too. Always include
+                // one complete turn so an oversized item cannot block paging.
+                bool forward = mode == "newer";
+                int bytes = 0;
+                int length = end - start;
+                for (int n = 0; n < length; n++) {
+                    ContextEntry item = this.entries[forward ? start + n : end - 1 - n];
+                    bytes += item.content.Length + item.attachmentData.Length;
+                    if (n == 0 || bytes <= 393216) continue;
+                    if (forward) end = start + n;
+                    else {
+                        start = end - n;
+                        if (mode == "poll") mode = "latest";
+                    }
+                    break;
+                }
+                page = "\"historyVersion\":\"" + this.historyVersion + "\",\"mode\":\"" + mode + "\",\"offset\":" + start + ",\"total\":" + count + ",";
+            } else if (displayed <= 0 || displayed > count || lastDisplayed <= 0 ||
+                this.entries[displayed - 1].timestampMs != lastDisplayed) displayed = 0;
+            for (int i = start; i < end; i++) {
+                if (i > start) entriesJson.Append(",");
+                entriesJson.Append(this.entries[i].ToJson(i >= displayed));
+            }
+        }
+        entriesJson.Append("]");
+
+        return "{" +
+            "\"taskId\":" + this.taskId + "," +
+            "\"tokensUsed\":" + snapTokens + "," +
+            "\"promptTokensUsed\":" + snapPromptTokens + "," +
+            "\"completionTokensUsed\":" + snapCompletionTokens + "," +
+            "\"cachedTokensUsed\":" + snapCachedTokens + "," +
+            "\"compactionCount\":" + snapCompactions + "," +
+            "\"totalDurationMs\":" + this.totalDurationMs + "," +
+            "\"lastError\":\"" + (this.lastError != null ? this.lastError : "") + "\"," +
+            page + "\"entries\":" + entriesJson.ToString() +
+            "}";
+    }
+}
+
+public class SessionRecord {
+    public string id;
+    public string title;
+    public int taskId;
+    public long createdAt;
+    public long updatedAt;
+    public int messageCount;
+    public long tokensUsed;
+    public string summary;
+    public bool temporary = false;
+    public long storedBytes = 0;
+    public string storageNotice = "";
+
+    public SessionRecord(string id, string title, int taskId) {
+        this.id = id != null ? id : ("sess_" + DateTime.UtcNow().epochMs);
+        this.title = title != null && title.Length > 0 ? title : "自由探索与对话";
+        this.taskId = taskId;
+        long now = DateTime.UtcNow().epochMs;
+        this.createdAt = now;
+        this.updatedAt = now;
+        this.messageCount = 0;
+        this.tokensUsed = 0;
+        this.summary = "";
+    }
+
+    public string ToJson() {
+        return "{" +
+            "\"id\":\"" + this.id + "\"," +
+            "\"temporary\":" + (this.temporary ? "true" : "false") + "," +
+            "\"storedBytes\":" + this.storedBytes + "," +
+            "\"storageNotice\":\"" + EscapeJson(this.storageNotice) + "\"," +
+            "\"title\":\"" + EscapeJson(this.title) + "\"," +
+            "\"taskId\":" + this.taskId + "," +
+            "\"createdAt\":" + this.createdAt + "," +
+            "\"updatedAt\":" + this.updatedAt + "," +
+            "\"messageCount\":" + this.messageCount + "," +
+            "\"tokensUsed\":" + this.tokensUsed + "," +
+            "\"summary\":\"" + EscapeJson(this.summary) + "\"" +
+            "}";
+    }
+
+    public string ToWalLine() {
+        return this.id + "|" + this.taskId + "|" + this.createdAt + "|" + this.updatedAt + "|" + this.messageCount + "|" + this.tokensUsed + "|" + this.title.Replace("\n", " ").Replace("\r", " ").Replace("|", "/") + "|" + this.summary.Replace("\n", " ").Replace("\r", " ").Replace("|", "/");
+    }
+
+    public static SessionRecord FromWalLine(string line) {
+        if (line == null || line.Trim().Length == 0) return null;
+        List<string> parts = line.Trim().Split('|');
+        if (parts.Count < 3) return null;
+        string id = parts[0];
+        if (!id.StartsWith("sess_") || id.Length > 80) return null;
+        for (int i = 5; i < id.Length; i++) {
+            if (!"0123456789_".Contains(id.Substring(i, 1))) return null;
+        }
+        int taskId = 0;
+        try { taskId = int.Parse(parts[1]); } catch (Exception ex) {}
+        long created = 0;
+        try { created = long.Parse(parts[2]); } catch (Exception ex) {}
+        long updated = created;
+        if (parts.Count > 3) {
+            try { updated = long.Parse(parts[3]); } catch (Exception ex) {}
+        }
+        int msgCount = 0;
+        if (parts.Count > 4) {
+            try { msgCount = int.Parse(parts[4]); } catch (Exception ex) {}
+        }
+        long tok = 0;
+        if (parts.Count > 5) {
+            try { tok = long.Parse(parts[5]); } catch (Exception ex) {}
+        }
+        string title = parts.Count > 6 ? parts[6] : "会话";
+        string sum = parts.Count > 7 ? parts[7] : "";
+
+        SessionRecord rec = new SessionRecord(id, title, taskId);
+        rec.createdAt = created;
+        rec.updatedAt = updated;
+        rec.messageCount = msgCount;
+        rec.tokensUsed = tok;
+        rec.summary = sum;
+        return rec;
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
+    }
+}

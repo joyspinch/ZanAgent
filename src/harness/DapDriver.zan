@@ -1,0 +1,244 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+
+public class DbgStackFrame {
+    public int frameIndex;
+    public string functionName;
+    public string sourceFile;
+    public int lineNumber;
+    public string address;
+
+    public DbgStackFrame(int idx, string fn, string file, int line, string addr) {
+        this.frameIndex = idx;
+        this.functionName = fn;
+        this.sourceFile = file;
+        this.lineNumber = line;
+        this.address = addr;
+    }
+
+    public string ToJson() {
+        return "{\"frame\":" + this.frameIndex + "," +
+               "\"function\":\"" + EscapeJson(this.functionName) + "\"," +
+               "\"file\":\"" + EscapeJson(this.sourceFile) + "\"," +
+               "\"line\":" + this.lineNumber + "," +
+               "\"address\":\"" + EscapeJson(this.address) + "\"}";
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r");
+    }
+}
+
+public class DapDriver {
+    public static string ResolveDapPath() {
+        return ZanSdkLocator.ResolveDapPath();
+    }
+
+    public static string ResolveGdbPath() {
+        return ZanSdkLocator.ResolveGdbPath();
+    }
+
+    private static string ResolveNativeBatchDebugger(out bool isLldb) {
+        isLldb = false;
+        string gdb = ResolveGdbPath();
+        if (gdb != null && gdb.Length > 0) {
+            string lower = gdb.ToLower();
+            if (!lower.Contains("lldb") && File.Exists(gdb)) {
+                return gdb;
+            }
+        }
+        #if !WINDOWS
+        string[] lldbCandidates = new string[] {
+            "/usr/bin/lldb",
+            "/Library/Developer/CommandLineTools/usr/bin/lldb",
+            "/opt/homebrew/opt/llvm/bin/lldb",
+            "/usr/local/bin/lldb"
+        };
+        for (int i = 0; i < lldbCandidates.Length; i++) {
+            if (File.Exists(lldbCandidates[i])) {
+                isLldb = true;
+                return lldbCandidates[i];
+            }
+        }
+        #endif
+        if (gdb != null && gdb.Length > 0 && gdb.ToLower().Contains("lldb") && File.Exists("/usr/bin/lldb")) {
+            isLldb = true;
+            return "/usr/bin/lldb";
+        }
+        return gdb;
+    }
+
+    // 运行原生调试器 (macOS LLDB / Linux & Windows GDB) 进行非侵入式批处理源级回溯分析
+    // 专治空指针异常 (EXC_BAD_ACCESS / SIGSEGV / 0xC0000005) 与 ARC Use-After-Free 崩溃，杜绝智能体靠猜改代码
+    public static string RunGdbBacktrace(string workspaceRoot, string exePath, string programArgs) {
+        if (!File.Exists(exePath)) {
+            return "{\"ok\":false,\"error\":\"目标执行文件不存在: " + EscapeJson(exePath) + "\"}";
+        }
+
+        bool isLldb = false;
+        string dbg = ResolveNativeBatchDebugger(out isLldb);
+        string argsStr = (programArgs != null && programArgs.Trim().Length > 0) ? (" " + programArgs.Trim()) : "";
+        string cmd = "";
+        if (isLldb) {
+            cmd = SafeExec.EscapeArgument(dbg) + " --batch -o \"run\" -k \"bt\" -k \"register read\" -k \"quit\" -o \"quit\" -- " + SafeExec.EscapeArgument(exePath) + argsStr;
+        } else {
+            cmd = "\"" + dbg + "\" -batch -ex run -ex bt -ex \"info registers\" --args \"" + exePath + "\"" + argsStr;
+        }
+
+        ExecResult res = SafeExec.RunGateProbe(cmd, workspaceRoot);
+        string raw = res.stdout != null ? res.stdout : "";
+
+        List<DbgStackFrame> frames = ParseGdbBacktrace(raw);
+        bool crashed = raw.Contains("Program received signal") ||
+                       raw.Contains("0xc0000005") ||
+                       raw.Contains("SIGSEGV") ||
+                       raw.Contains("SIGABRT") ||
+                       raw.Contains("EXC_BAD_ACCESS") ||
+                       raw.Contains("EXC_BAD_INSTRUCTION") ||
+                       raw.Contains("EXC_ARITHMETIC") ||
+                       raw.Contains("stop reason = signal") ||
+                       raw.Contains("stop reason = EXC_");
+        bool isArcDead = raw.Contains("DEAD0000") || raw.Contains("dead0000");
+        string engine = isLldb ? "lldb" : "gdb";
+
+        string json = "{\"ok\":true,\"engine\":\"" + engine + "\",\"crashed\":" + (crashed ? "true" : "false") + "," +
+                      "\"arcDeadCheck\":" + (isArcDead ? "true" : "false") + "," +
+                      "\"exitCode\":" + res.exitCode + "," +
+                      "\"frames\":[";
+        for (int i = 0; i < frames.Count; i++) {
+            if (i > 0) json += ",";
+            json += frames[i].ToJson();
+        }
+        json += "],\"raw\":\"" + EscapeJson(raw) + "\"}";
+        return json;
+    }
+
+    private static int SafeParseLeadingInt(string s) {
+        if (s == null || s.Length == 0) return 0;
+        int val = 0;
+        bool any = false;
+        for (int i = 0; i < s.Length; i++) {
+            char ch = s[i];
+            if (ch >= '0' && ch <= '9') {
+                val = val * 10 + (ch - '0');
+                any = true;
+            } else if (any) {
+                break;
+            }
+        }
+        return val;
+    }
+
+    // 解析 GDB (#0 0x... in Func () at file:line) 与 macOS LLDB (* frame #0: 0x... Mod`Func at file:line:col) 栈帧
+    public static List<DbgStackFrame> ParseGdbBacktrace(string gdbOutput) {
+        List<DbgStackFrame> list = new List<DbgStackFrame>();
+        if (gdbOutput == null) return list;
+
+        List<string> lines = gdbOutput.Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i < lines.Count; i++) {
+            string l = lines[i].Trim();
+            if (l.StartsWith("*")) l = l.Substring(1).Trim();
+
+            // 格式 A: LLDB "frame #0: 0x0000000100003f20 App`Main at App.zan:12:5"
+            if (l.StartsWith("frame #")) {
+                try {
+                    int hashIdx = l.IndexOf('#');
+                    int colonAfterNum = l.IndexOf(':', hashIdx);
+                    if (colonAfterNum > hashIdx) {
+                        int frameNum = SafeParseLeadingInt(l.Substring(hashIdx + 1, colonAfterNum - hashIdx - 1));
+                        string rest = l.Substring(colonAfterNum + 1).Trim();
+                        string addr = "";
+                        int sp = rest.IndexOf(' ');
+                        if (sp > 0 && rest.StartsWith("0x")) {
+                            addr = rest.Substring(0, sp).Trim();
+                            rest = rest.Substring(sp + 1).Trim();
+                        }
+                        int atIdx = rest.IndexOf(" at ");
+                        string fn = atIdx > 0 ? rest.Substring(0, atIdx).Trim() : rest;
+                        int tick = fn.IndexOf('`');
+                        if (tick >= 0 && tick + 1 < fn.Length) fn = fn.Substring(tick + 1).Trim();
+                        string file = "";
+                        int line = 0;
+                        if (atIdx > 0) {
+                            string loc = rest.Substring(atIdx + 4).Trim();
+                            List<string> parts = loc.Split(':');
+                            if (parts.Count >= 2) {
+                                file = parts[0].Trim();
+                                line = SafeParseLeadingInt(parts[1].Trim());
+                            } else {
+                                file = loc;
+                            }
+                        }
+                        list.Add(new DbgStackFrame(frameNum, fn, file, line, addr));
+                    }
+                } catch (Exception) {}
+                continue;
+            }
+
+            // 格式 B: GDB "#0  0x... in Func () at file:line"
+            if (l.StartsWith("#") && l.Contains("in ")) {
+                try {
+                    int hashIdx = l.IndexOf('#');
+                    int spaceIdx = l.IndexOf(' ', hashIdx);
+                    int frameNum = 0;
+                    if (spaceIdx > hashIdx) {
+                        frameNum = SafeParseLeadingInt(l.Substring(hashIdx + 1, spaceIdx - hashIdx - 1).Trim());
+                    }
+
+                    int inIdx = l.IndexOf("in ");
+                    int atIdx = l.IndexOf(" at ");
+                    string fn = "";
+                    string file = "";
+                    int line = 0;
+                    string addr = "";
+
+                    if (inIdx > 0) {
+                        string prefix = l.Substring(0, inIdx).Trim();
+                        int addrSpace = prefix.LastIndexOf(' ');
+                        if (addrSpace > 0) addr = prefix.Substring(addrSpace + 1);
+
+                        if (atIdx > inIdx) {
+                            fn = l.Substring(inIdx + 3, atIdx - inIdx - 3).Trim();
+                            string fileAndLine = l.Substring(atIdx + 4).Trim();
+                            int colon = fileAndLine.LastIndexOf(':');
+                            if (colon > 0) {
+                                file = fileAndLine.Substring(0, colon).Trim();
+                                line = SafeParseLeadingInt(fileAndLine.Substring(colon + 1).Trim());
+                            } else {
+                                file = fileAndLine;
+                            }
+                        } else {
+                            fn = l.Substring(inIdx + 3).Trim();
+                        }
+                    }
+
+                    list.Add(new DbgStackFrame(frameNum, fn, file, line, addr));
+                } catch (Exception) {}
+            }
+        }
+        return list;
+    }
+
+    // 生成标准的 DAP (Debug Adapter Protocol) 调试配置文件
+    public static string GenerateDapConfig(string exePath, List<string> breakpoints) {
+        string json = "{\"type\":\"zan\",\"request\":\"launch\",\"name\":\"Debug Zan Target\"," +
+                      "\"program\":\"" + EscapeJson(exePath) + "\"," +
+                      "\"dapServer\":\"" + EscapeJson(ResolveDapPath()) + "\"," +
+                      "\"breakpoints\":[";
+        if (breakpoints != null) {
+            for (int i = 0; i < breakpoints.Count; i++) {
+                if (i > 0) json += ",";
+                json += "\"" + EscapeJson(breakpoints[i]) + "\"";
+            }
+        }
+        json += "]}";
+        return json;
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r");
+    }
+}

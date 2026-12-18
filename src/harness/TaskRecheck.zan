@@ -1,0 +1,229 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+// Only the most recent run belongs to this workspace. No test output goes to the WAL or chat.
+[ThreadSafe]
+internal sealed class TaskRecheck {
+    private weak ProjectInstance owner;
+    private TaskRecord task;
+    private TaskEvidence proof;
+    internal TaskAcceptance acceptance;
+    internal TaskEvidence candidate;
+    private int version;
+    private string dependencies = "";
+    private string ticket = "";
+    private string state = "";
+    private string message = "";
+    private string failure = "";
+    private int failureLine = 1;
+    private bool wordingReview = false;
+    private string output = "";
+    private CancellationTokenSource stop;
+
+    internal TaskRecheck(ProjectInstance owner) { this.owner = owner; }
+
+    internal bool Busy() { lock (this) { return state == "running"; } }
+
+    // Refuse conflicting operations at dispatch, before they can queue behind a long test process.
+    internal bool Blocks(string action) {
+        if (!Busy()) return false;
+        return action == "sync_tasks_md" || action == "retry_task" || action == "plan_project_dag" || action == "plan_task_steps" ||
+            action == "start_autopilot" || action == "toggle_auto_worker" || action == "tick_worker_pool" ||
+            action == "run_task_probe" || action == "execute_task_step" || action == "send_task_message" || action == "resolve_user_confirm" ||
+            action == "commit_disk" || action == "commit_selected_files" || action == "audit_vfs" || action == "review_changes" ||
+            action == "get_diff" || action == "zan_check" || action == "zan_test";
+    }
+
+    internal static string BusyReply() {
+        return "{\"ok\":false,\"busy\":true,\"error\":\"请先停止或等待任务复测结束\"}";
+    }
+
+    private bool Matches(TaskRecord current) {
+        return current != null && current == task && current.state == 3 && current.review.Length > 0 &&
+            current.reviewVersion == version && current.evidence == proof;
+    }
+
+    internal string Snapshot() {
+        ProjectInstance project = owner;
+        int id = 0;
+        lock (this) {
+            if (project == null || task == null) return "null";
+            id = task.id;
+        }
+        TaskRecord current = project.ledger.GetTask(id);
+        lock (this) {
+            if (task == null || (state != "running" && !Matches(current))) return "null";
+            JsonValue data = JsonValue.NewObject();
+            data.PutInt("id", task.id);
+            data.PutInt("version", version);
+            data.PutStr("ticket", ticket);
+            data.PutStr("state", state);
+            data.PutStr("message", message);
+            data.PutStr("failure", failure);
+            data.PutInt("failureLine", failureLine);
+            data.PutBool("wordingReview", wordingReview);
+            data.PutStr("output", output);
+            return data.ToJson();
+        }
+    }
+
+    internal string Request(JsonValue req) {
+        ProjectInstance project = owner;
+        if (project == null || AgentEngine.projectMgr.GetActiveProject() != project || req == null ||
+            req.Str("project", "") != project.id || req.Str("root", "") != project.rootPath) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        int id = req.Int("id", 0);
+        if (req.Str("mode", "") == "stop") {
+            lock (this) {
+                if (state != "running" || task == null || task.id != id || ticket != req.Str("ticket", "")) return "{\"ok\":false,\"error\":\"复测已结束\"}";
+                stop.Cancel();
+                message = "正在停止复测…";
+                return "{\"ok\":true}";
+            }
+        }
+        string blocked = SafeExec.WorkspaceBlock(project.rootPath);
+        if (blocked.Length > 0) return blocked;
+        if (req.Str("mode", "") != "start" || WorkbenchRouter.IsWorkspaceBusy() || AgentEngine.autopilotDaemonRunning) {
+            return "{\"ok\":false,\"error\":\"请等待当前运行、调试或托管结束\"}";
+        }
+        TaskRecord current = project.ledger.GetTask(id);
+        if (current == null || current.state != 3 || current.review.Length == 0 || current.reviewVersion != req.Int("version", -1)) {
+            return "{\"ok\":false,\"error\":\"复核版本已变化，请刷新后重试\"}";
+        }
+        TaskEvidence evidence = current.evidence;
+        if (evidence == null || evidence.limited || evidence.tests.Count == 0) return "{\"ok\":false,\"error\":\"缺少完整的关联测试记录\"}";
+        if (req.Str("entries", "") != string.Join("\n", evidence.tests)) return "{\"ok\":false,\"error\":\"关联测试清单已变化\"}";
+        if (!project.scheduler.AreDependenciesSatisfied(current)) return "{\"ok\":false,\"error\":\"请先复核并完成前置任务\"}";
+        lock (this) {
+            if (state == "running") return "{\"ok\":false,\"error\":\"已有复测正在运行\"}";
+            task = current;
+            proof = evidence;
+            candidate = evidence.Retain(true);
+            acceptance = new TaskAcceptance(current);
+            version = req.Int("version", -1);
+            ticket = Guid.New();
+            state = "running";
+            message = "正在核对磁盘版本…";
+            failure = "";
+            failureLine = 1;
+            wordingReview = false;
+            output = "";
+            stop = new CancellationTokenSource();
+            if (!Thread.Start(() => { Run(); })) {
+                state = "failed";
+                message = "无法启动复测";
+                stop.Dispose();
+                return "{\"ok\":false,\"error\":\"无法启动复测\"}";
+            }
+            return "{\"ok\":true}";
+        }
+    }
+
+    internal void Progress(int index, string path) {
+        lock (this) { message = "复测 " + (index + 1) + "/" + proof.tests.Count + " · " + path; }
+        AgentEngine.Broadcast("task_evidence_changed", "{}");
+    }
+
+    internal void VerifyFile(string path) {
+        ProjectInstance project = owner;
+        if (project == null || !proof.files.ContainsKey(path)) throw new IOException("测试的编译范围已改变，请重新验收 " + path);
+        string hash = proof.files[path];
+        if (hash == "-" || hash == "!" || TaskEvidence.Disk(project.rootPath, path) != hash) throw new IOException("文件缺失或已变化，请重新核对 " + path);
+    }
+
+    private static bool DraftConflict(ProjectInstance project, TaskEvidence evidence) {
+        foreach (string path in project.vfs.GetChangedPaths()) {
+            foreach (string tracked in evidence.files.Keys) if (path.ToLower() == tracked.ToLower()) return true;
+        }
+        return false;
+    }
+
+    private void Validate(ProjectInstance project, bool initial) {
+        if (EditorSaveBatch.Pending(project.rootPath)) throw new IOException("工程正在验证或有未完成的保存，请稍后重新复测");
+        if (AgentEngine.projectMgr.GetActiveProject() != project || !Matches(project.ledger.GetTask(task.id))) throw new IOException("项目或任务已变化，复测结果已作废");
+        if (project.document.Status(true).Length > 0) throw new IOException("请先同步 TASKS.md，再复测");
+        List<string> revisions = new List<string>();
+        if (!project.scheduler.CurrentDependencies(task, revisions)) throw new IOException("请先复核并完成前置任务");
+        if (initial) dependencies = string.Join(",", revisions);
+        else if (dependencies != string.Join(",", revisions)) throw new IOException("前置任务有变化，请重新复测");
+        foreach (string path in proof.files.Keys) {
+            if (proof.files[path] == "!" || TaskEvidence.Disk(project.rootPath, path) != proof.files[path]) throw new IOException("文件版本已变化，请重新核对 " + path);
+        }
+        if (DraftConflict(project, proof)) throw new IOException("请先处理关联草稿");
+    }
+
+    internal TaskEvidence VerifiedResult(TaskRecord current, string run) {
+        ProjectInstance project = owner;
+        lock (this) { if (project == null || state != "passed" || run != ticket || !Matches(current)) return null; }
+        if (EditorSaveBatch.Pending(project.rootPath)) return null;
+        List<string> revisions = new List<string>();
+        if (!project.scheduler.CurrentDependencies(current, revisions) || DraftConflict(project, current.evidence)) return null;
+        lock (this) { return state == "passed" && run == ticket && Matches(current) && dependencies == string.Join(",", revisions) ? candidate : null; }
+    }
+
+    private void Run() {
+        ProjectInstance project = owner;
+        string result = "failed";
+        string note = "复测未完成";
+        string failedPath = "";
+        int failedLine = 1;
+        string diagnostic = "";
+        bool wordingOnly = false;
+        try {
+            if (project == null) throw new IOException("工程已关闭");
+            JsonValue report = null;
+            Validate(project, true);
+            lock (SafeExec.vfsProbeLock) {
+                if (!stop.Token.IsCancellationRequested) report = RunPublishService.RunRecordedTests(project.rootPath, this, stop.Token, proof);
+            }
+            Validate(project, false);
+            if (report != null) {
+                int total = report.Int("total", 0);
+                int passed = report.Int("passed", 0);
+                JsonValue rows = report.Get("details");
+                if (total != proof.tests.Count || rows == null || !rows.IsArray() || rows.Count() != total) throw new IOException("测试结果不完整");
+                bool reviewable = true;
+                int reached = 0;
+                List<string> seen = new List<string>();
+                for (int i = 0; i < total; i++) {
+                    JsonValue row = rows.At(i);
+                    string file = row.Str("file", "");
+                    if (seen.Contains(file) || !proof.tests.Contains(file)) throw new IOException("测试入口不匹配");
+                    seen.Add(file);
+                    reached += row.Int("reached", 0);
+                    if (row.Bool("ok", false) && row.Str("stage", "") == "run" && row.Int("exitCode", -1) == 0) continue;
+                    if (!row.Bool("wordingReview", false)) reviewable = false;
+                    if (failedPath.Length == 0) {
+                        failedPath = file;
+                        failedLine = row.Int("line", 1);
+                        diagnostic = ContextEntry.Prefix(row.Str("output", ""), 1400);
+                    }
+                }
+                if (failedPath.Length == 0 && WorkerImpact.SuitePassed(report)) {
+                    result = "passed";
+                    note = "关联测试通过 " + passed + "/" + total + " · " + acceptance.Summary() + (reached > 0 ? " · 已执行 " + reached + " 条标记断言" : "") + "。请核对断言和未覆盖部分。";
+                } else {
+                    wordingOnly = reviewable && failedPath.Length > 0;
+                    note = wordingOnly ? "请核对新需求与测试断言" : "复测失败，通过 " + passed + "/" + total;
+                }
+            }
+        } catch (Exception ex) { note = ex.Message; }
+        finally {
+            string paths = string.Join("\n", proof.files.Keys);
+            lock (this) {
+                bool cancelled = stop.Token.IsCancellationRequested;
+                state = cancelled ? "cancelled" : result;
+                message = cancelled ? "复测已停止" : note;
+                failure = cancelled ? "" : failedPath;
+                failureLine = failedLine;
+                wordingReview = !cancelled && wordingOnly;
+                output = cancelled ? "" : diagnostic;
+                stop.Dispose();
+            }
+            if (project != null) project.verification.Schedule(true, paths);
+            AgentEngine.Broadcast("task_evidence_changed", "{}");
+        }
+    }
+}

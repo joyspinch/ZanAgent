@@ -1,0 +1,114 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Core.Binding;
+using Zan.Gui.Markup;
+using Zan.Gui.Markup.Forms;
+
+namespace ZanTodoDemo;
+
+public class TodoItem {
+    public string Title;
+    public bool Done;
+
+    public TodoItem(string title, bool done) {
+        this.Title = title;
+        this.Done = done;
+    }
+}
+
+[HtmlView("MainForm.html")]
+public partial class MainForm : Form {
+    public Signal<string> NewTaskTitle = new Signal<string>("");
+    public Signal<string> TotalText = new Signal<string>("3");
+    public Signal<string> DoneText = new Signal<string>("1");
+    public Signal<string> RateText = new Signal<string>("33%");
+    public Signal<string> BoardText = new Signal<string>("");
+    public Signal<string> StatusText = new Signal<string>("就绪 · 可点击上方按钮交互测试");
+
+    private List<TodoItem> items = new List<TodoItem>();
+
+    public void OnLoad() {
+        SeedDefaultTasks();
+        RefreshBoard("示例窗口加载完成");
+    }
+
+    private void SeedDefaultTasks() {
+        this.items.Clear();
+        this.items.Add(new TodoItem("搭建 Zan.Gui 流式布局窗口", true));
+        this.items.Add(new TodoItem("验证 AOT [HtmlView] 响应式绑定", false));
+        this.items.Add(new TodoItem("编译并运行原生 macOS 桌面程序", false));
+    }
+
+    private void RefreshBoard(string status) {
+        int total = this.items.Count;
+        int done = 0;
+        string lines = "";
+        for (int i = 0; i < total; i++) {
+            TodoItem it = this.items[i];
+            if (it.Done) done = done + 1;
+            string tag = it.Done ? "[已完成] " : "[进行中] ";
+            if (i > 0) lines = lines + "\n";
+            lines = lines + Convert.ToString(i + 1) + ". " + tag + it.Title;
+        }
+        if (total == 0) {
+            lines = "（暂无待办任务，请在上方输入框添加）";
+        }
+        int pct = total > 0 ? (done * 100 / total) : 0;
+        this.TotalText.Set(Convert.ToString(total));
+        this.DoneText.Set(Convert.ToString(done));
+        this.RateText.Set(Convert.ToString(pct) + "%");
+        this.BoardText.Set(lines);
+        this.StatusText.Set(status);
+        if (this.progRate != null) {
+            this.progRate.SetProp("value", Convert.ToString(pct));
+        }
+    }
+
+    public void OnAddTask() {
+        string title = this.NewTaskTitle.Get();
+        if (title == null) title = "";
+        title = title.Trim();
+        if (title.Length == 0) {
+            this.StatusText.Set("请先输入任务标题");
+            return;
+        }
+        this.items.Add(new TodoItem(title, false));
+        this.NewTaskTitle.Set("");
+        RefreshBoard("已添加任务: " + title);
+    }
+
+    public void OnCompleteNext() {
+        for (int i = 0; i < this.items.Count; i++) {
+            if (!this.items[i].Done) {
+                this.items[i].Done = true;
+                RefreshBoard("已完成: " + this.items[i].Title);
+                return;
+            }
+        }
+        this.StatusText.Set("所有任务均已完成");
+    }
+
+    public void OnClearCompleted() {
+        List<TodoItem> remain = new List<TodoItem>();
+        int removed = 0;
+        for (int i = 0; i < this.items.Count; i++) {
+            if (this.items[i].Done) removed = removed + 1;
+            else remain.Add(this.items[i]);
+        }
+        this.items = remain;
+        RefreshBoard("已清理 " + Convert.ToString(removed) + " 项已完成任务");
+    }
+
+    public void OnReset() {
+        SeedDefaultTasks();
+        RefreshBoard("已重置为默认示例任务");
+    }
+}
+
+class Program {
+    public static void Main() {
+        MainForm form = new MainForm();
+        form.Show();
+    }
+}

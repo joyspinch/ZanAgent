@@ -1,0 +1,561 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+public class KnowledgeSymbolItem {
+    public string name;
+    public string kind;
+    public string ns;
+    public string file;
+    public int line;
+    public string sig;
+    public string doc;
+    public string nameLow;
+    public string searchLow;
+
+    public KnowledgeSymbolItem(string name, string kind, string ns, string file, int line, string sig, string doc) {
+        this.name = name != null ? name : "";
+        this.kind = kind != null ? kind : "";
+        this.ns = ns != null ? ns : "";
+        this.file = file != null ? file : "";
+        this.line = line;
+        this.sig = sig != null ? sig : "";
+        this.doc = doc != null ? doc : "";
+        this.nameLow = this.name.ToLower();
+        this.searchLow = (this.name + " " + this.ns + " " + this.sig + " " + this.doc).ToLower();
+    }
+
+    public JsonValue ToJsonValue() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("name", this.name);
+        o.PutStr("kind", this.kind);
+        o.PutStr("ns", this.ns);
+        o.PutStr("file", this.file);
+        o.PutInt("line", this.line);
+        o.PutStr("sig", this.sig);
+        o.PutStr("doc", this.doc);
+        return o;
+    }
+}
+
+public class KnowledgeGalleryItem {
+    public string topic;
+    public string kind;
+    public string path;
+    public string summary;
+    public string filesText;
+    public string searchLow;
+
+    public KnowledgeGalleryItem(string topic, string kind, string path, string summary, string filesText) {
+        this.topic = topic != null ? topic : "";
+        this.kind = kind != null ? kind : "";
+        this.path = path != null ? path : "";
+        this.summary = summary != null ? summary : "";
+        this.filesText = filesText != null ? filesText : "";
+        this.searchLow = (this.topic + " " + this.kind + " " + this.path + " " + this.summary + " " + this.filesText).ToLower();
+    }
+
+    public JsonValue ToJsonValue() {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("topic", this.topic);
+        o.PutStr("kind", this.kind);
+        o.PutStr("path", this.path);
+        o.PutStr("summary", this.summary);
+        o.PutStr("files", this.filesText);
+        return o;
+    }
+}
+
+public class KnowledgeIndex {
+    private object loadLock = new object();
+    private bool loaded = false;
+    private string symbolsPath = "";
+    private string galleryPath = "";
+    private List<KnowledgeSymbolItem> symbols = new List<KnowledgeSymbolItem>();
+    private List<KnowledgeGalleryItem> gallery = new List<KnowledgeGalleryItem>();
+
+    public string GetSymbolsPath() { return this.symbolsPath; }
+    public string GetGalleryPath() { return this.galleryPath; }
+    public int GetSymbolCount() { EnsureLoaded(); return this.symbols.Count; }
+    public int GetGalleryCount() { EnsureLoaded(); return this.gallery.Count; }
+
+    public void Clear() {
+        lock (this.loadLock) {
+            this.symbols.Clear();
+            this.gallery.Clear();
+            this.loaded = false;
+        }
+    }
+
+    public void EnsureLoaded() {
+        if (this.loaded) return;
+        lock (this.loadLock) {
+            if (this.loaded) return;
+
+            string symP = ZanSdkLocator.ResolveKnowledgePath();
+            if (symP != null && symP.Length > 0 && File.Exists(symP)) {
+                this.symbolsPath = symP.Replace("\\", "/");
+                LoadSymbolsFile(this.symbolsPath);
+            }
+
+            string galP = ResolveGalleryPath(this.symbolsPath);
+            if (galP != null && galP.Length > 0 && File.Exists(galP)) {
+                this.galleryPath = galP.Replace("\\", "/");
+                LoadGalleryFile(this.galleryPath);
+            }
+
+            string pkgP = ResolveSiblingKnowledgeFile(this.symbolsPath, "packages-catalog.json");
+            if (pkgP != null && pkgP.Length > 0 && File.Exists(pkgP)) {
+                LoadPackagesCatalogFile(pkgP.Replace("\\", "/"));
+            }
+
+            this.loaded = true;
+        }
+    }
+
+    private static string ResolveSiblingKnowledgeFile(string symPath, string fileName) {
+        if (symPath != null && symPath.Length > 0) {
+            string dir = Path.GetDirectoryName(symPath);
+            if (dir != null && dir.Length > 0) {
+                string cand = dir.Replace("\\", "/") + "/" + fileName;
+                if (File.Exists(cand)) return cand;
+            }
+        }
+        string sdkRoot = ZanSdkLocator.ResolveSdkRoot();
+        if (sdkRoot != null && sdkRoot.Length > 0) {
+            string[] cands = new string[] {
+                sdkRoot + "/build/knowledge/" + fileName,
+                sdkRoot + "/knowledge/" + fileName
+            };
+            for (int i = 0; i < cands.Length; i++) {
+                if (File.Exists(cands[i])) return cands[i];
+            }
+        }
+        return "";
+    }
+
+    private static string ResolveGalleryPath(string symPath) {
+        return ResolveSiblingKnowledgeFile(symPath, "gallery.json");
+    }
+
+    private void LoadSymbolsFile(string path) {
+        try {
+            string raw = File.ReadAllText(path);
+            if (raw == null || raw.Length == 0) return;
+            JsonValue arr = JsonValue.ParseLenient(raw);
+            if (arr == null || !arr.IsArray()) return;
+            for (int i = 0; i < arr.Count(); i++) {
+                JsonValue item = arr.At(i);
+                if (item == null || !item.IsObject()) continue;
+                string name = item.Str("name", "");
+                if (name.Length == 0) continue;
+                this.symbols.Add(new KnowledgeSymbolItem(
+                    name,
+                    item.Str("kind", ""),
+                    item.Str("ns", ""),
+                    item.Str("file", ""),
+                    item.Int("line", 0),
+                    item.Str("sig", ""),
+                    item.Str("doc", "")
+                ));
+            }
+        } catch (Exception ex) {}
+    }
+
+    private void LoadGalleryFile(string path) {
+        try {
+            string raw = File.ReadAllText(path);
+            if (raw == null || raw.Length == 0) return;
+            JsonValue root = JsonValue.ParseLenient(raw);
+            if (root == null || !root.IsObject()) return;
+            JsonValue entries = root.Get("entries");
+            if (entries == null || !entries.IsArray()) return;
+            for (int i = 0; i < entries.Count(); i++) {
+                JsonValue ent = entries.At(i);
+                if (ent == null || !ent.IsObject()) continue;
+                string topic = ent.Str("topic", "");
+                if (topic.Length == 0) continue;
+                string filesText = "";
+                JsonValue filesArr = ent.Get("files");
+                if (filesArr != null && filesArr.IsArray()) {
+                    for (int f = 0; f < filesArr.Count(); f++) {
+                        if (f > 0) filesText += ", ";
+                        filesText += filesArr.At(f).AsString("");
+                    }
+                }
+                this.gallery.Add(new KnowledgeGalleryItem(
+                    topic,
+                    ent.Str("kind", ""),
+                    ent.Str("path", ""),
+                    ent.Str("summary", ""),
+                    filesText
+                ));
+            }
+        } catch (Exception ex) {}
+    }
+
+    private void LoadPackagesCatalogFile(string path) {
+        try {
+            string raw = File.ReadAllText(path);
+            if (raw == null || raw.Length == 0) return;
+            int arrIdx = raw.IndexOf('[');
+            if (arrIdx > 0) raw = raw.Substring(arrIdx);
+            JsonValue arr = JsonValue.ParseLenient(raw);
+            if (arr == null || !arr.IsArray()) return;
+            for (int i = 0; i < arr.Count(); i++) {
+                JsonValue ent = arr.At(i);
+                if (ent == null || !ent.IsObject()) continue;
+                string name = ent.Str("name", "");
+                if (name.Length == 0) continue;
+                string desc = ent.Str("description", "");
+                string nsJoined = "";
+                JsonValue nsArr = ent.Get("namespaces");
+                if (nsArr != null && nsArr.IsArray()) {
+                    for (int k = 0; k < nsArr.Count(); k++) {
+                        if (k > 0) nsJoined += ", ";
+                        nsJoined += nsArr.At(k).AsString("");
+                    }
+                }
+                this.symbols.Add(new KnowledgeSymbolItem(
+                    name,
+                    "package",
+                    nsJoined,
+                    "packages/" + name + "/zan.pkg",
+                    1,
+                    nsJoined,
+                    desc
+                ));
+            }
+        } catch (Exception ex) {}
+    }
+
+    public JsonValue Search(string query, int maxSymbols, int maxGallery) {
+        EnsureLoaded();
+        if (maxSymbols <= 0) maxSymbols = 12;
+        if (maxGallery <= 0) maxGallery = 6;
+
+        string q = query != null ? query.Trim() : "";
+        List<string> terms = SplitTerms(q);
+
+        JsonValue symHits = JsonValue.NewArray();
+        JsonValue galHits = JsonValue.NewArray();
+
+        if (terms.Count == 0) {
+            for (int i = 0; i < this.gallery.Count && galHits.Count() < maxGallery; i++) {
+                galHits.Append(this.gallery[i].ToJsonValue());
+            }
+            for (int i = 0; i < this.symbols.Count && symHits.Count() < maxSymbols; i++) {
+                if (this.symbols[i].kind == "class" || this.symbols[i].kind == "struct") {
+                    symHits.Append(this.symbols[i].ToJsonValue());
+                }
+            }
+            for (int i = 0; i < this.symbols.Count && symHits.Count() < maxSymbols; i++) {
+                if (this.symbols[i].kind == "package") {
+                    symHits.Append(this.symbols[i].ToJsonValue());
+                }
+            }
+        } else {
+            List<LspSymbolInfo> liveSdkHits = LspDriver.LookupOfficialSymbols(q, maxSymbols / 2 + 2);
+            for (int i = 0; i < liveSdkHits.Count && symHits.Count() < maxSymbols; i++) {
+                LspSymbolInfo s = liveSdkHits[i];
+                KnowledgeSymbolItem item = new KnowledgeSymbolItem(s.name, s.kind, s.ns, s.file, s.line, s.signature, s.doc);
+                symHits.Append(item.ToJsonValue());
+            }
+            int remain = maxSymbols - symHits.Count();
+            if (remain > 0) {
+                SearchSymbolsScored(terms, remain, symHits);
+            }
+            SearchGalleryScored(terms, maxGallery, galHits);
+        }
+
+        JsonValue res = JsonValue.NewObject();
+        res.PutBool("ok", true);
+        res.PutStr("query", q);
+        res.PutInt("totalSymbols", this.symbols.Count);
+        res.PutInt("totalGallery", this.gallery.Count);
+        res.PutStr("symbolsPath", this.symbolsPath);
+        res.PutStr("galleryPath", this.galleryPath);
+        res.Put("symbols", symHits);
+        res.Put("gallery", galHits);
+        return res;
+    }
+
+    private void SearchSymbolsScored(List<string> terms, int maxResults, JsonValue outArr) {
+        List<KnowledgeSymbolItem> bestItems = new List<KnowledgeSymbolItem>();
+        List<int> bestScores = new List<int>();
+        string primary = terms[0];
+        KnowledgeSymbolItem owner = null;
+        string suffix = primary;
+        if (terms.Count > 1 && !primary.Contains(".")) {
+            string joined = "";
+            string dotted = "";
+            for (int i = 1; i < terms.Count; i++) {
+                joined += terms[i];
+                dotted += (i > 1 ? "." : "") + terms[i];
+            }
+            if (joined == primary) suffix = dotted;
+        }
+
+        for (int i = 0; i < this.symbols.Count; i++) {
+            KnowledgeSymbolItem it = this.symbols[i];
+            int score = 0;
+            if (it.nameLow == primary) {
+                score += 200;
+            } else if (it.nameLow.EndsWith("." + primary)) {
+                score += 160;
+            } else if (it.nameLow.StartsWith(primary)) {
+                score += 110;
+            } else if (it.nameLow.Contains(primary)) {
+                score += 75;
+            }
+
+            // A partial type can fill every remaining slot with declarations.
+            // Keep one slot for a catalog package exporting this namespace.
+            if (it.kind == "package" && owner == null && (maxResults > 1 || outArr.Count() > 0)) {
+                string namespaces = "." + it.ns.ToLower().Replace(", ", ",") + ",";
+                if (namespaces.Contains("." + suffix + ",")) {
+                    owner = it;
+                    continue;
+                }
+            }
+            for (int t = 0; t < terms.Count; t++) {
+                string tm = terms[t];
+                if (tm.Length < 2) continue;
+                if (it.nameLow.Contains(tm)) {
+                    score += 30;
+                } else if (it.searchLow.Contains(tm)) {
+                    score += 12;
+                }
+            }
+
+            if (score <= 0) continue;
+            if (it.sig.Length > 0) score += 5;
+
+            InsertTopSymbol(bestItems, bestScores, it, score, maxResults);
+        }
+
+        int limit = owner == null ? maxResults : maxResults - 1;
+        for (int i = 0; i < bestItems.Count && i < limit; i++) {
+            outArr.Append(bestItems[i].ToJsonValue());
+        }
+        if (owner != null) outArr.Append(owner.ToJsonValue());
+    }
+
+    private static void InsertTopSymbol(List<KnowledgeSymbolItem> items, List<int> scores, KnowledgeSymbolItem cand, int score, int cap) {
+        int pos = items.Count;
+        for (int i = 0; i < items.Count; i++) {
+            if (score > scores[i]) {
+                pos = i;
+                break;
+            }
+        }
+        if (pos >= cap) return;
+        items.Insert(pos, cand);
+        scores.Insert(pos, score);
+        if (items.Count > cap) {
+            items.RemoveAt(items.Count - 1);
+            scores.RemoveAt(scores.Count - 1);
+        }
+    }
+
+    private void SearchGalleryScored(List<string> terms, int maxResults, JsonValue outArr) {
+        List<KnowledgeGalleryItem> bestItems = new List<KnowledgeGalleryItem>();
+        List<int> bestScores = new List<int>();
+
+        for (int i = 0; i < this.gallery.Count; i++) {
+            KnowledgeGalleryItem it = this.gallery[i];
+            int score = 0;
+            string topicLow = it.topic.ToLower();
+            string kindLow = it.kind.ToLower();
+            for (int t = 0; t < terms.Count; t++) {
+                string tm = terms[t];
+                if (tm.Length < 2) continue;
+                if (topicLow == tm) score += 120;
+                else if (topicLow.Contains(tm)) score += 60;
+                else if (kindLow.Contains(tm)) score += 35;
+                else if (it.searchLow.Contains(tm)) score += 18;
+            }
+            if (score <= 0) continue;
+
+            int pos = bestItems.Count;
+            for (int k = 0; k < bestItems.Count; k++) {
+                if (score > bestScores[k]) {
+                    pos = k;
+                    break;
+                }
+            }
+            if (pos < maxResults) {
+                bestItems.Insert(pos, it);
+                bestScores.Insert(pos, score);
+                if (bestItems.Count > maxResults) {
+                    bestItems.RemoveAt(bestItems.Count - 1);
+                    bestScores.RemoveAt(bestScores.Count - 1);
+                }
+            }
+        }
+
+        for (int i = 0; i < bestItems.Count; i++) {
+            outArr.Append(bestItems[i].ToJsonValue());
+        }
+    }
+
+    public static List<string> SplitTerms(string query) {
+        List<string> terms = new List<string>();
+        if (query == null || query.Length == 0) return terms;
+        string cleanedRaw = query
+            .Replace(",", " ").Replace(";", " ").Replace("(", " ").Replace(")", " ")
+            .Replace("[", " ").Replace("]", " ").Replace("{", " ").Replace("}", " ")
+            .Replace("\"", " ").Replace("'", " ").Replace(":", " ").Replace("\n", " ")
+            .Replace("\r", " ").Replace("\t", " ").Replace("`", " ");
+        List<string> raw = cleanedRaw.Split(' ');
+        for (int i = 0; i < raw.Count; i++) {
+            string orig = raw[i].Trim();
+            string s = orig.ToLower();
+            if (s.Length < 2) continue;
+            if (!terms.Contains(s)) terms.Add(s);
+            if (s.Contains(".")) {
+                List<string> sub = s.Split('.');
+                for (int k = 0; k < sub.Count; k++) {
+                    string pt = sub[k].Trim();
+                    if (pt.Length >= 2 && !terms.Contains(pt) && terms.Count < 16) {
+                        terms.Add(pt);
+                    }
+                }
+            }
+            if (orig.Contains("_")) {
+                List<string> usub = orig.ToLower().Split('_');
+                for (int k = 0; k < usub.Count; k++) {
+                    string pt = usub[k].Trim();
+                    if (pt.Length >= 2 && !terms.Contains(pt) && terms.Count < 16) {
+                        terms.Add(pt);
+                    }
+                }
+            }
+            AddCamelSubTerms(orig, terms);
+            if (terms.Count >= 16) break;
+        }
+        return terms;
+    }
+
+    private static void AddCamelSubTerms(string token, List<string> terms) {
+        if (token == null || token.Length < 3) return;
+        int start = 0;
+        for (int i = 1; i < token.Length; i++) {
+            char prev = token[i - 1];
+            char cur = token[i];
+            bool prevLower = prev >= 'a' && prev <= 'z';
+            bool curUpper = cur >= 'A' && cur <= 'Z';
+            if (prevLower && curUpper) {
+                string part = token.Substring(start, i - start).ToLower();
+                if (part.Length >= 2 && !terms.Contains(part) && terms.Count < 16) {
+                    terms.Add(part);
+                }
+                start = i;
+            }
+        }
+        if (start > 0 && start < token.Length) {
+            string tail = token.Substring(start).ToLower();
+            if (tail.Length >= 2 && !terms.Contains(tail) && terms.Count < 16) {
+                terms.Add(tail);
+            }
+        }
+    }
+
+    public JsonValue BuildGroundedBundle(string query, string filePath, string content, int cursorLine, JsonValue diags) {
+        EnsureLoaded();
+
+        // 从用户问题、LSP 诊断和光标周边代码提取检索关键词
+        JsonValue bundle = JsonValue.NewObject();
+        string snippet = ExtractLineWindow(content, cursorLine, 35, bundle);
+        string diagText = FormatDiagnosticsText(diags);
+        string combinedQuery = (query != null ? query : "") + " " + diagText + " " + ExtractCodeIdentifiers(snippet);
+        JsonValue hits = Search(combinedQuery, 10, 4);
+
+        bundle.PutStr("filePath", filePath != null ? filePath : "");
+        bundle.PutInt("cursorLine", cursorLine);
+        bundle.PutStr("snippet", snippet);
+        bundle.PutStr("diagnosticsText", diagText);
+        bundle.PutInt("diagCount", diags != null && diags.IsArray() ? diags.Count() : 0);
+        bundle.Put("symbols", hits.Get("symbols"));
+        bundle.Put("gallery", hits.Get("gallery"));
+        bundle.PutInt("totalSymbols", this.symbols.Count);
+        bundle.PutInt("totalGallery", this.gallery.Count);
+        return bundle;
+    }
+
+    public static string ExtractLineWindow(string content, int cursorLine1Based, int radius, JsonValue bounds = null) {
+        if (content == null || content.Length == 0) return "";
+        List<string> lines = content.Replace("\r\n", "\n").Split('\n');
+        int total = lines.Count;
+        if (total == 0) return "";
+        int center = cursorLine1Based > 0 ? (cursorLine1Based - 1) : 0;
+        if (center >= total) center = total - 1;
+        int start = center - radius;
+        if (start < 0) start = 0;
+        int end = center + radius;
+        if (end >= total) end = total - 1;
+
+        string outStr = "";
+        for (int i = start; i <= end; i++) {
+            outStr += (i + 1).ToString() + ": " + lines[i] + "\n";
+            if (bounds != null) {
+                if (i == start) bounds.PutInt("snippetFirst", start + 1);
+                if (i == end || outStr.Length > 3600) {
+                    bounds.PutInt("snippetLast", i + 1);
+                    bounds.PutBool("snippetCut", i < end);
+                }
+            }
+            if (outStr.Length > 3600) break;
+        }
+        return outStr;
+    }
+
+    public static string FormatDiagnosticsText(JsonValue diags) {
+        if (diags == null || !diags.IsArray() || diags.Count() == 0) return "";
+        string outStr = "";
+        int cap = diags.Count() > 12 ? 12 : diags.Count();
+        for (int i = 0; i < cap; i++) {
+            JsonValue d = diags.At(i);
+            if (d == null || !d.IsObject()) continue;
+            int ln = 1;
+            int col = 1;
+            JsonValue range = d.Get("range");
+            if (range != null && range.IsObject()) {
+                JsonValue st = range.Get("start");
+                if (st != null && st.IsObject()) {
+                    ln = st.Int("line", 0) + 1;
+                    col = st.Int("character", 0) + 1;
+                }
+            }
+            string code = d.Str("code", "");
+            string msg = d.Str("message", "");
+            outStr += "L" + ln + ":" + col + (code.Length > 0 ? (" [" + code + "]") : "") + " " + msg + "\n";
+        }
+        return outStr;
+    }
+
+    private static string ExtractCodeIdentifiers(string code) {
+        if (code == null || code.Length == 0) return "";
+        string normalized = code
+            .Replace("(", " ").Replace(")", " ").Replace("{", " ").Replace("}", " ")
+            .Replace(";", " ").Replace(",", " ").Replace("=", " ").Replace("<", " ")
+            .Replace(">", " ").Replace("[", " ").Replace("]", " ").Replace("\"", " ")
+            .Replace("\n", " ").Replace("\r", " ").Replace("\t", " ");
+        List<string> toks = normalized.Split(' ');
+        string outStr = "";
+        int added = 0;
+        for (int i = 0; i < toks.Count; i++) {
+            string t = toks[i].Trim();
+            if (t.Length < 3 || t.Length > 48) continue;
+            // 优先保留类型名、包名或带点号的调用
+            string first = t.Substring(0, 1);
+            if (t.Contains(".") || (first == first.ToUpper() && first != first.ToLower())) {
+                outStr += " " + t;
+                added++;
+                if (added >= 18) break;
+            }
+        }
+        return outStr;
+    }
+}

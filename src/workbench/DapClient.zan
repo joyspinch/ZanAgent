@@ -1,0 +1,1053 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using System.Diagnostics;
+using Zan.Json;
+
+public delegate void DapOutputCallback(string category, string text);
+public delegate void DapStoppedCallback(string snapshotJson);
+public delegate void DapTerminatedCallback(int exitCode);
+public delegate void DapStatusCallback(string statusJson);
+
+public class DapClient {
+    RpcStdioTransport rpc;
+    string workspaceRoot;
+    string targetSource;
+    string programArgs;
+    string builtExePath;
+    string debugDir = "";
+    bool launchPending = false;
+    bool finishing = false;
+    bool rebuilding = false;
+    int buildId = 0;
+    bool stopOnEntry;
+    bool compiling;
+    bool running;
+    bool paused;
+    string lastError;
+    string lastStopReason;
+    int currentThreadId;
+    int currentFrameId;
+    JsonValue cachedFrames;
+    JsonValue cachedLocals;
+    List<string> recentOutputs;
+    Dictionary<string, JsonValue> breakpointsByFile;
+    object stateLock;
+    object frameLock;
+    int stopId;
+    int frameVersion;
+    int localsReference;
+    string debugTypes;
+    int revision;
+    string localsError;
+    JsonValue breakpointResults;
+
+    public DapOutputCallback OnOutput;
+    public DapStoppedCallback OnStopped;
+    public DapTerminatedCallback OnTerminated;
+    public DapStatusCallback OnStatusChanged;
+
+    static DapClient activeInstance;
+
+    public DapClient() {
+        activeInstance = this;
+        this.rpc = new RpcStdioTransport();
+        this.workspaceRoot = "";
+        this.targetSource = "";
+        this.programArgs = "";
+        this.builtExePath = "";
+        this.stopOnEntry = false;
+        this.compiling = false;
+        this.running = false;
+        this.paused = false;
+        this.lastError = "";
+        this.lastStopReason = "";
+        this.currentThreadId = 1;
+        this.currentFrameId = 0;
+        this.cachedFrames = JsonValue.NewArray();
+        this.cachedLocals = JsonValue.NewArray();
+        this.recentOutputs = new List<string>();
+        this.breakpointsByFile = new Dictionary<string, JsonValue>();
+        this.stateLock = new object();
+        this.frameLock = new object();
+        this.stopId = 0;
+        this.frameVersion = 0;
+        this.localsReference = 0;
+        this.debugTypes = "{}";
+        this.revision = 0;
+        this.localsError = "";
+        this.breakpointResults = JsonValue.NewObject();
+
+        this.rpc.OnMessage = DispatchActiveEvent;
+        this.rpc.OnLog = DispatchActiveLog;
+    }
+
+    static void DispatchActiveEvent(JsonValue msg) {
+        if (activeInstance != null) activeInstance.HandleServerEvent(msg);
+    }
+
+    static void DispatchActiveLog(string line) {
+        if (activeInstance != null) activeInstance.EmitOutput("stderr", line + "\n");
+    }
+
+    static void LaunchWorkerProc() {
+        if (activeInstance != null) activeInstance.RunLaunchWorker();
+    }
+
+    static void SnapshotWorkerProc() {
+        if (activeInstance != null) activeInstance.FetchStoppedSnapshot();
+    }
+
+    public bool IsRunning() {
+        lock (this.stateLock) {
+            return this.finishing || this.compiling || (this.running && this.rpc.IsRunning());
+        }
+    }
+
+    public string GetStatusJson() {
+        JsonValue doc = JsonValue.NewObject();
+        lock (this.stateLock) {
+            doc.PutBool("finishing", this.finishing);
+            doc.PutBool("compiling", this.compiling);
+            doc.PutBool("rebuilding", this.rebuilding);
+            doc.PutInt("buildId", this.buildId);
+            doc.PutBool("running", this.running && this.rpc.IsRunning());
+            doc.PutBool("paused", this.paused && this.running && this.rpc.IsRunning());
+            doc.PutInt("stopId", this.stopId);
+            doc.PutInt("frameVersion", this.frameVersion);
+            doc.PutInt("revision", this.revision);
+            doc.PutStr("localsError", this.localsError);
+            doc.Put("breakpointResults", this.breakpointResults);
+            doc.PutStr("workspaceRoot", this.workspaceRoot);
+            doc.PutStr("builtExe", this.builtExePath);
+            doc.PutStr("dapPath", ZanSdkLocator.ResolveDapPath());
+            doc.PutStr("stopReason", this.lastStopReason);
+            doc.PutInt("threadId", this.currentThreadId);
+            doc.PutInt("frameId", this.currentFrameId);
+            doc.PutStr("lastError", this.lastError);
+            doc.Put("frames", this.cachedFrames != null ? this.cachedFrames : JsonValue.NewArray());
+            doc.Put("locals", this.cachedLocals != null ? this.cachedLocals : JsonValue.NewArray());
+            return doc.ToJson();
+        }
+    }
+
+    void NotifyStatus() {
+        if (this.OnStatusChanged != null) {
+            try { this.OnStatusChanged(GetStatusJson()); } catch (Exception ex) {}
+        }
+    }
+
+    void EmitOutput(string category, string text) {
+        if (text == null || text.Length == 0) return;
+        lock (this.stateLock) {
+            this.recentOutputs.Add(text);
+            if (this.recentOutputs.Count > 400) this.recentOutputs.RemoveAt(0);
+        }
+        if (this.OnOutput != null) {
+            try { this.OnOutput(category, text); } catch (Exception ex) {}
+        }
+    }
+
+    public void ClearBreakpoints() {
+        lock (this.stateLock) {
+            this.breakpointsByFile = new Dictionary<string, JsonValue>();
+        }
+    }
+
+    public void StoreBreakpoints(string filePath, JsonValue specs) {
+        string norm = LspClient.NormalizePath(filePath);
+        if (norm.Length == 0) return;
+        lock (this.stateLock) { this.breakpointsByFile[norm] = specs; }
+    }
+
+    // setBreakpoints replaces the entire file. A suggestion may only add one
+    // unconditional point to exactly the list currently owned by this session.
+    public string AddSuggestedBreakpoint(string filePath, JsonValue previous, JsonValue origin, int line) {
+        string stale = "{\"ok\":false,\"error\":\"暂停现场、源码或断点列表已改变，请重新检查\"}";
+        if (origin == null || !origin.IsObject() || line <= 0) return stale;
+        string norm = LspClient.NormalizePath(filePath);
+        lock (this.frameLock) {
+            if (!this.rpc.IsRunning() || !MatchesFrame(origin)) return stale;
+            int at = origin.Int("line", 0);
+            lock (this.stateLock) {
+                if (this.compiling || this.workspaceRoot != origin.Str("workspaceRoot", "") || this.buildId != origin.Int("buildId", -1) ||
+                    line == at || line < at - 2 || line > at + 2) return stale;
+                bool found = false;
+                for (int i = 0; i < this.cachedFrames.Count(); i++) {
+                    JsonValue f = this.cachedFrames.At(i);
+                    if (f.Int("id", -1) == this.currentFrameId && f.Int("line", 0) == at &&
+                        f.Str("path", "") == origin.Str("path", "") && f.Str("path", "") == ToRelativePath(norm)) found = true;
+                }
+                if (!found) return stale;
+                JsonValue active = this.breakpointsByFile.ContainsKey(norm) ? this.breakpointsByFile[norm] : JsonValue.NewArray();
+                if (active.ToJson() != previous.ToJson()) return stale;
+            }
+            try {
+                if (!File.Exists(norm) || File.GetSize(norm) > 1048576) return stale;
+                string disk = File.ReadAllText(norm);
+                if (Convert.ToString(SharedTable.Hash(disk)) != origin.Str("sourceHash", "")) return stale;
+                List<string> rows = disk.Split('\n');
+                if (line > rows.Count || rows[line - 1].Length > 400 || rows[line - 1].Trim().Length == 0) return stale;
+            } catch (Exception ex) { return stale; }
+            JsonValue next = JsonValue.NewArray();
+            JsonValue point = JsonValue.NewObject();
+            point.PutInt("line", line);
+            int added = -1;
+            for (int j = 0; j < previous.Count(); j++) {
+                JsonValue old = previous.At(j);
+                int existing = old.Int("line", 0);
+                if (existing == line) return stale;
+                if (existing > line && added < 0) { added = j; next.Append(point); }
+                next.Append(old);
+            }
+            if (added < 0) { added = next.Count(); next.Append(point); }
+            if (!MatchesFrame(origin) || this.compiling) return stale;
+            JsonValue result = SendSetBreakpointsRequest(norm, next, true);
+            JsonValue body = result != null && result.Bool("success", false) ? result.Get("body") : null;
+            JsonValue answers = body != null ? body.Get("breakpoints") : null;
+            bool confirmed = answers != null && answers.IsArray() && answers.Count() == next.Count();
+            for (int k = 0; confirmed && k < next.Count(); k++) {
+                JsonValue answer = answers.At(k);
+                confirmed = answer != null && answer.Bool("verified", false) && (k != added || answer.Int("line", line) == line);
+            }
+            if (!confirmed) {
+                if (MatchesFrame(origin)) SendSetBreakpointsRequest(norm, previous, true);
+                NotifyStatus();
+                return "{\"ok\":false,\"error\":\"调试器未确认该行，已请求恢复原断点，请核对断点列表\"}";
+            }
+            StoreBreakpoints(norm, next);
+            NotifyStatus();
+            return "{\"ok\":true}";
+        }
+    }
+
+    public JsonValue SetBreakpointsLive(string filePath, JsonValue specs) {
+        lock (this.frameLock) { return UpdateLivePoints(filePath, specs); }
+    }
+
+    JsonValue UpdateLivePoints(string filePath, JsonValue specs) {
+        StoreBreakpoints(filePath, specs);
+        string norm = LspClient.NormalizePath(filePath);
+        if (this.compiling || !this.rpc.IsRunning() || !this.running || !this.paused) {
+            JsonValue offline = JsonValue.NewObject();
+            offline.PutBool("ok", true);
+            offline.PutBool("queued", true);
+            return offline;
+        }
+        JsonValue response = SendSetBreakpointsRequest(norm, specs, true);
+        NotifyStatus();
+        return response;
+    }
+
+    JsonValue SendSetBreakpointsRequest(string filePath, JsonValue bpArr, bool live) {
+        int seq = this.rpc.NextId();
+        JsonValue src = JsonValue.NewObject();
+        src.PutStr("path", filePath);
+
+        JsonValue args = JsonValue.NewObject();
+        args.Put("source", src);
+        args.Put("breakpoints", bpArr);
+
+        JsonValue req = JsonValue.NewObject();
+        req.PutInt("seq", seq);
+        req.PutStr("type", "request");
+        req.PutStr("command", "setBreakpoints");
+        req.Put("arguments", args);
+
+        JsonValue response = this.rpc.Request("dap:" + seq, req, 4000);
+        JsonValue body = response != null && response.Bool("success", false) ? response.Get("body") : null;
+        JsonValue answers = body != null ? body.Get("breakpoints") : null;
+        JsonValue results = JsonValue.NewArray();
+        for (int i = 0; i < bpArr.Count(); i++) {
+            JsonValue spec = bpArr.At(i);
+            JsonValue answer = answers != null && answers.IsArray() && i < answers.Count() ? answers.At(i) : null;
+            JsonValue item = JsonValue.NewObject();
+            item.PutInt("line", spec.Int("line", 0));
+            item.PutStr("condition", spec.Str("condition", ""));
+            item.PutStr("logMessage", spec.Str("logMessage", ""));
+            item.PutBool("live", live);
+            item.PutBool("verified", answer != null && answer.Bool("verified", false));
+            item.PutInt("resolvedLine", answer != null ? answer.Int("line", 0) : 0);
+            string err = response != null ? response.Str("message", "调试器未确认") : "断点请求超时";
+            item.PutStr("message", answer != null ? answer.Str("message", "") : err);
+            results.Append(item);
+        }
+        lock (this.stateLock) {
+            this.breakpointResults.Put(ToRelativePath(filePath), results);
+            this.revision++;
+        }
+        return response;
+    }
+
+    public bool StartDebugAsync(string root, string targetSrc, string argsStr, bool stopEntry,
+        Dictionary<string, JsonValue> points = null, int restartStop = -1) {
+        lock (this.stateLock) {
+            if (this.launchPending || this.compiling || this.finishing) return false;
+            if (restartStop >= 0) {
+                if (!this.running || !this.paused || !this.rpc.IsRunning() || restartStop != this.stopId ||
+                    LspClient.NormalizePath(root) != this.workspaceRoot) return false;
+                this.rebuilding = true;
+            } else {
+                if (this.running && this.rpc.IsRunning()) return false;
+                this.workspaceRoot = LspClient.NormalizePath(root);
+                this.targetSource = targetSrc != null ? LspClient.NormalizePath(targetSrc) : "";
+                this.programArgs = argsStr != null ? argsStr : "";
+                this.stopOnEntry = stopEntry;
+                this.running = false;
+                this.paused = false;
+                ResetInspection();
+            }
+            if (points != null) this.breakpointsByFile = points;
+            this.launchPending = true;
+            this.compiling = true;
+            this.revision++;
+            this.lastError = "";
+        }
+        NotifyStatus();
+        Thread.Start(LaunchWorkerProc);
+        return true;
+    }
+
+    void ResetInspection() {
+        this.debugTypes = "{}";
+        this.lastStopReason = "";
+        this.breakpointResults = JsonValue.NewObject();
+        this.localsError = "";
+        this.currentFrameId = -1;
+        this.cachedFrames = JsonValue.NewArray();
+        this.cachedLocals = JsonValue.NewArray();
+    }
+
+    void RunLaunchWorker() {
+        string dir = "";
+        try {
+            dir = SafeExec.CreateToolDirectory();
+            LaunchFrom(dir);
+        } catch (Exception ex) {
+            FinishLaunchError("无法启动调试 " + ex.Message);
+        } finally {
+            bool owned = false;
+            lock (this.stateLock) {
+                this.launchPending = false;
+                owned = this.debugDir == dir && (this.running || this.finishing);
+                if (!owned && this.debugDir == dir) {
+                    this.debugDir = "";
+                    this.builtExePath = "";
+                }
+            }
+            if (!owned && dir.Length > 0 && Directory.ExistsOnDisk(dir)) SafeExec.ReleaseToolDirectory(dir);
+        }
+    }
+
+    void LaunchFrom(string dir) {
+        string root = "";
+        string target = "";
+        string progArgs = "";
+        bool stopEntry = false;
+        Dictionary<string, JsonValue> bpSnap = new Dictionary<string, JsonValue>();
+
+        lock (this.stateLock) {
+            root = this.workspaceRoot;
+            target = this.targetSource;
+            progArgs = this.programArgs;
+            stopEntry = this.stopOnEntry;
+            foreach (string k in this.breakpointsByFile.Keys) {
+                bpSnap[k] = this.breakpointsByFile[k];
+            }
+        }
+
+        string zanc = ZanSdkLocator.ResolveZancPath();
+        string dapExe = ZanSdkLocator.ResolveDapPath();
+        if (zanc.Length == 0 || dapExe.Length == 0) {
+            FinishLaunchError("未找到 zanc 或 zan-dap 可执行文件");
+            return;
+        }
+
+        string compileTarget = ResolveCompileTarget(root, target);
+        if (compileTarget.Length == 0) {
+            FinishLaunchError("未在工作区找到可调试的 .zan 源码入口");
+            return;
+        }
+
+        string outExe = LspClient.NormalizePath(dir) + "/debug" + ZanSdkLocator.ExeExt();
+        EmitOutput("console", "[调试编译] " + zanc + " " + compileTarget + " -g --auto-stdlib" + ZanSdkLocator.PkgDirArg() + " -o " + outExe + "\n");
+
+        List<string> cArgs = new List<string>();
+        cArgs.Add(compileTarget);
+        // Obtain field order and target ABI from this exact build. Do not ship it with the executable.
+        string metadataPath = outExe + ".json";
+        cArgs.Add("-g");
+        cArgs.Add("--emit-api-json");
+        cArgs.Add(metadataPath);
+        cArgs.Add("--auto-stdlib");
+        ZanSdkLocator.AppendPackageArgs(cArgs);
+        cArgs.Add("--package-project");
+        cArgs.Add(root);
+        cArgs.Add("-o");
+        cArgs.Add(outExe);
+
+        // -g keeps the program at O0. Windows runtime sub-builds use -Os, whose
+        // global-merge-func pass is unavailable in some bundled LLVM versions.
+        string pipeline = Environment.GetEnvironmentVariable("ZAN_OPT_PIPELINE");
+        bool compat = ZanSdkLocator.ExeExt() == ".exe" && (pipeline == null || pipeline.Length == 0);
+        ProcessSpawn comp = null;
+        try {
+            if (compat) Environment.SetEnvironmentVariable("ZAN_OPT_PIPELINE", "globaldce,default<O2>");
+            comp = ProcessSpawn.SpawnManaged(zanc, cArgs, root);
+        } finally {
+            if (compat) Environment.SetEnvironmentVariable("ZAN_OPT_PIPELINE", "");
+        }
+        if (comp == null) {
+            FinishLaunchError("无法启动编译器进程: " + zanc);
+            return;
+        }
+
+        while (true) {
+            if (!this.compiling) {
+                try { comp.Kill(); comp.WaitExitCode(800); comp.Close(); } catch (Exception ex) {}
+                return;
+            }
+            string chunk = "";
+            try { chunk = comp.ReadAvailable(16384); } catch (Exception ex) {}
+            if (chunk != null && chunk.Length > 0) {
+                EmitOutput("console", chunk);
+            } else {
+                if (comp.HasExitCode()) break;
+                int code = comp.WaitExitCode(20);
+                if (code != (0 - 258)) break;
+            }
+        }
+        try {
+            string tail = comp.ReadAvailable(16384);
+            if (tail != null && tail.Length > 0) EmitOutput("console", tail);
+        } catch (Exception ex) {}
+
+        int exitCode = comp.WaitExitCode(100);
+        try { comp.Close(); } catch (Exception ex) {}
+
+        string types = "{}";
+        try {
+            if (exitCode == 0 && File.Exists(metadataPath)) types = ReadDebugTypes(metadataPath, root);
+        } catch (Exception ex) {
+            EmitOutput("console", "[调试] 类型信息不可用，使用调试器原始变量。\n");
+        }
+        try { if (File.Exists(metadataPath)) File.Delete(metadataPath); } catch (Exception ex) {}
+
+        if (exitCode != 0 || !File.Exists(outExe)) {
+            FinishLaunchError("调试构建失败 (exit=" + exitCode + ")");
+            return;
+        }
+
+        lock (this.stateLock) {
+            if (!this.compiling) return;
+            // The previous process stays paused until the new executable exists.
+            this.running = false;
+            this.paused = false;
+            this.rebuilding = false;
+            ResetInspection();
+        }
+        Disconnect();
+        lock (this.stateLock) {
+            if (!this.compiling) return;
+            this.debugDir = dir;
+            this.builtExePath = outExe;
+            this.buildId++;
+            this.debugTypes = types;
+        }
+
+        List<string> dapArgs = new List<string>();
+        this.rpc = new RpcStdioTransport();
+        this.rpc.OnMessage = DispatchActiveEvent;
+        this.rpc.OnLog = DispatchActiveLog;
+        if (!this.rpc.Start(dapExe, dapArgs, root)) {
+            FinishLaunchError("启动 zan-dap 失败: " + dapExe);
+            return;
+        }
+
+        // 1. initialize
+        int initSeq = this.rpc.NextId();
+        JsonValue initArgs = JsonValue.NewObject();
+        initArgs.PutStr("clientID", "ZanAgent");
+        initArgs.PutStr("adapterID", "zan");
+        initArgs.PutBool("linesStartAt1", true);
+        initArgs.PutBool("columnsStartAt1", true);
+        JsonValue initReq = MakeRequest(initSeq, "initialize", initArgs);
+        JsonValue initResp = this.rpc.Request("dap:" + initSeq, initReq, 5000);
+        if (initResp == null || !initResp.Bool("success", false)) {
+            FinishLaunchError("zan-dap initialize 失败");
+            this.rpc.Stop();
+            return;
+        }
+
+        // 2. launch
+        int launchSeq = this.rpc.NextId();
+        JsonValue launchArgs = JsonValue.NewObject();
+        launchArgs.PutStr("program", outExe);
+        launchArgs.PutStr("cwd", root);
+        if (progArgs.Length > 0) launchArgs.PutStr("args", progArgs);
+        launchArgs.PutBool("stopOnEntry", stopEntry);
+        string gdb = ZanSdkLocator.ResolveGdbPath();
+        #if !WINDOWS
+        if (gdb == "gdb" || !File.Exists(gdb)) {
+            FinishLaunchError("未检测到 MI 调试后端（lldb-mi / gdb）。在 macOS 上请安装 lldb-mi（如 brew install lldb-mi）或设置环境变量 LLDB_MI_PATH / GDB_PATH 后重试。");
+            this.rpc.Stop();
+            return;
+        }
+        #endif
+        if (gdb.Length > 0) launchArgs.PutStr("gdbPath", gdb);
+        JsonValue launchReq = MakeRequest(launchSeq, "launch", launchArgs);
+        JsonValue launchResp = this.rpc.Request("dap:" + launchSeq, launchReq, 5000);
+        if (launchResp == null || !launchResp.Bool("success", false)) {
+            string errMsg = launchResp != null ? launchResp.Str("message", "") : "";
+            FinishLaunchError(errMsg.Length > 0 ? ("zan-dap launch 失败: " + errMsg) : "zan-dap launch 失败");
+            this.rpc.Stop();
+            return;
+        }
+
+        // 3. setBreakpoints
+        foreach (string bpFile in bpSnap.Keys) {
+            JsonValue specs = bpSnap[bpFile];
+            if (specs != null && specs.Count() > 0) {
+                SendSetBreakpointsRequest(bpFile, specs, false);
+            }
+        }
+
+        lock (this.stateLock) {
+            if (!this.compiling) return;
+            this.compiling = false;
+            this.running = true;
+            this.revision++;
+        }
+        NotifyStatus();
+
+        // 4. configurationDone (zan-dap synchronously starts gdb/lldb-mi and then sends stopped/terminated)
+        int cfgSeq = this.rpc.NextId();
+        JsonValue cfgReq = MakeRequest(cfgSeq, "configurationDone", JsonValue.NewObject());
+        JsonValue cfgResp = this.rpc.Request("dap:" + cfgSeq, cfgReq, 30000);
+        if (cfgResp == null || !cfgResp.Bool("success", true)) {
+            string cfgErr = cfgResp != null ? cfgResp.Str("message", "调试后端启动失败") : "未收到调试器确认";
+            FinishLaunchError("调试启动失败: " + cfgErr);
+            this.rpc.Stop();
+            return;
+        }
+    }
+
+    static string ReadDebugTypes(string path, string root) {
+        JsonValue api = JsonValue.Parse(File.ReadAllText(path));
+        if (api == null) return "{}";
+        JsonValue types = api.Get("types");
+        JsonValue target = api.Get("target");
+        if (types == null || !types.IsArray() || target == null) return "{}";
+        JsonValue result = JsonValue.NewObject();
+        JsonValue project = JsonValue.NewArray();
+        string prefix = root.ToLower() + "/";
+        for (int i = 0; i < types.Count(); i++) {
+            JsonValue t = types.At(i);
+            if (t.Str("kind", "") != "class") continue;
+            string file = LspClient.NormalizePath(t.Str("file", ""));
+            if (!file.ToLower().StartsWith(prefix)) continue;
+            t.PutStr("file", file.Substring(prefix.Length));
+            project.Append(t);
+        }
+        result.Put("target", target);
+        result.Put("types", project);
+        return result.ToJson();
+    }
+
+    public string DebugTypes() {
+        lock (this.stateLock) { return this.running ? this.debugTypes : "{}"; }
+    }
+
+    void FinishLaunchError(string msg) {
+        lock (this.stateLock) {
+            if (!this.compiling && !this.running) return;
+            this.compiling = false;
+            if (this.rebuilding && this.running && this.paused) msg += "，保留原暂停现场";
+            else { this.running = false; this.paused = false; }
+            this.rebuilding = false;
+            this.revision++;
+            this.lastError = msg;
+        }
+        EmitOutput("stderr", "[调试错误] " + msg + "\n");
+        NotifyStatus();
+    }
+
+    public bool Continue() {
+        return SendStepCommand("continue");
+    }
+
+    public bool StepOver() {
+        return SendStepCommand("next");
+    }
+
+    public bool StepInto() {
+        return SendStepCommand("stepIn");
+    }
+
+    public bool StepOut() {
+        return SendStepCommand("stepOut");
+    }
+
+    public bool Pause() {
+        return SendStepCommand("pause");
+    }
+
+    bool SendStepCommand(string cmd) {
+        lock (this.frameLock) {
+            if (this.compiling || (cmd != "pause" && !this.paused)) return false;
+            // GDB steps relative to its selected frame, even when only inspecting a caller.
+            if (this.paused && this.cachedFrames.Count() > 0) {
+                int top = this.cachedFrames.At(0).Int("id", 0);
+                if (this.currentFrameId != top) {
+                    int selectSeq = this.rpc.NextId();
+                    JsonValue scopeArgs = JsonValue.NewObject();
+                    scopeArgs.PutInt("frameId", top);
+                    JsonValue selectResp = this.rpc.Request("dap:" + selectSeq, MakeRequest(selectSeq, "scopes", scopeArgs), 2500);
+                    if (selectResp == null || !selectResp.Bool("success", false)) return false;
+                }
+            }
+            return ResumeThread(cmd);
+        }
+    }
+
+    bool ResumeThread(string cmd) {
+        if (!this.rpc.IsRunning() || !this.running) return false;
+        int tid = 1;
+        lock (this.stateLock) {
+            this.paused = false;
+            this.revision++;
+            tid = this.currentThreadId > 0 ? this.currentThreadId : 1;
+        }
+        NotifyStatus();
+
+        int seq = this.rpc.NextId();
+        JsonValue args = JsonValue.NewObject();
+        args.PutInt("threadId", tid);
+        JsonValue req = MakeRequest(seq, cmd, args);
+        // Send async without blocking UI thread; stopped/terminated event will drive snapshot
+        return this.rpc.SendJson(req);
+    }
+
+    public JsonValue Evaluate(string expr, int frameId, int snapshotId, int version) {
+        lock (this.frameLock) { return EvaluateSelected(expr, frameId, snapshotId, version); }
+    }
+
+    JsonValue EvaluateSelected(string expr, int frameId, int snapshotId, int version) {
+        if (!this.rpc.IsRunning() || !this.running || !this.paused || this.currentFrameId < 0 ||
+            (version >= 0 && version != this.frameVersion) ||
+            (snapshotId >= 0 && this.stopId != snapshotId) || (frameId >= 0 && frameId != this.currentFrameId)) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "请在当前暂停栈帧中求值");
+            return err;
+        }
+        int seq = this.rpc.NextId();
+        JsonValue args = JsonValue.NewObject();
+        args.PutStr("expression", expr != null ? expr : "");
+        args.PutInt("frameId", frameId >= 0 ? frameId : this.currentFrameId);
+        args.PutStr("context", "repl");
+        JsonValue req = MakeRequest(seq, "evaluate", args);
+        JsonValue resp = this.rpc.Request("dap:" + seq, req, 4000);
+
+        JsonValue outObj = JsonValue.NewObject();
+        if (resp == null) {
+            outObj.PutBool("ok", false);
+            outObj.PutStr("error", "evaluate 请求超时");
+            return outObj;
+        }
+        JsonValue body = resp.Get("body");
+        bool ok = resp.Bool("success", false);
+        outObj.PutBool("ok", ok);
+        outObj.PutStr("result", body != null ? body.Str("result", "") : "");
+        outObj.PutStr("type", body != null ? body.Str("type", "") : "");
+        outObj.PutInt("variablesReference", ok && body != null ? body.Int("variablesReference", 0) : 0);
+        if (!ok) outObj.PutStr("error", body != null ? body.Str("result", "求值失败") : resp.Str("message", "求值失败"));
+        return outObj;
+    }
+
+    void ReleaseDebugDir() {
+        string dir = "";
+        lock (this.stateLock) { dir = this.debugDir; }
+        if (dir.Length == 0) return;
+        bool released = SafeExec.ReleaseToolDirectory(dir, true);
+        lock (this.stateLock) {
+            if (this.debugDir == dir) {
+                this.debugDir = "";
+                this.builtExePath = "";
+            }
+        }
+        if (!released) EmitOutput("stderr", "[调试] 文件仍被占用，未能清理本次调试目录 " + dir + "\n");
+    }
+
+    void Disconnect() {
+        this.rpc.OnMessage = null;
+        this.rpc.OnLog = null;
+        if (this.rpc.IsRunning()) {
+            try {
+                int seq = this.rpc.NextId();
+                JsonValue req = MakeRequest(seq, "disconnect", JsonValue.NewObject());
+                this.rpc.Request("dap:" + seq, req, 800);
+            } catch (Exception ex) {}
+        }
+        this.rpc.Stop();
+        ReleaseDebugDir();
+    }
+
+    // A status poll must not advertise a new launch while the old build is being released.
+    // The adapter may emit both exited and terminated for a single process.
+    bool BeginFinish(bool manual) {
+        lock (this.stateLock) {
+            if (this.finishing || (!manual && !this.running)) return false;
+            this.finishing = true;
+            if (manual) {
+                this.rebuilding = false;
+                this.lastError = "";
+                this.compiling = false;
+            }
+            this.running = false;
+            this.paused = false;
+            this.revision++;
+        }
+        return true;
+    }
+
+    void EndFinish() {
+        lock (this.stateLock) {
+            this.finishing = false;
+            this.revision++;
+        }
+        NotifyStatus();
+    }
+
+    public void Stop() {
+        if (!BeginFinish(true)) return;
+        try { Disconnect(); } finally { EndFinish(); }
+    }
+
+    void HandleServerEvent(JsonValue msg) {
+        if (msg == null || msg.Str("type", "") != "event") return;
+        string ev = msg.Str("event", "");
+        JsonValue body = msg.Get("body");
+
+        if (ev == "output") {
+            if (body != null && body.IsObject()) {
+                EmitOutput(body.Str("category", "console"), body.Str("output", ""));
+            }
+            return;
+        }
+
+        if (ev == "stopped") {
+            string reason = body != null ? body.Str("reason", "stopped") : "stopped";
+            int tid = body != null ? body.Int("threadId", 1) : 1;
+            lock (this.stateLock) {
+                if (!this.running) return;
+                this.paused = true;
+                this.revision++;
+                this.stopId++;
+                this.currentFrameId = -1;
+                this.localsError = "";
+                this.cachedFrames = JsonValue.NewArray();
+                this.cachedLocals = JsonValue.NewArray();
+                this.lastStopReason = reason;
+                this.currentThreadId = tid;
+            }
+            // Do NOT call rpc.Request inside ReaderLoop thread; query stack/vars on worker thread.
+            Thread.Start(SnapshotWorkerProc);
+            return;
+        }
+
+        if (ev == "terminated" || ev == "exited") {
+            int code = (body != null && body.IsObject()) ? body.Int("exitCode", 0) : 0;
+            if (!BeginFinish(false)) return;
+            try { ReleaseDebugDir(); } finally { EndFinish(); }
+            if (this.OnTerminated != null) {
+                try { this.OnTerminated(code); } catch (Exception ex) {}
+            }
+            return;
+        }
+    }
+
+    void FetchStoppedSnapshot() {
+        if (!this.rpc.IsRunning()) return;
+        int tid = 1;
+        int snapshotId = 0;
+        lock (this.stateLock) {
+            if (!this.paused) return;
+            tid = this.currentThreadId;
+            snapshotId = this.stopId;
+        }
+
+        int stSeq = this.rpc.NextId();
+        JsonValue stArgs = JsonValue.NewObject();
+        stArgs.PutInt("threadId", tid);
+        JsonValue stResp = this.rpc.Request("dap:" + stSeq, MakeRequest(stSeq, "stackTrace", stArgs), 3000);
+
+        JsonValue frames = JsonValue.NewArray();
+        int topFrameId = 0;
+        if (stResp != null && stResp.Bool("success", false)) {
+            JsonValue stBody = stResp.Get("body");
+            JsonValue rawFrames = stBody != null ? stBody.Get("stackFrames") : null;
+            if (rawFrames != null && rawFrames.IsArray()) {
+                for (int i = 0; i < rawFrames.Count(); i++) {
+                    JsonValue f = rawFrames.At(i);
+                    if (f == null || !f.IsObject()) continue;
+                    JsonValue nf = JsonValue.NewObject();
+                    int fid = f.Int("id", i);
+                    if (i == 0) topFrameId = fid;
+                    nf.PutInt("id", fid);
+                    nf.PutStr("name", f.Str("name", "Main"));
+                    nf.PutInt("line", f.Int("line", 1));
+                    nf.PutInt("column", f.Int("column", 1));
+                    JsonValue fSrc = f.Get("source");
+                    string sp = fSrc != null ? LspClient.NormalizePath(fSrc.Str("path", "")) : "";
+                    nf.PutStr("fullPath", sp);
+                    nf.PutStr("path", ToRelativePath(sp));
+                    frames.Append(nf);
+                }
+            }
+        }
+
+        lock (this.frameLock) {
+            JsonValue locals = frames.Count() > 0 ? ReadFrameLocals(topFrameId) : null;
+            lock (this.stateLock) {
+                if (!this.paused || snapshotId != this.stopId) return;
+                this.currentFrameId = frames.Count() > 0 ? topFrameId : -1;
+                this.cachedFrames = frames;
+                this.frameVersion++;
+                this.cachedLocals = locals != null ? locals : JsonValue.NewArray();
+                this.localsError = locals == null ? "无法读取当前栈帧的变量" : "";
+                this.revision++;
+            }
+        }
+        string snap = GetStatusJson();
+        NotifyStatus();
+        if (this.OnStopped != null) {
+            try { this.OnStopped(snap); } catch (Exception ex) {}
+        }
+    }
+
+    // zan-dap changes its active frame on scopes. Keep the scopes/variables pair together.
+    public string SelectFrame(int frameId, int snapshotId) {
+        lock (this.frameLock) {
+            bool found = false;
+            lock (this.stateLock) {
+                if (!this.paused || this.stopId != snapshotId) return "{\"error\":\"暂停位置已改变\"}";
+                for (int i = 0; i < this.cachedFrames.Count(); i++) {
+                    if (this.cachedFrames.At(i).Int("id", -1) == frameId) found = true;
+                }
+            }
+            if (!found) return "{\"error\":\"栈帧不存在\"}";
+            JsonValue locals = ReadFrameLocals(frameId);
+            lock (this.stateLock) {
+                if (!this.paused || this.stopId != snapshotId) return "{\"error\":\"暂停位置已改变\"}";
+                this.currentFrameId = frameId;
+                this.frameVersion++;
+                this.cachedLocals = locals != null ? locals : JsonValue.NewArray();
+                this.localsError = locals == null ? "无法读取当前栈帧的变量" : "";
+                this.revision++;
+            }
+        }
+        NotifyStatus();
+        return GetStatusJson();
+    }
+
+    JsonValue ReadFrameLocals(int frameId) {
+        int varRef = 0;
+        int scSeq = this.rpc.NextId();
+        JsonValue scArgs = JsonValue.NewObject();
+        scArgs.PutInt("frameId", frameId);
+        JsonValue scResp = this.rpc.Request("dap:" + scSeq, MakeRequest(scSeq, "scopes", scArgs), 2500);
+        if (scResp != null && scResp.Bool("success", false)) {
+            JsonValue scBody = scResp.Get("body");
+            JsonValue scArr = scBody != null ? scBody.Get("scopes") : null;
+            if (scArr != null && scArr.IsArray() && scArr.Count() > 0) {
+                for (int i = 0; i < scArr.Count(); i++) {
+                    JsonValue scope = scArr.At(i);
+                    if (scope.Str("presentationHint", "") == "locals" || scope.Str("name", "") == "Locals") {
+                        varRef = scope.Int("variablesReference", 0);
+                        break;
+                    }
+                }
+            }
+        }
+
+        this.localsReference = varRef;
+        return ReadVariables(varRef);
+    }
+
+    JsonValue ReadVariables(int varRef) {
+        if (varRef <= 0) return null;
+        int vSeq = this.rpc.NextId();
+        JsonValue vArgs = JsonValue.NewObject();
+        vArgs.PutInt("variablesReference", varRef);
+        JsonValue vResp = this.rpc.Request("dap:" + vSeq, MakeRequest(vSeq, "variables", vArgs), 2500);
+        if (vResp != null && vResp.Bool("success", false)) {
+            JsonValue vBody = vResp.Get("body");
+            JsonValue vArr = vBody != null ? vBody.Get("variables") : null;
+            if (vArr != null && vArr.IsArray()) return vArr;
+        }
+        return null;
+    }
+
+    // Variable handles may be recycled even when a user switches away and back to the same frame.
+    bool MatchesFrame(JsonValue req) {
+        lock (this.stateLock) {
+            return this.running && this.paused && this.currentFrameId >= 0 &&
+                req.Int("stopId", -1) == this.stopId && req.Int("frameId", -1) == this.currentFrameId &&
+                req.Int("frameVersion", -1) == this.frameVersion;
+        }
+    }
+
+    // Reconstruct both the local preview and the outgoing excerpt from the same
+    // stopped state. Never evaluate expressions or enumerate object children here.
+    public string ReviewPause(JsonValue req, string root, JsonValue pauseRef = null) {
+        if (req == null || !req.IsObject() || !this.rpc.IsRunning()) return "";
+        string text = "";
+        string source = "";
+        int line = 0;
+        lock (this.frameLock) {
+            if (!MatchesFrame(req)) return "";
+            lock (this.stateLock) {
+                if (this.compiling || !this.paused || this.workspaceRoot != LspClient.NormalizePath(root) ||
+                    req.Str("workspaceRoot", "") != this.workspaceRoot || req.Int("buildId", -1) != this.buildId) return "";
+                int shown = 0;
+                for (int i = 0; i < this.cachedFrames.Count(); i++) {
+                    JsonValue frame = this.cachedFrames.At(i);
+                    bool selected = frame.Int("id", -1) == this.currentFrameId;
+                    if (!selected && shown >= 7) continue;
+                    string path = frame.Str("path", "");
+                    string name = frame.Str("name", "");
+                    int row = frame.Int("line", 0);
+                    if (!path.ToLower().EndsWith(".zan") || path.Length > 256 || path.StartsWith("/") || path.Contains(":") ||
+                        path.Contains("..") || path.Contains("\n") || path.Contains("\r") || row < 1) continue;
+                    if (name.Length > 120 || name.Contains(":") || name.Contains("/") || name.Contains("\\") || name.Contains("\n") || name.Contains("\r")) name = "";
+                    if (selected) { source = path; line = row; }
+                    text += (selected ? "▶ " : "  ") + "#" + i + " " + path + ":" + row + " " + name + "\n";
+                    shown++;
+                }
+                if (source.Length == 0) return "";
+                JsonValue picks = req.Get("locals");
+                if (picks == null || !picks.IsArray() || picks.Count() > 12) return "";
+                List<string> seen = new List<string>();
+                for (int j = 0; j < picks.Count(); j++) {
+                    JsonValue item = picks.At(j);
+                    if (item == null || !item.IsObject()) return "";
+                    string key = item.Str("name", "");
+                    if (key.Length == 0 || key.Length > 100 || seen.Contains(key)) return "";
+                    seen.Add(key);
+                    JsonValue found = null;
+                    for (int k = 0; k < this.cachedLocals.Count(); k++) {
+                        JsonValue local = this.cachedLocals.At(k);
+                        if (local.Str("name", "") != key) continue;
+                        if (found != null) return "";
+                        found = local;
+                    }
+                    if (found == null || found.Str("type", "") != "int") return "";
+                    string value = found.Str("value", "");
+                    if (value.Length == 0 || value.Length > 11 || item.Str("value", "") != value) return "";
+                    try { if (Convert.ToString(int.Parse(value)) != value) return ""; } catch (Exception ex) { return ""; }
+                    text += "int " + key + " = " + value + "\n";
+                }
+            }
+            if (req.Bool("includeSource", false)) {
+                string full = WorkbenchRouter.ResolveSafeProjectFile(source);
+                try {
+                    if (full.Length == 0 || !File.Exists(full) || File.GetSize(full) > 1048576) return "";
+                    string disk = File.ReadAllText(full);
+                    List<string> lines = disk.Replace("\r\n", "\n").Split('\n');
+                    if (pauseRef != null) {
+                        pauseRef.PutStr("workspaceRoot", this.workspaceRoot);
+                        pauseRef.PutInt("buildId", this.buildId);
+                        pauseRef.PutInt("stopId", this.stopId);
+                        pauseRef.PutInt("frameId", this.currentFrameId);
+                        pauseRef.PutInt("frameVersion", this.frameVersion);
+                        pauseRef.PutStr("path", source);
+                        pauseRef.PutInt("line", line);
+                        pauseRef.PutStr("sourceHash", Convert.ToString(SharedTable.Hash(disk)));
+                    }
+                    if (line > lines.Count) return "";
+                    text += "\n磁盘源码 · " + source + "\n";
+                    for (int n = line > 2 ? line - 2 : 1; n <= line + 2 && n <= lines.Count; n++) {
+                        text += (n == line ? "▶ " : "  ") + n + "  " + ContextEntry.Prefix(lines[n - 1], 400) + "\n";
+                    }
+                } catch (Exception ex) { return ""; }
+            }
+            if (!MatchesFrame(req)) return "";
+        }
+        return text;
+    }
+
+    public string InspectVariables(JsonValue req) {
+        lock (this.frameLock) {
+            if (!MatchesFrame(req)) return "{\"error\":\"暂停位置或栈帧已改变\"}";
+            JsonValue vars = ReadVariables(req.Int("variablesReference", 0));
+            if (vars == null || !MatchesFrame(req)) return "{\"error\":\"无法读取子变量\"}";
+            JsonValue result = JsonValue.NewObject();
+            result.Put("variables", vars);
+            return result.ToJson();
+        }
+    }
+
+    public string SetLocalInt(JsonValue req) {
+        lock (this.frameLock) {
+            if (!MatchesFrame(req)) return "{\"error\":\"暂停位置或栈帧已改变\"}";
+            string name = req.Str("name", "");
+            string value = req.Str("value", "");
+            int count = 0;
+            JsonValue local = null;
+            for (int i = 0; i < this.cachedLocals.Count(); i++) {
+                if (this.cachedLocals.At(i).Str("name", "") == name) {
+                    local = this.cachedLocals.At(i);
+                    count++;
+                }
+            }
+            if (count != 1 || local == null || local.Str("type", "") != "int" || this.localsReference <= 0 ||
+                local.Str("value", "") != req.Str("previous", "")) return "{\"error\":\"局部变量不唯一、类型不支持或值已改变\"}";
+            try {
+                if (value.Length == 0 || value.Length > 11 || Convert.ToString(int.Parse(value)) != value)
+                    return "{\"error\":\"请输入 32 位十进制整数\"}";
+            } catch (Exception ex) { return "{\"error\":\"整数超出范围\"}"; }
+            int seq = this.rpc.NextId();
+            JsonValue args = JsonValue.NewObject();
+            args.PutInt("variablesReference", this.localsReference);
+            args.PutStr("name", name);
+            args.PutStr("value", value);
+            JsonValue resp = this.rpc.Request("dap:" + seq, MakeRequest(seq, "setVariable", args), 4000);
+            if (resp == null || !resp.Bool("success", false)) return "{\"error\":\"调试器未确认修改\"}";
+            JsonValue locals = ReadVariables(this.localsReference);
+            if (!MatchesFrame(req)) return "{\"error\":\"暂停位置已改变\"}";
+            lock (this.stateLock) {
+                this.cachedLocals = locals != null ? locals : JsonValue.NewArray();
+                this.localsError = locals == null ? "已修改，请重新读取变量" : "";
+                this.frameVersion++;
+                this.revision++;
+            }
+        }
+        NotifyStatus();
+        return GetStatusJson();
+    }
+
+    string ToRelativePath(string fullPath) {
+        if (fullPath == null || fullPath.Length == 0) return "";
+        string norm = fullPath.Replace("\\", "/");
+        string root = this.workspaceRoot;
+        if (root.Length > 0 && norm.ToLower().StartsWith(root.ToLower() + "/")) {
+            return norm.Substring(root.Length + 1);
+        }
+        return norm;
+    }
+
+    static string ResolveCompileTarget(string root, string preferredFile) {
+        return RunPublishService.ResolveCompileTarget(root, preferredFile);
+    }
+
+    static JsonValue MakeRequest(int seq, string command, JsonValue args) {
+        JsonValue req = JsonValue.NewObject();
+        req.PutInt("seq", seq);
+        req.PutStr("type", "request");
+        req.PutStr("command", command);
+        if (args != null) req.Put("arguments", args);
+        return req;
+    }
+}

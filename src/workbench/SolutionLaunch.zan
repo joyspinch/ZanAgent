@@ -1,0 +1,321 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using Zan.Json;
+
+// One worker owns all process handles. Build serially before starting any
+// companion, then drain every pipe fairly, including while DAP is paused.
+public class SolutionLaunch {
+    static object gate = new object();
+    static bool busy;
+    static bool stopping;
+    static int session;
+    static string root = "";
+    static string active = "";
+    static List<SolutionTarget> targets = new List<SolutionTarget>();
+    static SolutionTarget primary;
+    static string debugRequest = "";
+    static DapClient debuggerClient;
+
+    internal static bool Busy() {
+        lock (gate) { return busy; }
+    }
+
+    internal static string DebugOutput(string text) {
+        lock (gate) {
+            if (busy && primary != null && text != null && text.Length > 0) return "[" + primary.path + "] " + text;
+        }
+        return text;
+    }
+
+    static bool Cancelled() {
+        lock (gate) { return stopping; }
+    }
+
+    internal static string Status() {
+        JsonValue result = JsonValue.NewObject();
+        JsonValue items = JsonValue.NewArray();
+        lock (gate) {
+            result.PutBool("ok", true);
+            result.PutInt("session", session);
+            result.PutBool("busy", busy);
+            result.PutBool("stopping", stopping);
+            result.PutStr("root", root);
+            foreach (SolutionTarget t in targets) {
+                JsonValue row = t.Settings();
+                if (t.failure.Length > 0) row.PutStr("failure", t.failure);
+                if (t.phase == "waiting") {
+                    long remaining = t.deadline - Stopwatch.GetMilliseconds();
+                    row.PutInt("remainingSec", remaining > 0 ? (remaining + 999) / 1000 : 0);
+                }
+                row.PutStr("phase", t.phase);
+                row.PutInt("code", t.code);
+                items.Append(row);
+            }
+        }
+        result.Put("items", items);
+        return result.ToJson();
+    }
+
+    internal static string Start(JsonValue req) {
+        if (WorkbenchRouter.IsWorkspaceBusy()) return "{\"ok\":false,\"error\":\"请先停止当前任务或调试\"}";
+        string baseDir = req.Str("root", "");
+        string current = WorkbenchRouter.GetActiveProjectRoot();
+        if (req.Str("expectedRoot", "") != current || !SolutionProjects.AcceptRoot(baseDir, current)) return "{\"ok\":false,\"error\":\"工程已变化，请刷新\"}";
+        if (EditorSaveBatch.Pending(current) || EditorSaveBatch.Pending(baseDir)) return EditorSaveBatch.PendingReply();
+        JsonValue items = req.Get("items");
+        if (items == null || !items.IsArray() || items.Count() < 1 || items.Count() > 8) return "{\"ok\":false,\"error\":\"请选择 1 到 8 个启动项目\"}";
+        List<SolutionTarget> plan = new List<SolutionTarget>();
+        List<string> seen = new List<string>();
+        SolutionTarget main = null;
+        for (int i = 0; i < items.Count(); i++) {
+            JsonValue row = items.At(i);
+            if (row == null || !row.IsObject()) return "{\"ok\":false,\"error\":\"启动列表格式错误\"}";
+            SolutionTarget t = new SolutionTarget();
+            if (!t.Configure(row)) return "{\"ok\":false,\"error\":\"启动条件无效，请检查运行方式、端口和超时秒数\"}";
+            if (seen.Contains(t.path) || !SolutionProjects.CanRun(baseDir, t.path)) return "{\"ok\":false,\"error\":\"项目重复、入口无效或不属于当前 Zan 项目组，请刷新后重试\"}";
+            if (EditorSaveBatch.Pending(baseDir + "/" + t.path)) return EditorSaveBatch.PendingReply();
+            seen.Add(t.path);
+            if (t.debug) {
+                if (baseDir + "/" + t.path != current) return "{\"ok\":false,\"error\":\"只能调试活动项目\"}";
+                main = t;
+            }
+            plan.Add(t);
+        }
+        JsonValue debug = JsonValue.NewObject();
+        if (req.Has("breakpoints")) debug.Put("breakpoints", req.Get("breakpoints"));
+        lock (gate) {
+            if (busy || WorkbenchRouter.GetActiveProjectRoot() != current) return "{\"ok\":false,\"error\":\"启动状态已变化\"}";
+            session++;
+            root = baseDir;
+            active = current;
+            targets = plan;
+            primary = main;
+            debugRequest = debug.ToJson();
+            debuggerClient = null;
+            stopping = false;
+            busy = true;
+            if (!Thread.Start(Worker)) {
+                busy = false;
+                return "{\"ok\":false,\"error\":\"无法启动工作线程\"}";
+            }
+        }
+        SolutionPreferences.Save(baseDir, plan);
+        return Status();
+    }
+
+    internal static string Stop(JsonValue req) {
+        lock (gate) {
+            if (req.Int("session", -1) != session || req.Str("expectedRoot", "") != active) return "{\"ok\":false,\"error\":\"启动会话已变化\"}";
+            if (busy) stopping = true;
+        }
+        return Status();
+    }
+
+    internal static void Shutdown() {
+        lock (gate) { if (busy) stopping = true; }
+        for (int i = 0; i < 200 && Busy(); i++) Thread.Sleep(10);
+    }
+
+    static void Output(SolutionTarget t, string text) {
+        if (text.Length == 0) return;
+        string prefix = "[" + t.path + "] ";
+        if (text.EndsWith("\n")) text = text.Substring(0, text.Length - 1);
+        WorkbenchRouter.OnRunOutput(prefix + text.Replace("\n", "\n" + prefix) + "\n");
+    }
+
+    static void SetPhase(SolutionTarget t, string phase, int code = 0) {
+        lock (gate) { t.phase = phase; t.code = code; }
+    }
+
+    static void Release(SolutionTarget t) {
+        ProcessSpawn p = t.process;
+        if (p == null) return;
+        try { if (!p.HasExitCode()) { p.Kill(); p.WaitExitCode(600); } } catch (Exception ex) {}
+        try { p.Close(); } catch (Exception ex) {}
+        t.process = null;
+    }
+
+    static int Pump(SolutionTarget t, int waitMs) {
+        ProcessSpawn p = t.process;
+        if (p == null) return -1;
+        string chunk = p.ReadAvailable(32768);
+        if (chunk != null && chunk.Length > 0) Output(t, chunk);
+        int code = p.WaitExitCode(waitMs);
+        if (code != -258) {
+            while (!Cancelled()) {
+                string tail = p.ReadAvailable(32768);
+                if (tail == null || tail.Length == 0) break;
+                Output(t, tail);
+            }
+            Release(t);
+        }
+        return code;
+    }
+
+    static bool Build(SolutionTarget t, string binary) {
+        SetPhase(t, "building");
+        Output(t, "正在编译");
+        string dir = root + "/" + t.path;
+        t.binary = binary;
+        List<string> args = RunPublishService.BuildDeterministicArgs(dir, "", "debug", binary);
+        if (args.Count > 0) t.process = ProcessSpawn.SpawnManaged(ZanSdkLocator.ResolveZancPath(), args, dir);
+        int code = -1;
+        while (t.process != null && !Cancelled()) code = Pump(t, 20);
+        if (Cancelled()) return false;
+        if (code != 0 || !File.Exists(binary)) {
+            return Fail(t, "编译失败，已取消本组启动", code);
+        }
+        SetPhase(t, "ready");
+        return true;
+    }
+
+    static bool Fail(SolutionTarget t, string message, int code = -1) {
+        lock (gate) { t.failure = message; t.phase = "failed"; t.code = code; }
+        Output(t, message);
+        return false;
+    }
+
+    // Always drain the earlier processes too. A verbose companion must not
+    // block in a full stdout pipe while a later target is still starting.
+    static bool DrainRunning(bool starting = false) {
+        foreach (SolutionTarget t in targets) {
+            if (t.process == null) continue;
+            int code = Pump(t, 1);
+            if (code == -258) continue;
+            if (Cancelled()) return false;
+            if (t.phase == "waiting" && t.waitFor == "tcp") return Fail(t, "监听端口 " + t.port + " 前已退出，退出码 " + code, code);
+            if (starting && t.waitFor == "tcp" && t.phase == "running") return Fail(t, "后续项目启动前服务已退出，退出码 " + code, code);
+            if (code != 0) return Fail(t, "异常退出，退出码 " + code, code);
+            SetPhase(t, "exited");
+            Output(t, "退出码 0");
+        }
+        return true;
+    }
+
+    static bool WaitForTarget(SolutionTarget t) {
+        string condition = t.waitFor == "tcp" ? "监听 TCP 端口 " + t.port : "正常退出";
+        lock (gate) {
+            t.deadline = Stopwatch.GetMilliseconds() + t.timeoutSec * 1000;
+            t.phase = "waiting";
+        }
+        Output(t, "等待" + condition + "，最多 " + t.timeoutSec + " 秒");
+        long nextCheck = 0;
+        while (!Cancelled()) {
+            if (!DrainRunning(true)) return false;
+            ProcessSpawn process = t.process;
+            if (process == null) return t.phase == "exited";
+            long now = Stopwatch.GetMilliseconds();
+            if (now >= t.deadline) return Fail(t, "等待" + condition + "超时（" + t.timeoutSec + " 秒），已取消后续启动");
+            if (t.waitFor == "tcp" && now >= nextCheck) {
+                int result = SolutionListener.Check(process.Pid(), t.port);
+                if (result < 0) return Fail(t, "无法确认本进程的监听状态，已取消后续启动");
+                if (result == 1) {
+                    SetPhase(t, "running");
+                    Output(t, "已监听 TCP 端口 " + t.port);
+                    return true;
+                }
+                nextCheck = now + 150;
+            }
+            Thread.Sleep(40);
+        }
+        return false;
+    }
+
+    // A service may have stopped listening during a later initialization step.
+    // Recheck only at startup boundaries, never on the normal running loop.
+    static bool CanContinue() {
+        if (Cancelled() || !DrainRunning(true)) return false;
+        foreach (SolutionTarget t in targets) {
+            if (t.waitFor != "tcp" || t.phase != "running") continue;
+            ProcessSpawn process = t.process;
+            if (process == null || SolutionListener.Check(process.Pid(), t.port) != 1) {
+                return Fail(t, "后续项目启动前已无法确认 TCP 端口 " + t.port + " 仍在监听");
+            }
+        }
+        return !Cancelled();
+    }
+
+    static void Execute(string dir) {
+        for (int i = 0; i < targets.Count; i++) {
+            SolutionTarget t = targets[i];
+            if (Cancelled()) return;
+            if (!SolutionProjects.CanRun(root, t.path)) {
+                Fail(t, "项目入口已变化");
+                return;
+            }
+            if (!t.debug && !Build(t, dir + "/run" + i + ZanSdkLocator.ExeExt())) return;
+        }
+        foreach (SolutionTarget t in targets) {
+            if (Cancelled()) return;
+            if (t.debug) continue;
+            if (!SolutionProjects.CanRun(root, t.path)) {
+                Fail(t, "项目入口已变化");
+                return;
+            }
+            if (!CanContinue()) return;
+            t.process = ProcessSpawn.SpawnManaged(t.binary, new List<string>(), root + "/" + t.path);
+            if (t.process == null) {
+                Fail(t, "启动失败");
+                return;
+            }
+            if (t.waitFor.Length > 0) {
+                if (!WaitForTarget(t)) return;
+            } else {
+                SetPhase(t, "running");
+                Output(t, "正在运行");
+            }
+        }
+        if (primary != null) {
+            if (!CanContinue()) return;
+            SetPhase(primary, "debug");
+            Output(primary, "启动调试");
+            if (WorkbenchRouter.GetActiveProjectRoot() != active || !SolutionProjects.CanRun(root, primary.path) || JsonValue.Parse(WorkbenchRouter.HandleDapStart(debugRequest, true)).Has("error")) {
+                Fail(primary, "无法启动调试");
+                return;
+            }
+            debuggerClient = WorkbenchRouter.EnsureDapInstance();
+        }
+        while (!Cancelled()) {
+            if (!DrainRunning()) return;
+            bool any = false;
+            foreach (SolutionTarget t in targets) {
+                if (t.process != null) any = true;
+            }
+            if (debuggerClient != null && !debuggerClient.IsRunning()) {
+                string error = JsonValue.Parse(debuggerClient.GetStatusJson()).Str("lastError", "");
+                SetPhase(primary, error.Length > 0 ? "failed" : "exited");
+                debuggerClient = null;
+                return;
+            }
+            if (!any && debuggerClient == null) return;
+            Thread.Sleep(45);
+        }
+    }
+
+    static void Worker() {
+        string dir = "";
+        try {
+            dir = SafeExec.CreateToolDirectory();
+            Execute(LspClient.NormalizePath(dir));
+        } catch (Exception ex) {
+            foreach (SolutionTarget t in targets) {
+                if (t.phase == "building" || t.phase == "debug" || t.phase == "waiting") SetPhase(t, "failed", -1);
+            }
+            WorkbenchRouter.OnRunOutput("[联合启动] " + ex.Message + "\n");
+        } finally {
+            if (debuggerClient != null) {
+                try { debuggerClient.Stop(); } catch (Exception ex) {}
+                debuggerClient = null;
+            }
+            foreach (SolutionTarget t in targets) {
+                Release(t);
+                if (t.phase != "failed" && t.phase != "exited") SetPhase(t, "stopped");
+            }
+            try { if (dir.Length > 0) SafeExec.ReleaseToolDirectory(dir); } catch (Exception ex) {}
+            lock (gate) { busy = false; stopping = false; debugRequest = ""; }
+        }
+    }
+}

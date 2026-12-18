@@ -1,0 +1,335 @@
+using System;
+using System.Threading;
+using System.Collections.Generic;
+using Zan.Json;
+
+public delegate void AiAssistChunkHandler(int jobId, string chunk, bool isThinking);
+public delegate void AiAssistDoneHandler(string statusJson);
+
+public class AiAssistService {
+    public AiAssistChunkHandler OnChunk = null;
+    public AiAssistDoneHandler OnDone = null;
+
+    private object stateLock = new object();
+    private bool running = false;
+    private int jobSeq = 0;
+    private string lastAction = "";
+    private string lastPrompt = "";
+    private string lastError = "";
+    private string responseText = "";
+    private string thinkingText = "";
+    private string modelName = "";
+    private JsonValue lastGrounded = null;
+
+    private string pendingMsgsJson = "";
+    private int pendingJobId = 0;
+    private ArchitectureIndex pendingIndex = null;
+    private RequestContextTrace pendingTrace = null;
+
+    static AiAssistService activeWorkerTarget;
+
+    static void AssistWorkerProc() {
+        AiAssistService svc = activeWorkerTarget;
+        if (svc != null) {
+            svc.RunAssistWorker();
+        }
+    }
+
+    static void StreamChunkTrampoline(string chunk, bool isThinking) {
+        AiAssistService svc = activeWorkerTarget;
+        if (svc != null) {
+            svc.HandleStreamChunk(chunk, isThinking);
+        }
+    }
+
+    public void HandleStreamChunk(string chunk, bool isThinking) {
+        if (chunk == null || chunk.Length == 0) return;
+        int jid = 0;
+        lock (this.stateLock) {
+            if (isThinking) this.thinkingText += chunk;
+            else this.responseText += chunk;
+            jid = this.pendingJobId;
+        }
+        AiAssistChunkHandler notify = this.OnChunk;
+        if (notify != null) {
+            notify(jid, chunk, isThinking);
+        }
+    }
+
+    public bool IsRunning() {
+        lock (this.stateLock) { return this.running; }
+    }
+
+    public void Stop() {
+        lock (this.stateLock) {
+            this.running = false;
+        }
+    }
+
+    public string GetStatusJson() {
+        lock (this.stateLock) {
+            JsonValue doc = JsonValue.NewObject();
+            doc.PutBool("ok", this.lastError.Length == 0);
+            doc.PutBool("running", this.running);
+            doc.PutInt("jobId", this.jobSeq);
+            doc.PutStr("action", this.lastAction);
+            doc.PutStr("model", this.modelName);
+            doc.PutStr("error", this.lastError);
+            doc.PutStr("answer", this.responseText);
+            doc.PutStr("thinking", this.thinkingText);
+            if (this.lastGrounded != null) {
+                doc.Put("grounded", this.lastGrounded);
+            }
+            return doc.ToJson();
+        }
+    }
+
+    public string StartAssist(
+        KnowledgeIndex kb,
+        string action,
+        string userPrompt,
+        string relPath,
+        string content,
+        int cursorLine,
+        string selection,
+        JsonValue diags,
+        ArchitectureIndex architecture
+    ) {
+        if (kb == null) return "{\"ok\":false,\"error\":\"知识库未初始化\"}";
+
+        string act = (action != null && action.Length > 0) ? action : "ask";
+        string prompt = userPrompt != null ? userPrompt.Trim() : "";
+        if (prompt.Length == 0) {
+            if (act == "fix_diags") prompt = "请基于当前 zan-lsp 诊断报错给出最小修复方案与原因说明。";
+            else if (act == "explain") prompt = "请简要解释光标附近 Zan 代码的行为、类型与潜在风险。";
+            else if (act == "api") prompt = "请结合 symbols.json 与 gallery.json 推荐最匹配的 Zan API 与工程模板写法。";
+            else prompt = "请基于当前上下文提供 Zan 编码建议。";
+        }
+
+        string searchHint = prompt + " " + (selection != null ? selection : "");
+        JsonValue bundle = kb.BuildGroundedBundle(searchHint, relPath, content, cursorLine, diags);
+
+        lock (this.stateLock) {
+            if (this.running) {
+                JsonValue busy = JsonValue.NewObject();
+                busy.PutBool("ok", false);
+                busy.PutBool("running", true);
+                busy.PutStr("error", "上一条 AI 辅助请求仍在执行中");
+                busy.Put("grounded", bundle);
+                return busy.ToJson();
+            }
+            this.lastAction = act;
+            this.lastPrompt = prompt;
+            this.lastGrounded = bundle;
+            this.lastError = "";
+            this.responseText = "";
+            this.thinkingText = "";
+        }
+
+        LlmDriver drv = AgentEngine.llmDriver;
+        if (drv == null || !drv.HasApiKey()) {
+            string msg = "未配置大模型 API Key，请先点击右上角「模型配置」填写有效密钥。下方已附带离线匹配的 symbols.json / gallery.json 与 LSP 诊断上下文。";
+            lock (this.stateLock) {
+                this.lastError = msg;
+            }
+            JsonValue res = JsonValue.NewObject();
+            res.PutBool("ok", false);
+            res.PutBool("noApiKey", true);
+            res.PutBool("running", false);
+            res.PutStr("error", msg);
+            res.Put("grounded", bundle);
+            return res.ToJson();
+        }
+
+        ProjectInstance project = AgentEngine.projectMgr != null ? AgentEngine.projectMgr.GetActiveProject() : null;
+        RequestContextTrace trace = new RequestContextTrace("assist", project != null ? project.activeSessionId : "-", 0);
+        string sysPrompt = BuildSystemPrompt(bundle, trace);
+        string fullUserPrompt = BuildUserPrompt(act, prompt, relPath, cursorLine, selection, bundle);
+
+        if (architecture != null) {
+            sysPrompt += architecture.Guidance();
+            fullUserPrompt += architecture.summary;
+        }
+        JsonValue msgs = JsonValue.NewArray();
+        JsonValue mSys = JsonValue.NewObject();
+        mSys.PutStr("role", "system");
+        mSys.PutStr("content", sysPrompt);
+        msgs.Append(mSys);
+
+        JsonValue mUser = JsonValue.NewObject();
+        mUser.PutStr("role", "user");
+        mUser.PutStr("content", fullUserPrompt);
+        msgs.Append(mUser);
+
+        int jid = 0;
+        lock (this.stateLock) {
+            this.running = true;
+            this.jobSeq = this.jobSeq + 1;
+            jid = this.jobSeq;
+            this.modelName = AgentEngine.llmModelName != null ? AgentEngine.llmModelName : "";
+            this.pendingJobId = jid;
+            this.pendingMsgsJson = msgs.ToJson();
+            this.pendingIndex = architecture;
+            this.pendingTrace = trace;
+            if (selection != null && selection.Trim().Length > 0) this.pendingTrace.Add("selection", selection.Length, relPath);
+            this.pendingTrace.Add("snippet", bundle.Str("snippet", "").Length, relPath, bundle.Int("snippetFirst", 0), bundle.Bool("snippetCut", false), bundle.Int("snippetLast", 0));
+            this.pendingTrace.Add("diagnostics", bundle.Str("diagnosticsText", "").Length, relPath);
+            if (architecture != null) this.pendingTrace.Add("architecture", architecture.summary.Length);
+        }
+
+        activeWorkerTarget = this;
+        Thread.Start(AssistWorkerProc);
+
+        JsonValue ack = JsonValue.NewObject();
+        ack.PutBool("ok", true);
+        ack.PutBool("running", true);
+        ack.PutInt("jobId", jid);
+        ack.PutStr("model", this.modelName);
+        ack.Put("grounded", bundle);
+        return ack.ToJson();
+    }
+
+    private void RunAssistWorker() {
+        string msgs = "";
+        ArchitectureIndex index = null;
+        RequestContextTrace trace = null;
+        int jid = 0;
+        lock (this.stateLock) {
+            msgs = this.pendingMsgsJson;
+            index = this.pendingIndex;
+            trace = this.pendingTrace;
+            this.pendingTrace = null;
+            this.pendingIndex = null;
+            this.pendingMsgsJson = "";
+            jid = this.pendingJobId;
+        }
+
+        LlmDriver drv = AgentEngine.llmDriver;
+        if (drv == null) {
+            lock (this.stateLock) {
+                this.running = false;
+                this.lastError = "LlmDriver 未就绪";
+            }
+            AiAssistDoneHandler cancelled = this.OnDone;
+            if (cancelled != null) cancelled(GetStatusJson());
+            return;
+        }
+
+        string answer = "";
+        string err = "";
+        LlmStreamChunkHandler prevHandler = LlmDriver.OnStreamChunk;
+        try {
+            LlmDriver.OnStreamChunk = StreamChunkTrampoline;
+            string raw = drv.CallWithGraph(msgs, index, true, trace);
+            if (raw == null || raw.Length == 0) {
+                err = "模型返回为空";
+            } else if (raw.StartsWith("ERROR:") || raw.StartsWith("API ERROR:")) {
+                err = raw;
+            } else {
+                answer = StripThinkBlock(raw);
+            }
+        } catch (Exception ex) {
+            err = "AI 请求异常: " + ex.Message;
+        } finally {
+            LlmDriver.OnStreamChunk = prevHandler;
+        }
+
+        lock (this.stateLock) {
+            this.running = false;
+            if (err.Length > 0) {
+                this.lastError = err;
+            } else if (answer.Length > 0) {
+                this.responseText = answer;
+            }
+        }
+
+        AiAssistDoneHandler done = this.OnDone;
+        if (done != null) {
+            done(GetStatusJson());
+        }
+    }
+
+    private static string StripThinkBlock(string raw) {
+        if (raw == null) return "";
+        if (raw.StartsWith("<think>")) {
+            int endIdx = raw.IndexOf("</think>");
+            if (endIdx >= 0) {
+                return raw.Substring(endIdx + 8).Trim();
+            }
+        }
+        return raw;
+    }
+
+    private static string BuildSystemPrompt(JsonValue bundle, RequestContextTrace trace) {
+        string s = "你是 Zan 语言编码调试台内置的轻量级技术助手，请用简洁准确的中文回答，直接给出可编译的 Zan 代码片段。\n" +
+                   "【Zan 核心约束】\n" +
+                   "1. ARC 内存管理，无 GC，禁止手写 free；避免静态可变引用造成退出泄漏。\n" +
+                   "2. 严格空安全：可能为 null 的返回值先判空再用，不直接链式访问。\n" +
+                   "3. 无值类型装箱：int/bool/double/struct 不能放进 object。\n" +
+                   "4. 集合与字符串：List<T>.Count 是属性；string.Split 返回 List<string>；JsonValue 使用 Str/Int/Bool/Get/PutStr。\n" +
+                   "5. 只引用下方 symbols.json / gallery.json 或当前文件中真实存在的 API，严禁编造接口。\n";
+
+        string symsText = FormatSymbolsBrief(bundle != null ? bundle.Get("symbols") : null);
+        trace.Add("symbols", symsText.Length);
+        if (symsText.Length > 0) {
+            s += "\n【权威 API 签名参考 (symbols.json)】\n" + symsText;
+        }
+        string galText = FormatGalleryBrief(bundle != null ? bundle.Get("gallery") : null);
+        trace.Add("gallery", galText.Length);
+        if (galText.Length > 0) {
+            s += "\n【官方示例与模板参考 (gallery.json)】\n" + galText;
+        }
+        return s;
+    }
+
+    private static string BuildUserPrompt(string action, string prompt, string relPath, int cursorLine, string selection, JsonValue bundle) {
+        string u = "操作: " + action + "\n问题: " + prompt + "\n";
+        if (relPath != null && relPath.Length > 0) {
+            u += "当前文件: " + relPath + " (光标第 " + (cursorLine > 0 ? cursorLine : 1) + " 行)\n";
+        }
+        string diagText = bundle != null ? bundle.Str("diagnosticsText", "") : "";
+        if (diagText.Length > 0) {
+            u += "\n【zan-lsp 实时诊断】\n" + diagText;
+        }
+        if (selection != null && selection.Trim().Length > 0) {
+            u += "\n【选中代码】\n```zan\n" + selection + "\n```\n";
+        }
+        string snippet = bundle != null ? bundle.Str("snippet", "") : "";
+        if (snippet.Length > 0) {
+            u += "\n【光标周边源码】\n```zan\n" + snippet + "\n```\n";
+        }
+        return u;
+    }
+
+    private static string FormatSymbolsBrief(JsonValue syms) {
+        if (syms == null || !syms.IsArray() || syms.Count() == 0) return "";
+        string outStr = "";
+        int cap = syms.Count() > 10 ? 10 : syms.Count();
+        for (int i = 0; i < cap; i++) {
+            JsonValue it = syms.At(i);
+            if (it == null || !it.IsObject()) continue;
+            string name = it.Str("name", "");
+            string kind = it.Str("kind", "");
+            string sig = it.Str("sig", "");
+            string file = it.Str("file", "");
+            int line = it.Int("line", 0);
+            outStr += "- [" + kind + "] " + name;
+            if (sig.Length > 0) outStr += " :: " + sig;
+            if (file.Length > 0) outStr += " (" + file + ":" + line + ")";
+            outStr += "\n";
+        }
+        return outStr;
+    }
+
+    private static string FormatGalleryBrief(JsonValue gal) {
+        if (gal == null || !gal.IsArray() || gal.Count() == 0) return "";
+        string outStr = "";
+        int cap = gal.Count() > 4 ? 4 : gal.Count();
+        for (int i = 0; i < cap; i++) {
+            JsonValue it = gal.At(i);
+            if (it == null || !it.IsObject()) continue;
+            outStr += "- " + it.Str("topic", "") + " [" + it.Str("kind", "") + "] (" + it.Str("path", "") + "): " + it.Str("summary", "") + "\n";
+        }
+        return outStr;
+    }
+}

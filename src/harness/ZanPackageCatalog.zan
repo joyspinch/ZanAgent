@@ -1,0 +1,99 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+
+public class ZanPackageCatalog {
+    // Package selection always uses the directory names discovered on disk.
+    // Never join a caller-supplied path or package name to a filesystem root.
+    public static string PackageSourceDir(string dir) {
+        if (Pal.FileSystem.IsReparsePoint(dir)) return "";
+        if (Directory.ExistsOnDisk(dir + "/src")) {
+            if (Pal.FileSystem.IsReparsePoint(dir + "/src")) return "";
+            return dir + "/src";
+        }
+        if (File.Exists(dir + "/zan.pkg") || File.Exists(dir + "/zan.json")) return dir;
+        return "";
+    }
+
+    public static string Find(string store, string requested, List<string> names) {
+        if (store == null || store.Length == 0 || !Directory.ExistsOnDisk(store)) return "";
+        string dir = Path.GetFullPath(store).Replace("\\", "/");
+        if (Pal.FileSystem.IsReparsePoint(dir)) return "";
+        bool single = Directory.ExistsOnDisk(dir + "/src");
+        List<string> children = new List<string>();
+        if (single) children.Add(Path.GetFileName(dir));
+        else children = Directory.GetDirectories(dir);
+        if (children == null) return "";
+        for (int i = 0; i < children.Count; i++) {
+            string name = children[i];
+            if (name.StartsWith(".") || (requested.Length > 0 && name != requested)) continue;
+            string source = PackageSourceDir(single ? dir : dir + "/" + name);
+            if (source.Length == 0) continue;
+            if (requested.Length > 0) return source;
+            if (!names.Contains(name)) names.Add(name);
+        }
+        return "";
+    }
+
+    public static string FindAvailable(string requested, List<string> names) {
+        List<string> stores = ZanSdkLocator.PackageRoots();
+        for (int i = 0; i < stores.Count; i++) {
+            string source = Find(stores[i], requested, names);
+            if (source.Length > 0) return source;
+        }
+        return "";
+    }
+
+    public static string FindSource(string root, string requested, List<string> names) {
+        string source = FindAvailable(requested, names);
+        if (source.Length == 0) source = Find(root + "/packages", requested, names);
+        if (source.Length == 0) source = Find(root + "/.zan-packages", requested, names);
+        return source;
+    }
+
+    public static JsonValue ToArray(List<string> names) {
+        JsonValue array = JsonValue.NewArray();
+        for (int i = 0; i < names.Count; i++) array.Append(JsonValue.NewStr(names[i]));
+        return array;
+    }
+
+    public static string ListJson(string root) {
+        List<string> installed = new List<string>();
+        Find(root + "/packages", "", installed);
+        Find(root + "/.zan-packages", "", installed);
+        List<string> available = new List<string>();
+        Find(ZanSdkLocator.ResolvePackagesDir(), "", available);
+        int official = available.Count;
+        Find(ZanSdkLocator.SharedPackagesDir(), "", available);
+        JsonValue shared = JsonValue.NewArray();
+        for (int i = official; i < available.Count; i++) shared.Append(JsonValue.NewStr(available[i]));
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", true);
+        result.PutStr("projectRoot", root);
+        result.PutStr("packagesDir", ZanSdkLocator.ResolvePackagesDir());
+        result.PutStr("sharedPackagesDir", ZanSdkLocator.SharedPackagesDir());
+        result.Put("installed", ToArray(installed));
+        result.Put("available", ToArray(available));
+        result.Put("shared", shared);
+        return result.ToJson();
+    }
+
+    public static string InstallJson(string root, string name) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", false);
+        string source = name.Length > 0 ? FindAvailable(name, new List<string>()) : "";
+        if (source.Length == 0 || Path.GetFileName(source) != "src" || !File.Exists(Path.GetDirectoryName(source) + "/zan.pkg")) {
+            result.PutStr("error", "未找到可安装的包，请检查包目录和 zan.pkg");
+            return result.ToJson();
+        }
+        List<string> args = new List<string> { "--package-install", Path.GetDirectoryName(source), "--package-name", name, "--package-project", root };
+        ExecResult run = SafeExec.Run("zanc", args, root, 60000, null);
+        result.PutBool("ok", run.IsSuccess());
+        result.PutInt("exitCode", run.exitCode);
+        result.PutStr("package", name);
+        result.PutStr("output", run.stdout != null ? run.stdout : "");
+        return result.ToJson();
+    }
+}

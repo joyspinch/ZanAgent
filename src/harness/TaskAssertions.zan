@@ -1,0 +1,193 @@
+using System;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Security.Cryptography;
+
+// A local comparison of visible test conditions, not a coverage estimate. No source
+// text or line numbers are persisted. Ignore messages, logging and failure codes.
+internal sealed class TaskAssertions {
+    internal string codeHash = "";
+    internal string digest = "";
+    internal List<int> locations = new List<int>();
+    internal bool more = false;
+    private TaskCheckLinks bindings;
+    private TaskTestInputs inputs;
+    private string source;
+
+    private bool Leading(int offset) {
+        for (int i = offset - 1; i >= 0 && source[i] != '\n'; i--) if (source[i] > 32) return false;
+        return true;
+    }
+    private int cursor = 0;
+    private int line = 1;
+    private string token = "";
+    private StringBuilder code = new StringBuilder();
+    private Dictionary<string, bool> conditions = new Dictionary<string, bool>();
+
+    private static bool Word(char c) {
+        return c >= 128 || c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    }
+
+    // Keep the previous whole-code fingerprint format. A literal is one token so
+    // calls, separators, comment delimiters and escaped quotes in it are inert.
+    private void Next() {
+        token = "";
+        while (cursor < source.Length) {
+            int start = cursor;
+            char c = source[cursor++];
+            if (c == '\n') line++;
+            if (c <= 32) continue;
+            if (c == '/' && cursor < source.Length) {
+                if (source[cursor] == '/') {
+                    cursor = source.IndexOf('\n', cursor);
+                    if (cursor < 0) cursor = source.Length;
+                    if (bindings != null && Leading(start)) bindings.Comment(source.Substring(start, cursor - start), line);
+                    continue;
+                }
+                if (source[cursor] == '*') {
+                    cursor++;
+                    while (cursor < source.Length) {
+                        char ch = source[cursor++];
+                        if (ch == '\n') line++;
+                        if (ch == '*' && cursor < source.Length && source[cursor] == '/') { cursor++; break; }
+                    }
+                    continue;
+                }
+            }
+            if (c == '"' || c == '\'' || c == '`') {
+                while (cursor < source.Length) {
+                    char ch = source[cursor++];
+                    if (ch == c) break;
+                    if (ch == '\\' && cursor < source.Length) ch = source[cursor++];
+                    if (ch == '\n') line++;
+                }
+            } else if (Word(c)) {
+                while (cursor < source.Length && Word(source[cursor])) cursor++;
+            }
+            token = source.Substring(start, cursor - start);
+            if (inputs != null) inputs.Token(token, start, line);
+            code.Append(token);
+            return;
+        }
+    }
+
+    // Consume a balanced call. Only the first one or two arguments carry the
+    // comparison. Later arguments often contain explanations or expected labels.
+    private int closeParen = -1;
+    private string Arguments(int take) {
+        if (token != "(") return "";
+        int depth = 1;
+        int argument = 1;
+        StringBuilder expression = new StringBuilder();
+        Next();
+        while (token.Length > 0) {
+            if (token == ")" && depth == 1) {
+                closeParen = cursor - 1;
+                Next();
+                return argument >= take ? expression.ToString() : "";
+            }
+            if (token == "(" || token == "[" || token == "{") depth++;
+            else if (token == ")" || token == "]" || token == "}") depth--;
+            else if (token == "," && depth == 1) argument++;
+            if (argument <= take) expression.Append(token);
+            Next();
+        }
+        return "";
+    }
+
+    private void Record(string kind, string value, int at, bool leading, int start, int end) {
+        if (value.Length == 0) return;
+        if (!locations.Contains(at)) {
+            if (locations.Count < 16) locations.Add(at);
+            else more = true;
+        }
+        string hash = Hex.Encode(Sha256.Hash(kind + "(" + value + ")"));
+        if (bindings != null) bindings.Condition(at, hash, leading, start, end, kind == "if");
+        if (!conditions.ContainsKey(hash)) conditions.Add(hash, true);
+    }
+
+    private void Assertion() {
+        int at = line;
+        int start = cursor - token.Length;
+        bool leading = bindings != null && Leading(start);
+        string kind = token;
+        Next();
+        int take = 1;
+        if (kind == "Assert" && token == ".") {
+            Next();
+            if (token == "Equal" || token == "NotEqual" || token == "AreEqual" || token == "AreNotEqual") take = 2;
+            else if (token != "True" && token != "False" && token != "IsTrue" && token != "IsFalse") return;
+            kind += "." + token;
+            Next();
+        }
+        string value = Arguments(take);
+        if (token == ";") Record(kind, value, at, leading, start, cursor);
+    }
+
+    internal TaskAssertions(string text) { Scan(text); }
+    internal TaskAssertions(string text, TaskCheckLinks links, TaskTestInputs reads = null) {
+        inputs = reads;
+        bindings = links;
+        Scan(text);
+    }
+
+    private void Scan(string text) {
+        source = text;
+        Next();
+        int depth = 0;
+        int guardDepth = -1;
+        bool braced = false;
+        bool leading = false;
+        int guardLine = 0;
+        int guardStart = 0;
+        int guardEnd = 0;
+        string guard = "";
+        bool begin = true;
+        while (token.Length > 0) {
+            if (token == "if") {
+                guardLine = line;
+                leading = bindings != null && Leading(cursor - token.Length);
+                Next();
+                guardStart = cursor;
+                guard = Arguments(1);
+                guardEnd = closeParen;
+                braced = token == "{";
+                guardDepth = braced ? depth + 1 : depth;
+                begin = true;
+                continue;
+            }
+            if (begin && (token == "Require" || token == "Assert")) {
+                Assertion();
+                begin = false;
+                continue;
+            }
+            if (guard.Length > 0 && guardDepth == depth && begin) {
+                if (token == "throw") Record("if", guard, guardLine, leading, guardStart, guardEnd);
+                if (token == "Environment") {
+                    Next();
+                    if (token == ".") {
+                        Next();
+                        if (token == "Exit") {
+                            Next();
+                            string exit = Arguments(1);
+                            if (exit != "" && exit != "0" && token == ";") Record("if", guard, guardLine, leading, guardStart, guardEnd);
+                        }
+                    }
+                    begin = false;
+                    continue;
+                }
+            }
+            if (token == "{") depth++;
+            if (token == "}") depth--;
+            if (depth < guardDepth || (token == ";" && depth == guardDepth && !braced)) guard = "";
+            begin = token == "{" || token == "}" || token == ";";
+            Next();
+        }
+        codeHash = Hex.Encode(Sha256.Hash(code.ToString()));
+        if (conditions.Keys.Count > 0) {
+            List<string> ordered = conditions.Keys;
+            ordered.Sort();
+            digest = Hex.Encode(Sha256.Hash(string.Join("", ordered)));
+        }
+    }
+}

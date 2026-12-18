@@ -1,0 +1,286 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using Zan.Json;
+
+public delegate void RpcMessageHandler(JsonValue msg);
+public delegate void RpcLogHandler(string line);
+
+[ThreadSafe]
+public class RpcStdioTransport {
+    ProcessSpawn proc;
+    bool running;
+    bool exited;
+    string rxBuf;
+    object writeLock;
+    object stateLock;
+    Dictionary<string, JsonValue> responses;
+    int nextSeq;
+
+    public RpcMessageHandler OnMessage;
+    public RpcLogHandler OnLog;
+
+    public RpcStdioTransport() {
+        this.running = false;
+        this.exited = false;
+        this.rxBuf = "";
+        this.writeLock = new object();
+        this.stateLock = new object();
+        this.responses = new Dictionary<string, JsonValue>();
+        this.nextSeq = 1;
+    }
+
+    public bool IsRunning() {
+        lock (this.stateLock) {
+            return this.running && !this.exited && this.proc != null;
+        }
+    }
+
+    public int NextId() {
+        lock (this.stateLock) {
+            int id = this.nextSeq;
+            this.nextSeq = this.nextSeq + 1;
+            return id;
+        }
+    }
+
+    public bool Start(string exe, List<string> args, string cwd) {
+        Stop();
+        if (exe == null || exe.Length == 0) return false;
+        ProcessSpawn child = ProcessSpawn.SpawnManaged(exe, args, cwd != null ? cwd : "");
+        if (child == null) return false;
+
+        lock (this.stateLock) {
+            this.proc = child;
+            this.running = true;
+            this.exited = false;
+            this.rxBuf = "";
+            this.responses = new Dictionary<string, JsonValue>();
+        }
+        Thread.Start(ReaderLoop);
+        return true;
+    }
+
+    public void Stop() {
+        ProcessSpawn p = null;
+        lock (this.stateLock) {
+            this.running = false;
+            p = this.proc;
+            this.proc = null;
+        }
+        if (p != null) {
+            try { p.Kill(); } catch (Exception ex) {}
+            try { p.WaitExitCode(400); } catch (Exception ex) {}
+            try { p.Close(); } catch (Exception ex) {}
+        }
+    }
+
+    public bool SendJson(JsonValue msg) {
+        if (msg == null) return false;
+        return SendRaw(msg.ToJson());
+    }
+
+    public bool SendRaw(string jsonBody) {
+        if (jsonBody == null || jsonBody.Length == 0) return false;
+        ProcessSpawn p = null;
+        lock (this.stateLock) {
+            if (!this.running || this.proc == null) return false;
+            p = this.proc;
+        }
+        if (p == null) return false;
+        int bodyBytes = Encoding.UTF8.GetByteCount(jsonBody);
+        // ProcessSpawn.WriteLine appends a single '\n'; counting +1 includes it inside
+        // the framed JSON body where common/json.c jp_skip_ws consumes it cleanly.
+        int frameBytes = bodyBytes + 1;
+        string packet = "Content-Length: " + frameBytes + "\r\n\r\n" + jsonBody;
+        lock (this.writeLock) {
+            return p.WriteLine(packet);
+        }
+    }
+
+    public JsonValue Request(string responseKey, JsonValue payload, int timeoutMs) {
+        if (!SendJson(payload)) return null;
+        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            lock (this.stateLock) {
+                if (this.responses.ContainsKey(responseKey)) {
+                    JsonValue res = this.responses[responseKey];
+                    this.responses.Remove(responseKey);
+                    return res;
+                }
+                if (!this.running || this.exited) return null;
+            }
+            Thread.Sleep(5);
+        }
+        return null;
+    }
+
+    void ReaderLoop() {
+        while (true) {
+            ProcessSpawn p = null;
+            lock (this.stateLock) {
+                if (!this.running || this.proc == null) break;
+                p = this.proc;
+            }
+
+            if (p == null) break;
+            string chunk = "";
+            try {
+                chunk = p.ReadAvailable(65536);
+            } catch (Exception ex) {
+                chunk = "";
+            }
+
+            if (chunk != null && chunk.Length > 0) {
+                this.rxBuf = this.rxBuf + chunk;
+                DrainFrames();
+            } else {
+                bool dead = false;
+                try {
+                    if (p.HasExitCode()) dead = true;
+                    else {
+                        // WaitExitCode(timeoutMs <= 0) waits infinitely; pass 5ms for non-blocking poll
+                        int code = p.WaitExitCode(5);
+                        if (code != (0 - 258)) dead = true;
+                    }
+                } catch (Exception ex) {}
+                if (dead) {
+                    // Drain any final buffered output before marking exited
+                    try {
+                        string tail = p.ReadAvailable(65536);
+                        if (tail != null && tail.Length > 0) {
+                            this.rxBuf = this.rxBuf + tail;
+                            DrainFrames();
+                        }
+                    } catch (Exception ex) {}
+                    lock (this.stateLock) {
+                        this.exited = true;
+                        this.running = false;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    void DrainFrames() {
+        while (true) {
+            if (this.rxBuf.Length == 0) break;
+
+            // Skip any non-header stderr preamble lines (ProcessSpawn merges stderr into stdout)
+            int clIdx = FindContentLengthOffset(this.rxBuf);
+            if (clIdx < 0) {
+                // Keep incomplete header prefix; discard complete noise lines
+                int nl = this.rxBuf.IndexOf('\n');
+                if (nl >= 0) {
+                    string line = this.rxBuf.Substring(0, nl).Trim();
+                    this.rxBuf = this.rxBuf.Substring(nl + 1);
+                    RpcLogHandler log = this.OnLog;
+                    if (line.Length > 0 && log != null) log(line);
+                    continue;
+                }
+                break;
+            }
+            if (clIdx > 0) {
+                string skipped = this.rxBuf.Substring(0, clIdx).Trim();
+                this.rxBuf = this.rxBuf.Substring(clIdx);
+                RpcLogHandler log = this.OnLog;
+                if (skipped.Length > 0 && log != null) log(skipped);
+            }
+
+            int hdrEnd = this.rxBuf.IndexOf("\r\n\r\n");
+            int sepLen = 4;
+            if (hdrEnd < 0) {
+                hdrEnd = this.rxBuf.IndexOf("\n\n");
+                sepLen = 2;
+            }
+            if (hdrEnd < 0) break;
+
+            string headers = this.rxBuf.Substring(0, hdrEnd);
+            int contentLen = ParseContentLength(headers);
+            if (contentLen <= 0) {
+                this.rxBuf = this.rxBuf.Substring(hdrEnd + sepLen);
+                continue;
+            }
+
+            int bodyStart = hdrEnd + sepLen;
+            if (this.rxBuf.Length < bodyStart + contentLen) break;
+
+            string body = this.rxBuf.Substring(bodyStart, contentLen);
+            this.rxBuf = this.rxBuf.Substring(bodyStart + contentLen);
+
+            DispatchPayload(body);
+        }
+    }
+
+    void DispatchPayload(string body) {
+        if (body == null || body.Trim().Length == 0) return;
+        JsonValue msg = null;
+        try {
+            msg = JsonValue.ParseLenient(body);
+        } catch (Exception ex) {
+            RpcLogHandler log = this.OnLog;
+            if (log != null) log("[rpc-parse-error] " + ex.Message);
+            return;
+        }
+        if (msg == null || !msg.IsObject()) return;
+
+        // DAP response: {"type":"response","request_seq":N,...}
+        if (msg.Has("request_seq") && msg.Str("type", "") == "response") {
+            string key = "dap:" + msg.Int("request_seq", -1);
+            lock (this.stateLock) {
+                this.responses[key] = msg;
+            }
+            return;
+        }
+
+        // LSP response: {"id":N,"result":...} or {"id":N,"error":...} without "method"
+        if (msg.Has("id") && !msg.Has("method")) {
+            JsonValue idVal = msg.Get("id");
+            string key = "lsp:" + (idVal != null ? idVal.AsString("") : "");
+            lock (this.stateLock) {
+                this.responses[key] = msg;
+            }
+            return;
+        }
+
+        RpcMessageHandler receive = this.OnMessage;
+        if (receive != null) {
+            try { receive(msg); } catch (Exception ex) {}
+        }
+    }
+
+    static int FindContentLengthOffset(string s) {
+        int a = s.IndexOf("Content-Length:");
+        int b = s.IndexOf("content-length:");
+        if (a < 0) return b;
+        if (b < 0) return a;
+        return a < b ? a : b;
+    }
+
+    static int ParseContentLength(string headers) {
+        if (headers == null) return -1;
+        List<string> lines = headers.Split('\n');
+        for (int i = 0; i < lines.Count; i++) {
+            string ln = lines[i].Trim();
+            string low = ln.ToLower();
+            if (low.StartsWith("content-length:")) {
+                string numStr = ln.Substring(15).Trim();
+                int val = 0;
+                for (int k = 0; k < numStr.Length; k++) {
+                    char ch = numStr[k];
+                    if (ch >= '0' && ch <= '9') {
+                        val = val * 10 + (int)(ch - '0');
+                    } else {
+                        break;
+                    }
+                }
+                return val;
+            }
+        }
+        return -1;
+    }
+}

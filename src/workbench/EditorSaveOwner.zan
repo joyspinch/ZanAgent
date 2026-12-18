@@ -1,0 +1,99 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Security.Cryptography;
+
+// EditorSaveBatch.Gate serializes local changes to the registry. A probe keeps
+// its entry between Stage and Finish, even when they run on different threads.
+internal class EditorSaveOwner {
+    static Dictionary<string, EditorSaveOwner> owners = new Dictionary<string, EditorSaveOwner>();
+    string key;
+    internal string probeToken = "";
+
+    #if WINDOWS
+    nint handle;
+
+    [DllImport("kernel32", EntryPoint = "CreateEventW")]
+    private static extern nint WinCreateEvent(nint attrs, int manualReset, int initialState, nint name);
+    [DllImport("kernel32", EntryPoint = "OpenEventW")]
+    private static extern nint WinOpenEvent(int access, int inherit, nint name);
+    [DllImport("kernel32", EntryPoint = "GetLastError")]
+    private static extern int WinGetLastError();
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int WinCloseHandle(nint handle);
+
+    static nint Name(string key) {
+        return Wide.Of("Global\\ZanAgent.Save." + Hex.Encode(Sha256.Hash(key)));
+    }
+
+    // Only the creator owns the transaction. No wait, thread affinity, inherited
+    // handle or lock file. Windows removes the event when the last handle closes.
+    static nint Create(string key) {
+        nint name = Name(key);
+        if (name == 0) throw new IOException("无法创建工程保存标识");
+        try {
+            nint h = WinCreateEvent(0, 1, 0, name);
+            int error = WinGetLastError();
+            if (h == 0) throw new IOException("无法取得工程保存权限，系统错误 " + error);
+            if (error == 183) { // ERROR_ALREADY_EXISTS
+                WinCloseHandle(h);
+                throw new IOException("工程正在保存、验证或恢复，请稍后重试");
+            }
+            return h;
+        } finally { Wide.Free(name); }
+    }
+
+    internal static bool Active(string key) {
+        // Also covers local operations. No Gate, wait or creation on this path.
+        nint name = Name(key);
+        if (name == 0) return true;
+        try {
+            nint h = WinOpenEvent(0x00100000, 0, name); // SYNCHRONIZE
+            int error = WinGetLastError();
+            if (h == 0) return error != 2; // Only ERROR_FILE_NOT_FOUND means idle.
+            WinCloseHandle(h);
+            return true;
+        } finally { Wide.Free(name); }
+    }
+    #else
+    // Without the Windows event, status readers still need the local leaf lock.
+    static object activity = new object();
+
+    internal static bool Active(string key) {
+        lock (activity) { return owners.ContainsKey(key); }
+    }
+    #endif
+
+    // Acquire, ForProbe and Release are called only under the existing Gate.
+    internal static EditorSaveOwner Acquire(string key) {
+        if (owners.ContainsKey(key)) throw new IOException("工程正在保存、验证或恢复，请稍后重试");
+        EditorSaveOwner owner = new EditorSaveOwner();
+        owner.key = key;
+        #if WINDOWS
+        owner.handle = Create(key);
+        try { owners.Add(key, owner); }
+        catch (Exception ex) {
+            WinCloseHandle(owner.handle);
+            throw new IOException(ex.Message);
+        }
+        #else
+        lock (activity) { owners.Add(key, owner); }
+        #endif
+        return owner;
+    }
+
+    internal static EditorSaveOwner ForProbe(string key, string token) {
+        if (token == "" || !owners.ContainsKey(key) || owners[key].probeToken != token) throw new IOException("临时验证记录已变化");
+        return owners[key];
+    }
+
+    internal void Release() {
+        #if WINDOWS
+        owners.Remove(this.key);
+        WinCloseHandle(this.handle);
+        this.handle = 0;
+        #else
+        lock (activity) { owners.Remove(this.key); }
+        #endif
+    }
+}

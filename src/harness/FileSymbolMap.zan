@@ -1,0 +1,13 @@
+using System.Collections.Generic;
+
+public class FileSymbolMap {
+    public string relativePath;
+    public List<SymbolDef> symbols;
+    internal long modified;
+    internal long size;
+
+    public FileSymbolMap(string relativePath) {
+        this.relativePath = relativePath;
+        this.symbols = new List<SymbolDef>();
+    }
+}

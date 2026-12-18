@@ -1,0 +1,171 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// Task-local, derived from the existing lease and VFS. Never supplies write permissions.
+internal class WorkerImpact {
+    private ZanLedger ledger;
+    private int task;
+    private int worker;
+    private List<string> targets;
+    private List<string> references = new List<string>();
+    private bool limited = false;
+    private int revision = -1;
+    private string previous = "";
+    private string lastReferenceNote = "";
+    internal bool combinedPassed = false;
+    internal string audit = "";
+    internal string progress = "";
+
+    internal WorkerImpact(ZanLedger ledger, int task, int worker, string files) {
+        this.ledger = ledger;
+        this.task = task;
+        this.worker = worker;
+        this.targets = files.Split(',');
+    }
+
+    // Only inspect changed in-memory targets. Retain a short hint, never another
+    // copy of source. Changing the requested field invalidates all cached roles.
+    private FieldImpact field;
+    private Dictionary<string, string> hints = new Dictionary<string, string>();
+    private Dictionary<string, string> digests = new Dictionary<string, string>();
+    internal void TraceField(string key) {
+        if (field != null && field.field == key) return;
+        field = new FieldImpact(key);
+        hints.Clear();
+        digests.Clear();
+        revision = -1;
+    }
+
+    private int remaining = 0;
+    private string FieldHint(MemVfs vfs, string path) {
+        if (vfs.IsDeleted(path)) return "已删除";
+        string text = vfs.SearchText(path);
+        if (text == null || text.Length > 262144 || text.Length > remaining) return "未扫描";
+        remaining -= text.Length;
+        string digest = Hex.Encode(Sha256.Hash(text));
+        if (digests.ContainsKey(path) && digests[path] == digest) return hints[path];
+        JsonValue match = field.Scan(path, text, text.ToLower());
+        string hint = "未识别到字段";
+        if (match != null) {
+            JsonValue first = match.Get("sites")?.At(0);
+            if (first != null) hint = match.Str("matched", "") + " · 第 " + first.Int("line", 0) + " 行";
+            if (match.Bool("more", false)) hint += "等";
+        }
+        digests[path] = digest;
+        hints[path] = hint;
+        return hint;
+    }
+
+    internal string Plan() {
+        List<string> lines = new List<string>();
+        foreach (string path in targets) lines.Add("[" + ChangeImpact.Category(path) + "] " + path);
+        return "\n【只允许且必须改动 · 按路径分类】\n" + string.Join("\n", lines) +
+            "\n修改前核对已有实现、调用和数据读写。范围外的缺口请列明，不要越界。";
+    }
+
+    internal void Candidate(string path) {
+        if (targets.Contains(path) || references.Contains(path)) return;
+        if (references.Count >= 32 || path.Length > 240 || path.Contains("\n") || path.Contains("\r")) { limited = true; return; }
+        references.Add(path);
+    }
+
+    internal string References(MemVfs vfs) {
+        if (references.Count == 0) return "";
+        List<string> pending = new List<string>();
+        foreach (string path in references) if (!vfs.HasRead(path)) pending.Add(path);
+        string note = "\n[范围外文本候选，仅供参考] 已载入 " + (references.Count - pending.Count) + "，未载入 " + pending.Count;
+        string paths = string.Join("、", pending);
+        if (paths.Length > 0) note += " · " + ContextEntry.Prefix(paths, 480);
+        if (limited || paths.Length > 480) note += "（列表受限）";
+        if (note == lastReferenceNote) return "";
+        lastReferenceNote = note;
+        return note + "。按需核对，载入不代表验证。";
+    }
+
+    internal static bool SuitePassed(JsonValue result) {
+        if (result == null || !result.Bool("ok", false)) return false;
+        int total = result.Int("total", 0);
+        return total > 0 && result.Int("passed", -1) == total && result.Int("failed", -1) == 0;
+    }
+
+    // Only successful run steps of the current full suite establish direct compiler inputs.
+    internal static bool Evidence(MemVfs vfs, string evidence, Dictionary<string, string> links, Dictionary<string, string> reads = null) {
+        if (!evidence.StartsWith("zan_test ")) return false;
+        JsonValue result = JsonValue.Parse(evidence.Substring(9));
+        if (!SuitePassed(result)) return false;
+        JsonValue details = result.Get("details");
+        if (details == null || !details.IsArray()) return false;
+        bool combined = false;
+        for (int i = 0; i < details.Count(); i++) {
+            JsonValue item = details.At(i);
+            if (!item.Bool("ok", false) || item.Str("stage", "") != "run" || item.Int("exitCode", -1) != 0) continue;
+            string test = item.Str("file", "");
+            if (!test.StartsWith("tests/")) continue;
+            bool changed = vfs.HasChange(test) && !vfs.IsDeleted(test);
+            if (links != null && !links.ContainsKey(test)) links.Add(test, test);
+            if (reads != null) foreach (string resource in item.Str("readInputs", "").Split(',')) {
+                if (resource.Length > 0 && !reads.ContainsKey(resource)) reads.Add(resource, test);
+            }
+            foreach (string path in item.Str("linkedSources", "").Split(',')) {
+                if (!path.StartsWith("src/") || !path.EndsWith(".zan")) continue;
+                if (links != null && !links.ContainsKey(path)) links.Add(path, test);
+                if (changed && vfs.HasChange(path) && !vfs.IsDeleted(path)) {
+                    if (links == null) return true;
+                    combined = true;
+                }
+            }
+        }
+        return combined;
+    }
+
+    internal void Refresh(MemVfs vfs, string evidence) {
+        if (revision == vfs.draftRevision && previous == evidence) return;
+        revision = vfs.draftRevision;
+        previous = evidence;
+        Dictionary<string, string> links = new Dictionary<string, string>();
+        Dictionary<string, string> reads = new Dictionary<string, string>();
+        combinedPassed = Evidence(vfs, evidence, links, reads);
+        JsonValue rows = JsonValue.NewArray();
+        List<string> lines = new List<string>();
+        List<string> pending = new List<string>();
+        List<string> unknown = new List<string>();
+        List<string> clues = new List<string>();
+        remaining = 1048576;
+        foreach (string path in targets) {
+            bool changed = vfs.HasChange(path);
+            string test = changed && links.ContainsKey(path) ? links[path] : "";
+            string group = ChangeImpact.Category(path);
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("path", path);
+            row.PutStr("group", group);
+            row.PutBool("changed", changed);
+            row.PutStr("test", test);
+            if (changed && reads.ContainsKey(path)) row.PutStr("readBy", reads[path]);
+            if (changed && field != null) {
+                string hint = FieldHint(vfs, path);
+                row.PutStr("field", field.field);
+                row.PutStr("fieldHint", hint);
+                clues.Add(path + " · " + hint);
+            }
+            rows.Append(row);
+            string status = "待改";
+            if (!changed) pending.Add(path);
+            else if (reads.ContainsKey(path)) status = "已改，运行时读取于 " + reads[path];
+            else if (test.Length == 0) { unknown.Add(path); status = "已改，未确认直接测试关联"; }
+            else status = test == path ? "已改，运行通过" : "已改，直接链接于 " + test;
+            lines.Add("[" + group + "] " + path + " · " + status);
+        }
+        ledger.WorkerProgress(task, worker, rows.ToJson(), "" + (targets.Count - pending.Count) + "/" + targets.Count);
+        audit = "\n【必改文件核对】仅记录当前完整测试中通过的入口、直接编译链接和运行时读取。逐项核对行为断言，链接或读取不能证明行为覆盖，缺少直接关联也不能单独判为漏改。\n" + string.Join("\n", lines);
+        progress = "\n[必改进度] 有效改动 " + (targets.Count - pending.Count) + "/" + targets.Count;
+        if (pending.Count > 0) progress += "，待改 " + string.Join("、", pending);
+        if (clues.Count > 0) {
+            string summary = "\n[字段线索 " + field.field + " · 已改文件，非执行证明] " + ContextEntry.Prefix(string.Join(" | ", clues), 1200);
+            audit += summary;
+            progress += summary;
+        }
+        if (links.Keys.Count > 0 && unknown.Count > 0) progress += "\n[未确认直接测试关联] " + string.Join("、", unknown) + "。请核对行为证据，不要仅为消除提示添加链接。";
+    }
+}

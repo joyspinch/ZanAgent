@@ -1,0 +1,173 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Literal candidates, never inferred references or authorization to edit.
+public class ChangeImpact {
+    internal static string Category(string path) {
+        string p = "/" + path.ToLower();
+        if (p.Contains("/tests/") || p.Contains("/test/") || p.Contains(".test.") || p.Contains(".spec.") || p.EndsWith("tests.zan")) return "测试";
+        if (p.EndsWith(".sql") || p.Contains("/migrations/") || p.Contains("/dao/") || p.EndsWith("store.zan") || p.EndsWith("repository.zan")) return "存储";
+        if (p.EndsWith(".proto") || p.Contains("/api/") || p.EndsWith("controller.zan") || p.EndsWith("api.zan") || p.EndsWith("dto.zan")) return "接口";
+        if (p.StartsWith("/web/") || p.EndsWith(".vue") || p.EndsWith(".html") || p.EndsWith(".tsx") || p.EndsWith(".jsx")) return "界面";
+        return "实现";
+    }
+
+    private static bool Word(char c) {
+        return c == '_' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    }
+
+    private static int Locate(string lower, string term) {
+        int at = lower.IndexOf(term);
+        while (at >= 0) {
+            int end = at + term.Length;
+            if ((at == 0 || !Word(term[0]) || !Word(lower[at - 1])) &&
+                (end == lower.Length || !Word(term[term.Length - 1]) || !Word(lower[end]))) return at;
+            at = lower.IndexOf(term, at + 1);
+        }
+        return -1;
+    }
+
+    private static JsonValue Error(string message) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", false);
+        result.PutStr("error", message);
+        return result;
+    }
+
+    internal static JsonValue Scan(MemVfs vfs, string query, bool agent, string dir = "", string ext = "", bool traceField = false) {
+        if (query.Length > 1024) return Error("查找条件过长，请缩短关键词");
+        List<string> terms = new List<string>();
+        FieldImpact field = null;
+        foreach (string raw in query.Replace("，", ",").Split(',')) {
+            string term = raw.Trim().ToLower();
+            if (term.Length == 0 || terms.Contains(term)) continue;
+            if (traceField && field == null) {
+                field = new FieldImpact(raw.Trim());
+                if (!field.valid) return Error("首词请输入字段名，例如 RewardPoints 或 reward_points（最多 64 位，英文字母开头）");
+                continue;
+            }
+            if (term.Length > 96 || terms.Count >= (traceField ? 5 : 6) || term.Contains("\n") || term.Contains("\r")) return Error("最多 6 个词，每词不超过 96 字节");
+            terms.Add(term);
+        }
+        if (terms.Count == 0 && field == null) return Error("请填写现有实体名、表名或字段");
+        WorkspaceSources sources = WorkspaceSources.Enumerate(vfs, vfs.rootPath, dir, ext, true, traceField);
+        JsonValue hits = JsonValue.NewArray();
+        // Keep the first five matches from each layer ahead of bulk matches.
+        Dictionary<string, int> counts = new Dictionary<string, int>();
+        List<JsonValue> extra = new List<JsonValue>();
+        List<JsonValue> context = new List<JsonValue>();
+        int scanned = 0;
+        int skipped = 0;
+        int bytes = 0;
+        bool limited = sources.limited;
+        foreach (string path in sources.files) {
+            if (agent && SafeExec.abortRequested) return Error("已取消检索");
+            if (bytes >= 16777216) { limited = true; break; }
+            string source = null;
+            try { source = vfs.SearchText(path); } catch (Exception ex) {}
+            if (source == null || source.Length > 1048576) { skipped++; continue; }
+            if (bytes + source.Length > 16777216) { limited = true; break; }
+            scanned++;
+            bytes += source.Length;
+            string lower = source.ToLower();
+            if (lower.Length != source.Length) { skipped++; continue; }
+            JsonValue match = field == null ? null : field.Scan(path, source, lower);
+            bool doc = traceField && FieldImpact.Document(path);
+            if (doc && match == null) continue;
+            int first = -1;
+            string token = "";
+            List<string> matched = new List<string>();
+            foreach (string term in terms) {
+                int at = Locate(lower, term);
+                if (at < 0) continue;
+                if (first < 0 || at < first) { first = at; token = source.Substring(at, term.Length); }
+                matched.Add(term);
+            }
+            if (first < 0 && match == null) continue;
+            string group = doc ? "文档" : Category(path);
+            bool fallback = traceField && match == null;
+            string bucket = fallback ? "context" + group : group;
+            if (!counts.ContainsKey(bucket)) counts.Add(bucket, 0);
+            counts[bucket] = counts[bucket] + 1;
+            if (counts[bucket] > 5 && extra.Count >= 160) { limited = true; continue; }
+            // Zan indexes UTF-8 bytes. Monaco columns count UTF-16 code units.
+            int line = 1;
+            int column = 1;
+            for (int i = 0; match == null && i < first; i++) {
+                int c = source[i] & 255;
+                if (c == '\n' || c == '\r') {
+                    if (c == '\r' && i + 1 < first && source[i + 1] == '\n') i++;
+                    line++; column = 1;
+                }
+                else if (c < 128 || c >= 192) column += c >= 240 ? 2 : 1;
+            }
+            JsonValue hit = match == null ? JsonValue.NewObject() : match;
+            hit.PutStr("path", path);
+            hit.PutStr("group", group);
+            if (match != null) {
+                JsonValue site = hit.Get("sites")?.At(0);
+                if (site == null) continue;
+                token = site.Str("name", "");
+                line = site.Int("line", 1);
+                column = site.Int("column", 1);
+            } else hit.PutStr("matched", (fallback ? "仅关键词 · " : "") + string.Join(", ", matched));
+            hit.PutStr("name", token);
+            hit.PutInt("line", line);
+            hit.PutInt("column", column);
+            if (counts[bucket] <= 5 && fallback) context.Add(hit);
+            else if (counts[bucket] <= 5) hits.Append(hit);
+            else extra.Add(hit);
+        }
+        foreach (JsonValue item in context) hits.Append(item);
+        foreach (JsonValue additional in extra) {
+            if (hits.Count() >= 160) { limited = true; break; }
+            hits.Append(additional);
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", true);
+        if (field != null) result.PutStr("field", field.field);
+        result.Put("hits", hits);
+        result.PutInt("scanned", scanned);
+        result.PutInt("skipped", skipped);
+        result.PutBool("limited", limited);
+        return result;
+    }
+
+    internal static string Report(JsonValue result, WorkerImpact checklist = null) {
+        if (!result.Bool("ok", false)) return "ERROR: " + result.Str("error", "");
+        JsonValue hits = result.Get("hits");
+        string field = result.Str("field", "");
+        if (field.Length > 0 && checklist != null) checklist.TraceField(field);
+        StringBuilder text = new StringBuilder();
+        text.Append("跨层候选（文本匹配，按路径分类，需核对实际关联）扫描 ").Append(result.Int("scanned", 0).ToString()).Append(" 个文件");
+        if (result.Bool("limited", false) || result.Int("skipped", 0) > 0) text.Append(" [范围受限或文件跳过]");
+        if (field.Length > 0) text.Append("\n字段线索 ").Append(field).Append("（词法匹配，非绑定或执行证明）。仅关键词表示未识别到该字段。");
+        // Reserve space for less frequent layers even in a large codebase.
+        foreach (string group in new string[] { "存储", "接口", "界面", "测试", "实现", "文档" }) {
+            if (group == "文档" && field.Length == 0) continue;
+            int count = 0;
+            text.Append("\n[").Append(group).Append("]");
+            for (int i = 0; i < hits.Count(); i++) {
+                JsonValue hit = hits.At(i);
+                if (hit.Str("group", "") != group) continue;
+                if (++count > 5) continue;
+                if (checklist != null) checklist.Candidate(hit.Str("path", ""));
+                text.Append("\n").Append(hit.Str("path", "")).Append(":").Append(hit.Int("line", 0).ToString()).Append(" ").Append(hit.Str("matched", ""));
+                JsonValue sites = hit.Get("sites");
+                if (sites != null) {
+                    for (int n = 0; n < sites.Count() && n < 3; n++) {
+                        JsonValue site = sites.At(n);
+                        text.Append(" ").Append(site.Str("name", "")).Append("@").Append(site.Int("line", 0).ToString()).Append(":").Append(site.Int("column", 0).ToString());
+                    }
+                    if (sites.Count() > 3 || hit.Bool("more", false)) text.Append(" …");
+                }
+            }
+            if (count == 0) text.Append(" 未发现候选，需核对");
+            if (count > 5) text.Append(" …其余 ").Append((count - 5).ToString()).Append(" 个");
+        }
+        return text.ToString();
+    }
+}

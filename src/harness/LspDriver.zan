@@ -1,0 +1,566 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+
+public class LspSymbolInfo {
+    public string name;
+    public string kind;
+    public string ns;
+    public string file;
+    public int line;
+    public int column;
+    public string signature;
+    public string doc;
+
+    public LspSymbolInfo(string name, string kind, string ns, string file, int line, int col, string sig, string doc) {
+        this.name = name != null ? name : "";
+        this.kind = kind != null ? kind : "";
+        this.ns = ns != null ? ns : "";
+        this.file = file != null ? file : "";
+        this.line = line;
+        this.column = col;
+        this.signature = sig != null ? sig : "";
+        this.doc = doc != null ? doc : "";
+    }
+
+    public string ToJson() {
+        return "{\"name\":\"" + EscapeJson(this.name) + "\"," +
+               "\"kind\":\"" + EscapeJson(this.kind) + "\"," +
+               "\"ns\":\"" + EscapeJson(this.ns) + "\"," +
+               "\"file\":\"" + EscapeJson(this.file) + "\"," +
+               "\"line\":" + this.line + "," +
+               "\"column\":" + this.column + "," +
+               "\"signature\":\"" + EscapeJson(this.signature) + "\"," +
+               "\"doc\":\"" + EscapeJson(this.doc) + "\"}";
+    }
+
+    public static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n").Replace("\t", "\\t").Replace("\0", "");
+    }
+}
+
+public class SdkNamespaceDir {
+    public string ns;
+    public string dirPath;
+
+    public SdkNamespaceDir(string ns, string dirPath) {
+        this.ns = ns != null ? ns : "";
+        this.dirPath = dirPath != null ? dirPath : "";
+    }
+}
+
+public class LspDriver {
+    private static List<LspSymbolInfo> memorySymbolTable = null;
+    private static List<SdkNamespaceDir> sdkNamespaceDirs = null;
+    private static bool tableLoadAttempted = false;
+    private static object indexLock = new object();
+
+    public static string ResolveKnowledgePath() {
+        return ZanSdkLocator.ResolveKnowledgePath();
+    }
+
+    private static string ResolvePackagesCatalogPath() {
+        string sdkRoot = ZanSdkLocator.ResolveSdkRoot();
+        if (sdkRoot != null && sdkRoot.Length > 0) {
+            string p1 = sdkRoot + "/knowledge/packages-catalog.json";
+            if (File.Exists(p1)) return p1;
+            string p2 = sdkRoot + "/build/knowledge/packages-catalog.json";
+            if (File.Exists(p2)) return p2;
+        }
+        return "";
+    }
+
+    private static void AddNsDirIfExists(List<SdkNamespaceDir> outList, HashSet<string> seen, string ns, string dirPath) {
+        if (ns == null || ns.Length == 0 || dirPath == null || dirPath.Length == 0) return;
+        string norm = dirPath.Replace("\\", "/");
+        if (seen.Contains(norm)) return;
+        if (Directory.Exists(norm)) {
+            seen.Add(norm);
+            outList.Add(new SdkNamespaceDir(ns, norm));
+        }
+    }
+
+    public static void WarmupMemorySymbolIndex() {
+        if (tableLoadAttempted) return;
+        lock (indexLock) {
+            if (tableLoadAttempted) return;
+            tableLoadAttempted = true;
+            memorySymbolTable = new List<LspSymbolInfo>();
+            sdkNamespaceDirs = new List<SdkNamespaceDir>();
+            HashSet<string> seenDirs = new HashSet<string>();
+
+            // 1. 构建 Rule-18 标准库与官方包命名空间目录索引 (零子进程毫秒级按名定位 Type.zan)
+            string stdlibRoot = ZanSdkLocator.ResolveStdlibDir();
+            if (stdlibRoot.Length > 0) {
+                string[] coreNs = new string[] {
+                    "System",
+                    "System.IO",
+                    "System.Text",
+                    "System.Text.RegularExpressions",
+                    "System.Collections.Generic",
+                    "System.Threading",
+                    "System.Diagnostics",
+                    "System.Net"
+                };
+                for (int i = 0; i < coreNs.Length; i++) {
+                    string ns = coreNs[i];
+                    AddNsDirIfExists(sdkNamespaceDirs, seenDirs, ns, stdlibRoot + "/" + ns.Replace(".", "/"));
+                }
+            }
+
+            string pkgsDir = ZanSdkLocator.ResolvePackagesDir();
+            string catPath = ResolvePackagesCatalogPath();
+            if (pkgsDir != null && pkgsDir.Length > 0 && catPath.Length > 0 && File.Exists(catPath)) {
+                try {
+                    string rawCat = File.ReadAllText(catPath);
+                    if (rawCat != null && rawCat.Length > 0) {
+                        JsonValue arr = JsonValue.ParseLenient(rawCat);
+                        if (arr != null && arr.IsArray()) {
+                            for (int i = 0; i < arr.Count(); i++) {
+                                JsonValue ent = arr.At(i);
+                                if (ent == null || !ent.IsObject()) continue;
+                                string pkgName = ent.Str("name", "");
+                                if (pkgName.Length == 0) continue;
+                                JsonValue nsArr = ent.Get("namespaces");
+                                if (nsArr != null && nsArr.IsArray()) {
+                                    for (int k = 0; k < nsArr.Count(); k++) {
+                                        string ns = nsArr.At(k).AsString("");
+                                        if (ns.Length > 0) {
+                                            AddNsDirIfExists(sdkNamespaceDirs, seenDirs, ns, pkgsDir + "/" + pkgName + "/src/" + ns.Replace(".", "/"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ex) {}
+            }
+
+            // 兜底常用高频包命名空间目录（即使无 catalog 也可秒查）
+            if (pkgsDir != null && pkgsDir.Length > 0 && Directory.Exists(pkgsDir)) {
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui", pkgsDir + "/Zan.Gui/src/Zan/Gui");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Markup", pkgsDir + "/Zan.Gui/src/Zan/Gui/Markup");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Markup.Forms", pkgsDir + "/Zan.Gui/src/Zan/Gui/Markup/Forms");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Core.Binding", pkgsDir + "/Zan.Gui/src/Zan/Gui/Core/Binding");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Core.Control", pkgsDir + "/Zan.Gui/src/Zan/Gui/Core/Control");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Widget", pkgsDir + "/Zan.Gui/src/Zan/Gui/Widget");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Json", pkgsDir + "/Zan.Json/src/Zan/Json");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Net.Http", pkgsDir + "/Zan.Net/src/Zan/Net/Http");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Net.Http.Client", pkgsDir + "/Zan.Net/src/Zan/Net/Http/Client");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Net.Sockets", pkgsDir + "/Zan.Net/src/Zan/Net/Sockets");
+            }
+
+            // 2. 若存在离线 symbols.json 则一并载入
+            string path = ResolveKnowledgePath();
+            if (path == null || !File.Exists(path)) return;
+
+            try {
+                string content = File.ReadAllText(path);
+                if (content == null || content.Length == 0) return;
+
+                List<string> lines = content.Replace("\r\n", "\n").Split('\n');
+                for (int i = 0; i < lines.Count; i++) {
+                    string l = lines[i].Trim();
+                    if (!l.StartsWith("{") || !l.Contains("\"name\":")) continue;
+
+                    string name = ExtractField(l, "name");
+                    string kind = ExtractField(l, "kind");
+                    string ns = ExtractField(l, "ns");
+                    string file = ExtractField(l, "file");
+                    int line = ParseIntField(l, "line", 1);
+                    string sig = ExtractField(l, "sig");
+                    string doc = ExtractField(l, "doc");
+
+                    if (name.Length > 0) {
+                        memorySymbolTable.Add(new LspSymbolInfo(name, kind, ns, file, line, 1, sig, doc));
+                    }
+                }
+            } catch (Exception e) {}
+        }
+    }
+
+    private static string ExtractField(string json, string field) {
+        string key = "\"" + field + "\":\"";
+        int idx = json.IndexOf(key);
+        if (idx < 0) return "";
+        int start = idx + key.Length;
+        int end = json.IndexOf("\"", start);
+        if (end < 0) return "";
+        return json.Substring(start, end - start).Replace("\\\"", "\"").Replace("\\\\", "\\");
+    }
+
+    private static int ParseIntField(string json, string field, int defVal) {
+        string key = "\"" + field + "\":";
+        int idx = json.IndexOf(key);
+        if (idx < 0) return defVal;
+        int start = idx + key.Length;
+        while (start < json.Length && (json[start] == ' ' || json[start] == '\t')) start++;
+        int end = start;
+        while (end < json.Length && json[end] >= '0' && json[end] <= '9') end++;
+        if (end > start) {
+            string numStr = json.Substring(start, end - start);
+            int v = 0;
+            for (int k = 0; k < numStr.Length; k++) {
+                char ch = numStr[k];
+                if (ch >= '0' && ch <= '9') v = v * 10 + (ch - '0');
+            }
+            return v;
+        }
+        return defVal;
+    }
+
+    public static string ResolveLspPath() {
+        return ZanSdkLocator.ResolveLspPath();
+    }
+
+    public static string ResolveZancPath() {
+        return ZanSdkLocator.ResolveZancPath();
+    }
+
+    private static string StripGenericArity(string name) {
+        if (name == null) return "";
+        string s = name.Trim();
+        int lt = s.IndexOf('<');
+        if (lt > 0) s = s.Substring(0, lt).Trim();
+        return s;
+    }
+
+    // 从官方 SDK / Packages 源文件中直接提取类型与公开成员签名 (0 子进程开销，替代已移除的 zanc --api)
+    public static List<LspSymbolInfo> LookupOfficialSymbols(string rawQuery, int maxItems) {
+        List<LspSymbolInfo> results = new List<LspSymbolInfo>();
+        if (rawQuery == null || rawQuery.Trim().Length == 0) return results;
+        if (maxItems <= 0) maxItems = 12;
+
+        WarmupMemorySymbolIndex();
+
+        string q = StripGenericArity(rawQuery.Trim());
+        string typeQuery = q;
+        string memberFilter = "";
+        int lastDot = q.LastIndexOf('.');
+        if (lastDot > 0 && lastDot + 1 < q.Length) {
+            string left = q.Substring(0, lastDot);
+            string right = q.Substring(lastDot + 1);
+            // 判断是否为 Namespace.Type 还是 Type.Member
+            bool isExactNs = false;
+            if (sdkNamespaceDirs != null) {
+                for (int i = 0; i < sdkNamespaceDirs.Count; i++) {
+                    if (sdkNamespaceDirs[i].ns.ToLower() == left.ToLower()) {
+                        isExactNs = true;
+                        break;
+                    }
+                }
+            }
+            if (isExactNs) {
+                typeQuery = right;
+            } else {
+                int prevDot = left.LastIndexOf('.');
+                typeQuery = prevDot >= 0 ? left.Substring(prevDot + 1) : left;
+                memberFilter = right.ToLower();
+            }
+        }
+
+        string typeLower = typeQuery.ToLower();
+        string attrAltLower = (typeQuery + "Attribute").ToLower();
+
+        if (sdkNamespaceDirs != null) {
+            for (int i = 0; i < sdkNamespaceDirs.Count && results.Count < maxItems; i++) {
+                SdkNamespaceDir entry = sdkNamespaceDirs[i];
+                string exactFile = entry.dirPath + "/" + typeQuery + ".zan";
+                string attrFile = entry.dirPath + "/" + typeQuery + "Attribute.zan";
+                string matchedFile = "";
+                string canonicalType = typeQuery;
+                if (File.Exists(exactFile)) {
+                    matchedFile = exactFile;
+                } else if (File.Exists(attrFile)) {
+                    matchedFile = attrFile;
+                    canonicalType = typeQuery + "Attribute";
+                } else {
+                    // 兼容大小写差异
+                    try {
+                        List<string> files = Directory.GetFiles(entry.dirPath);
+                        if (files != null) {
+                            for (int f = 0; f < files.Count; f++) {
+                                string fn = Path.GetFileNameWithoutExtension(files[f]);
+                                if (fn == null) continue;
+                                string fnLow = fn.ToLower();
+                                if (fnLow == typeLower || fnLow == attrAltLower) {
+                                    matchedFile = files[f].Replace("\\", "/");
+                                    canonicalType = fn;
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (Exception ex) {}
+                }
+
+                if (matchedFile.Length > 0) {
+                    string canonLowPrefix = canonicalType.ToLower() + ".";
+                    List<string> partialFiles = new List<string>();
+                    partialFiles.Add(matchedFile);
+
+                    // 优先纳入高频分部类文件 (.Verbs / .Props / .Events / .Core)，再纳入其余 Type.*.zan 分部文件
+                    string[] prioritySuffixes = new string[] { ".Verbs.zan", ".Props.zan", ".Events.zan", ".Core.zan" };
+                    for (int p = 0; p < prioritySuffixes.Length; p++) {
+                        string pf = entry.dirPath + "/" + canonicalType + prioritySuffixes[p];
+                        if (File.Exists(pf)) {
+                            partialFiles.Add(pf.Replace("\\", "/"));
+                        }
+                    }
+                    try {
+                        List<string> dirFiles = Directory.GetFiles(entry.dirPath);
+                        if (dirFiles != null) {
+                            for (int f = 0; f < dirFiles.Count; f++) {
+                                string fullNorm = dirFiles[f].Replace("\\", "/");
+                                string baseName = Path.GetFileName(fullNorm);
+                                if (baseName == null) continue;
+                                string baseLow = baseName.ToLower();
+                                if (baseLow.StartsWith(canonLowPrefix) && baseLow.EndsWith(".zan")) {
+                                    bool alreadyAdded = false;
+                                    for (int k = 0; k < partialFiles.Count; k++) {
+                                        if (partialFiles[k] == fullNorm) {
+                                            alreadyAdded = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!alreadyAdded) {
+                                        partialFiles.Add(fullNorm);
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception ex) {}
+
+                    bool emittedTypeHeader = false;
+                    for (int pfIdx = 0; pfIdx < partialFiles.Count && results.Count < maxItems; pfIdx++) {
+                        emittedTypeHeader = ParsePublicApiFromSource(partialFiles[pfIdx], canonicalType, entry.ns, memberFilter, emittedTypeHeader, results, maxItems);
+                    }
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static bool ParsePublicApiFromSource(string filePath, string canonicalType, string fallbackNs, string memberFilter, bool emittedTypeHeader, List<LspSymbolInfo> outList, int maxItems) {
+        try {
+            string src = File.ReadAllText(filePath);
+            if (src == null || src.Length == 0) return emittedTypeHeader;
+
+            string ns = fallbackNs;
+            string currentType = (canonicalType != null && canonicalType.Length > 0) ? canonicalType : Path.GetFileNameWithoutExtension(filePath);
+            int fieldCountInFile = 0;
+            List<string> lines = src.Replace("\r\n", "\n").Split('\n');
+            for (int i = 0; i < lines.Count && outList.Count < maxItems; i++) {
+                string raw = lines[i].Trim();
+                if (raw.Length == 0 || raw.StartsWith("//") || raw.StartsWith("/*") || raw.StartsWith("*")) continue;
+
+                if (raw.StartsWith("namespace ")) {
+                    string nsLine = raw.Substring(10).Trim();
+                    int semi = nsLine.IndexOf(';');
+                    if (semi >= 0) nsLine = nsLine.Substring(0, semi).Trim();
+                    int brace = nsLine.IndexOf('{');
+                    if (brace >= 0) nsLine = nsLine.Substring(0, brace).Trim();
+                    if (nsLine.Length > 0) ns = nsLine;
+                    continue;
+                }
+
+                if (!raw.StartsWith("public ")) continue;
+
+                string header = raw;
+                int openBrace = header.IndexOf('{');
+                if (openBrace > 0) header = header.Substring(0, openBrace).Trim();
+                if (header.EndsWith(";")) header = header.Substring(0, header.Length - 1).Trim();
+
+                if (header.Contains(" class ") || header.Contains(" struct ") || header.Contains(" interface ") || header.Contains(" enum ")) {
+                    string kind = header.Contains(" struct ") ? "struct"
+                        : (header.Contains(" interface ") ? "interface"
+                        : (header.Contains(" enum ") ? "enum" : "class"));
+                    if (memberFilter.Length == 0 && !emittedTypeHeader) {
+                        outList.Add(new LspSymbolInfo(currentType, kind, ns, filePath, i + 1, 1, header, "namespace " + ns));
+                        emittedTypeHeader = true;
+                    }
+                } else {
+                    if (memberFilter.Length > 0 && !header.ToLower().Contains(memberFilter)) continue;
+                    bool isMethod = header.Contains("(");
+                    if (!isMethod && memberFilter.Length == 0) {
+                        fieldCountInFile++;
+                        if (fieldCountInFile > 10) continue;
+                    }
+                    string kind = isMethod ? "method" : "field";
+                    outList.Add(new LspSymbolInfo(currentType, kind, ns, filePath, i + 1, 1, header, "namespace " + ns));
+                }
+            }
+        } catch (Exception ex) {}
+        return emittedTypeHeader;
+    }
+
+    public static string QueryOfficialNamespace(string symbol) {
+        List<LspSymbolInfo> hits = LookupOfficialSymbols(symbol, 4);
+        for (int i = 0; i < hits.Count; i++) {
+            if (hits[i].ns != null && hits[i].ns.Length > 0) return hits[i].ns;
+        }
+        return "";
+    }
+
+    public static string QueryOfficialApi(string symbol) {
+        if (symbol == null || symbol.Trim().Length == 0) return "(未指定查询符号)";
+        List<LspSymbolInfo> hits = LookupOfficialSymbols(symbol, 64);
+        if (hits.Count == 0) {
+            return "(未检索到官方符号: " + symbol.Trim() + ")";
+        }
+        StringBuilder sb = new StringBuilder();
+        string topNs = hits[0].ns;
+        if (topNs.Length > 0) {
+            sb.Append("namespace ").Append(topNs).Append(";\n");
+        }
+        for (int i = 0; i < hits.Count; i++) {
+            LspSymbolInfo h = hits[i];
+            sb.Append("  [").Append(h.kind).Append("] ").Append(h.signature);
+            if (h.file.Length > 0) {
+                sb.Append("  (").Append(Path.GetFileName(h.file)).Append(":").Append(h.line.ToString()).Append(")");
+            }
+            sb.Append("\n");
+        }
+        return sb.ToString().Trim();
+    }
+
+    // 1. 常驻内存符号表 + Rule-18 SDK 源文件毫秒级检索
+    public static string QueryHover(string workspaceRoot, string symbol, string sourceFile, int line) {
+        if (symbol == null || symbol.Trim().Length == 0) return "{\"ok\":false,\"error\":\"未指定符号\"}";
+        symbol = symbol.Trim();
+
+        WarmupMemorySymbolIndex();
+
+        // 优先在内存常驻符号库中毫秒级匹配
+        if (memorySymbolTable != null && memorySymbolTable.Count > 0) {
+            string symbolLower = symbol.ToLower();
+            List<string> matches = new List<string>();
+            for (int i = 0; i < memorySymbolTable.Count; i++) {
+                LspSymbolInfo sym = memorySymbolTable[i];
+                if (sym.name.ToLower() == symbolLower || sym.name.ToLower().EndsWith("." + symbolLower)) {
+                    string desc = "[" + sym.kind + "] " + sym.name;
+                    if (sym.signature.Length > 0) desc += " :: " + sym.signature;
+                    if (sym.file.Length > 0) desc += "  (" + sym.file + ":" + sym.line + ")";
+                    matches.Add(desc);
+                    if (matches.Count >= 10) break;
+                }
+            }
+
+            if (matches.Count > 0) {
+                string summary = string.Join("\n", matches);
+                return "{\"ok\":true,\"symbol\":\"" + LspSymbolInfo.EscapeJson(symbol) + "\",\"source\":\"memory_cache\",\"hover\":\"" + LspSymbolInfo.EscapeJson(summary) + "\"}";
+            }
+        }
+
+        // 在用户当前打开源文件中快速检索
+        if (sourceFile != null && File.Exists(sourceFile)) {
+            try {
+                string src = File.ReadAllText(sourceFile);
+                List<string> lines = src.Replace("\r\n", "\n").Split('\n');
+                for (int i = 0; i < lines.Count; i++) {
+                    string l = lines[i];
+                    if (l.Contains("class " + symbol) || l.Contains("struct " + symbol) || l.Contains("void " + symbol) || l.Contains("public " + symbol) || l.Contains(symbol + "(")) {
+                        string preview = l.Trim();
+                        return "{\"ok\":true,\"symbol\":\"" + LspSymbolInfo.EscapeJson(symbol) + "\",\"file\":\"" + LspSymbolInfo.EscapeJson(sourceFile) + "\",\"line\":" + (i + 1) + ",\"source\":\"workspace_file\",\"hover\":\"" + LspSymbolInfo.EscapeJson(preview) + "\"}";
+                    }
+                }
+            } catch (Exception) {}
+        }
+
+        // 在 Rule-18 官方 SDK / 生态包源码中精确提取签名
+        List<LspSymbolInfo> sdkHits = LookupOfficialSymbols(symbol, 14);
+        if (sdkHits.Count > 0) {
+            string apiSummary = QueryOfficialApi(symbol);
+            return "{\"ok\":true,\"symbol\":\"" + LspSymbolInfo.EscapeJson(symbol) + "\",\"namespace\":\"" + LspSymbolInfo.EscapeJson(sdkHits[0].ns) + "\",\"source\":\"sdk_source\",\"hover\":\"" + LspSymbolInfo.EscapeJson(apiSummary) + "\"}";
+        }
+
+        return "{\"ok\":false,\"symbol\":\"" + LspSymbolInfo.EscapeJson(symbol) + "\",\"error\":\"未找到符号定义\"}";
+    }
+
+    // 2. 导出声明与语义元数据 (zanc --gen-meta，替代旧版已移除的 --dump-ast)
+    public static string DumpAst(string workspaceRoot, string filePath) {
+        return DumpAstWithVfs(workspaceRoot, filePath, null);
+    }
+
+    public static string DumpAstWithVfs(string workspaceRoot, string filePath, MemVfs vfs) {
+        string zanc = ResolveZancPath();
+        string root = (workspaceRoot != null && workspaceRoot.Length > 0) ? workspaceRoot : ".";
+        string metaDir = root + "/build";
+        try { if (!Directory.Exists(metaDir)) Directory.CreateDirectory(metaDir); } catch (Exception ex) {}
+        string metaOut = metaDir + "/ast_meta.json";
+        try { if (File.Exists(metaOut)) File.Delete(metaOut); } catch (Exception ex) {}
+
+        string cmd = SafeExec.EscapeArgument(zanc) + " " + SafeExec.EscapeArgument(filePath) +
+                     " --auto-stdlib" + ZanSdkLocator.PkgDirArg() +
+                     " --gen-meta " + SafeExec.EscapeArgument(metaOut);
+        ExecResult res = vfs != null
+            ? SafeExec.RunGateProbeWithVfs(cmd, root, vfs)
+            : SafeExec.RunGateProbe(cmd, root);
+
+        string metaContent = "";
+        if (File.Exists(metaOut)) {
+            try { metaContent = File.ReadAllText(metaOut); } catch (Exception ex) {}
+            try { File.Delete(metaOut); } catch (Exception ex) {}
+        }
+        if (metaContent == null || metaContent.Length == 0) {
+            metaContent = res.stdout != null ? res.stdout : "";
+        }
+        if (metaContent.Length > 12000) {
+            metaContent = metaContent.Substring(0, 12000) + "...(truncated)";
+        }
+        return "{\"ok\":" + (res.exitCode == 0 ? "true" : "false") + ",\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ast\":\"" + LspSymbolInfo.EscapeJson(metaContent) + "\"}";
+    }
+
+    // 3. 导出 LLVM IR (zanc --emit-ir，自动携带 --pkg-dir)
+    public static string EmitIr(string workspaceRoot, string filePath) {
+        return EmitIrWithVfs(workspaceRoot, filePath, null);
+    }
+
+    public static string EmitIrWithVfs(string workspaceRoot, string filePath, MemVfs vfs) {
+        string zanc = ResolveZancPath();
+        string cmd = SafeExec.EscapeArgument(zanc) + " --emit-ir -O0 --auto-stdlib" + ZanSdkLocator.PkgDirArg() + " " + SafeExec.EscapeArgument(filePath);
+        ExecResult res = vfs != null
+            ? SafeExec.RunGateProbeWithVfs(cmd, workspaceRoot, vfs)
+            : SafeExec.RunGateProbe(cmd, workspaceRoot);
+        return "{\"ok\":" + (res.exitCode == 0 ? "true" : "false") + ",\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ir\":\"" + LspSymbolInfo.EscapeJson(res.stdout) + "\"}";
+    }
+
+    // 4. ARC 内存泄漏检测门禁 (zanc --check-leaks)
+    public static string CheckLeaks(string workspaceRoot, string entryFile) {
+        return CheckLeaksWithVfs(workspaceRoot, entryFile, null);
+    }
+
+    public static string CheckLeaksWithVfs(string workspaceRoot, string entryFile, MemVfs vfs) {
+        string zanc = ResolveZancPath();
+        string root = (workspaceRoot != null && workspaceRoot.Length > 0) ? workspaceRoot : ".";
+        string target = entryFile;
+        if ((target == null || target.StartsWith("src/")) && Directory.Exists(root + "/src")) {
+            target = "src";
+        }
+        string dir = SafeExec.CreateToolDirectory();
+        try {
+            return RunLeakCheck(root, zanc, target, vfs, dir + "/check" + ZanSdkLocator.ExeExt());
+        } finally {
+            SafeExec.ReleaseToolDirectory(dir);
+        }
+    }
+
+    private static string RunLeakCheck(string root, string zanc, string target, MemVfs vfs, string outExe) {
+        string compileCmd = SafeExec.EscapeArgument(zanc) + " " + SafeExec.EscapeArgument(target) +
+                            " --auto-stdlib" + ZanSdkLocator.PkgDirArg() +
+                            " --check-leaks -o " + SafeExec.EscapeArgument(outExe);
+        ExecResult compRes = vfs != null
+            ? SafeExec.RunGateProbeWithVfs(compileCmd, root, vfs)
+            : SafeExec.RunGateProbe(compileCmd, root);
+        if (compRes.exitCode != 0) {
+            return "{\"ok\":false,\"error\":\"编译泄漏探针失败\",\"details\":\"" + LspSymbolInfo.EscapeJson(compRes.stdout) + "\"}";
+        }
+
+        ExecResult runRes = SafeExec.RunGateProbe(SafeExec.EscapeArgument(outExe), root);
+        bool hasLeak = runRes.stdout != null && (runRes.stdout.Contains("unreleased object") || runRes.stdout.Contains("leak:"));
+        return "{\"ok\":" + (runRes.IsSuccess() ? "true" : "false") + ",\"hasLeak\":" + (hasLeak ? "true" : "false") + ",\"output\":\"" + LspSymbolInfo.EscapeJson(runRes.stdout) + "\"}";
+    }
+}

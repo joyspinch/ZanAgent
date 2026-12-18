@@ -1,0 +1,79 @@
+// zanc tests/verify_sdk_ownership.zan --auto-stdlib --pkg-dir <SDK packages> -o bin/verify_sdk_ownership
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Keymap;
+using Zan.Json;
+using Zan.Net.Http;
+using Zan.Net.Http.Http2;
+
+class InputTraversalProbe : ControlInputHost {
+    public InputTraversalProbe(Control borrowed) : base(borrowed) { }
+    public List<Control> Traversal() { return this.LayoutChildren(); }
+}
+
+class VerifySdkOwnership {
+    static void Check(bool ok, string name) {
+        if (!ok) { throw new Exception(name); }
+        Console.WriteLine("PASS " + name);
+    }
+
+    static void TestJson() {
+        JsonValue root = JsonValue.Parse("{\"a\":[0,{\"n\":3}],\"b\":true}");
+        JsonValue arr = root.Get("a");
+        JsonValue node = arr.At(1);
+        root.Put("extra", JsonValue.NewInt(1));
+        arr.Append(JsonValue.NewInt(4));
+        Check(root.Get("a") == arr && arr.At(1) == node && node.Get("n").AsInt(0) == 3,
+              "JSON materialization preserves cached child identity");
+        bool rejected = false;
+        try { node.Put("back", root); } catch (JsonException ex) { rejected = true; }
+        Check(rejected, "JSON rejects an ancestor as a child");
+    }
+
+    static void TestPredicates() {
+        List<KeyContext> stack = new List<KeyContext>();
+        stack.Add(KeyContext.Parse("Root"));
+        stack.Add(KeyContext.Parse("Editor mode=vim"));
+        KeyContextPredicate pred = KeyContextPredicate.Parse("Root > Editor && (mode == vim || readonly) && !blocked");
+        Check(pred != null && pred.Eval(stack, 1) && !pred.Eval(stack, 0), "keymap retains both operands");
+        Selector sel = Selector.Parse("panel > button:has(> .hot):not(.off)");
+        Check(sel != null && sel.up != null && sel.hasList.Count == 1 && sel.hasList[0].lead == 1
+              && sel.hasList[0].inner != null && sel.nots.Count == 1 && sel.Specificity() > 100,
+              "selector retains combinators and pseudo-class arguments");
+    }
+
+    static void TestChildren() {
+        Control borrowed = new Control();
+        InputTraversalProbe host = new InputTraversalProbe(borrowed);
+        Control owned = new Control();
+        host.Add(owned);
+        List<Control> traversal = host.Traversal();
+        Check(traversal.Count == 2 && traversal[0] == borrowed && host.ChildCount() == 1
+              && host.ChildAt(0) == owned && borrowed.Parent() == null, "borrowed input stays outside the owned tree");
+        traversal.Clear();
+        Check(host.Traversal().Count == 2 && host.ChildCount() == 1, "derived controls can edit the traversal independently");
+        owned.Add(host);
+        Check(owned.ChildCount() == 0, "control rejects ancestor adoption");
+    }
+
+    static async int TestEarlyClose() {
+        HttpFramer framer = HttpFramer.Create(-1);
+        try {
+            framer.Prime("NOPE!!", 6);
+            int code = await Http2ServerConnection.ServeTlsAsync(null, null, framer, 4096, 8192, 500);
+            Check(code == 400, "TLS rejects invalid preface without closing the caller's framer");
+            framer.Prime("NOPE!!", 6);
+            code = await Http2ServerConnection.ServeAsync(-1, null, framer, 4096, 8192, 500);
+            Check(code == 400, "HTTP/2 rejects invalid preface and releases the connection");
+        } finally { framer.Dispose(); }
+        return 0;
+    }
+
+    static int Main() {
+        TestJson();
+        TestPredicates();
+        TestChildren();
+        return await TestEarlyClose();
+    }
+}

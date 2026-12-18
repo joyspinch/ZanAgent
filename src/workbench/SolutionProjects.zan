@@ -1,0 +1,89 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Recheck the same directory boundaries used by the file tree. A saved selection
+// never grants permission to run a path which is no longer in the solution.
+public class SolutionProjects {
+    internal static bool AcceptRoot(string root, string active) {
+        if (root == active) return true;
+        if (root.Length == 0 || !active.StartsWith(root + "/") || AgentEngine.projectMgr == null) return false;
+        foreach (ProjectInstance project in AgentEngine.projectMgr.projects) {
+            if (project.rootPath == root) return Manifest(root, active.Substring(root.Length + 1)).Length > 0;
+        }
+        return false;
+    }
+
+    internal static string Manifest(string root, string path) {
+        if (path.Length == 0 || path.Contains(":") || path.Contains("\\")) return "";
+        List<string> parts = path.Split('/');
+        if (parts.Count > 32) return "";
+        string dir = root;
+        for (int i = 0; i < parts.Count; i++) {
+            string part = parts[i];
+            if (WorkbenchRouter.ShouldIgnoreDir(part)) return "";
+            List<string> children = Directory.GetDirectories(dir);
+            if (children == null || !children.Contains(part)) return "";
+            dir = dir + "/" + part;
+            if (Pal.FileSystem.IsReparsePoint(dir)) return "";
+            if (i == 1 && parts[0] == "packages" && ZanPackageCatalog.PackageSourceDir(dir).Length > 0) return "";
+            string marker = ProjectManager.Manifest(Directory.GetFileNames(dir));
+            if (marker.Length > 0) {
+                if (i + 1 != parts.Count || Pal.FileSystem.IsReparsePoint(dir + "/" + marker)) return "";
+                return marker;
+            }
+        }
+        return "";
+    }
+
+    internal static bool CanRun(string root, string path) {
+        if (Manifest(root, path) != "zan.proj") return false;
+        string dir = root + "/" + path;
+        string entry = LspClient.ReadZanProjField(dir, "entry").Replace("\\", "/");
+        if (entry.StartsWith("./")) entry = entry.Substring(2);
+        if (entry.Length > 0) {
+            if (entry.StartsWith("/") || entry.Contains(":") || entry.Contains("..") || !entry.EndsWith(".zan")) return false;
+            string full = dir;
+            foreach (string part in entry.Split('/')) {
+                if (part.Length == 0 || part == ".") return false;
+                full = full + "/" + part;
+                if (Pal.FileSystem.IsReparsePoint(full)) return false;
+            }
+            if (!File.Exists(full)) return false;
+        }
+        string target = RunPublishService.ResolveCompileTarget(dir, "");
+        return target.Length > 0 && !Pal.FileSystem.IsReparsePoint(target);
+    }
+
+    internal static string Details(JsonValue req) {
+        string active = WorkbenchRouter.GetActiveProjectRoot();
+        string root = req.Str("root", "");
+        string path = req.Str("path", "");
+        if (req.Str("expectedRoot", "") != active || !AcceptRoot(root, active)) return "{\"error\":\"工程已切换\"}";
+        string marker = Manifest(root, path);
+        if (marker.Length == 0) return "{\"error\":\"工程已变化，请刷新文件树\"}";
+        string dir = root + "/" + path;
+        JsonValue info = JsonValue.NewObject();
+        try {
+            if (marker == "zan.proj") {
+                List<string> installed = new List<string>();
+                ZanPackageCatalog.Find(dir + "/packages", "", installed);
+                ZanPackageCatalog.Find(dir + "/.zan-packages", "", installed);
+                installed.Sort();
+                info.PutStr("entry", LspClient.ReadZanProjField(dir, "entry"));
+                info.Put("installed", ZanPackageCatalog.ToArray(installed));
+            } else if (marker == "package.json") {
+                string file = dir + "/package.json";
+                if (File.GetSize(file) > 1048576) return "{\"error\":\"清单超过 1 MB，请直接打开查看\"}";
+                JsonValue pkg = JsonValue.Parse(File.ReadAllText(file));
+                if (pkg == null || !pkg.IsObject()) return "{\"error\":\"无法解析 package.json\"}";
+                if (pkg.Has("dependencies")) info.Put("dependencies", pkg.Get("dependencies"));
+                if (pkg.Has("devDependencies")) info.Put("devDependencies", pkg.Get("devDependencies"));
+            }
+        } catch (Exception ex) { return "{\"error\":\"无法读取项目清单\"}"; }
+        info.PutStr("manifest", marker);
+        return info.ToJson();
+    }
+}

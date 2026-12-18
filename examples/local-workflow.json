@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "name": "搜索、定位并检查",
+  "steps": [
+    {"op": "search", "query": "${symbol}", "minHits": 1},
+    {"op": "open", "path": "${file}", "line": 1, "column": 1},
+    {"op": "check"}
+  ]
+}

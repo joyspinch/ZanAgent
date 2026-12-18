@@ -1,0 +1,450 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// One outstanding save per workspace. The log belongs to the user's settings,
+// never to the project. Disk restoration always compares raw bytes (including BOM).
+public class EditorSaveBatch {
+    internal static object Gate = new object();
+
+    static string Root(string root) {
+        if (root == null || root == "") throw new IOException("无法确定工程目录");
+        return LspClient.NormalizePath(Path.GetFullPath(root));
+    }
+
+    static string Key(string root) {
+        #if WINDOWS
+        return root.ToLower();
+        #else
+        return root;
+        #endif
+    }
+
+    internal static bool AgentActive(string root) {
+        if (root == null || root == "") return false;
+        return EditorSaveOwner.Active(Key(Root(root)));
+    }
+
+    static string Digest(string value) {
+        return Hex.Encode(Sha256.Hash(value));
+    }
+
+    static string SaveDirectory() {
+        string settings = ProjectLocations.SettingsFile();
+        if (!Path.IsPathRooted(settings)) throw new IOException("无法确定用户目录");
+        return Root(Path.GetDirectoryName(settings)) + "/saves";
+    }
+
+    static string Journal(string root) {
+        string parent = SaveDirectory();
+        // The host can put its isolated profile below the working directory.
+        // The only authority is the configured profile, never project metadata.
+        string prefix = root.EndsWith("/") ? root : root + "/";
+        string dir = Path.GetDirectoryName(parent);
+        if (Pal.FileSystem.IsReparsePoint(parent) || Pal.FileSystem.IsReparsePoint(dir)) throw new IOException("保存记录目录无效");
+        while (Key(dir).StartsWith(Key(prefix))) {
+            dir = Path.GetDirectoryName(dir);
+            if (Pal.FileSystem.IsReparsePoint(dir)) throw new IOException("保存记录目录无效");
+        }
+        string file = parent + "/" + Digest(Key(root)) + ".pending";
+        // Older editor records used the exact spelling of the project path.
+        if (Key(root) != root && !File.Exists(file)) {
+            string old = parent + "/" + Digest(root) + ".pending";
+            if (File.Exists(old)) file = old;
+        }
+        if (Pal.FileSystem.IsReparsePoint(file) || Directory.ExistsOnDisk(file)) throw new IOException("保存记录路径无效");
+        return file;
+    }
+
+    internal static bool Pending(string root) {
+        if (root == null || root == "") return false;
+        try { return AgentActive(root) || File.Exists(Journal(Root(root))); } catch (Exception ex) { return true; }
+    }
+
+    internal static string PendingReply() {
+        return "{\"ok\":false,\"error\":\"工程有未完成的保存，请先在对应工程中按 Ctrl+Q 处理未完成的保存\"}";
+    }
+
+    internal static string CreateWindow(string root, string path, string source, string html) {
+        JsonValue files = JsonValue.NewArray();
+        for (int i = 0; i < 2; i++) {
+            JsonValue entry = JsonValue.NewObject();
+            entry.PutStr("path", i == 0 ? path.Substring(0, path.Length - 4) + ".html" : path);
+            entry.PutStr("content", i == 0 ? html : source);
+            entry.PutStr("expectedDigest", "missing");
+            files.Append(entry);
+        }
+        RequireRoot(root);
+        root = Root(root);
+        return Save(root, files, null, false);
+    }
+
+    internal static string Target(string root, string path) {
+        if (Pal.FileSystem.IsReparsePoint(root) || !Directory.ExistsOnDisk(root)) throw new IOException("工程目录无效");
+        if (path.Contains("\\")) throw new IOException("文件名无效");
+        for (int i = 0; i < path.Length; i++) {
+            if ((path[i] & 255) < 32) throw new IOException("文件名无效");
+        }
+        WorkbenchRouter.ValidateProjectItemPath(root, path, false);
+        string full = root + "/" + path;
+        if (Key(Root(full) + "/").StartsWith(Key(SaveDirectory() + "/"))) throw new IOException("不能修改保存记录目录");
+        return full;
+    }
+
+    internal static string Raw(string full) {
+        if (!File.Exists(full)) return Directory.ExistsOnDisk(full) ? "directory" : "missing";
+        byte[] bytes = File.ReadAllBytes(full);
+        if (bytes.Length != FileInfo.GetLength(full)) throw new IOException("文件读取不完整 " + full);
+        return Hex.Encode(Sha256.Hash(bytes));
+    }
+
+    static void RequireRoot(string root) {
+        if (Key(Root(WorkbenchRouter.GetActiveProjectRoot())) != Key(Root(root))) throw new IOException("工程已切换");
+    }
+
+    static void CheckCount(JsonValue items) {
+        if (items == null || !items.IsArray() || items.Count() < 1 || items.Count() > 256) throw new IOException("一次关联保存需包含 1 至 256 个文件");
+    }
+
+    static string WriteLog(string file, JsonValue plan) {
+        string body = plan.ToJson();
+        string raw = Digest(body) + "\n" + body;
+        Directory.CreateDirectoryRecursive(Path.GetDirectoryName(file));
+        string temp = file + "." + WebSecurity.GenerateToken() + ".part";
+        if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("保存记录暂存路径被占用");
+        try {
+            File.WriteAllText(temp, raw);
+            if (File.GetSize(temp) > 25165824 || File.ReadAllText(temp) != raw) throw new IOException("保存记录过大或写入不完整");
+            File.Move(temp, file, false);
+            return raw;
+        } finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    static void Retire(string file, string raw) {
+        if (Pal.FileSystem.IsReparsePoint(file) || File.ReadAllText(file) != raw) throw new IOException("保存记录已变化");
+        File.Delete(file);
+        if (File.Exists(file)) throw new IOException("未能清理保存记录");
+    }
+
+    static string Stage(string root, JsonValue item, string token) {
+        return Target(root, item.Str("path", "")) + "." + token + ".tmp";
+    }
+
+    // Only count ancestors of a validated relative target. Never accept a directory
+    // name from a project file, and only remove empty directories, deepest first.
+    static int MissingParents(string root, string path, VfsStagedBackup agent) {
+        int count = 0;
+        while (path.LastIndexOf('/') > 0) {
+            path = Path.GetDirectoryName(path);
+            string dir = root + "/" + path;
+            if (Directory.ExistsOnDisk(dir)) break;
+            if (agent == null || File.Exists(dir)) throw new IOException("目录无效 " + path);
+            if (!agent.createdDirs.Contains(dir)) agent.createdDirs.Add(dir);
+            count++;
+        }
+        return count;
+    }
+
+    static void CleanParents(string root, JsonValue item) {
+        string path = item.Str("path", "");
+        int count = item.Int("parents", 0);
+        for (int i = 0; i < count && path.LastIndexOf('/') > 0; i++) {
+            path = Path.GetDirectoryName(path);
+            WorkbenchRouter.ValidateProjectItemPath(root, path, true);
+            string dir = root + "/" + path;
+            if (Directory.ExistsOnDisk(dir)) Directory.Delete(dir);
+        }
+    }
+
+    static void CleanStage(string root, JsonValue item, string token) {
+        string temp = Stage(root, item, token);
+        if (Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("临时路径已变化");
+        if (File.Exists(temp)) {
+            string value = Raw(temp);
+            if (value != item.Str("after", "") && value != item.Str("before", "")) throw new IOException("临时文件已变化 " + temp);
+            File.Delete(temp);
+            if (File.Exists(temp)) throw new IOException("未能清理临时文件 " + temp);
+        }
+    }
+
+    static void Restore(string root, JsonValue item, string token, List<string> external) {
+        string path = item.Str("path", "");
+        string full = Target(root, path);
+        string before = item.Str("before", "");
+        string after = item.Str("after", "");
+        string current = Raw(full);
+        // A live probe completed all writes. A different value (even absence)
+        // supersedes its output. Manual recovery and failed writes remain strict.
+        if (external != null && current != after) {
+            external.Add(path);
+            return;
+        }
+        if (current == before) return;
+        if (current != after) throw new IOException("保留外部修改 " + path);
+        if (before == "missing") {
+            if (Raw(full) != after) throw new IOException("文件已变化 " + path);
+            File.Delete(full);
+        } else {
+            byte[] original = Base64.Decode(item.Str("original", ""));
+            if (Hex.Encode(Sha256.Hash(original)) != before) throw new IOException("副本校验失败 " + path);
+            string temp = Stage(root, item, token);
+            if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("暂存文件已存在");
+            File.WriteAllBytes(temp, original);
+            if (Raw(temp) != before || Raw(Target(root, path)) != after) throw new IOException("文件已变化 " + path);
+            File.Move(temp, full, after != "missing");
+        }
+        if (Raw(full) != before) throw new IOException("未能还原 " + path);
+    }
+
+    static string Undo(string root, JsonValue items, string token, int written, List<string> external, bool keep) {
+        string failures = "";
+        for (int i = items.Count() - 1; i >= 0; i--) {
+            JsonValue item = items.At(i);
+            try {
+                CleanStage(root, item, token);
+                if (i < written) Restore(root, item, token, external);
+                if (!keep) CleanParents(root, item);
+            } catch (Exception ex) { failures += " " + item.Str("path", "") + " " + ex.Message; }
+        }
+        return failures;
+    }
+
+    static string Recover(string root, string file, JsonValue req) {
+        string op = req.Str("op", "");
+        if (!File.Exists(file)) return "{\"ok\":true,\"pending\":false}";
+        if (FileInfo.GetLength(file) > 25165824) throw new IOException("保存记录超限");
+        string raw = File.ReadAllText(file);
+        if (raw.Length < 66 || raw[64] != '\n' || Digest(raw.Substring(65)) != raw.Substring(0, 64)) throw new IOException("保存记录校验失败，已保留原件");
+        JsonValue plan = JsonValue.Parse(raw.Substring(65));
+        if (plan == null || Key(plan.Str("root", "")) != Key(root)) throw new IOException("保存记录与工程不符");
+        string kind = plan.Str("kind", "editor");
+        if (kind != "editor" && kind != "commit" && kind != "probe") throw new IOException("保存记录类型无效");
+        string token = plan.Str("token", "");
+        if (token.Length != 32 || Hex.Encode(Hex.Decode(token)).ToLower() != token) throw new IOException("保存标识无效");
+        JsonValue items = plan.Get("items");
+        CheckCount(items);
+        JsonValue summary = JsonValue.NewArray();
+        string state = raw.Substring(0, 64);
+        bool conflict = false;
+        for (int i = 0; i < items.Count(); i++) {
+            JsonValue item = items.At(i);
+            string path = item.Str("path", "");
+            string actual = Raw(Target(root, path));
+            state += ":" + actual;
+            string status = actual == item.Str("before", "") ? "original" : (actual == item.Str("after", "") ? "saved" : "external");
+            if (status == "external") conflict = true;
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("path", path);
+            row.PutStr("state", status);
+            row.PutBool("created", item.Str("before", "") == "missing");
+            if (item.Str("after", "") == "missing") row.PutBool("deleted", true);
+            summary.Append(row);
+        }
+        if (op == "inspect") {
+            JsonValue result = JsonValue.NewObject();
+            result.PutBool("ok", true);
+            result.PutBool("pending", true);
+            result.PutStr("kind", kind);
+            result.PutBool("conflict", conflict);
+            result.PutStr("version", Digest(state));
+            result.Put("items", summary);
+            return result.ToJson();
+        }
+        if (req.Str("version", "") != Digest(state) || (op != "restore" && op != "keep")) throw new IOException("保存记录或文件已变化，请重新核对");
+        if (op == "restore" && conflict) throw new IOException("检测到外部修改，请先核对磁盘文件");
+        string failures = Undo(root, items, token, op == "restore" ? items.Count() : 0, null, op == "keep");
+        if (failures.Length > 0) throw new IOException(failures);
+        Retire(file, raw);
+        return "{\"ok\":true,\"resolved\":true}";
+    }
+
+    // Called by MemVfs under Gate. No active-project lookup: a worker can own
+    // another project and may already be inside its scheduler and probe locks.
+    internal static VfsStagedBackup SaveAgent(string workspace, JsonValue files, bool probe) {
+        string root = Root(workspace);
+        VfsStagedBackup backup = new VfsStagedBackup();
+        Save(root, files, backup, probe);
+        return backup;
+    }
+
+    internal static void FinishProbe(VfsStagedBackup backup) {
+        JsonValue plan = backup.plan;
+        if (plan == null) return;
+        string root = plan.Str("root", "");
+        string token = plan.Str("token", "");
+        EditorSaveOwner owner = EditorSaveOwner.ForProbe(Key(root), token);
+        try {
+            JsonValue items = plan.Get("items");
+            List<string> external = new List<string>();
+            string failures = Undo(root, items, token, items.Count(), external, false);
+            string report = external.Count == 0 ? "" : "已保留验证期间的外部修改 " + string.Join(", ", external);
+            if (failures.Length > 0) throw new IOException(report + " 文件恢复失败，请按 Ctrl+Q 处理未完成的保存" + failures);
+            Retire(Journal(root), backup.record);
+            if (report.Length > 0) throw new IOException(report);
+        } finally {
+            backup.plan = null;
+            backup.record = null;
+            owner.Release();
+        }
+    }
+
+    // All callers already hold Gate. Resolve even the legacy journal name under
+    // ownership. Only a successfully staged, nonempty probe outlives this call.
+    static string Save(string root, JsonValue files, VfsStagedBackup agent, bool probe) {
+        EditorSaveOwner owner = EditorSaveOwner.Acquire(Key(root));
+        bool staged = false;
+        try {
+            string result = SaveOwned(root, Journal(root), files, agent, probe);
+            if (probe && agent.plan != null) {
+                owner.probeToken = agent.plan.Str("token", "");
+                staged = true;
+            }
+            return result;
+        } finally {
+            if (!staged) owner.Release();
+        }
+    }
+
+    // Agent-only operations are selected by the native caller, never by fields
+    // in an editor request. The same before/after format covers all three kinds.
+    static string SaveOwned(string root, string file, JsonValue files, VfsStagedBackup agent, bool probe) {
+        if (File.Exists(file)) {
+            if (agent == null) return PendingReply();
+            throw new IOException("工程有未完成的保存，请先处理后再写入");
+        }
+        CheckCount(files);
+        JsonValue plan = JsonValue.NewObject();
+        JsonValue items = JsonValue.NewArray();
+        string token = WebSecurity.GenerateToken();
+        plan.PutStr("token", token);
+        plan.PutStr("root", root);
+        plan.PutStr("kind", agent == null ? "editor" : (probe ? "probe" : "commit"));
+        plan.Put("items", items);
+        List<string> seen = new List<string>();
+        List<string> contents = new List<string>();
+        long remaining = 16777216;
+        for (int i = 0; i < files.Count(); i++) {
+            JsonValue entry = files.At(i);
+            string path = entry.Str("path", "");
+            string full = Target(root, path);
+            if (Directory.ExistsOnDisk(full)) throw new IOException("文件或目录无效 " + path);
+            if (seen.Contains(full.ToLower())) throw new IOException("重复文件 " + path);
+            seen.Add(full.ToLower());
+            bool deleted = agent != null && entry.Bool("deleted", false);
+            if (!deleted && (!entry.Has("content") || !entry.Get("content").IsString())) throw new IOException("缺少文件内容 " + path);
+            string content = entry.Str("content", "");
+            string expected = entry.Str("expectedDigest", "");
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("path", path);
+            item.PutStr("after", deleted ? "missing" : Digest(content));
+            string before = "missing";
+            if (File.Exists(full)) {
+                long size = FileInfo.GetLength(full);
+                remaining -= size;
+                if (size < 0 || remaining < 0) throw new IOException("原文件合计超过 16 MiB，未写入");
+                byte[] original = File.ReadAllBytes(full);
+                if (original.Length != size) throw new IOException("文件读取不完整 " + path);
+                before = Hex.Encode(Sha256.Hash(original));
+                if (agent == null && Digest(File.ReadAllText(full)) != expected) throw new IOException(path + " 已被外部修改");
+                item.PutStr("original", Base64.Encode(original));
+            } else if (agent == null && expected != "missing") throw new IOException(path + " 已被外部删除");
+            if (agent != null && entry.Str("expectedRaw", before) != before) throw new IOException(path + " 已被外部修改");
+            if (deleted && before == "missing") continue;
+            if (before == "missing") {
+                int parents = MissingParents(root, path, agent);
+                if (parents > 0) item.PutInt("parents", parents);
+                if (agent != null) agent.createdPaths.Add(full);
+            }
+            item.PutStr("before", before);
+            items.Append(item);
+            contents.Add(content);
+        }
+        if (items.Count() == 0) return "";
+        if (agent == null) RequireRoot(root);
+        string raw = WriteLog(file, plan);
+        int written = 0;
+        JsonValue rows = JsonValue.NewArray();
+        try {
+            for (int i = 0; i < items.Count(); i++) {
+                JsonValue item = items.At(i);
+                if (item.Str("after", "") == "missing") continue;
+                if (item.Int("parents", 0) > 0) Directory.CreateDirectoryRecursive(Path.GetDirectoryName(Target(root, item.Str("path", ""))));
+                string temp = Stage(root, item, token);
+                if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("暂存路径被占用");
+                File.WriteAllText(temp, contents[i]);
+                if (Raw(temp) != item.Str("after", "")) throw new IOException("暂存校验失败");
+            }
+            for (int i = 0; i < items.Count(); i++) {
+                if (agent == null) RequireRoot(root);
+                JsonValue item = items.At(i);
+                string path = item.Str("path", "");
+                string full = Target(root, path);
+                string before = item.Str("before", "");
+                string after = item.Str("after", "");
+                if (after == "missing") {
+                    if (Raw(full) != before) throw new IOException(path + " 已被外部修改");
+                    File.Delete(full);
+                    if (File.Exists(full)) throw new IOException("文件删除失败 " + path);
+                } else {
+                    string temp = Stage(root, item, token);
+                    if (Pal.FileSystem.IsReparsePoint(temp) || Raw(temp) != after || Raw(full) != before) throw new IOException(path + " 已被外部修改");
+                    File.Move(temp, full, before != "missing");
+                }
+                written++;
+                if (agent == null) {
+                    JsonValue row = JsonValue.NewObject();
+                    row.PutStr("path", path);
+                    row.PutStr("digest", after);
+                    row.PutStr("mtime", "" + FileInfo.GetLastWriteTime(full));
+                    rows.Append(row);
+                }
+            }
+            for (int i = 0; i < items.Count(); i++) {
+                JsonValue item = items.At(i);
+                string path = item.Str("path", "");
+                if (Raw(Target(root, path)) != item.Str("after", "")) throw new IOException("写入后文件已变化 " + path);
+            }
+            if (agent == null) RequireRoot(root);
+            if (probe) {
+                agent.plan = plan;
+                agent.record = raw;
+            } else Retire(file, raw);
+        } catch (Exception ex) {
+            string failures = Undo(root, items, token, written, null, false);
+            if (failures.Length > 0) throw new IOException(ex.Message + "，请按 Ctrl+Q 处理未完成的保存" + failures);
+            Retire(file, raw);
+            throw new IOException(ex.Message + "，本组未提交");
+        }
+        if (agent != null) {
+            agent.count = written;
+            return "";
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", true);
+        result.Put("items", rows);
+        return result.ToJson();
+    }
+
+    internal static string Handle(JsonValue req) {
+        try {
+            string root = Root(req.Str("expectedRoot", ""));
+            RequireRoot(root);
+            string op = req.Str("op", "");
+            if (AgentActive(root)) throw new IOException("工程正在保存、验证或恢复，请稍后重试");
+            lock (Gate) {
+                if (op == "save") return Save(root, req.Get("files"), null, false);
+                EditorSaveOwner owner = EditorSaveOwner.Acquire(Key(root));
+                try { return Recover(root, Journal(root), req); }
+                finally { owner.Release(); }
+            }
+        } catch (Exception ex) {
+            JsonValue error = JsonValue.NewObject();
+            error.PutBool("ok", false);
+            error.PutStr("error", ex.Message);
+            return error.ToJson();
+        }
+    }
+}

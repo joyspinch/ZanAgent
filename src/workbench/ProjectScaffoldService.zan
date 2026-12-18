@@ -1,0 +1,278 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+
+// 确定性工程脚手架服务：UI 新建项目向导与 AI zan_project_create 共享同一套模板引擎与安全校验
+public class ProjectScaffoldService {
+    public static bool IsValidProjectName(string name) {
+        if (name == null) return false;
+        string s = name.Trim();
+        if (s.Length < 1 || s.Length > 64) return false;
+        if (s.Contains("..") || s.Contains("/") || s.Contains("\\") || s.Contains(":") || s.Contains("*")) return false;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char c = s[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            if (!ok) return false;
+        }
+        if (s.StartsWith(".") || s.StartsWith("-") || s.EndsWith(".")) return false;
+        return true;
+    }
+
+    // 生成合法 Zan 标识符（用于类/文件名中的 {{NAME}} 占位符替换）
+    public static string SanitizeIdentifier(string name) {
+        if (name == null || name.Trim().Length == 0) return "MyApp";
+        StringBuilder sb = new StringBuilder();
+        string s = name.Trim();
+        for (int i = 0; i < s.Length; i = i + 1) {
+            char c = s[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+                sb.Append(c);
+            }
+        }
+        string r = sb.ToString();
+        if (r.Length == 0) return "MyApp";
+        char first = r[0];
+        if (first >= '0' && first <= '9') r = "App" + r;
+        return r;
+    }
+
+    static void ScanTemplates(List<ProjectTemplateInfo> list, string root, string origin) {
+        if (root == null || root.Length == 0 || !Directory.ExistsOnDisk(root)) return;
+        List<string> groups = Directory.GetDirectories(root);
+        groups.Sort();
+        foreach (string cat in groups) {
+            string group = root + "/" + cat;
+            if (cat.StartsWith(".") || Pal.FileSystem.IsReparsePoint(group)) continue;
+            List<string> ids = Directory.GetDirectories(group);
+            ids.Sort();
+            foreach (string id in ids) {
+                string dir = group + "/" + id;
+                if (id.StartsWith(".") || Pal.FileSystem.IsReparsePoint(dir) || !File.Exists(dir + "/zan.proj")) continue;
+                if (Pal.FileSystem.IsReparsePoint(dir + "/zan.proj") || Pal.FileSystem.IsReparsePoint(dir + "/template.manifest")) continue;
+                ProjectTemplateInfo info = new ProjectTemplateInfo(dir, cat, origin);
+                int pos = list.Count;
+                while (pos > 0 && list[pos - 1].order > info.order) pos--;
+                list.Insert(pos, info);
+            }
+        }
+    }
+
+    public static List<ProjectTemplateInfo> ListTemplates() {
+        List<ProjectTemplateInfo> list = new List<ProjectTemplateInfo>();
+        string sdk = ZanSdkLocator.ResolveTemplatesDir();
+        string local = ZanSdkLocator.AppDirectory() + "/templates";
+        ScanTemplates(list, sdk, "sdk");
+        if (local.ToLower() != sdk.ToLower()) ScanTemplates(list, local, "local");
+        return list;
+    }
+
+    public static string ListTemplatesJson() {
+        List<ProjectTemplateInfo> list = ListTemplates();
+        JsonValue root = JsonValue.NewObject();
+        root.PutBool("ok", true);
+        root.PutStr("parentDir", ProjectLocations.Locations(null).Str("parentDir", ""));
+        root.PutStr("templatesDir", ZanSdkLocator.ResolveTemplatesDir());
+        root.PutStr("localDir", ZanSdkLocator.AppDirectory() + "/templates");
+        root.PutStr("sdkVersion", ZanSdkLocator.SdkVersion());
+        root.PutInt("count", list.Count);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            arr.Append(list[i].ToJsonValue());
+        }
+        root.Put("templates", arr);
+        return root.ToJson();
+    }
+
+    static ProjectTemplateInfo FindTemplate(string templateId) {
+        List<ProjectTemplateInfo> list = ListTemplates();
+        string q = templateId != null ? templateId.Trim().ToLower() : "";
+        if (q.Length == 0) q = "console";
+        if (q == "gui" || q == "desktop") q = "gui-empty";
+        if (q == "server" || q == "web" || q == "http") q = "server-http";
+        ProjectTemplateInfo match = null;
+        foreach (ProjectTemplateInfo t in list) {
+            if (t.key == templateId) return t;
+            if (t.id.ToLower() == q || (t.category + "/" + t.id).ToLower() == q) {
+                if (match == null || t.origin == "sdk") match = t;
+            }
+        }
+        if (match != null || q.Contains("/")) return match;
+        foreach (ProjectTemplateInfo t in list) {
+            if (t.category.ToLower() == q) return t;
+        }
+        return null;
+    }
+
+    static bool IsTextTemplateFile(string path) {
+        string lower = path.ToLower();
+        return lower.EndsWith(".zan") || lower.EndsWith(".proj") || lower.EndsWith(".html") ||
+               lower.EndsWith(".css") || lower.EndsWith(".js") || lower.EndsWith(".json") ||
+               lower.EndsWith(".md") || lower.EndsWith(".txt") || lower.EndsWith(".xml") ||
+               lower.EndsWith(".yaml") || lower.EndsWith(".yml") || lower.EndsWith(".toml") ||
+               lower.EndsWith(".sql") || lower.EndsWith(".gitignore");
+    }
+
+    static string ReplaceTemplatePlaceholders(string input, string rawName, string identName) {
+        if (input == null) return "";
+        string s = input;
+        s = s.Replace("{{NAME}}", identName);
+        s = s.Replace("{{PROJECT_NAME}}", rawName);
+        s = s.Replace("{{APP_NAME}}", identName);
+        s = s.Replace("__NAME__", identName);
+        return s;
+    }
+
+    static bool ValidEntry(string entry) {
+        if (entry.Length == 0 || entry.Contains(":") || entry.StartsWith("/")) return false;
+        foreach (string part in entry.Split('/')) {
+            if (part == "" || part == "." || part == ".." || part.EndsWith(" ") || part.EndsWith(".")) return false;
+        }
+        return true;
+    }
+
+    // The SDK stores a window's view and code under the source entry stem (App.*).
+    // Only rename that pair when zan.proj explicitly requests a parameterized entry.
+    static string OutputPath(ProjectTemplateInfo tpl, string rel, string rawName, string identName) {
+        string src = tpl.sourceEntry;
+        if (src.EndsWith(".zan") && tpl.entry.EndsWith(".zan") && tpl.entry.Contains("{{NAME}}")) {
+            if (rel == src) rel = tpl.entry;
+            else if (rel == src.Substring(0, src.Length - 4) + ".html") rel = tpl.entry.Substring(0, tpl.entry.Length - 4) + ".html";
+        }
+        return ReplaceTemplatePlaceholders(rel, rawName, identName);
+    }
+
+    static void CopyTemplate(ProjectTemplateInfo tpl, string prefix, string rawName, string identName, List<string> createdFiles, string projectRoot) {
+        string srcDir = tpl.sourceDir + "/" + prefix;
+        List<string> files = new List<string>();
+        List<string> dirs = new List<string>();
+        Pal.EnumerateNames(srcDir, true, files, dirs);
+        foreach (string fileName in files) {
+            string lower = fileName.ToLower();
+            if (lower == "template.manifest" || lower == ".ds_store" || lower == "thumbs.db" || lower.EndsWith(".log") ||
+                lower.EndsWith(".tmp") || lower.EndsWith(".bak") || lower.EndsWith(".db") || lower.EndsWith(".db-wal") || lower.EndsWith(".db-shm")) continue;
+            string srcFile = srcDir + fileName;
+            if (Pal.FileSystem.IsReparsePoint(srcFile)) throw new IOException("模板中含有文件链接 " + fileName);
+            string rel = OutputPath(tpl, prefix + fileName, rawName, identName);
+            string dstFile = projectRoot + "/" + rel;
+            if (!ValidEntry(rel) || File.Exists(dstFile) || Directory.ExistsOnDisk(dstFile)) throw new IOException("模板输出路径冲突或无效 " + rel);
+            Directory.CreateDirectoryRecursive(Path.GetDirectoryName(dstFile));
+            if (IsTextTemplateFile(srcFile)) {
+                File.WriteAllText(dstFile, ReplaceTemplatePlaceholders(File.ReadAllText(srcFile), rawName, identName));
+            } else {
+                File.WriteAllBytes(dstFile, File.ReadAllBytes(srcFile));
+            }
+            if (!File.Exists(dstFile)) throw new IOException("未写入文件 " + rel);
+            createdFiles.Add(rel);
+        }
+        foreach (string dirName in dirs) {
+            string d = dirName.ToLower();
+            if (d == ".git" || d == ".zanbuild" || d == ".zan_agent" || d == "bin" || d == "obj" || d == "node_modules" ||
+                d == "_scratch" || d == "logs" || d == "uploads" || d == "build" || d.StartsWith(".zan-create-")) continue;
+            if (Pal.FileSystem.IsReparsePoint(srcDir + dirName)) throw new IOException("模板中含有目录链接 " + dirName);
+            CopyTemplate(tpl, prefix + dirName + "/", rawName, identName, createdFiles, projectRoot);
+        }
+    }
+
+    public static string CreateProjectJson(string parentDir, string projectName, string templateId, bool initTests) {
+        JsonValue res = JsonValue.NewObject();
+        if (!IsValidProjectName(projectName)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "项目名称不合法（仅允许字母/数字/下划线/连字符，禁止包含路径分隔符或 ..）");
+            return res.ToJson();
+        }
+        string rawName = projectName.Trim();
+        string identName = SanitizeIdentifier(rawName);
+
+        string baseParent = parentDir != null ? parentDir.Trim().Replace("\\", "/") : "";
+        if (baseParent.Length == 0) {
+            baseParent = ProjectLocations.Locations(null).Str("parentDir", "");
+            if (baseParent == "") return "{\"ok\":false,\"error\":\"请指定工程父目录\"}";
+        }
+        while (baseParent.EndsWith("/") && baseParent.Length > 3) {
+            baseParent = baseParent.Substring(0, baseParent.Length - 1);
+        }
+
+        string destination = Path.GetFullPath(baseParent + "/" + rawName).Replace("\\", "/");
+        if (ProjectLocations.InsideSdk(destination)) return "{\"ok\":false,\"error\":\"SDK 更新会替换此目录，请将工程保存到其他位置\"}";
+        if (Directory.ExistsOnDisk(destination) || File.Exists(destination) || Pal.FileSystem.IsReparsePoint(destination)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目标已存在，请换一个工程名称 " + destination);
+            return res.ToJson();
+        }
+
+        ProjectTemplateInfo tpl = FindTemplate(templateId);
+        if (tpl == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "未找到指定模板: " + templateId + "，请先查询可用模板列表");
+            return res.ToJson();
+        }
+
+        List<string> createdFiles = new List<string>();
+        string targetRoot = Path.GetDirectoryName(destination) + "/.zan-create-" + WebSecurity.GenerateToken();
+        bool staged = false;
+        try {
+            if (!ValidEntry(tpl.entry)) throw new IOException("模板缺少有效的工程入口 " + tpl.entry);
+            if (!Directory.ExistsOnDisk(tpl.sourceDir) || Pal.FileSystem.IsReparsePoint(tpl.sourceDir)) throw new IOException("请刷新模板列表");
+            if ((destination.ToLower() + "/").StartsWith(tpl.sourceDir.ToLower() + "/")) throw new IOException("不能在模板内部创建项目");
+            if (File.Exists(targetRoot) || Directory.ExistsOnDisk(targetRoot) || Pal.FileSystem.IsReparsePoint(targetRoot)) throw new IOException("临时目录冲突");
+            Directory.CreateDirectoryRecursive(targetRoot);
+            staged = Directory.ExistsOnDisk(targetRoot);
+            if (!staged) throw new IOException("无法创建目录，请检查父目录权限");
+            CopyTemplate(tpl, "", rawName, identName, createdFiles, targetRoot);
+            string manifest = targetRoot + "/zan.proj";
+            if (!File.Exists(manifest)) throw new IOException("缺少 zan.proj");
+            JsonValue fields = ProjectTemplateInfo.ReadFields(manifest);
+            string finalEntry = fields.Str("entry", "").Replace("\\", "/");
+            if (finalEntry.Length == 0) {
+                finalEntry = ReplaceTemplatePlaceholders(tpl.entry, rawName, identName);
+                File.AppendAllText(manifest, "\nentry = " + finalEntry + "\n");
+            }
+            if (!ValidEntry(finalEntry) || !File.Exists(targetRoot + "/" + finalEntry)) throw new IOException("模板入口不存在 " + finalEntry);
+            if (fields.Str("capabilities", "").Length == 0) File.AppendAllText(manifest, "\ncapabilities = []\n");
+
+            // 规范化生成 tests/ 确定性回归骨架（可选）
+            if (initTests) {
+                string testsDir = targetRoot + "/tests";
+                Directory.CreateDirectoryRecursive(testsDir);
+                string testFile = testsDir + "/test_smoke.zan";
+                if (!File.Exists(testFile)) {
+                    string smokeCode = "using System;\n\npublic class SmokeTest {\n" +
+                                       "    public static void Main() {\n" +
+                                       "        Console.WriteLine(\"SMOKE_OK: " + identName + "\");\n" +
+                                       "    }\n}\n";
+                    File.WriteAllText(testFile, smokeCode);
+                    createdFiles.Add("tests/test_smoke.zan");
+                }
+            }
+
+            File.Move(targetRoot, destination, false);
+            staged = false;
+            res.PutBool("ok", true);
+            res.PutStr("rootPath", destination);
+            res.PutStr("templateKey", tpl.key);
+            res.PutStr("type", tpl.projType);
+            res.PutStr("projectName", rawName);
+            res.PutStr("identifier", identName);
+            res.PutStr("templateId", tpl.id);
+            res.PutStr("category", tpl.category);
+            res.PutStr("entry", finalEntry);
+            res.PutInt("fileCount", createdFiles.Count);
+            JsonValue fArr = JsonValue.NewArray();
+            for (int i = 0; i < createdFiles.Count; i = i + 1) {
+                fArr.Append(JsonValue.NewStr(createdFiles[i]));
+            }
+            res.Put("files", fArr);
+            return res.ToJson();
+        } catch (Exception ex) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "创建工程失败: " + ex.Message);
+            return res.ToJson();
+        } finally {
+            if (staged && Directory.ExistsOnDisk(targetRoot) && !Pal.FileSystem.IsReparsePoint(targetRoot)) Directory.DeleteRecursive(targetRoot);
+        }
+    }
+}

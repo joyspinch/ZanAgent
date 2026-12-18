@@ -1,0 +1,551 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+
+// 关联性具体子步骤契约模型 (Subtask Milestone Step)
+public class TaskStep {
+    public int stepId;
+    public string title;
+    public string actionType; // "explore", "verify", "patch", "commit"
+    public string targetFile;
+    public string status;     // "pending", "in_progress", "completed", "failed", "blocked"
+    public string summary;
+
+    public TaskStep(int stepId, string title, string actionType, string targetFile, string status, string summary) {
+        this.stepId = stepId;
+        this.title = title != null ? title : "";
+        this.actionType = actionType != null ? actionType : "explore";
+        this.targetFile = targetFile != null ? targetFile : "";
+        this.status = status != null ? status : "pending";
+        this.summary = summary != null ? summary : "";
+    }
+
+    public string ToJson() {
+        return "{" +
+            "\"stepId\":" + this.stepId + "," +
+            "\"title\":\"" + EscapeJson(this.title) + "\"," +
+            "\"actionType\":\"" + EscapeJson(this.actionType) + "\"," +
+            "\"targetFile\":\"" + EscapeJson(this.targetFile) + "\"," +
+            "\"status\":\"" + EscapeJson(this.status) + "\"," +
+            "\"summary\":\"" + EscapeJson(this.summary) + "\"" +
+            "}";
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
+    }
+}
+
+public class TaskRecord {
+    public int id;             // 4 bytes
+    public int priority;       // 4 bytes: 0=P0, 1=P1, 2=P2
+    public int state;          // 4 bytes: 0=PENDING, 1=READY, 2=RUNNING, 3=COMPLETED, 4=BLOCKED, 5=FAILED
+    public int progress;       // 4 bytes: 0 - 100
+    public int assignedWorker; // 4 bytes: 0=None, 1=Worker-Alpha...
+    public long updatedAtMs;   // 8 bytes: Epoch Ms
+
+    // 变长附加大字段 (与定长主记录分离)
+    public string title;
+    public string probeCommand;
+    public string dependencies;
+    public string requirements = "";
+    public string writeFiles = "";
+    // Ephemeral, never restored from markdown or the WAL. Only the selected task needs it.
+    internal string impactRows = "[]";
+    internal string phase = "";
+    internal string coverage = "";
+    internal string review = "";
+    internal int reviewVersion = 0;
+    internal TaskEvidence evidence;
+
+    // Only explicit task metadata grants a file lease. A command argument is not a write target.
+    internal static string ParseWriteFiles(string raw, bool combined, MemVfs vfs = null) {
+        if (raw == null || raw.Trim().Length == 0) return "";
+        if (raw.Length > 4096) return null;
+        List<string> paths = new List<string>();
+        List<string> keys = new List<string>();
+        bool src = false;
+        bool tests = false;
+        foreach (string part in raw.Replace('\\', '/').Replace('\n', ',').Split(',')) {
+            string path = part.Trim();
+            if (path.Length == 0 || path.Length > 240 || path.Contains("|") || path.Contains("*") || path.Contains("?") ||
+                path.Contains("\r") || path.Contains("\t") || path.Contains("\"") || path.Contains("<") || path.Contains(">") ||
+                (!path.StartsWith("src/") && !path.StartsWith("tests/") && !path.StartsWith("web/")) ||
+                LlmDriver.ValidatePathGovernance(path, false) != null || paths.Count >= 32 || keys.Contains(path.ToLower())) return null;
+            foreach (string item in path.Split('/')) {
+                if (item.Length == 0 || item.StartsWith(".") || item.EndsWith(".") || item.Trim() != item) return null;
+            }
+            if (LlmDriver.ValidatePathGovernance(path) != null && (vfs == null || !vfs.Exists(path))) return null;
+            if (path.StartsWith("src/")) src = true;
+            if (path.StartsWith("tests/")) tests = true;
+            paths.Add(path);
+            keys.Add(path.ToLower());
+        }
+        if (combined && (!src || !tests)) return null;
+        return string.Join(",", paths);
+    }
+
+    public string Brief() {
+        return this.title + (this.writeFiles.Length > 0 ? "\n【只允许且必须改动】" + this.writeFiles : "") + (this.requirements.Length > 0 ? "\n" + this.requirements : "");
+    }
+
+    // 关联性子步骤清单 (DAG 子步骤流)
+    public List<TaskStep> steps;
+
+    public TaskRecord(int id, int priority, int state, int progress, int assignedWorker, string title, string probeCommand, string dependencies) {
+        this.id = id;
+        this.priority = priority;
+        this.state = state;
+        this.progress = progress;
+        this.assignedWorker = assignedWorker;
+        this.updatedAtMs = DateTime.Now().epochMs;
+        this.title = title != null ? title : "";
+        this.probeCommand = probeCommand != null ? probeCommand : "";
+        this.dependencies = dependencies != null ? dependencies : "";
+        InitDefaultSteps();
+    }
+
+    public void InitDefaultSteps() {
+        if (this.steps != null && this.steps.Count > 0) return;
+        ResetSteps();
+    }
+
+    internal void ResetSteps() {
+        List<TaskStep> fresh = new List<TaskStep>();
+        string inferredTarget = InferTargetFileFromProbe(this.probeCommand);
+        string status = this.state == 3 ? "completed" : "pending";
+        fresh.Add(new TaskStep(1, "定位任务范围", "explore", inferredTarget, status, "核对工程与目标文件"));
+        fresh.Add(new TaskStep(2, "执行验收", "verify", "", status, this.probeCommand));
+        fresh.Add(new TaskStep(3, "修改代码", "patch", inferredTarget, status, "在工作区草稿中修改"));
+        fresh.Add(new TaskStep(4, "复核并写入", "commit", "", status, "通过检查后写入工程"));
+        this.steps = fresh;
+    }
+
+    private static string InferTargetFileFromProbe(string probeCmd) {
+        if (probeCmd == null || probeCmd.Length == 0) return "";
+        List<string> parts = probeCmd.Split(' ');
+        for (int i = 0; i < parts.Count; i++) {
+            string p = parts[i].Trim().Replace("\"", "").Replace("'", "");
+            if (p.EndsWith(".zan") || p.EndsWith(".js") || p.EndsWith(".json") || p.EndsWith(".ts") || p.EndsWith(".html") || p.EndsWith(".css")) {
+                return p;
+            }
+        }
+        return "";
+    }
+
+    public void UpdateStep(int stepId, string status, string summary) {
+        for (int i = 0; i < this.steps.Count; i++) {
+            if (this.steps[i].stepId == stepId) {
+                this.steps[i].status = status;
+                if (summary != null && summary.Length > 0) {
+                    this.steps[i].summary = summary;
+                }
+                break;
+            }
+        }
+    }
+
+    public string StateString() {
+        if (this.state == 0) return "PENDING";
+        if (this.state == 1) return "READY";
+        if (this.state == 2) return "RUNNING";
+        if (this.state == 3) return "COMPLETED";
+        if (this.state == 4) return "BLOCKED";
+        if (this.state == 5) return "FAILED";
+        return "UNKNOWN";
+    }
+
+    public string PriorityString() {
+        if (this.priority == 0) return "P0";
+        if (this.priority == 1) return "P1";
+        return "P2";
+    }
+
+    public string ToJson(bool selected = false) {
+        string stepsJson = "[";
+        List<TaskStep> snapshot = this.steps;
+        for (int i = 0; i < snapshot.Count; i++) {
+            if (i > 0) stepsJson += ",";
+            stepsJson += snapshot[i].ToJson();
+        }
+        stepsJson += "]";
+        TaskEvidence proof = this.evidence;
+        string evidenceJson = "";
+        if (proof != null) {
+            evidenceJson = "\"evidenceKind\":\"" + proof.kind + "\",\"evidenceLimited\":" + (proof.limited ? "true" : "false") + ",";
+            if (review.Length > 0 && !proof.limited && proof.tests.Count > 0) evidenceJson += "\"testEntries\":" + proof.TestList() + ",";
+            if (selected || review.Length > 0) evidenceJson += "\"evidenceFiles\":" + proof.Encode(false) + ",";
+        }
+
+        return "{" +
+            "\"id\":\"T-" + StringPad(this.id, 2) + "\"," +
+            "\"numericId\":" + this.id + "," +
+            "\"priority\":\"" + PriorityString() + "\"," +
+            "\"state\":\"" + StateString() + "\"," +
+            "\"progress\":" + this.progress + "," +
+            "\"phase\":\"" + EscapeJson(this.phase) + "\",\"coverage\":\"" + this.coverage + "\"," +
+            "\"review\":\"" + EscapeJson(this.review) + "\",\"reviewVersion\":" + this.reviewVersion + "," +
+            "\"assignedWorker\":" + this.assignedWorker + "," +
+            "\"title\":\"" + EscapeJson(this.title) + "\"," +
+            "\"writeFiles\":\"" + EscapeJson(this.writeFiles) + "\"," +
+            "\"requirements\":\"" + EscapeJson(this.requirements) + "\"," +
+            "\"probeCommand\":\"" + EscapeJson(this.probeCommand) + "\"," +
+            "\"dependencies\":\"" + EscapeJson(this.dependencies) + "\"," +
+            evidenceJson + (selected ? "\"impactRows\":" + this.impactRows + "," : "") +
+            "\"steps\":" + stepsJson + "," +
+            "\"updatedAtMs\":" + this.updatedAtMs +
+            "}";
+    }
+
+    private static string StringPad(int n, int len) {
+        string s = n.ToString();
+        while (s.Length < len) s = "0" + s;
+        return s;
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
+    }
+}
+
+public class ZanLedger {
+    private string walFilePath;
+    private Dictionary<int, TaskRecord> taskTable;
+    private object ledgerLock = new object();
+    private Dictionary<int, bool> unsaved = new Dictionary<int, bool>();
+    private int revision = 0;
+
+    internal int Revision() { lock (ledgerLock) { return revision; } }
+
+    // The previous plan stays usable until the complete new WAL has been
+    // written and checked. The final revision check shares the mutation lock.
+    internal void ReplacePlan(List<TaskRecord> plan, int expected, TaskDocument document, string markdown) {
+        lock (ledgerLock) {
+            if (revision != expected || unsaved.Keys.Count > 0) throw new IOException("任务进度已变化，请重新规划");
+            if (plan == null || plan.Count == 0) throw new IOException("没有可写入的任务");
+            Dictionary<int, TaskRecord> next = new Dictionary<int, TaskRecord>();
+            string content = "";
+            foreach (TaskRecord task in plan) {
+                next.Add(task.id, task);
+                content += WalLine("DECLARE", task);
+            }
+            string temp = walFilePath + "." + DateTime.UtcNow().epochMs + ".tmp";
+            string backup = temp + ".previous";
+            bool previous = File.Exists(walFilePath);
+            bool keepBackup = false;
+            if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp) || Pal.FileSystem.IsReparsePoint(walFilePath) ||
+                File.Exists(backup) || Pal.FileSystem.IsReparsePoint(backup) || (!previous && taskTable.Keys.Count > 0))
+                throw new IOException("任务账本路径不可用");
+            try {
+                File.WriteAllText(temp, content);
+                if (File.ReadAllText(temp) != content) throw new IOException("新账本写入不完整");
+                if (previous) {
+                    File.Copy(walFilePath, backup);
+                    if (File.GetSize(backup) != File.GetSize(walFilePath)) throw new IOException("原账本备份不完整");
+                }
+                File.Move(temp, walFilePath, previous);
+                try {
+                    document.InstallPlan(markdown);
+                } catch (Exception ex) {
+                    try {
+                        if (previous) File.Move(backup, walFilePath, true);
+                        else File.Delete(walFilePath);
+                    } catch (Exception restore) {
+                        keepBackup = true;
+                        throw new IOException("任务清单写入和账本恢复均失败，请核对 " + (previous ? backup : walFilePath));
+                    }
+                    throw new IOException("任务清单写入失败，已恢复原账本。" + ex.Message);
+                }
+                taskTable = next;
+                replacingPlan = false;
+                revision++;
+            } finally {
+                if (File.Exists(temp)) File.Delete(temp);
+                if (!keepBackup && File.Exists(backup)) File.Delete(backup);
+            }
+        }
+    }
+
+    public ZanLedger(string dbDir) {
+        if (dbDir == null || dbDir.Length == 0) dbDir = ".zan";
+        if (!Directory.Exists(dbDir)) {
+            Directory.CreateDirectory(dbDir);
+        }
+        this.walFilePath = dbDir + "/tasks.wal";
+        this.taskTable = new Dictionary<int, TaskRecord>();
+
+        // 启动时自动从 WAL 重放恢复状态
+        ReplayWal();
+    }
+
+    // 添加或声明新任务
+    internal bool replacingPlan = false;
+    public void ClearAllTasks() {
+        lock (this.ledgerLock) {
+            revision++;
+            this.replacingPlan = true;
+            this.taskTable.Clear();
+            this.unsaved.Clear();
+            try {
+                if (File.Exists(this.walFilePath)) {
+                    File.Delete(this.walFilePath);
+                }
+            } catch (Exception ex) {}
+        }
+    }
+
+    public void RegisterTask(int id, int priority, string title, string probeCommand, string dependencies) {
+        RegisterTask(id, priority, title, probeCommand, dependencies, "");
+    }
+
+    public void RegisterTask(int id, int priority, string title, string probeCommand, string dependencies, string requirements) {
+        RegisterTask(id, priority, title, probeCommand, dependencies, requirements, "");
+    }
+
+    public void RegisterTask(int id, int priority, string title, string probeCommand, string dependencies, string requirements, string writeFiles) {
+        lock (this.ledgerLock) {
+            TaskRecord rec = new TaskRecord(id, priority, 0, 0, 0, title, probeCommand, dependencies);
+            rec.writeFiles = writeFiles;
+            rec.requirements = requirements != null ? requirements.Replace("\r", "").Replace("\t", "    ").Trim() : "";
+            if (this.taskTable.ContainsKey(id)) {
+                this.taskTable[id] = rec;
+            } else {
+                this.taskTable.Add(id, rec);
+            }
+            AppendWalEvent("DECLARE", rec);
+        }
+    }
+
+    // 更新任务状态并写入 WAL
+    public void UpdateTaskState(int id, int state, int progress, int assignedWorker) {
+        SetState(id, state, progress, assignedWorker, null);
+    }
+
+    internal void SetState(int id, int state, int progress, int assignedWorker, TaskEvidence evidence, bool clearReview = false) {
+        lock (this.ledgerLock) {
+            if (!this.taskTable.ContainsKey(id)) return;
+            TaskRecord rec = this.taskTable[id];
+            if (state == 0 || (state == 2 && (rec.state != 2 || assignedWorker != rec.assignedWorker))) {
+                rec.impactRows = "[]";
+                rec.coverage = "";
+                rec.state = state;
+                rec.ResetSteps();
+            }
+            if (state != 2) rec.phase = "";
+            if (state == 5) {
+                foreach (TaskStep step in rec.steps) if (step.status == "in_progress") step.status = "failed";
+            }
+            // A reviewed retry must never replay as a retained completion after a crash.
+            if (clearReview && state == 0) { rec.review = ""; rec.reviewVersion++; }
+            rec.evidence = state == 3 ? evidence : null;
+            rec.state = state;
+            rec.progress = progress;
+            rec.assignedWorker = assignedWorker;
+            rec.updatedAtMs = DateTime.Now().epochMs;
+            if (state == 3 && rec.steps != null) {
+                for (int i = 0; i < rec.steps.Count; i++) {
+                    rec.steps[i].status = "completed";
+                }
+            }
+
+            AppendWalEvent("UPDATE", rec);
+        }
+    }
+
+    internal void WorkerStage(int id, int worker, string phase, int step) {
+        lock (this.ledgerLock) {
+            if (!this.taskTable.ContainsKey(id)) return;
+            TaskRecord task = this.taskTable[id];
+            if (task.state != 2 || task.assignedWorker != worker) return;
+            task.phase = phase;
+            task.updatedAtMs = DateTime.Now().epochMs;
+            task.UpdateStep(3, step == 3 ? "in_progress" : "completed", "修改代码");
+            task.UpdateStep(2, step == 3 ? "pending" : (step == 2 ? "in_progress" : "completed"), task.probeCommand);
+            task.UpdateStep(4, step == 4 ? "in_progress" : "pending", "复核并写入");
+        }
+    }
+
+    internal void ReviewTask(int id, string reason, TaskRecord change = null, TaskEvidence observed = null) {
+        lock (this.ledgerLock) {
+            TaskRecord task = this.taskTable[id];
+            if (change != null) {
+                task.title = change.title;
+                task.requirements = change.requirements;
+            }
+            if (reason.Length > 0) task.ResetSteps();
+            if (observed != null) task.evidence = observed;
+            else if (reason.Length == 0 && task.state == 3) {
+                TaskEvidence old = task.evidence;
+                task.evidence = old == null ? new TaskEvidence("manual") : old.Retain(false);
+            }
+            task.review = reason;
+            task.reviewVersion++;
+            task.updatedAtMs = DateTime.Now().epochMs;
+            task.impactRows = "[]";
+            task.coverage = "";
+            AppendWalEvent("REVIEW", task);
+        }
+    }
+
+    internal void WorkerProgress(int id, int worker, string rows, string coverage = "") {
+        lock (this.ledgerLock) {
+            if (!this.taskTable.ContainsKey(id)) return;
+            TaskRecord task = this.taskTable[id];
+            if (task.state == 2 && task.assignedWorker == worker) {
+                if (rows != task.impactRows) task.updatedAtMs = DateTime.Now().epochMs;
+                task.impactRows = rows;
+                task.coverage = coverage;
+            }
+        }
+    }
+
+    public void UpdateTaskStep(int id, int stepId, string status, string summary) {
+        lock (this.ledgerLock) {
+            if (!this.taskTable.ContainsKey(id)) return;
+            TaskRecord rec = this.taskTable[id];
+            rec.UpdateStep(stepId, status, summary);
+            rec.updatedAtMs = DateTime.Now().epochMs;
+            // The WAL has no step bodies. Completion already persisted the exact same evidence.
+            if (rec.evidence == null) AppendWalEvent("UPDATE", rec);
+        }
+    }
+
+    // 在账本锁内复制租约对应的任务，避免工作线程读取正在更新的步骤列表。
+    internal TaskRecord SnapshotWorkerTask(int id, int worker) {
+        lock (this.ledgerLock) {
+            if (!this.taskTable.ContainsKey(id)) return null;
+            TaskRecord t = this.taskTable[id];
+            if (t.state != 2 || t.assignedWorker != worker) return null;
+            TaskRecord copy = new TaskRecord(t.id, t.priority, t.state, t.progress, worker, t.title, t.probeCommand, t.dependencies);
+            copy.requirements = t.requirements;
+            copy.writeFiles = t.writeFiles;
+            copy.updatedAtMs = t.updatedAtMs;
+            copy.steps.Clear();
+            if (t.steps != null) {
+                for (int i = 0; i < t.steps.Count; i++) {
+                    TaskStep s = t.steps[i];
+                    copy.steps.Add(new TaskStep(s.stepId, s.title, s.actionType, s.targetFile, s.status, s.summary));
+                }
+            }
+            return copy;
+        }
+    }
+
+    public TaskRecord GetTask(int id) {
+        lock (this.ledgerLock) {
+            if (this.taskTable.ContainsKey(id)) return this.taskTable[id];
+            return null;
+        }
+    }
+
+    public List<TaskRecord> GetAllTasks() {
+        lock (this.ledgerLock) {
+            List<TaskRecord> list = new List<TaskRecord>();
+            List<int> keys = this.taskTable.Keys;
+            for (int i = 0; i < keys.Count; i++) {
+                list.Add(this.taskTable[keys[i]]);
+            }
+            return list;
+        }
+    }
+
+    // 格式化输出 JSON
+    public string ToJson() {
+        lock (this.ledgerLock) {
+            string res = "[";
+            List<int> keys = this.taskTable.Keys;
+            for (int i = 0; i < keys.Count; i++) {
+                if (i > 0) res += ",";
+                res += this.taskTable[keys[i]].ToJson();
+            }
+            res += "]";
+            return res;
+        }
+    }
+
+    private static string WalLine(string op, TaskRecord rec) {
+        return op + "|" + rec.id + "|" + rec.priority + "|" + rec.state + "|" +
+                          rec.progress + "|" + rec.assignedWorker + "|" + rec.updatedAtMs + "|" +
+                          EscapeField(rec.title) + "|" + EscapeField(rec.probeCommand) + "|" + EscapeField(rec.dependencies) + "|" +
+                          rec.requirements.Replace("%", "%25").Replace("|", "%7C").Replace("\n", "%0A") + "|" + rec.writeFiles + "|" + rec.reviewVersion + "|" + EscapeField(rec.review) + "|" + (rec.evidence != null ? rec.evidence.Encode(true) + rec.evidence.BaselineField() : "") + "\n";
+
+    }
+
+    private void AppendWalEvent(string op, TaskRecord rec) {
+        revision++;
+        try {
+            File.AppendAllText(this.walFilePath, WalLine(op, rec));
+            if (unsaved.ContainsKey(rec.id)) unsaved.Remove(rec.id);
+        } catch (Exception e) {
+            if (!unsaved.ContainsKey(rec.id)) unsaved.Add(rec.id, true);
+        }
+    }
+
+    internal void EnsureSaved() {
+        lock (ledgerLock) {
+            if (unsaved.Keys.Count == 0) return;
+            List<int> pending = unsaved.Keys;
+            foreach (int id in pending) AppendWalEvent("RECOVER", taskTable[id]);
+            if (unsaved.Keys.Count > 0) throw new IOException("本地账本写入失败，部分进度仅在内存中。请检查 .zan/tasks.wal 的写入权限和磁盘空间后重新同步。");
+        }
+    }
+
+    // 从 WAL 重放恢复数据树（微秒级冷启动）
+    private void ReplayWal() {
+        if (!File.Exists(this.walFilePath)) return;
+
+        try {
+            string content = File.ReadAllText(this.walFilePath);
+            List<string> lines = content.Split('\n');
+
+            for (int i = 0; i < lines.Count; i++) {
+                string line = lines[i].Trim();
+                if (line.Length == 0) continue;
+
+                List<string> fields = line.Split('|');
+                if (fields.Count < 10) continue;
+
+                string op = fields[0];
+                int id = Convert.ToInt32(fields[1]);
+                int pri = Convert.ToInt32(fields[2]);
+                int state = Convert.ToInt32(fields[3]);
+                int progress = Convert.ToInt32(fields[4]);
+                int worker = Convert.ToInt32(fields[5]);
+                long updated = Convert.ToInt64(fields[6]);
+                string title = UnescapeField(fields[7]);
+                string probe = UnescapeField(fields[8]);
+                string deps = UnescapeField(fields[9]);
+
+                TaskRecord rec = new TaskRecord(id, pri, state, progress, worker, title, probe, deps);
+                if (fields.Count > 14) rec.evidence = TaskEvidence.Decode(fields[14]);
+                if (fields.Count > 15 && rec.evidence != null) rec.evidence.RestoreBaselines(fields[15], fields.Count > 16 ? fields[16] : "", fields.Count > 17 ? fields[17] : "", fields.Count > 18 ? fields[18] : "");
+                if (fields.Count > 12) rec.reviewVersion = Convert.ToInt32(fields[12]);
+                if (fields.Count > 13) rec.review = UnescapeField(fields[13]);
+                if (fields.Count > 11) rec.writeFiles = fields[11].Trim();
+                if (fields.Count > 10) rec.requirements = fields[10].Replace("%0A", "\n").Replace("%7C", "|").Replace("%25", "%");
+                rec.updatedAtMs = updated;
+
+                if (this.taskTable.ContainsKey(id)) {
+                    this.taskTable[id] = rec;
+                } else {
+                    this.taskTable.Add(id, rec);
+                }
+            }
+        } catch (Exception e) {
+            // Ignore corruption recovery
+        }
+    }
+
+    private static string EscapeField(string s) {
+        if (s == null) return "";
+        return s.Replace("|", "&#124;").Replace("\n", "\\n").Replace("\r", "");
+    }
+
+    private static string UnescapeField(string s) {
+        if (s == null) return "";
+        return s.Replace("&#124;", "|").Replace("\\n", "\n");
+    }
+}

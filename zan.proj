@@ -1,0 +1,7 @@
+name = ZanAgent
+type = gui
+entry = src/App.zan
+target = exe
+output = bin/ZanAgent.exe
+icon = assets/app.ico
+capabilities = ["Clipboard", "File", "Native", "Net", "Process"]

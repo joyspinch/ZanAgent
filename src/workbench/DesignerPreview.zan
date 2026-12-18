@@ -1,0 +1,179 @@
+using System;
+using System.IO;
+using System.Threading;
+using System.Diagnostics;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Only the worker owns the compiler and window handles. Keep the slot until cleanup finishes.
+[ThreadSafe]
+internal sealed class DesignerPreview {
+    private bool active = false;
+    private bool stopping = false;
+    private string ticket = "";
+    private string root = "";
+    private string snapshot = "{\"ok\":true,\"phase\":\"idle\"}";
+
+    internal string Status(string project) {
+        lock (this) {
+            if (project != root) return "{\"ok\":true,\"phase\":\"idle\"}";
+            return snapshot;
+        }
+    }
+
+    internal string Stop(string id = "") {
+        lock (this) {
+            if (id.Length > 0 && id != ticket) return "{\"ok\":false,\"error\":\"预览会话已变更\"}";
+            if (active && !stopping) {
+                stopping = true;
+                Update("stopping", "正在停止原生预览…");
+            }
+            return "{\"ok\":true}";
+        }
+    }
+
+    // Invoked after Form.Run has returned, never on a live window's message loop.
+    internal void Shutdown() {
+        Stop();
+        long deadline = Environment.TickCount64 + 2500;
+        while (Environment.TickCount64 < deadline) {
+            lock (this) { if (!active) return; }
+            Thread.Sleep(20);
+        }
+    }
+
+    // Caller holds the session lock. Push and snapshot share the same ordered state.
+    private void Update(string phase, string message, int pid = 0, string output = "", string binPath = "", int exitCode = 0) {
+        JsonValue evt = JsonValue.NewObject();
+        evt.PutStr("ticket", ticket);
+        evt.PutStr("root", root);
+        evt.PutStr("phase", phase);
+        evt.PutBool("ok", phase != "error");
+        evt.PutStr("message", message);
+        evt.PutStr("output", output);
+        evt.PutStr("binPath", binPath);
+        evt.PutInt("exitCode", exitCode);
+        evt.PutInt("pid", pid);
+        snapshot = evt.ToJson();
+        WebBridge.Broadcast("designer_preview_status", snapshot);
+    }
+
+    internal string Start(string project, string id, string cls, string html, string zan) {
+        if (html.Trim().Length == 0 || zan.Trim().Length == 0) return "{\"ok\":false,\"error\":\"设计器 HTML 或 Zan 代码为空\"}";
+        if (cls.Length == 0 || cls.Length > 128 || id.Length > 128) return "{\"ok\":false,\"error\":\"预览参数无效\"}";
+        for (int i = 0; i < cls.Length; i = i + 1) {
+            char c = cls[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9' && i > 0) || c == '_') continue;
+            return "{\"ok\":false,\"error\":\"请检查预览类名\"}";
+        }
+        lock (this) {
+            if (active) return "{\"ok\":false,\"error\":\"已有原生预览正在运行或清理，请稍后重试\"}";
+            root = project;
+            ticket = id.Length > 0 ? id : Guid.New();
+            stopping = false;
+            active = true;
+            Update("building", "正在准备原生预览 (" + cls + ")…");
+            if (!Thread.Start(() => { Run(cls, html, zan); })) {
+                active = false;
+                Update("error", "无法启动预览线程", 0, "", "", -1);
+                return "{\"ok\":false,\"error\":\"无法启动预览线程\"}";
+            }
+            JsonValue result = JsonValue.NewObject();
+            result.PutBool("ok", true);
+            result.PutBool("started", true);
+            result.PutStr("className", cls);
+            result.PutStr("ticket", ticket);
+            return result.ToJson();
+        }
+    }
+
+    private bool Cancelled() {
+        lock (this) { return stopping; }
+    }
+
+    private void Run(string cls, string html, string zan) {
+        string dir = "";
+        string exe = "";
+        string failure = "";
+        string log = "";
+        int rc = -1;
+        bool released = true;
+        try {
+            string zanc = ZanSdkLocator.ResolveZancPath();
+            if (zanc == null || zanc.Length == 0) throw new IOException("未找到 zanc 编译器，请检查 SDK 路径配置");
+            if (Cancelled()) return;
+            dir = SafeExec.CreateToolDirectory();
+            File.WriteAllText(dir + "/" + cls + ".html", html);
+            File.WriteAllText(dir + "/" + cls + ".zan", zan);
+            exe = dir + "/" + cls + "_preview" + ZanSdkLocator.ExeExt();
+            List<string> args = new List<string>();
+            args.Add(dir);
+            args.Add("--auto-stdlib");
+            ZanSdkLocator.AppendPackageArgs(args);
+            args.Add("-o");
+            args.Add(exe);
+            for (int step = 0; step < 2; step = step + 1) {
+                bool build = step == 0;
+                if (Cancelled()) return;
+                ProcessSpawn proc = ProcessSpawn.SpawnManaged(build ? zanc : exe, args, dir);
+                if (proc == null) throw new IOException(build ? "无法启动 zanc 编译器" : "无法启动原生窗口");
+                try {
+                    lock (this) {
+                        if (!stopping) {
+                            if (build) Update("building", "正在编译原生预览 (" + cls + ")…", proc.Pid());
+                            else Update("running", "原生窗口已启动 (" + cls + ")", proc.Pid(), "", exe);
+                        }
+                    }
+                    WorkbenchRouter.OnRunOutput("[设计器原生预览] " + (build ? "正在编译 " : "正在运行 ") + cls + "\n");
+                    int remaining = 65536;
+                    while (!Cancelled()) {
+                        string chunk = proc.ReadAvailable(16384);
+                        if (chunk != null && chunk.Length > 0) {
+                            log = log + chunk;
+                            if (log.Length > 32768) log = log.Substring(log.Length - 32768);
+                            if (remaining > 0 && !Cancelled()) {
+                                WorkbenchRouter.OnRunOutput(chunk);
+                                remaining = remaining - chunk.Length;
+                                if (remaining <= 0) WorkbenchRouter.OnRunOutput("\n[设计器] 输出过多，已停止转发本阶段日志。\n");
+                            }
+                            continue;
+                        }
+                        if (proc.HasExitCode()) break;
+                        rc = proc.WaitExitCode(50);
+                        if (!proc.HasExitCode() && rc != (0 - 258)) throw new IOException("无法确认预览进程状态");
+                    }
+                } finally {
+                    try {
+                        if (!proc.HasExitCode()) {
+                            proc.Kill();
+                            proc.WaitExitCode(1500);
+                        }
+                    } finally {
+                        if (!proc.Close()) released = false;
+                    }
+                }
+                if (Cancelled() || !released) return;
+                if (rc != 0 || (build && !File.Exists(exe))) {
+                    failure = (build ? "原生预览编译失败" : "原生窗口异常退出") + " (exit=" + rc + ")";
+                    return;
+                }
+                args.Clear();
+                log = "";
+            }
+        } catch (Exception ex) {
+            failure = "原生预览失败 " + ex.Message;
+            rc = -1;
+        } finally {
+            try {
+                if (dir.Length > 0 && !SafeExec.ReleaseToolDirectory(dir, true)) released = false;
+            } catch (Exception ex) { released = false; }
+            lock (this) {
+                active = false;
+                if (!released) Update("error", "未能确认预览清理完成", 0, dir, "", -1);
+                else if (stopping) Update("cancelled", "原生预览已停止");
+                else if (failure.Length > 0) Update("error", failure, 0, log, exe, rc);
+                else Update("exited", "原生预览窗口已关闭", 0, "", exe, rc);
+            }
+        }
+    }
+}

@@ -1,0 +1,376 @@
+using System;
+using System.Collections.Generic;
+
+public class PatchResult {
+    public bool success;
+    public string patchedSource;
+    public string error;
+    public int matchedLine;
+    public bool wasFuzzyMatched;
+
+    public PatchResult(bool success, string patchedSource, string error, int matchedLine, bool wasFuzzyMatched) {
+        this.success = success;
+        this.patchedSource = patchedSource;
+        this.error = error;
+        this.matchedLine = matchedLine;
+        this.wasFuzzyMatched = wasFuzzyMatched;
+    }
+}
+
+public class FilePatchItem {
+    public string path;
+    public string search;
+    public string replace;
+    public string anchorSignature;
+    public int startLine;
+    public int endLine;
+    public bool isWholeFileWrite;
+
+    public FilePatchItem(string path, string search, string replace, string anchor, int startLine, int endLine, bool isWrite) {
+        this.path = path != null ? path.Trim() : "";
+        this.search = search != null ? search : "";
+        this.replace = replace != null ? replace : "";
+        this.anchorSignature = anchor != null ? anchor.Trim() : "";
+        this.startLine = startLine;
+        this.endLine = endLine;
+        this.isWholeFileWrite = isWrite;
+    }
+}
+
+public class BatchPatchResult {
+    public bool success;
+    public int appliedCount;
+    public string failedPath;
+    public string error;
+    public List<string> modifiedFiles;
+
+    public BatchPatchResult(bool success, int appliedCount, string failedPath, string error, List<string> modifiedFiles) {
+        this.success = success;
+        this.appliedCount = appliedCount;
+        this.failedPath = failedPath != null ? failedPath : "";
+        this.error = error != null ? error : "";
+        this.modifiedFiles = modifiedFiles != null ? modifiedFiles : new List<string>();
+    }
+}
+
+public class ChunkPatch {
+    // 4. 多文件原子批量置换引擎 (Multi-File Atomic Patching)
+    // 阶段一：在内存中纯计算并演练所有补丁，若任意一个文件置换失败，直接熔断，原工作区 0 脏页污染
+    // 阶段二：全部成功后，一次性原子合入 MemVfs 脏页
+    public static BatchPatchResult ApplyBatchPatch(MemVfs vfs, List<FilePatchItem> patches) {
+        if (vfs == null) return new BatchPatchResult(false, 0, "", "MemVfs instance is null", null);
+        if (patches == null || patches.Count == 0) return new BatchPatchResult(false, 0, "", "Empty patch list", null);
+
+        Dictionary<string, string> stagedFiles = new Dictionary<string, string>();
+        List<string> modifiedPaths = new List<string>();
+
+        for (int i = 0; i < patches.Count; i++) {
+            FilePatchItem item = patches[i];
+            if (item.path.Length == 0) {
+                return new BatchPatchResult(false, i, "", "Item #" + (i + 1) + " path is empty", null);
+            }
+
+            string normPath = vfs.NormalizePath(item.path);
+
+            // 读取基准内容：优先读本次批处理暂存字典（支持同批次内连续多次修改同一文件），次选读 VFS 内存/物理磁盘
+            string currentSource = null;
+            if (stagedFiles.ContainsKey(normPath)) {
+                currentSource = stagedFiles[normPath];
+            } else {
+                currentSource = vfs.ReadText(normPath);
+            }
+
+            if (item.isWholeFileWrite) {
+                stagedFiles[normPath] = item.replace;
+                if (!modifiedPaths.Contains(normPath)) modifiedPaths.Add(normPath);
+                continue;
+            }
+
+            if (currentSource == null) {
+                // 若文件不存在且未提供 search 块，判定为新建文件
+                if (item.search.Length == 0 && item.anchorSignature.Length == 0 && item.startLine == 0) {
+                    stagedFiles[normPath] = item.replace;
+                    if (!modifiedPaths.Contains(normPath)) modifiedPaths.Add(normPath);
+                    continue;
+                }
+                return new BatchPatchResult(false, i, normPath, "Target file does not exist: " + normPath, null);
+            }
+
+            PatchResult res = null;
+            if (item.anchorSignature.Length > 0) {
+                res = ApplyBlockPatch(currentSource, item.anchorSignature, item.replace);
+            } else if (item.startLine > 0 && item.endLine >= item.startLine) {
+                res = ApplyLineRangePatch(currentSource, item.startLine, item.endLine, item.replace);
+            } else {
+                if (item.search.Length == 0) {
+                    return new BatchPatchResult(false, i, normPath, "Patch for " + normPath + " requires search block, line range, or anchor", null);
+                }
+                res = ApplyPatch(currentSource, item.search, item.replace);
+            }
+
+            if (!res.success) {
+                return new BatchPatchResult(false, i, normPath, "Patch failed on " + normPath + ": " + res.error, null);
+            }
+
+            stagedFiles[normPath] = res.patchedSource;
+            if (!modifiedPaths.Contains(normPath)) modifiedPaths.Add(normPath);
+        }
+
+        // 全部计算成功，批量原子合入 MemVfs
+        List<string> stagedKeys = stagedFiles.Keys;
+        for (int k = 0; k < stagedKeys.Count; k++) {
+            string p = stagedKeys[k];
+            vfs.WriteText(p, stagedFiles[p]);
+        }
+
+        return new BatchPatchResult(true, patches.Count, "", "", modifiedPaths);
+    }
+    // 1. 精确与模糊块置换入口
+    public static PatchResult ApplyPatch(string source, string searchBlock, string replaceBlock) {
+        if (source == null) return new PatchResult(false, null, "Source text is null", -1, false);
+        if (searchBlock == null || searchBlock.Length == 0) {
+            return new PatchResult(false, source, "Search block is empty", -1, false);
+        }
+
+        // 尝试精确全字匹配
+        int exactIdx = source.IndexOf(searchBlock);
+        if (exactIdx >= 0) {
+            int secondIdx = source.IndexOf(searchBlock, exactIdx + 1);
+            if (secondIdx >= 0) {
+                return new PatchResult(false, source, "Ambiguous match: searchBlock appears multiple times in source", -1, false);
+            }
+
+            string before = source.Substring(0, exactIdx);
+            string after = source.Substring(exactIdx + searchBlock.Length);
+            string result = before + (replaceBlock != null ? replaceBlock : "") + after;
+
+            int line = CountLines(before) + 1;
+            return new PatchResult(true, result, null, line, false);
+        }
+
+        // 精确匹配失败 -> 启动行级模糊规整化对齐算法 (Fuzzy Block Matching)
+        return ApplyFuzzyBlockMatch(source, searchBlock, replaceBlock);
+    }
+
+    // 2. 行号锚定置换算法 (Line-Range Anchored Patch)
+    // 消除字符模糊性，直接在指定行区间进行语法块置换 (1-based 行号)
+    public static PatchResult ApplyLineRangePatch(string source, int startLine, int endLine, string replaceBlock) {
+        if (source == null) return new PatchResult(false, null, "Source text is null", -1, false);
+        List<string> srcLines = SplitLines(source);
+        if (startLine < 1) startLine = 1;
+        if (endLine > srcLines.Count) endLine = srcLines.Count;
+        if (startLine > endLine) {
+            return new PatchResult(false, source, "Invalid line range: " + startLine + " > " + endLine, -1, false);
+        }
+
+        List<string> replaceLines = SplitLines(replaceBlock != null ? replaceBlock : "");
+        List<string> outLines = new List<string>();
+
+        // 1. 拷贝 startLine 之前的代码
+        for (int i = 0; i < startLine - 1; i++) {
+            outLines.Add(srcLines[i]);
+        }
+
+        // 2. 插入替换内容 (自动继承基准行缩进)
+        string baseIndent = "";
+        if (startLine - 1 < srcLines.Count) {
+            baseIndent = GetLeadingWhitespace(srcLines[startLine - 1]);
+        }
+        for (int i = 0; i < replaceLines.Count; i++) {
+            outLines.Add(replaceLines[i]);
+        }
+
+        // 3. 拷贝 endLine 之后的代码
+        for (int i = endLine; i < srcLines.Count; i++) {
+            outLines.Add(srcLines[i]);
+        }
+
+        string finalResult = JoinLines(outLines);
+        return new PatchResult(true, finalResult, null, startLine, false);
+    }
+
+    // 3. 语法树级大括号作用域深度块置换 (Bracket-Depth Block Patch)
+    // 定位目标函数/类签名行，自动追踪闭合大括号，整块安全置换
+    public static PatchResult ApplyBlockPatch(string source, string anchorSignature, string replaceBlock) {
+        if (source == null) return new PatchResult(false, null, "Source text is null", -1, false);
+        if (anchorSignature == null || anchorSignature.Trim().Length == 0) {
+            return new PatchResult(false, source, "Anchor signature is empty", -1, false);
+        }
+
+        List<string> srcLines = SplitLines(source);
+        string sigTrimmed = anchorSignature.Trim();
+        int matchLine = -1;
+
+        for (int i = 0; i < srcLines.Count; i++) {
+            if (srcLines[i].Trim().Contains(sigTrimmed)) {
+                if (matchLine >= 0) {
+                    return new PatchResult(false, source, "Ambiguous block anchor: matches multiple lines", -1, false);
+                }
+                matchLine = i;
+            }
+        }
+
+        if (matchLine < 0) {
+            return new PatchResult(false, source, "Block anchor signature not found: " + sigTrimmed, -1, false);
+        }
+
+        // 寻找起始大括号
+        int braceDepth = 0;
+        bool foundFirstBrace = false;
+        int endBlockLine = matchLine;
+
+        for (int i = matchLine; i < srcLines.Count; i++) {
+            string l = srcLines[i];
+            for (int k = 0; k < l.Length; k++) {
+                char c = l[k];
+                if (c == '{') {
+                    braceDepth++;
+                    foundFirstBrace = true;
+                } else if (c == '}') {
+                    braceDepth--;
+                }
+            }
+
+            if (foundFirstBrace && braceDepth <= 0) {
+                endBlockLine = i;
+                break;
+            }
+        }
+
+        return ApplyLineRangePatch(source, matchLine + 1, endBlockLine + 1, replaceBlock);
+    }
+
+    private static PatchResult ApplyFuzzyBlockMatch(string source, string searchBlock, string replaceBlock) {
+        List<string> srcLines = SplitLines(source);
+        List<string> searchLines = SplitLines(searchBlock);
+        List<string> replaceLines = SplitLines(replaceBlock != null ? replaceBlock : "");
+
+        TrimTrailingEmptyLines(searchLines);
+        TrimTrailingEmptyLines(replaceLines);
+
+        if (searchLines.Count == 0) {
+            return new PatchResult(false, source, "Search block has no non-empty lines", -1, false);
+        }
+
+        int searchCount = searchLines.Count;
+        int matchStart = -1;
+        int matchCount = 0;
+
+        for (int i = 0; i <= srcLines.Count - searchCount; i++) {
+            bool allMatch = true;
+            for (int j = 0; j < searchCount; j++) {
+                string s1 = searchLines[j].Trim();
+                string s2 = srcLines[i + j].Trim();
+                if (s1 != s2) {
+                    allMatch = false;
+                    break;
+                }
+            }
+
+            if (allMatch) {
+                if (matchStart >= 0) {
+                    return new PatchResult(false, source, "Fuzzy match is ambiguous: pattern matches at multiple locations", -1, false);
+                }
+                matchStart = i;
+                matchCount++;
+            }
+        }
+
+        if (matchStart < 0) {
+            return new PatchResult(false, source, "Chunk not found: neither exact nor fuzzy whitespace-normalized match succeeded", -1, false);
+        }
+
+        string baseIndent = GetLeadingWhitespace(srcLines[matchStart]);
+        string searchBaseIndent = GetLeadingWhitespace(searchLines[0]);
+
+        List<string> adjustedReplaceLines = new List<string>();
+        for (int i = 0; i < replaceLines.Count; i++) {
+            string rLine = replaceLines[i];
+            if (rLine.Trim().Length == 0) {
+                adjustedReplaceLines.Add("");
+                continue;
+            }
+
+            string rIndent = GetLeadingWhitespace(rLine);
+            string trimmed = TrimStartWs(rLine);
+
+            int relativeLevel = rIndent.Length - searchBaseIndent.Length;
+            if (relativeLevel < 0) relativeLevel = 0;
+
+            string extra = "";
+            for (int k = 0; k < relativeLevel; k++) extra += " ";
+
+            adjustedReplaceLines.Add(baseIndent + extra + trimmed);
+        }
+
+        List<string> outLines = new List<string>();
+        for (int i = 0; i < matchStart; i++) {
+            outLines.Add(srcLines[i]);
+        }
+        for (int i = 0; i < adjustedReplaceLines.Count; i++) {
+            outLines.Add(adjustedReplaceLines[i]);
+        }
+        for (int i = matchStart + searchCount; i < srcLines.Count; i++) {
+            outLines.Add(srcLines[i]);
+        }
+
+        string finalResult = JoinLines(outLines);
+        return new PatchResult(true, finalResult, null, matchStart + 1, true);
+    }
+
+    private static string TrimStartWs(string s) {
+        if (s == null) return "";
+        int i = 0;
+        while (i < s.Length && (s[i] == ' ' || s[i] == '\t')) i++;
+        return s.Substring(i);
+    }
+
+    private static List<string> SplitLines(string text) {
+        List<string> list = new List<string>();
+        if (text == null) return list;
+        string norm = text.Replace("\r\n", "\n").Replace("\r", "\n");
+        List<string> raw = norm.Split('\n');
+        for (int i = 0; i < raw.Count; i++) {
+            list.Add(raw[i]);
+        }
+        return list;
+    }
+
+    private static string JoinLines(List<string> lines) {
+        string res = "";
+        for (int i = 0; i < lines.Count; i++) {
+            if (i > 0) res += "\n";
+            res += lines[i];
+        }
+        return res;
+    }
+
+    private static void TrimTrailingEmptyLines(List<string> lines) {
+        while (lines.Count > 0 && lines[lines.Count - 1].Trim().Length == 0) {
+            lines.RemoveAt(lines.Count - 1);
+        }
+    }
+
+    private static string GetLeadingWhitespace(string line) {
+        if (line == null) return "";
+        string ws = "";
+        for (int i = 0; i < line.Length; i++) {
+            char c = line[i];
+            if (c == ' ' || c == '\t') {
+                ws += c;
+            } else {
+                break;
+            }
+        }
+        return ws;
+    }
+
+    private static int CountLines(string text) {
+        if (text == null) return 0;
+        int count = 0;
+        for (int i = 0; i < text.Length; i++) {
+            if (text[i] == '\n') count++;
+        }
+        return count;
+    }
+}

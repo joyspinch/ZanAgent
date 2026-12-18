@@ -1,0 +1,156 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Bounded lexical clues, shared by the change checklist and the worker's draft.
+// Do not infer a symbol, table or business rule from a shared spelling.
+internal sealed class FieldImpact {
+    internal string field;
+    internal string flat;
+    internal string snake;
+    internal bool valid = false;
+
+    private static bool Upper(char c) { return c >= 'A' && c <= 'Z'; }
+    private static bool Lower(char c) { return c >= 'a' && c <= 'z'; }
+    private static bool Word(char c) {
+        return c >= 128 || Upper(c) || Lower(c) || c == '_' || c == '$' || (c >= '0' && c <= '9');
+    }
+
+    internal FieldImpact(string key) {
+        field = key;
+        if (key.Length == 0 || key.Length > 64 || (!Upper(key[0]) && !Lower(key[0])) || key.EndsWith("_") || key.Contains("__")) return;
+        snake = "";
+        for (int i = 0; i < key.Length; i++) {
+            char c = key[i];
+            if (!Upper(c) && !Lower(c) && c != '_' && !(c >= '0' && c <= '9')) return;
+            if (i > 0 && Upper(c) && key[i-1] != '_' &&
+                (!Upper(key[i-1]) || (i+1 < key.Length && Lower(key[i+1])))) snake += "_";
+            snake += key.Substring(i, 1);
+        }
+        snake = snake.ToLower();
+        flat = snake.Replace("_", "");
+        valid = true;
+    }
+
+    internal static bool Document(string path) {
+        string p = path.ToLower();
+        return p.EndsWith(".md") || p.EndsWith(".markdown");
+    }
+
+    private static string Role(bool sql, bool doc, bool web, string prev, string before, char next, bool quoted) {
+        if (doc) return "文档提及";
+        if (sql) {
+            if (prev == "column" || prev == "add") return "SQL 列";
+            if (prev == "set" && next == '=') return "SQL 赋值";
+            return "SQL 标识符";
+        }
+        if (quoted) {
+            if (prev == "(" && (before == "PutInt" || before == "PutStr" || before == "PutBool" ||
+                before == "Put" || before == "PutLong" || before == "PutDouble")) return "输出键";
+            if (prev == "(" && (before == "Get" || before == "Int" || before == "Str" ||
+                before == "Bool" || before == "GetInt" || before == "GetString")) return "读取键";
+            if (prev == "[" && next == ']') return "索引键";
+            if (next == ':') return "对象键";
+            return "";
+        }
+        if (prev == ".") return web ? "界面成员" : "成员访问";
+        if (next == ':') return "对象键";
+        if (prev == "int" || prev == "string" || prev == "bool" || prev == "double" ||
+            prev == "long" || prev == "decimal" || prev == "float") return "类型声明";
+        return "标识符";
+    }
+
+    // Count UTF-16 editor columns while scanning the UTF-8 source once. A cheap
+    // prefilter in Scan avoids tokenizing files without either candidate spelling.
+    internal JsonValue Scan(string path, string source, string lower) {
+        if (!valid || (!lower.Contains(flat) && !lower.Contains(snake))) return null;
+        string p = path.ToLower();
+        bool sql = p.EndsWith(".sql");
+        bool doc = Document(path);
+        bool web = p.StartsWith("web/") || p.EndsWith(".vue") || p.EndsWith(".tsx") || p.EndsWith(".jsx");
+        if (!sql && !doc && !p.EndsWith(".zan") && !p.EndsWith(".js") && !p.EndsWith(".ts") &&
+            !p.EndsWith(".tsx") && !p.EndsWith(".jsx") && !p.EndsWith(".json") && !p.EndsWith(".vue")) return null;
+        JsonValue sites = JsonValue.NewArray();
+        int i = 0;
+        int line = 1;
+        int column = 1;
+        string prev = "";
+        string before = "";
+        while (i < source.Length) {
+            int start = i;
+            char c = source[i++];
+            bool skip = c <= 32;
+            bool quoted = false;
+            int left = start;
+            int end = i;
+            bool word = Word(c) && !(doc && c >= 128);
+            if (word) {
+                while (i < source.Length && Word(source[i]) && !(doc && source[i] >= 128)) i++;
+                end = i;
+            } else if (!doc && i < source.Length && ((sql && c == '-' && source[i] == '-') || (!sql && c == '/' && source[i] == '/'))) {
+                while (i < source.Length && source[i] != '\n' && source[i] != '\r') i++;
+                skip = true;
+            } else if (!doc && c == '/' && i < source.Length && source[i] == '*') {
+                int close = source.IndexOf("*/", i+1);
+                i = close < 0 ? source.Length : close + 2;
+                skip = true;
+            } else if (!doc && (c == '"' || c == '\'' || c == '`' || (sql && c == '['))) {
+                char finish = c == '[' ? ']' : c;
+                left = i;
+                while (i < source.Length) {
+                    char part = source[i++];
+                    if (part == finish) {
+                        if (sql && i < source.Length && source[i] == finish) { i++; continue; }
+                        end = i-1;
+                        quoted = !sql || c != '\'';
+                        break;
+                    }
+                    if (!sql && part == '\\' && i < source.Length) i++;
+                }
+            }
+            if (!skip && (!doc || word)) {
+                int size = end - left;
+                string value = size > 0 && size <= 128 ? source.Substring(left, size) : "";
+                if ((word || quoted) && (size == flat.Length || size == snake.Length)) {
+                    string key = value.ToLower();
+                    if (key == flat || key == snake) {
+                        int next = i;
+                        while (next < source.Length && source[next] <= 32) next++;
+                        char after = next < source.Length ? source[next] : ' ';
+                        string role = Role(sql, doc, web, prev, before, after, quoted);
+                        if (role.Length > 0) {
+                            if (sites.Count() >= 12) break;
+                            JsonValue site = JsonValue.NewObject();
+                            site.PutStr("name", value);
+                            site.PutStr("role", role);
+                            site.PutInt("line", line);
+                            site.PutInt("column", column + left - start);
+                            sites.Append(site);
+                        }
+                    }
+                }
+                before = prev;
+                prev = word && sql ? value.ToLower() : quoted ? "" : value;
+            }
+            for (int k = start; k < i; k++) {
+                int b = source[k] & 255;
+                if (b == '\r' || b == '\n') {
+                    if (b != '\n' || k == 0 || source[k-1] != '\r') line++;
+                    column = 1;
+                } else if (b < 128 || b >= 192) column += b >= 240 ? 2 : 1;
+            }
+        }
+        if (sites.Count() == 0) return null;
+        JsonValue result = JsonValue.NewObject();
+        result.Put("sites", sites);
+        result.PutBool("more", i < source.Length);
+        List<string> roles = new List<string>();
+        for (int n = 0; n < sites.Count(); n++) {
+            JsonValue site = sites.At(n);
+            string role = site.Str("role", "");
+            if (!roles.Contains(role)) roles.Add(role);
+        }
+        result.PutStr("matched", string.Join("、", roles));
+        return result;
+    }
+}

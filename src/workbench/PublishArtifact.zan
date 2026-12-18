@@ -1,0 +1,31 @@
+using System;
+using System.IO;
+
+// Keep the previous binary until the compiler has produced a new one on the same volume.
+internal sealed class PublishArtifact {
+    private string destination;
+    internal string pending;
+
+    internal static bool ValidName(string name) {
+        return name.Length > 0 && name != "." && name != ".." && !name.Contains("/") &&
+            !name.Contains("\\") && !name.Contains(":");
+    }
+
+    internal PublishArtifact(string path) {
+        string name = Path.GetFileName(path);
+        if (!ValidName(name)) throw new IOException("无效的发布文件名");
+        destination = path;
+        pending = Path.Combine(Path.GetDirectoryName(path), ".zan-" + Guid.New() + "-" + name);
+        if (File.Exists(pending) || Directory.ExistsOnDisk(pending)) throw new IOException("发布临时文件冲突");
+    }
+
+    internal void Commit() {
+        if (!File.Exists(pending) || FileInfo.GetLength(pending) <= 0) throw new IOException("编译器未生成有效产物");
+        File.Move(pending, destination, true);
+        pending = "";
+    }
+
+    internal void Discard() {
+        if (pending.Length > 0 && File.Exists(pending)) File.Delete(pending);
+    }
+}

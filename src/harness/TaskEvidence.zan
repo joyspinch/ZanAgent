@@ -1,0 +1,229 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// Immutable once published to the ledger. Only digests and relative names survive the run.
+internal class TaskEvidence {
+    internal string kind;
+    internal Dictionary<string, string> files = new Dictionary<string, string>();
+    internal List<string> tests = new List<string>();
+    internal Dictionary<string, string> links = new Dictionary<string, string>();
+    // Last accepted code and marker digests. A disk refresh must never rebase these.
+    internal Dictionary<string, string> baselines = new Dictionary<string, string>();
+    internal Dictionary<string, string> assertions = new Dictionary<string, string>();
+    internal Dictionary<string, string> bindings = new Dictionary<string, string>();
+    // Set only after all entries passed and all bound conditions were reached.
+    // Disk refreshes and manual retention intentionally do not copy this flag.
+    internal bool reachedAll = false;
+    internal int revision = -1;
+    internal bool limited = false;
+    internal TaskEvidence(string kind) { this.kind = kind; }
+
+    private static bool Allowed(string path) {
+        if (path == null || path.Length > 320 || path.Contains("|") || path.Contains("\\") || path.Contains(":") || path.Contains("..") || path.Contains("//")) return false;
+        for (int i = 0; i < path.Length; i++) if (path[i] < 32) return false;
+        return path.StartsWith("src/") || path.StartsWith("tests/") || path.StartsWith("web/");
+    }
+
+    internal static string Disk(string root, string path) {
+        try {
+            if (!Allowed(path)) return "!";
+            WorkbenchRouter.ValidateProjectItemPath(root, path, false);
+            string full = root + "/" + path;
+            if (!File.Exists(full)) return Directory.ExistsOnDisk(full) ? "!" : "-";
+            if (File.GetSize(full) > 2097152) return "!";
+            return Hex.Encode(Sha256.HashFile(full));
+        } catch (Exception ex) { return "!"; }
+    }
+
+    private void Add(string path, string hash) {
+        if (!Allowed(path) || hash == "!" || files.Keys.Count >= 64) { limited = true; return; }
+        if (!files.ContainsKey(path)) files.Add(path, hash);
+        else if (files[path] != hash) throw new IOException("验收期间文件有变化 " + path);
+    }
+
+    internal static string LinkHash(List<string> linked) {
+        linked.Sort();
+        return Hex.Encode(Sha256.Hash(string.Join("\n", linked)));
+    }
+
+    internal static bool Related(MemVfs draft, string test, List<string> linked) {
+        if (draft.HasChange(test)) return true;
+        foreach (string path in linked) if (draft.HasChange(path)) return true;
+        return false;
+    }
+
+    // The compiler sees the staged bytes. Bind only test entries that actually touch the change.
+    internal void BeforeCompile(MemVfs draft, string test, List<string> linked) {
+        if (!Related(draft, test, linked)) return;
+        if (tests.Count < 64 && !links.ContainsKey(test)) {
+            tests.Add(test);
+            links.Add(test, LinkHash(linked));
+        } else limited = true;
+        foreach (string path in linked) TrackInput(draft, path);
+        TrackInput(draft, test);
+    }
+
+    private void TrackInput(MemVfs draft, string path) {
+        if (draft.HasChange(path)) return;
+        if (files.Keys.Count >= 64) { limited = true; return; }
+        Add(path, Disk(draft.rootPath, path));
+    }
+
+    internal static TaskEvidence Capture(MemVfs draft, string kind) {
+        TaskEvidence result = new TaskEvidence(kind);
+        foreach (string path in draft.GetChangedPaths()) {
+            if (!draft.HasChange(path)) continue;
+            string text = draft.ReadText(path);
+            if (text != null && text.Length > 2097152) { result.limited = true; continue; }
+            result.Add(path, text == null ? "-" : Hex.Encode(Sha256.Hash(text)));
+        }
+        TaskEvidence inputs = draft.testInputs;
+        if (kind == "suite" && inputs != null && inputs.revision == draft.draftRevision) {
+            result.limited = result.limited || inputs.limited;
+            result.tests = inputs.tests;
+            result.links = inputs.links;
+            result.baselines = inputs.baselines;
+            result.assertions = inputs.assertions;
+            result.bindings = inputs.bindings;
+            result.reachedAll = inputs.reachedAll;
+            foreach (string path in inputs.files.Keys) {
+                string hash = inputs.files[path];
+                if (Disk(draft.rootPath, path) != hash) throw new IOException("测试输入已变化，请重新验收 " + path);
+                result.Add(path, hash);
+            }
+        }
+        return result;
+    }
+
+    internal TaskEvidence Retain(bool tested) {
+        TaskEvidence manual = new TaskEvidence(tested ? "targeted" : "manual");
+        manual.tests = tests;
+        manual.links = links;
+        if (!tested) { manual.baselines = baselines; manual.assertions = assertions; manual.bindings = bindings; }
+        manual.files = files;
+        manual.limited = limited;
+        return manual;
+    }
+
+    // Keep the previous WAL columns intact. The optional condition digests follow
+    // the same row order as marker baselines so they never supply executable paths.
+    internal string BaselineField() {
+        if (baselines.Keys.Count == 0) return "";
+        JsonValue rows = JsonValue.NewArray();
+        JsonValue checks = JsonValue.NewArray();
+        JsonValue bound = JsonValue.NewArray();
+        foreach (string path in tests) {
+            if (!baselines.ContainsKey(path)) continue;
+            rows.AppendStr(baselines[path] + " " + path);
+            checks.AppendStr(assertions.ContainsKey(path) ? assertions[path] : "");
+            bound.AppendStr(bindings.ContainsKey(path) ? bindings[path] : "");
+        }
+        return "|" + rows.ToJson() + (assertions.Keys.Count > 0 ? "|" + checks.ToJson() : "") + (bindings.Keys.Count > 0 ? "|" + bound.ToJson() + (reachedAll ? "|reached-v1" : "") : "");
+    }
+
+    private static bool HexDigits(string value) {
+        for (int k = 0; k < value.Length; k++) {
+            char c = value[k];
+            if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F')) return false;
+        }
+        return true;
+    }
+
+    internal void RestoreBaselines(string field, string conditions = "", string pairs = "", string runtime = "") {
+        try {
+            if (field.Length > 1100000 || conditions.Length > 4352 || pairs.Length > 787000) { limited = true; return; }
+            JsonValue rows = JsonValue.Parse(field);
+            if (rows == null || !rows.IsArray() || rows.Count() > tests.Count) { limited = true; return; }
+            JsonValue checks = null;
+            if (conditions.Length > 0) {
+                checks = JsonValue.Parse(conditions);
+                if (checks == null || !checks.IsArray() || checks.Count() != rows.Count()) { limited = true; return; }
+            }
+            JsonValue bound = null;
+            if (pairs.Length > 0) {
+                bound = JsonValue.Parse(pairs);
+                if (checks == null || bound == null || !bound.IsArray() || bound.Count() != rows.Count()) { limited = true; return; }
+            }
+            for (int i = 0; i < rows.Count(); i++) {
+                string row = rows.At(i).AsString("");
+                int split = row.IndexOf(' ');
+                if (split < 128 || split > 64 * 257 || split % 64 != 0) { limited = true; return; }
+                string path = row.Substring(split + 1);
+                string signature = row.Substring(0, split);
+                if (!links.ContainsKey(path) || baselines.ContainsKey(path) || !HexDigits(signature)) { limited = true; return; }
+                baselines.Add(path, signature);
+                string digest = checks == null ? "" : checks.At(i).AsString("!");
+                string packed = bound == null ? "" : bound.At(i).AsString("!");
+                if (packed.Length > 0) {
+                    if (digest.Length == 0 || packed.Length > 64 * 192 || packed.Length % 192 != 0 || !HexDigits(packed)) { limited = true; return; }
+                    Dictionary<string, bool> marked = new Dictionary<string, bool>();
+                    for (int k = 64; k < signature.Length; k += 64) marked.Add(signature.Substring(k, 64), true);
+                    Dictionary<string, bool> names = new Dictionary<string, bool>();
+                    for (int k = 0; k < packed.Length; k += 192) {
+                        string key = packed.Substring(k, 64);
+                        if (names.ContainsKey(key) || !marked.ContainsKey(packed.Substring(k + 64, 64))) { limited = true; return; }
+                        names.Add(key, true);
+                    }
+                    bindings.Add(path, packed);
+                }
+                if (digest.Length == 0) continue;
+                if (digest.Length != 64 || !HexDigits(digest)) { limited = true; return; }
+                assertions.Add(path, digest);
+            }
+            reachedAll = runtime == "reached-v1" && bindings.Keys.Count > 0 && (kind == "suite" || kind == "targeted");
+        } catch (Exception ex) { limited = true; }
+    }
+
+    internal string TestList() {
+        JsonValue rows = JsonValue.NewArray();
+        foreach (string path in tests) rows.AppendStr(path);
+        return rows.ToJson();
+    }
+
+    internal string Encode(bool hashes) {
+        JsonValue rows = JsonValue.NewArray();
+        foreach (string path in files.Keys) rows.AppendStr(hashes ? (links.ContainsKey(path) ? "@" + links[path] : "") + files[path] + " " + path : path);
+        if (!hashes) return rows.ToJson();
+        return kind + (limited ? "!" : "") + ":" + rows.ToJson();
+    }
+
+    internal static TaskEvidence Decode(string value) {
+        if (value == null || value.Length == 0 || value.Length > 32768) return null;
+        try {
+            int at = value.IndexOf(':');
+            if (at <= 0) return null;
+            string kind = value.Substring(0, at).Replace("!", "");
+            if (kind != "suite" && kind != "build" && kind != "gate" && kind != "manual" && kind != "targeted") return null;
+            TaskEvidence result = new TaskEvidence(kind);
+            result.limited = value[at-1] == '!';
+            JsonValue rows = JsonValue.Parse(value.Substring(at + 1));
+            if (rows == null || !rows.IsArray() || rows.Count() > 64) return null;
+            for (int i = 0; i < rows.Count(); i++) {
+                string row = rows.At(i).AsString("");
+                bool test = row.StartsWith("@");
+                string digest = "";
+                if (test) {
+                    if (row.Length < 67) return null;
+                    digest = row.Substring(1, 64);
+                    row = row.Substring(65);
+                }
+                int space = row.IndexOf(' ');
+                if (space != 64 && space != 1) return null;
+                string path = row.Substring(space + 1);
+                if (!Allowed(path) || result.files.ContainsKey(path)) return null;
+                result.files.Add(path, row.Substring(0, space));
+                if (test) {
+                    if (!RunPublishService.IsTestEntry(path)) result.limited = true;
+                    else {
+                        result.tests.Add(path);
+                        result.links.Add(path, digest);
+                    }
+                }
+            }
+            return result;
+        } catch (Exception ex) { return null; }
+    }
+}

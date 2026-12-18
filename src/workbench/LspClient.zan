@@ -1,0 +1,811 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+public delegate void LspDiagnosticsCallback(string filePath, JsonValue snapshot);
+public delegate void LspStatusCallback(string statusJson);
+
+public class LspClient {
+    RpcStdioTransport rpc;
+    string workspaceRoot;
+    bool initialized;
+    bool incrementalSync;
+    JsonValue semanticTokenTypes;
+    bool warming;
+    bool warmed;
+    string pendingWarmFile;
+    List<string> packageNames = new List<string>();
+    string lastError;
+    Dictionary<string, int> docVersions;
+    Dictionary<string, JsonValue> latestDiagnostics;
+    // Do not reuse a version when a tab is closed and reopened during analysis.
+    int nextDocumentVersion;
+    int diagnosticSequence;
+    object docLock;
+    object updateLock = new object();
+    object lifecycleLock;
+
+    public LspDiagnosticsCallback OnDiagnostics;
+    public LspStatusCallback OnStatusChanged;
+    static LspClient activeInstance;
+
+    public LspClient() {
+        activeInstance = this;
+        this.rpc = new RpcStdioTransport();
+        this.workspaceRoot = "";
+        this.initialized = false;
+        this.warming = false;
+        this.warmed = false;
+        this.pendingWarmFile = "";
+        this.lastError = "";
+        this.docVersions = new Dictionary<string, int>();
+        this.latestDiagnostics = new Dictionary<string, JsonValue>();
+        this.docLock = new object();
+        this.lifecycleLock = new object();
+
+        this.rpc.OnMessage = DispatchActiveMessage;
+    }
+
+    static void DispatchActiveMessage(JsonValue msg) {
+        if (activeInstance != null) activeInstance.HandleServerMessage(msg);
+    }
+
+    static void WarmWorkerProc() {
+        if (activeInstance != null) activeInstance.RunWarmWorker();
+    }
+
+    public bool IsReady() {
+        return this.initialized && this.rpc.IsRunning();
+    }
+
+    public bool IsWarming() {
+        return this.warming;
+    }
+
+    public bool IsWarmed() {
+        return this.warmed;
+    }
+
+    public string GetWorkspaceRoot() {
+        return this.workspaceRoot;
+    }
+
+    public string GetStatusJson() {
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("running", this.rpc.IsRunning());
+        doc.PutBool("initialized", this.initialized);
+        doc.PutBool("warming", this.warming);
+        doc.PutBool("warmed", this.warmed);
+        doc.PutBool("incrementalSync", this.incrementalSync);
+        doc.PutStr("workspaceRoot", this.workspaceRoot);
+        doc.Put("packages", ZanPackageCatalog.ToArray(this.packageNames));
+        doc.PutStr("lspPath", ZanSdkLocator.ResolveLspPath());
+        doc.PutStr("lastError", this.lastError);
+        return doc.ToJson();
+    }
+
+    void NotifyStatusChanged() {
+        if (this.OnStatusChanged != null) {
+            try { this.OnStatusChanged(GetStatusJson()); } catch (Exception ex) {}
+        }
+    }
+
+    public bool StartAsync(string root, string warmFile) {
+        return StartAsync(root, warmFile, null);
+    }
+
+    public bool StartAsync(string root, string warmFile, JsonValue packages) {
+        string normRoot = NormalizePath(root);
+        lock (this.lifecycleLock) {
+            if (this.warming && normRoot.ToLower() == this.workspaceRoot.ToLower()) {
+                return true;
+            }
+            bool sameRoot = normRoot.ToLower() == this.workspaceRoot.ToLower();
+            if (!sameRoot) this.packageNames = new List<string>();
+            bool changed = false;
+            if (packages != null && packages.IsArray()) {
+                List<string> next = new List<string>();
+                for (int i = 0; i < packages.Count(); i++) {
+                    string name = packages.At(i).AsString("");
+                    if (name.Length > 0 && !next.Contains(name)) next.Add(name);
+                }
+                changed = this.packageNames.Count != next.Count;
+                for (int i = 0; !changed && i < next.Count; i++) changed = !this.packageNames.Contains(next[i]);
+                if (changed) this.packageNames = next;
+            }
+            if (!changed && this.initialized && this.warmed && this.rpc.IsRunning() && sameRoot) {
+                NotifyStatusChanged();
+                return true;
+            }
+            this.workspaceRoot = normRoot;
+            this.pendingWarmFile = warmFile != null ? NormalizePath(warmFile) : "";
+            this.warming = true;
+            this.warmed = false;
+            this.lastError = "";
+        }
+        NotifyStatusChanged();
+        Thread.Start(WarmWorkerProc);
+        return true;
+    }
+
+    void RunWarmWorker() {
+        string targetRoot = "";
+        string targetWarmFile = "";
+        lock (this.lifecycleLock) {
+            targetRoot = this.workspaceRoot;
+            targetWarmFile = this.pendingWarmFile;
+        }
+
+        bool ok = Start(targetRoot);
+        if (!ok) {
+            lock (this.lifecycleLock) {
+                this.warming = false;
+                this.warmed = false;
+            }
+            NotifyStatusChanged();
+            return;
+        }
+
+        // 首次 didOpen / symbol 查询会触发 zan-lsp 的同步包索引 (ensure_packages_indexed)，
+        // 在后台线程提前预热，避免 UI 交互首次触发时阻塞卡顿。
+        bool warmBarrierOk = false;
+        if (targetWarmFile.Length == 0 || !File.Exists(targetWarmFile)) {
+            targetWarmFile = FindWarmupZanFile(targetRoot);
+        }
+        if (targetWarmFile.Length > 0 && File.Exists(targetWarmFile)) {
+            try {
+                string text = File.ReadAllText(targetWarmFile);
+                if (text == null) text = "";
+                OpenVersion(targetWarmFile, text);
+                JsonValue symResp = RequestDocumentSymbols(targetWarmFile, 120000);
+                warmBarrierOk = symResp != null;
+            } catch (Exception ex) {}
+        } else {
+            warmBarrierOk = true;
+        }
+
+        lock (this.lifecycleLock) {
+            this.warming = false;
+            this.warmed = warmBarrierOk && this.initialized && this.rpc.IsRunning();
+            if (!warmBarrierOk && this.lastError.Length == 0) {
+                this.lastError = "zan-lsp 工作区索引预热超时";
+            }
+        }
+        NotifyStatusChanged();
+    }
+
+    public static string ReadZanProjField(string root, string key) {
+        if (root == null || root.Length == 0 || key == null || key.Length == 0) return "";
+        string projFile = NormalizePath(root) + "/zan.proj";
+        if (!File.Exists(projFile)) return "";
+        try {
+            string text = File.ReadAllText(projFile);
+            if (text == null || text.Length == 0) return "";
+            string trimmed = text.Trim();
+            if (trimmed.StartsWith("{")) {
+                JsonValue doc = JsonValue.Parse(trimmed);
+                if (doc != null && doc.IsObject()) {
+                    string jv = doc.Str(key, "");
+                    if (jv.Length == 0) jv = doc.Str(key.ToLower(), "");
+                    if (jv.Length > 0) return jv.Replace("\\", "/");
+                }
+            }
+            List<string> lines = text.Split('\n');
+            string want = key.Trim().ToLower();
+            for (int i = 0; i < lines.Count; i++) {
+                string ln = lines[i].Trim();
+                if (ln.Length == 0 || ln.StartsWith("#") || ln.StartsWith("//")) continue;
+                int eq = ln.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = ln.Substring(0, eq).Trim().ToLower();
+                if (k == want) {
+                    string val = ln.Substring(eq + 1).Trim();
+                    if (val.Length >= 2 && ((val.StartsWith("\"") && val.EndsWith("\"")) || (val.StartsWith("'") && val.EndsWith("'")))) {
+                        val = val.Substring(1, val.Length - 2);
+                    }
+                    return val.Replace("\\", "/");
+                }
+            }
+        } catch (Exception ex) {}
+        return "";
+    }
+
+    static string FindWarmupZanFile(string root) {
+        if (root == null || root.Length == 0 || !Directory.ExistsOnDisk(root)) return "";
+        string projEntry = ReadZanProjField(root, "entry");
+        if (projEntry.Length > 0) {
+            string candidate = NormalizePath(root) + "/" + projEntry;
+            if (File.Exists(candidate) && candidate.EndsWith(".zan")) return candidate;
+        }
+        string[] preferred = new string[] {
+            root + "/src/App.zan",
+            root + "/src/Main.zan",
+            root + "/Main.zan",
+            root + "/App.zan"
+        };
+        for (int i = 0; i < preferred.Length; i++) {
+            if (File.Exists(preferred[i])) return preferred[i];
+        }
+        try {
+            string srcDir = root + "/src";
+            if (Directory.ExistsOnDisk(srcDir)) {
+                List<string> files = Directory.GetFileNames(srcDir);
+                if (files != null) {
+                    for (int i = 0; i < files.Count; i++) {
+                        if (files[i].EndsWith(".zan")) return srcDir + "/" + files[i];
+                    }
+                }
+            }
+            List<string> topFiles = Directory.GetFileNames(root);
+            if (topFiles != null) {
+                for (int i = 0; i < topFiles.Count; i++) {
+                    if (topFiles[i].EndsWith(".zan")) return root + "/" + topFiles[i];
+                }
+            }
+        } catch (Exception ex) {}
+        return "";
+    }
+
+    public bool EnsureStarted(string root) {
+        string normRoot = NormalizePath(root);
+        if (this.initialized && this.rpc.IsRunning() && normRoot.ToLower() == this.workspaceRoot.ToLower()) {
+            return true;
+        }
+        return Start(normRoot);
+    }
+
+    public bool Start(string root) {
+        Stop();
+        this.workspaceRoot = NormalizePath(root);
+        this.lastError = "";
+        this.docVersions = new Dictionary<string, int>();
+        this.latestDiagnostics = new Dictionary<string, JsonValue>();
+
+        string lspExe = ZanSdkLocator.ResolveLspPath();
+        if (lspExe == null || lspExe.Length == 0) {
+            this.lastError = "未找到 zan-lsp 可执行文件";
+            return false;
+        }
+
+        List<string> args = new List<string>();
+        args.Add("--stdio");
+        if (this.workspaceRoot != null && this.workspaceRoot.Length > 0) {
+            args.Add("--root");
+            args.Add(this.workspaceRoot);
+        }
+        string stdlibDir = ZanSdkLocator.ResolveStdlibDir();
+        if (stdlibDir.Length > 0 && Directory.ExistsOnDisk(stdlibDir)) {
+            args.Add("--search-root");
+            args.Add(stdlibDir);
+        }
+        // zan-lsp rereads each extra search root on every analysis. Reuse the editor's
+        // import set instead of sending the entire installed package catalog.
+        List<string> imports = this.packageNames;
+        for (int i = 0; i < imports.Count; i++) {
+            string source = ZanPackageCatalog.FindSource(this.workspaceRoot, imports[i], null);
+            if (source.Length > 0) {
+                args.Add("--search-root");
+                args.Add(source);
+            }
+        }
+        if (!this.rpc.Start(lspExe, args, this.workspaceRoot)) {
+            this.lastError = "启动 zan-lsp --stdio 失败: " + lspExe;
+            return false;
+        }
+
+        int id = this.rpc.NextId();
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "initialize");
+
+        JsonValue p = JsonValue.NewObject();
+        p.PutNull("processId");
+        p.PutStr("rootUri", PathToUri(this.workspaceRoot));
+        p.PutStr("rootPath", this.workspaceRoot);
+
+        JsonValue caps = JsonValue.NewObject();
+        JsonValue tdCaps = JsonValue.NewObject();
+        JsonValue compCaps = JsonValue.NewObject();
+        JsonValue compItem = JsonValue.NewObject();
+        compItem.PutBool("snippetSupport", true);
+        compCaps.Put("completionItem", compItem);
+        tdCaps.Put("completion", compCaps);
+        tdCaps.Put("hover", JsonValue.NewObject());
+        tdCaps.Put("signatureHelp", JsonValue.NewObject());
+        tdCaps.Put("definition", JsonValue.NewObject());
+        tdCaps.Put("references", JsonValue.NewObject());
+        tdCaps.Put("documentSymbol", JsonValue.NewObject());
+        tdCaps.Put("formatting", JsonValue.NewObject());
+        JsonValue renameCaps = JsonValue.NewObject();
+        renameCaps.PutBool("prepareSupport", true);
+        tdCaps.Put("rename", renameCaps);
+        tdCaps.Put("codeAction", JsonValue.NewObject());
+        tdCaps.Put("inlayHint", JsonValue.NewObject());
+        tdCaps.Put("semanticTokens", JsonValue.NewObject());
+        tdCaps.Put("documentHighlight", JsonValue.NewObject());
+        tdCaps.Put("foldingRange", JsonValue.NewObject());
+        tdCaps.Put("publishDiagnostics", JsonValue.NewObject());
+        caps.Put("textDocument", tdCaps);
+        p.Put("capabilities", caps);
+        req.Put("params", p);
+
+        JsonValue resp = this.rpc.Request("lsp:" + id, req, 8000);
+        JsonValue errObj = resp != null ? resp.Get("error") : null;
+        if (resp == null || errObj != null) {
+            this.lastError = errObj != null
+                ? errObj.Str("message", "initialize 失败")
+                : "zan-lsp initialize 超时";
+            Stop();
+            return false;
+        }
+
+        JsonValue result = resp.Get("result");
+        JsonValue capsResult = result != null ? result.Get("capabilities") : null;
+        JsonValue provider = capsResult != null ? capsResult.Get("semanticTokensProvider") : null;
+        JsonValue legend = provider != null && provider.IsObject() ? provider.Get("legend") : null;
+        this.semanticTokenTypes = legend != null && legend.IsObject() ? legend.Get("tokenTypes") : null;
+        JsonValue syncMode = capsResult != null ? capsResult.Get("textDocumentSync") : null;
+        this.incrementalSync = syncMode != null && syncMode.IsObject() && syncMode.Int("change", 0) == 2;
+
+        JsonValue notif = JsonValue.NewObject();
+        notif.PutStr("jsonrpc", "2.0");
+        notif.PutStr("method", "initialized");
+        notif.Put("params", JsonValue.NewObject());
+        this.rpc.SendJson(notif);
+
+        this.initialized = true;
+        return true;
+    }
+
+    public void Stop() {
+        if (this.initialized && this.rpc.IsRunning()) {
+            try {
+                int id = this.rpc.NextId();
+                JsonValue req = JsonValue.NewObject();
+                req.PutStr("jsonrpc", "2.0");
+                req.PutInt("id", id);
+                req.PutStr("method", "shutdown");
+                req.PutNull("params");
+                this.rpc.Request("lsp:" + id, req, 1000);
+
+                JsonValue exitMsg = JsonValue.NewObject();
+                exitMsg.PutStr("jsonrpc", "2.0");
+                exitMsg.PutStr("method", "exit");
+                exitMsg.PutNull("params");
+                this.rpc.SendJson(exitMsg);
+            } catch (Exception ex) {}
+        }
+        this.initialized = false;
+        this.warmed = false;
+        this.semanticTokenTypes = null;
+        this.rpc.Stop();
+    }
+
+    // Serialize version allocation with writes, but keep the diagnostics reader
+    // free to acquire docLock while a large document is being sent.
+    public int OpenVersion(string filePath, string text) {
+        lock (this.updateLock) {
+            return SendOpen(filePath, text);
+        }
+    }
+
+    int SendOpen(string filePath, string text) {
+        if (!IsReady()) return 0;
+        string uri = PathToUri(filePath);
+        int ver = 0;
+        lock (this.docLock) {
+            this.nextDocumentVersion = this.nextDocumentVersion + 1;
+            ver = this.nextDocumentVersion;
+            this.docVersions[uri] = ver;
+            this.latestDiagnostics.Remove(uri.ToLower());
+        }
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", uri);
+        td.PutStr("languageId", "zan");
+        td.PutInt("version", ver);
+        td.PutStr("text", text != null ? text : "");
+
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+
+        JsonValue msg = JsonValue.NewObject();
+        msg.PutStr("jsonrpc", "2.0");
+        msg.PutStr("method", "textDocument/didOpen");
+        msg.Put("params", p);
+        return this.rpc.SendJson(msg) ? ver : 0;
+    }
+
+    public int DocumentVersion(string filePath) {
+        string uri = PathToUri(filePath);
+        lock (this.docLock) {
+            if (this.docVersions.ContainsKey(uri)) return this.docVersions[uri];
+        }
+        return 0;
+    }
+
+    public bool DidChange(string filePath, string text) {
+        return ChangeVersion(filePath, text, null, 0) > 0;
+    }
+
+    // A range is valid only against the exact snapshot acknowledged by the client.
+    public int ChangeVersion(string filePath, string text, JsonValue editRange, int baseVersion) {
+        lock (this.updateLock) {
+            return SendChange(filePath, text, editRange, baseVersion);
+        }
+    }
+
+    int SendChange(string filePath, string text, JsonValue editRange, int baseVersion) {
+        if (!IsReady()) return 0;
+        string uri = PathToUri(filePath);
+        int ver = 0;
+        lock (this.docLock) {
+            if (this.docVersions.ContainsKey(uri)) {
+                int current = this.docVersions[uri];
+                if (editRange != null && (!this.incrementalSync || current != baseVersion)) return 0;
+                this.nextDocumentVersion = this.nextDocumentVersion + 1;
+                ver = this.nextDocumentVersion;
+                this.docVersions[uri] = ver;
+            }
+        }
+        if (ver == 0) {
+            if (editRange != null) return 0;
+            return SendOpen(filePath, text);
+        }
+
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", uri);
+        td.PutInt("version", ver);
+
+        JsonValue ch = JsonValue.NewObject();
+        ch.PutStr("text", text != null ? text : "");
+        if (editRange != null) ch.Put("range", editRange);
+        JsonValue changes = JsonValue.NewArray();
+        changes.Append(ch);
+
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("contentChanges", changes);
+
+        JsonValue msg = JsonValue.NewObject();
+        msg.PutStr("jsonrpc", "2.0");
+        msg.PutStr("method", "textDocument/didChange");
+        msg.Put("params", p);
+        return this.rpc.SendJson(msg) ? ver : 0;
+    }
+
+    public bool DidSave(string filePath) {
+        if (!IsReady()) return false;
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue msg = JsonValue.NewObject();
+        msg.PutStr("jsonrpc", "2.0");
+        msg.PutStr("method", "textDocument/didSave");
+        msg.Put("params", p);
+        return this.rpc.SendJson(msg);
+    }
+
+    public bool DidClose(string filePath) {
+        lock (this.updateLock) {
+            return SendClose(filePath);
+        }
+    }
+
+    bool SendClose(string filePath) {
+        string uri = PathToUri(filePath);
+        lock (this.docLock) {
+            if (this.docVersions.ContainsKey(uri)) this.docVersions.Remove(uri);
+            string dkey = uri.ToLower();
+            if (this.latestDiagnostics.ContainsKey(dkey)) this.latestDiagnostics.Remove(dkey);
+        }
+        if (!IsReady()) return false;
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", uri);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue msg = JsonValue.NewObject();
+        msg.PutStr("jsonrpc", "2.0");
+        msg.PutStr("method", "textDocument/didClose");
+        msg.Put("params", p);
+        return this.rpc.SendJson(msg);
+    }
+
+    public JsonValue RequestAtPosition(string method, string filePath, int line, int character, int timeoutMs) {
+        if (!IsReady()) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue pos = JsonValue.NewObject();
+        pos.PutInt("line", line);
+        pos.PutInt("character", character);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("position", pos);
+
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", method);
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, timeoutMs);
+    }
+
+    int EffectiveInteractiveTimeout() {
+        return this.warmed ? 6000 : 120000;
+    }
+
+    public JsonValue Complete(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/completion", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue Hover(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/hover", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue SignatureHelp(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/signatureHelp", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue Definition(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/definition", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue References(string filePath, int line, int character, bool includeDeclaration) {
+        if (!IsReady()) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue pos = JsonValue.NewObject();
+        pos.PutInt("line", line);
+        pos.PutInt("character", character);
+        JsonValue ctx = JsonValue.NewObject();
+        ctx.PutBool("includeDeclaration", includeDeclaration);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("position", pos);
+        p.Put("context", ctx);
+
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/references");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue DocumentSymbols(string filePath) {
+        return RequestDocumentSymbols(filePath, EffectiveInteractiveTimeout());
+    }
+
+    JsonValue RequestDocumentSymbols(string filePath, int timeoutMs) {
+        if (!IsReady()) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/documentSymbol");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, timeoutMs);
+    }
+
+    public JsonValue Format(string filePath) {
+        if (!IsReady()) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue opts = JsonValue.NewObject();
+        opts.PutInt("tabSize", 4);
+        opts.PutBool("insertSpaces", true);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("options", opts);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/formatting");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue SemanticTokenTypes() {
+        return this.semanticTokenTypes;
+    }
+
+    public JsonValue SemanticTokensFull(string filePath) {
+        if (!IsReady()) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/semanticTokens/full");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue InlayHint(string filePath, int startLine, int startChar, int endLine, int endChar) {
+        if (!IsReady()) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue st = JsonValue.NewObject();
+        st.PutInt("line", startLine);
+        st.PutInt("character", startChar);
+        JsonValue ed = JsonValue.NewObject();
+        ed.PutInt("line", endLine);
+        ed.PutInt("character", endChar);
+        JsonValue range = JsonValue.NewObject();
+        range.Put("start", st);
+        range.Put("end", ed);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("range", range);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/inlayHint");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue PrepareRename(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/prepareRename", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue Rename(string filePath, int line, int character, string newName) {
+        if (!IsReady()) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue pos = JsonValue.NewObject();
+        pos.PutInt("line", line);
+        pos.PutInt("character", character);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("position", pos);
+        p.PutStr("newName", newName != null ? newName : "");
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/rename");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue CodeAction(string filePath, int startLine, int startChar, int endLine, int endChar, JsonValue diagnostics) {
+        if (!IsReady()) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue st = JsonValue.NewObject();
+        st.PutInt("line", startLine);
+        st.PutInt("character", startChar);
+        JsonValue ed = JsonValue.NewObject();
+        ed.PutInt("line", endLine);
+        ed.PutInt("character", endChar);
+        JsonValue range = JsonValue.NewObject();
+        range.Put("start", st);
+        range.Put("end", ed);
+        JsonValue ctx = JsonValue.NewObject();
+        ctx.Put("diagnostics", (diagnostics != null && diagnostics.IsArray()) ? diagnostics : JsonValue.NewArray());
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("range", range);
+        p.Put("context", ctx);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/codeAction");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue DocumentHighlight(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/documentHighlight", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue FoldingRange(string filePath) {
+        if (!IsReady()) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", PathToUri(filePath));
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/foldingRange");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    // The array and its version are published together. An absent snapshot
+    // means analysis is pending, not that a document is free of diagnostics.
+    public JsonValue DiagnosticSnapshot(string filePath) {
+        string uri = PathToUri(filePath);
+        string key = uri.ToLower();
+        lock (this.docLock) {
+            if (this.latestDiagnostics.ContainsKey(key) && this.docVersions.ContainsKey(uri)) {
+                JsonValue snapshot = this.latestDiagnostics[key];
+                if (snapshot.Int("version", 0) == this.docVersions[uri]) return snapshot;
+            }
+        }
+        return null;
+    }
+
+    public JsonValue GetDiagnostics(string filePath) {
+        JsonValue snapshot = DiagnosticSnapshot(filePath);
+        if (snapshot != null) return snapshot.Get("diagnostics");
+        return JsonValue.NewArray();
+    }
+
+    void HandleServerMessage(JsonValue msg) {
+        string method = msg.Str("method", "");
+        if (method == "textDocument/publishDiagnostics") {
+            JsonValue p = msg.Get("params");
+            if (p == null || !p.IsObject()) return;
+            string uri = p.Str("uri", "");
+            JsonValue diags = p.Get("diagnostics");
+            if (diags == null || !diags.IsArray()) diags = JsonValue.NewArray();
+
+            int version = p.Int("version", 0);
+            JsonValue snapshot = JsonValue.NewObject();
+            snapshot.PutInt("version", version);
+            snapshot.Put("diagnostics", diags);
+            lock (this.docLock) {
+                if (!this.docVersions.ContainsKey(uri) || version != this.docVersions[uri]) return;
+                this.diagnosticSequence = this.diagnosticSequence + 1;
+                snapshot.PutInt("sequence", this.diagnosticSequence);
+                this.latestDiagnostics[uri.ToLower()] = snapshot;
+            }
+            if (this.OnDiagnostics != null) {
+                this.OnDiagnostics(UriToPath(uri), snapshot);
+            }
+        }
+    }
+
+    public static string NormalizePath(string p) {
+        if (p == null || p.Length == 0) return "";
+        string norm = p.Replace("\\", "/");
+        if (norm == "." || norm == "..") {
+            try { norm = Path.GetFullPath(norm).Replace("\\", "/"); } catch (Exception ex) {}
+        }
+        while (norm.EndsWith("/") && norm.Length > 3) {
+            norm = norm.Substring(0, norm.Length - 1);
+        }
+        return norm;
+    }
+
+    public static string PathToUri(string path) {
+        string norm = NormalizePath(path);
+        if (norm.StartsWith("file://")) return norm;
+        if (norm.Length >= 2 && norm[1] == ':') {
+            return "file:///" + norm;
+        }
+        if (norm.StartsWith("/")) {
+            return "file://" + norm;
+        }
+        return "file:///" + norm;
+    }
+
+    public static string UriToPath(string uri) {
+        if (uri == null) return "";
+        if (!uri.StartsWith("file://")) return uri.Replace("\\", "/");
+        string rest = uri.Substring(7);
+        if (rest.Length >= 3 && rest[0] == '/' && rest[2] == ':') {
+            rest = rest.Substring(1);
+        }
+        return rest.Replace("\\", "/");
+    }
+}

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Zan Workbench</title>
+  <defs>
+    <linearGradient id="base" x2=".75" y2="1">
+      <stop stop-color="#1c3763"/><stop offset=".6" stop-color="#101e43"/><stop offset="1" stop-color="#0b1230"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".35" y2="1">
+      <stop stop-color="#679bcb"/><stop offset="1" stop-color="#35427c"/>
+    </linearGradient>
+    <linearGradient id="upper" x2="1" y2=".2">
+      <stop stop-color="#21d5ff"/><stop offset="1" stop-color="#66ffdf"/>
+    </linearGradient>
+    <linearGradient id="spine" x1=".8" x2=".25" y2="1">
+      <stop stop-color="#0c91ca"/><stop offset=".38" stop-color="#4adfff"/><stop offset="1" stop-color="#3470fb"/>
+    </linearGradient>
+    <linearGradient id="lower" x2="1" y2=".2">
+      <stop stop-color="#3376ff"/><stop offset="1" stop-color="#ab91ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="246" height="246" rx="56" fill="url(#base)" stroke="url(#edge)" stroke-width="4"/>
+  <path fill="url(#spine)" d="M142 56H200Q215 56 204 69L114 200H56Q41 200 52 187Z"/>
+  <path fill="#14379f" d="M52 187L116 152H147L114 200H56Q41 200 52 187Z"/>
+  <path fill="url(#lower)" d="M52 187L85 160H214L193 194Q189 200 181 200H56Q41 200 52 187Z"/>
+  <path fill="#07559f" d="M204 69L140 104H109L142 56H200Q215 56 204 69Z"/>
+  <path fill="url(#upper)" d="M204 69L171 96H42L63 62Q67 56 75 56H200Q215 56 204 69Z"/>
+</svg>

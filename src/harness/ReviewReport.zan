@@ -1,0 +1,54 @@
+using System;
+using System.Collections.Generic;
+
+public class ReviewReport {
+    public bool passed;
+    public int blockCount;
+    public int warnCount;
+    public List<ReviewFinding> findings;
+
+    public ReviewReport() {
+        this.passed = true;
+        this.blockCount = 0;
+        this.warnCount = 0;
+        this.findings = new List<ReviewFinding>();
+    }
+
+    public void AddFinding(ReviewFinding f) {
+        this.findings.Add(f);
+        if (f.severity == "BLOCK") {
+            this.blockCount++;
+            this.passed = false;
+        } else if (f.severity == "WARN") {
+            this.warnCount++;
+        }
+    }
+
+    public string Summary() {
+        string text = "";
+        for (int pass = 0; pass < 2; pass++) {
+            foreach (ReviewFinding f in this.findings) {
+                if ((pass == 0) != (f.severity == "BLOCK")) continue;
+                text += f.file + ":" + f.line + " " + f.ruleId + " " + f.message + "\n";
+                if (text.Length > 1400) return text;
+            }
+        }
+        return text;
+    }
+
+    public string ToJson() {
+        string arr = "[";
+        for (int i = 0; i < this.findings.Count; i++) {
+            if (i > 0) arr += ",";
+            arr += this.findings[i].ToJson();
+        }
+        arr += "]";
+
+        return "{" +
+            "\"passed\":" + (this.passed ? "true" : "false") + "," +
+            "\"blockCount\":" + this.blockCount + "," +
+            "\"warnCount\":" + this.warnCount + "," +
+            "\"findings\":" + arr +
+            "}";
+    }
+}

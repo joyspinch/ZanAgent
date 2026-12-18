@@ -1,0 +1,153 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+
+public class WatchdogReport {
+    public bool isTriggered;
+    public string reasonCode;
+    public string detail;
+    public bool rolledBack;
+
+    public WatchdogReport(bool triggered, string code, string msg, bool rolledBack) {
+        this.isTriggered = triggered;
+        this.reasonCode = code;
+        this.detail = msg;
+        this.rolledBack = rolledBack;
+    }
+
+    public static WatchdogReport Clean() {
+        return new WatchdogReport(false, "CLEAN", "System state conforms to invariants", false);
+    }
+}
+
+public class WatchdogEngine {
+    public const int DEFAULT_MAX_RETRIES = 3;
+    public const int DEFAULT_MAX_STALL_TOKENS = 16000;
+
+    private Dictionary<int, int> retryCounters; // Key=TaskId, Value=RetryCount
+    private int maxRetries;
+    private int maxStallTokens;
+    private object watchdogLock = new object();
+
+    public WatchdogEngine() {
+        this.retryCounters = new Dictionary<int, int>();
+        this.maxRetries = DEFAULT_MAX_RETRIES;
+        this.maxStallTokens = DEFAULT_MAX_STALL_TOKENS;
+    }
+
+    // 1. 作用域越界审查 (Scope Trespass Check)
+    // 检查 Worker 的内存脏页是否越权修改了非指派的作用域
+    internal static bool AllowsPath(string scope, string path) {
+        if (scope == "*") return true;
+        string file = path.Trim().Replace('\\', '/');
+        if (file.Contains("../") || file.EndsWith("/..")) return false;
+        foreach (string item in scope.Split(',')) {
+            if (item.EndsWith("/*") && file.StartsWith(item.Substring(0, item.Length - 1))) return true;
+            if (item == file) return true;
+        }
+        return false;
+    }
+
+    public string CheckScopeTrespass(string assignedScope, List<string> dirtyFiles) {
+        if (assignedScope == null || assignedScope.Trim().Length == 0 || assignedScope == "*") {
+            return null; // 全局作用域，放行
+        }
+        if (dirtyFiles == null || dirtyFiles.Count == 0) {
+            return null; // 无脏页，无越界
+        }
+
+        string cleanScope = assignedScope.Trim().Replace('\\', '/');
+        foreach (string file in dirtyFiles) {
+            if (!AllowsPath(cleanScope, file)) return "[WATCHDOG_TRESPASS]: 任务租约仅允许修改 " + cleanScope + "，越界文件 " + file;
+        }
+        return null;
+    }
+
+    // 2. 停滞与空转熔断审查 (Stall & Thrashing Gate)
+    // 检查是否发生 Token 烧光无产出，或在同一报错上陷入死循环
+    public string CheckStallOrThrashing(int taskId, long tokensUsed, bool hasDiff) {
+        // (a) 空转熔断：消耗大量 Token 却无有效代码生成
+        if (tokensUsed >= this.maxStallTokens && !hasDiff) {
+            return "[WATCHDOG_STALL_BREAKER]: Task #" + taskId + " 消耗 Token 已达 " + tokensUsed + " 但未产出有效 Diff，触发空转熔断！";
+        }
+
+        // (b) 失败重试次数超标
+        lock (this.watchdogLock) {
+            if (this.retryCounters.ContainsKey(taskId)) {
+                int currentFails = this.retryCounters[taskId];
+                if (currentFails >= this.maxRetries) {
+                    return "[WATCHDOG_THRASHING_BREAKER]: Task #" + taskId + " 连续遭遇 " + currentFails + " 次门禁失败陷入死循环，触发停滞熔断！";
+                }
+            }
+        }
+        return null;
+    }
+
+    public void RecordFailure(int taskId) {
+        lock (this.watchdogLock) {
+            if (this.retryCounters.ContainsKey(taskId)) {
+                this.retryCounters[taskId] = this.retryCounters[taskId] + 1;
+            } else {
+                this.retryCounters.Add(taskId, 1);
+            }
+        }
+    }
+
+    public int GetFailureCount(int taskId) {
+        lock (this.watchdogLock) {
+            if (this.retryCounters.ContainsKey(taskId)) {
+                return this.retryCounters[taskId];
+            }
+            return 0;
+        }
+    }
+
+    public void ResetTaskCounter(int taskId) {
+        lock (this.watchdogLock) {
+            if (this.retryCounters.ContainsKey(taskId)) {
+                this.retryCounters.Remove(taskId);
+            }
+        }
+    }
+
+    // 3. 强制快照物理回滚与熔断隔离 (Hard Rollback & Quarantine)
+    public WatchdogReport TriggerHardRollback(MemVfs vfs, TaskScheduler scheduler, string targetScope, int taskId, string reasonCode, string detailMsg) {
+        bool rollOk = false;
+        if (vfs != null) {
+            vfs.Rollback();
+            rollOk = true;
+        }
+        if (scheduler != null) {
+            scheduler.FailAndQuarantineTask(taskId);
+        }
+        return new WatchdogReport(true, reasonCode, detailMsg, rollOk);
+    }
+
+    // 4. Worker 极简单行台账协议生成器 (严格限制在 100 字符以内)
+    // 格式: [WORKER_ACK]: W1 | T#3 | OK | file(+12,-3) | Syn:P | Prb:P | Unl:T#4
+    public static string FormatSub100CharAck(int workerId, int taskId, bool success, string modifiedFile, int addLines, int delLines, bool syntaxOk, bool probeOk, int unlockedDepId) {
+        string shortFile = modifiedFile != null ? modifiedFile.Replace('\\', '/') : "";
+        if (shortFile.Contains("/")) {
+            int lastSlash = shortFile.LastIndexOf('/');
+            shortFile = shortFile.Substring(lastSlash + 1);
+        }
+        if (shortFile.Length > 18) {
+            shortFile = shortFile.Substring(0, 15) + "..";
+        }
+
+        string ack = "[WORKER_ACK]: W" + workerId.ToString() + 
+                     " | T#" + taskId.ToString() + 
+                     " | " + (success ? "OK" : "FAIL") + 
+                     " | " + (shortFile.Length > 0 ? shortFile : "none") + 
+                     "(+" + addLines.ToString() + ",-" + delLines.ToString() + ")" + 
+                     " | Syn:" + (syntaxOk ? "P" : "F") + 
+                     " | Prb:" + (probeOk ? "P" : "F") + 
+                     " | Unl:T#" + (unlockedDepId > 0 ? unlockedDepId.ToString() : "0");
+
+        // 强硬纪律：如果字符超过 100，末尾截断，永远保护总线信噪比
+        if (ack.Length > 100) {
+            return ack.Substring(0, 97) + "...";
+        }
+        return ack;
+    }
+}

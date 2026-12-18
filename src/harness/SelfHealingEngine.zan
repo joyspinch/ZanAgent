@@ -1,0 +1,375 @@
+// src/harness/SelfHealingEngine.zan
+// 生产级闭环自愈引擎：结构化错误捕获 (兼容 zanc2 S/E/P/D 全系列诊断码) -> Rule-18 官方符号反查 -> 定向语义修复 -> 自动门禁回归
+using System;
+using System.IO;
+using System.Collections.Generic;
+
+public class CompilerDiagnostic {
+    public string file;
+    public int line;
+    public int column;
+    public string severity; // error | warning
+    public string code;     // S0010, S0108, E1005, E2084 等
+    public string message;
+    public string raw;
+
+    public CompilerDiagnostic() {
+        this.file = "";
+        this.line = 0;
+        this.column = 0;
+        this.severity = "error";
+        this.code = "";
+        this.message = "";
+        this.raw = "";
+    }
+}
+
+public class SelfHealingResult {
+    public bool healed;
+    public int attempts;
+    public int totalErrors;
+    public List<CompilerDiagnostic> remainingDiagnostics;
+    public string actionLog;
+
+    public SelfHealingResult() {
+        this.healed = false;
+        this.attempts = 0;
+        this.totalErrors = 0;
+        this.remainingDiagnostics = new List<CompilerDiagnostic>();
+        this.actionLog = "";
+    }
+}
+
+public class SelfHealingEngine {
+    private MemVfs vfs;
+    private string workspaceRoot;
+    public const int MAX_HEAL_ATTEMPTS = 3;
+
+    public SelfHealingEngine(MemVfs vfs, string workspaceRoot) {
+        this.vfs = vfs;
+        this.workspaceRoot = workspaceRoot != null ? workspaceRoot : ".";
+    }
+
+    // 解析编译器原始诊断输出为结构化对象列表 (仅收集 error，避免把 warning 误判为阻塞错误)
+    public List<CompilerDiagnostic> ParseDiagnostics(string rawOutput) {
+        List<CompilerDiagnostic> list = new List<CompilerDiagnostic>();
+        if (rawOutput == null || rawOutput.Length == 0) return list;
+
+        List<string> lines = rawOutput.Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i < lines.Count; i++) {
+            string line = lines[i].Trim();
+            // 匹配格式: path/file.zan:15:22: error: [S0010] unknown type 'Form'
+            if (line.Contains(": error:") || (line.Contains(": error ") && line.Contains(":"))) {
+                CompilerDiagnostic diag = ParseLine(line);
+                if (diag != null && diag.severity == "error") list.Add(diag);
+            }
+        }
+        return list;
+    }
+
+    private static bool IsDiagnosticCodeToken(string token) {
+        if (token == null || token.Length < 3 || token.Length > 8) return false;
+        char first = token[0];
+        if (first < 'A' || first > 'Z') return false;
+        for (int i = 1; i < token.Length; i++) {
+            char c = token[i];
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    private CompilerDiagnostic ParseLine(string line) {
+        List<string> parts = line.Split(':');
+        if (parts.Count < 4) return null;
+
+        CompilerDiagnostic d = new CompilerDiagnostic();
+        d.raw = line;
+        int offset = 0;
+        if (parts[0].Trim().Length == 1 && parts.Count >= 5) {
+            d.file = (parts[0].Trim() + ":" + parts[1]).Trim().Replace("\\", "/");
+            offset = 1;
+        } else {
+            d.file = parts[0].Trim().Replace("\\", "/");
+        }
+
+        if (this.vfs != null) {
+            d.file = this.vfs.NormalizePath(d.file);
+        } else if (this.workspaceRoot != null && this.workspaceRoot.Length > 0 && this.workspaceRoot != ".") {
+            string normRoot = this.workspaceRoot.Replace("\\", "/");
+            if (!normRoot.EndsWith("/")) normRoot = normRoot + "/";
+            if (d.file.StartsWith(normRoot)) {
+                d.file = d.file.Substring(normRoot.Length);
+            } else if (d.file.StartsWith("/private" + normRoot)) {
+                d.file = d.file.Substring(8 + normRoot.Length);
+            }
+        }
+
+        string lStr = parts[1 + offset].Trim();
+        string cStr = parts[2 + offset].Trim();
+        d.line = SafeParseInt(lStr, 1);
+        d.column = SafeParseInt(cStr, 1);
+
+        string rest = "";
+        for (int i = 3 + offset; i < parts.Count; i++) {
+            if (i > 3 + offset) rest = rest + ":";
+            rest = rest + parts[i];
+        }
+        rest = rest.Trim();
+
+        if (rest.StartsWith("warning")) d.severity = "warning";
+        else d.severity = "error";
+
+        // 兼容 [S0010], [S0108], [E1005], [P0001], [D0001], [A9001] 等全系列 zanc2 诊断码
+        int lb = rest.IndexOf('[');
+        int rb = lb >= 0 ? rest.IndexOf(']', lb + 1) : -1;
+        if (lb >= 0 && rb > lb + 1) {
+            string candCode = rest.Substring(lb + 1, rb - lb - 1).Trim();
+            if (IsDiagnosticCodeToken(candCode)) {
+                d.code = candCode;
+                d.message = rest.Substring(rb + 1).Trim();
+            } else {
+                d.message = rest;
+            }
+        } else {
+            d.message = rest;
+        }
+
+        if (d.message.StartsWith(":")) {
+            d.message = d.message.Substring(1).Trim();
+        }
+        return d;
+    }
+
+    private static int SafeParseInt(string str, int defVal) {
+        if (str == null || str.Length == 0) return defVal;
+        int val = 0;
+        bool hasDigits = false;
+        for (int i = 0; i < str.Length; i++) {
+            char c = str[i];
+            if (c >= '0' && c <= '9') {
+                val = val * 10 + (c - '0');
+                hasDigits = true;
+            } else {
+                break;
+            }
+        }
+        return hasDigits ? val : defVal;
+    }
+
+    // 从诊断消息中抽取涉事符号 (如 'Form', 'Signal', 'StartAndVerify')
+    public string ExtractSymbolFromMessage(string message) {
+        if (message == null || message.Length == 0) return "";
+        int q1 = message.IndexOf('\'');
+        if (q1 >= 0) {
+            int q2 = message.IndexOf('\'', q1 + 1);
+            if (q2 > q1) {
+                return message.Substring(q1 + 1, q2 - q1 - 1);
+            }
+        }
+        int dq1 = message.IndexOf('"');
+        if (dq1 >= 0) {
+            int dq2 = message.IndexOf('"', dq1 + 1);
+            if (dq2 > dq1) {
+                return message.Substring(dq1 + 1, dq2 - dq1 - 1);
+            }
+        }
+        return "";
+    }
+
+    public static string ResolveZancPath() {
+        return ZanSdkLocator.ResolveZancPath();
+    }
+
+    public string QueryOfficialSymbol(string symbol) {
+        if (symbol == null || symbol.Trim().Length == 0) return "";
+        string res = LspDriver.QueryOfficialApi(symbol.Trim());
+        if (res != null && !res.StartsWith("(未")) return res;
+        return "";
+    }
+
+    private string BuildSelfHealCheckCommand(string entryFile) {
+        string zanc = ResolveZancPath();
+        string root = (this.workspaceRoot != null && this.workspaceRoot.Length > 0) ? this.workspaceRoot.Replace("\\", "/") : ".";
+        string target = (entryFile != null && entryFile.Trim().Length > 0) ? entryFile.Trim().Replace("\\", "/") : "src";
+        if (target.StartsWith("src/") && Directory.Exists(root + "/src")) {
+            target = "src";
+        } else if (!File.Exists(root + "/" + target) && !Directory.Exists(root + "/" + target) && Directory.Exists(root + "/src")) {
+            target = "src";
+        }
+        return SafeExec.EscapeArgument(zanc) + " " + SafeExec.EscapeArgument(target) +
+               " --check-only --auto-stdlib --package-project " + SafeExec.EscapeArgument(root) +
+               ZanSdkLocator.PkgDirArg();
+    }
+
+    // 闭环自愈主循环：尝试自动修复缺失 using、标准库符号纠正 (0 磁盘污染，携带完整 --auto-stdlib 与 --pkg-dir)
+    public SelfHealingResult RunSelfHealing(string entryFile) {
+        SelfHealingResult result = new SelfHealingResult();
+
+        for (int attempt = 1; attempt <= MAX_HEAL_ATTEMPTS; attempt++) {
+            result.attempts = attempt;
+            string checkCmd = BuildSelfHealCheckCommand(entryFile);
+            ExecResult checkRes = SafeExec.RunGateProbeWithVfs(checkCmd, this.workspaceRoot, this.vfs);
+
+            if (checkRes.IsSuccess()) {
+                result.healed = true;
+                result.totalErrors = 0;
+                result.remainingDiagnostics.Clear();
+                result.actionLog = result.actionLog + "[PASS] 自愈验证通过 (0 错误, 0 磁盘写出)\n";
+                return result;
+            }
+
+            List<CompilerDiagnostic> diags = ParseDiagnostics(checkRes.stdout);
+            result.totalErrors = diags.Count;
+            result.remainingDiagnostics = diags;
+
+            if (diags.Count == 0) {
+                result.actionLog = result.actionLog + "[ABORT] 未解析到结构化诊断行: " + checkRes.stdout + "\n";
+                break;
+            }
+
+            result.actionLog = result.actionLog + "第 " + attempt + " 轮自愈探测，捕获 " + diags.Count + " 项错误诊断...\n";
+            bool patchedAny = false;
+
+            for (int i = 0; i < diags.Count; i++) {
+                CompilerDiagnostic d = diags[i];
+                string symbol = ExtractSymbolFromMessage(d.message);
+                bool isUpperIdent = symbol.Length > 0 && symbol[0] >= 'A' && symbol[0] <= 'Z';
+                bool isUnknownType = d.code == "S0010" || d.code == "E1005" ||
+                                     (d.code == "S0101" && isUpperIdent) ||
+                                     d.message.Contains("unknown type") ||
+                                     d.message.Contains("unknown generic type") ||
+                                     d.message.Contains("undefined type");
+
+                // 规则 1: 处理未知类型 S0010 / S0101 / E1005 (优先已知核心映射 + Rule-18 官方 SDK 命名空间反查)
+                if (isUnknownType && symbol.Length > 0 && this.vfs != null) {
+                    string missingNamespace = ResolveNamespaceForType(symbol);
+                    if (missingNamespace.Length == 0) {
+                        missingNamespace = LspDriver.QueryOfficialNamespace(symbol);
+                    }
+                    if (missingNamespace.Length > 0) {
+                        string targetPath = d.file;
+                        string existingCode = this.vfs.ReadText(targetPath);
+                        if (existingCode != null && !existingCode.Contains("using " + missingNamespace + ";")) {
+                            string newCode = "using " + missingNamespace + ";\n" + existingCode;
+                            this.vfs.WriteText(targetPath, newCode);
+                            result.actionLog = result.actionLog + "  + [AUTO-PATCH] 为 " + targetPath + " 注入 using " + missingNamespace + ";\n";
+                            patchedAny = true;
+                        }
+                    }
+                }
+
+                // 规则 2: 处理成员不存在、方法重载名大小写偏差或编译器 did-you-mean 提示 (S0108 / S0114 / E2084)
+                if ((d.code == "S0108" || d.code == "S0114" || d.code == "E2084" || d.message.Contains("has no member") || d.message.Contains("has no method") || d.message.Contains("no member") || d.message.Contains("no matching overload") || d.message.Contains("did you mean")) && this.vfs != null) {
+                    if (TryHealMemberError(d, d.file)) {
+                        result.actionLog = result.actionLog + "  + [AUTO-PATCH] 在 " + d.file + " 修正成员调用与标准库命名偏差\n";
+                        patchedAny = true;
+                    }
+                }
+            }
+
+            if (!patchedAny) {
+                result.actionLog = result.actionLog + "[STOP] 当前轮次未找到可确定性自愈的规则，终止自动修复，转入人工/专家介入。\n";
+                break;
+            }
+        }
+
+        return result;
+    }
+
+    private bool TryHealMemberError(CompilerDiagnostic d, string targetPath) {
+        if (this.vfs == null || targetPath.Length == 0) return false;
+        string code = this.vfs.ReadText(targetPath);
+        if (code == null) return false;
+
+        List<string> oldPats = new List<string>();
+        List<string> newPats = new List<string>();
+
+        oldPats.Add(".length"); newPats.Add(".Length");
+        oldPats.Add(".count"); newPats.Add(".Count");
+        oldPats.Add(".size()"); newPats.Add(".Count");
+        oldPats.Add(".toString()"); newPats.Add(".ToString()");
+        oldPats.Add(".toLower()"); newPats.Add(".ToLower()");
+        oldPats.Add(".toUpper()"); newPats.Add(".ToUpper()");
+        oldPats.Add(".trim()"); newPats.Add(".Trim()");
+        oldPats.Add(".contains("); newPats.Add(".Contains(");
+        oldPats.Add(".indexOf("); newPats.Add(".IndexOf(");
+        oldPats.Add(".substring("); newPats.Add(".Substring(");
+        oldPats.Add(".replace("); newPats.Add(".Replace(");
+        oldPats.Add(".split("); newPats.Add(".Split(");
+        oldPats.Add(".startsWith("); newPats.Add(".StartsWith(");
+        oldPats.Add(".endsWith("); newPats.Add(".EndsWith(");
+        oldPats.Add("Console.log("); newPats.Add("Console.WriteLine(");
+        oldPats.Add("console.log("); newPats.Add("Console.WriteLine(");
+
+        string cur = code + "";
+        bool modified = false;
+
+        // 优先应用编译器原生 did you mean '<Suggestion>' 精确修复提示
+        string badSym = ExtractSymbolFromMessage(d.message);
+        int dymIdx = d.message != null ? d.message.IndexOf("did you mean '") : -1;
+        if (badSym.Length > 0 && dymIdx >= 0) {
+            int sugStart = dymIdx + 14;
+            int sugEnd = d.message.IndexOf('\'', sugStart);
+            if (sugEnd > sugStart) {
+                string sug = d.message.Substring(sugStart, sugEnd - sugStart);
+                if (sug.Length > 0 && sug != badSym) {
+                    if (cur.Contains("." + badSym + "(")) {
+                        cur = cur.Replace("." + badSym + "(", "." + sug + "(");
+                        modified = true;
+                    } else if (cur.Contains("." + badSym)) {
+                        cur = cur.Replace("." + badSym, "." + sug);
+                        modified = true;
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < oldPats.Count; i++) {
+            if (cur.Contains(oldPats[i])) {
+                cur = cur.Replace(oldPats[i], newPats[i]);
+                modified = true;
+            }
+        }
+
+        if (modified) {
+            this.vfs.WriteText(targetPath, cur);
+            return true;
+        }
+        return false;
+    }
+
+    private string ResolveNamespaceForType(string typeName) {
+        if (typeName == "Form") return "Zan.Gui.Markup.Forms";
+        if (typeName == "HtmlView" || typeName == "HtmlViewAttribute" || typeName == "Html") return "Zan.Gui.Markup";
+        if (typeName == "Signal") return "Zan.Gui.Core.Binding";
+        if (typeName == "Control") return "Zan.Gui";
+        if (typeName == "Application" || typeName == "App") return "Zan.Gui";
+        if (typeName == "JsonValue") return "Zan.Json";
+        if (typeName == "HttpClient") return "Zan.Net.Http.Client";
+        if (typeName == "HttpRequest" || typeName == "HttpResponse") return "Zan.Net.Http";
+        if (typeName == "Socket") return "Zan.Net.Sockets";
+        if (typeName == "List" || typeName == "Dictionary" || typeName == "Queue" || typeName == "Stack" || typeName == "HashSet" || typeName == "KeyValuePair") {
+            return "System.Collections.Generic";
+        }
+        if (typeName == "File" || typeName == "Directory" || typePathCheck(typeName)) {
+            return "System.IO";
+        }
+        if (typeName == "Thread" || typeName == "Task" || typeName == "Mutex" || typeName == "Semaphore") {
+            return "System.Threading";
+        }
+        if (typeName == "StringBuilder" || typeName == "Encoding") {
+            return "System.Text";
+        }
+        if (typeName == "Regex") {
+            return "System.Text.RegularExpressions";
+        }
+        if (typeName == "Stopwatch" || typeName == "Process" || typeName == "ProcessSpawn") {
+            return "System.Diagnostics";
+        }
+        return "";
+    }
+
+    private static bool typePathCheck(string typeName) {
+        return typeName == "Path" || typeName == "FileInfo" || typeName == "DirectoryInfo" || typeName == "Stream" || typeName == "FileStream" || typeName == "MemoryStream";
+    }
+}

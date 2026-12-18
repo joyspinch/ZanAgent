@@ -1,0 +1,22 @@
+# Local workspace state and dependencies
+.zan/
+.zan-packages/
+node_modules/
+__pycache__/
+.env
+.env.*
+!.env.example
+
+# Build and release output
+bin/
+/dist/
+/artifacts/
+/src/WebAssets.zan
+/src/web_assets.bin
+/tools/PackWeb
+/tools/PackWeb.exe
+
+# Logs and OS metadata
+*.log
+.DS_Store
+Thumbs.db

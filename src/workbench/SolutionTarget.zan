@@ -1,0 +1,51 @@
+using System.Diagnostics;
+using Zan.Json;
+
+public class SolutionTarget {
+    internal string path;
+    internal string phase = "queued";
+    internal string binary = "";
+    internal int code = 0;
+    internal ProcessSpawn process;
+    internal bool debug;
+    internal string waitFor = "";
+    internal int port;
+    internal int timeoutSec = 30;
+    internal long deadline;
+    internal string failure = "";
+
+    private static int Positive(JsonValue value, int max) {
+        if (value == null || !value.IsInt()) return 0;
+        int n = value.AsInt(0);
+        return n > 0 && n <= max && value.ToJson() == "" + n ? n : 0;
+    }
+
+    internal bool Configure(JsonValue row) {
+        path = row.Str("path", "");
+        debug = row.Bool("debug", false);
+        if (!row.Has("waitFor")) return !row.Has("port") && !row.Has("timeoutSec");
+        waitFor = row.Str("waitFor", "");
+        if (debug || (waitFor != "tcp" && waitFor != "exit")) return false;
+        if (row.Has("timeoutSec")) timeoutSec = Positive(row.Get("timeoutSec"), 300);
+        if (timeoutSec == 0) return false;
+        if (waitFor == "exit") return !row.Has("port");
+        #if WINDOWS
+        port = Positive(row.Get("port"), 65535);
+        return port > 0;
+        #else
+        return false;
+        #endif
+    }
+
+    internal JsonValue Settings() {
+        JsonValue item = JsonValue.NewObject();
+        item.PutStr("path", path);
+        item.PutBool("debug", debug);
+        if (waitFor.Length > 0) {
+            item.PutStr("waitFor", waitFor);
+            item.PutInt("timeoutSec", timeoutSec);
+            if (waitFor == "tcp") item.PutInt("port", port);
+        }
+        return item;
+    }
+}

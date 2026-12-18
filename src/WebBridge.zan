@@ -1,0 +1,559 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Json;
+using Zan.Gui;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.WebView;
+using Zan.Gui.Workplace;
+
+public delegate string BridgeHandler(string payload);
+
+public class WebBridge : AppLoopOwner, AppLoopParticipant {
+    Form form;
+    BackendWindow win;
+    WebViewBox webViewBox;
+    nint hwnd;
+    Dictionary<string, BridgeHandler> handlers;
+    int nextPoll;
+    bool lastMaximized;
+    bool closeGuardReady;
+    bool closeApproved;
+    public FilePicker filePicker;
+    public string pickerPurpose = "project_folder";
+
+    #if MACOS
+    bool macMaximized = false;
+    bool macHasSavedFrame = false;
+    double macSavedX = 120.0;
+    double macSavedY = 120.0;
+    double macSavedW = 1360.0;
+    double macSavedH = 860.0;
+    static bool macObjcReady = false;
+    static nint macFnObjcGetClass = 0;
+    static nint macFnSelRegister = 0;
+    static nint macFnObjcMsgSend = 0;
+    static nint macRectBuf = 0;
+    #endif
+
+    #if WINDOWS
+    [DllImport("user32")]
+    static extern bool ReleaseCapture();
+
+    [DllImport("user32")]
+    static extern nint SendMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
+
+    [DllImport("user32")]
+    static extern int GetWindowLongW(nint hWnd, int nIndex);
+
+    [DllImport("user32")]
+    static extern int SetWindowLongW(nint hWnd, int nIndex, int dwNewLong);
+
+    [DllImport("user32")]
+    static extern bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    #endif
+
+    public static WebBridge Instance;
+    static List<string> pendingEventNames = new List<string>();
+    static List<string> pendingEventPayloads = new List<string>();
+    static object eventQueueLock = new object();
+    List<string> drainingNames;
+    List<string> drainingPayloads;
+    int nextEvent;
+    object pickerLock = new object();
+    string pickerRequest = "";
+    string pickerPayload = "";
+
+    public WebBridge(Form form, WebViewBox box) {
+        Instance = this;
+        this.form = form;
+        this.win = form.GetApp().window;
+        this.webViewBox = box;
+        this.handlers = new Dictionary<string, BridgeHandler>();
+        this.hwnd = this.win != null ? this.win.GetHandle() : 0;
+        this.lastMaximized = IsWindowMaximized();
+
+        #if WINDOWS
+        // 为无边框窗口注入 WS_THICKFRAME (0x00040000) 与最大化/最小化样式，使其边缘支持鼠标自由拖拽缩放
+        if (this.hwnd != 0) {
+            int style = GetWindowLongW(this.hwnd, -16);
+            int want = style | 0x00040000 | 0x00010000 | 0x00020000;
+            if (want != style) {
+                SetWindowLongW(this.hwnd, -16, want);
+                SetWindowPos(this.hwnd, 0, 0, 0, 0, 0, 0x0027);
+            }
+            Win32Shell.SetResizable(this.hwnd, true);
+            Win32Shell.SetMaximizable(this.hwnd, true);
+        }
+        #endif
+
+        #if MACOS
+        // macOS 无边框窗口保留可拖拽缩放能力
+        if (this.win != null) {
+            this.win.SetResizable(true);
+            this.win.SetMaximizable(true);
+        }
+        #endif
+
+        RegisterBuiltinHandlers();
+        InitNativeBridge();
+    }
+
+    void RegisterBuiltinHandlers() {
+        // 内置获取当前窗口状态 RPC
+        Register("__get_window_state", (string payload) => {
+            bool isMax = IsWindowMaximized();
+            return "{\"isMaximized\":" + (isMax ? "true" : "false") + "}";
+        });
+
+        // 统一唤起 Zan 跨平台原生文件/文件夹选择器
+        Register("browse_folder", (string payload) => {
+            OpenZanFolderPicker();
+            return "{\"ok\":true,\"async\":true}";
+        });
+    }
+
+    // HTTP runs on a worker. Only the owner of the message pump may create a picker.
+    public string RequestPicker(string method, string payload) {
+        lock (pickerLock) {
+            if (pickerRequest.Length > 0) return "{\"ok\":false,\"error\":\"选择窗口正在打开\"}";
+            pickerRequest = method;
+            pickerPayload = payload;
+        }
+        return "{\"ok\":true,\"async\":true}";
+    }
+
+    void PollPicker() {
+        string method = "";
+        string payload = "";
+        lock (pickerLock) {
+            method = pickerRequest;
+            payload = pickerPayload;
+            pickerRequest = "";
+            pickerPayload = "";
+        }
+        if (method.Length > 0) ExecuteHandler(method, payload);
+    }
+
+    public string LastWindowState() {
+        return "{\"isMaximized\":" + (lastMaximized ? "true" : "false") + "}";
+    }
+
+    void EnsureFilePicker() {
+        if (this.filePicker == null) {
+            this.filePicker = new FilePicker();
+        }
+        ChildWindows.RegisterComponentPicker(this.filePicker);
+        if (this.form != null && this.form.GetApp() != null) {
+            this.form.GetApp().RequestRedraw();
+        }
+    }
+
+    public void OpenZanFolderPicker() {
+        this.pickerPurpose = "project_folder";
+        EnsureFilePicker();
+        string startDir = ProjectLocations.PickerParent();
+        this.filePicker.BeginFolder(startDir, "选择工程根目录 - Zan 原生选择器");
+    }
+
+    public void OpenZanFilePicker(string purpose, string startDir, string extFilter, string title) {
+        this.pickerPurpose = (purpose != null && purpose.Length > 0) ? purpose : "file";
+        EnsureFilePicker();
+        string initDir = (startDir != null && startDir.Length > 0 && Directory.ExistsOnDisk(startDir)) ? startDir : Directory.GetCurrentDirectory();
+        string ext = extFilter != null ? extFilter : "";
+        string dlgTitle = (title != null && title.Length > 0) ? title : "选择文件 - Zan 原生选择器";
+        this.filePicker.BeginOpenFile(initDir, ext, dlgTitle);
+    }
+
+    public void HandleFilePickerResult(string picked) {
+        if (picked == null || picked.Length == 0) return;
+        string norm = picked.Replace("\\", "/");
+        if (this.pickerPurpose == "project_folder" || this.pickerPurpose.Length == 0) {
+            string folderName = Path.GetFileName(norm);
+            if (folderName == null || folderName.Length == 0) folderName = norm;
+            // The page distinguishes a template parent from a project and checks unsaved edits first.
+            Broadcast("folder_picked", "{\"path\":\"" + EscapeForJsString(norm) + "\",\"name\":\"" + EscapeForJsString(folderName) + "\"}");
+        } else {
+            Broadcast("file_picked", "{\"purpose\":\"" + EscapeForJsString(this.pickerPurpose) + "\",\"path\":\"" + EscapeForJsString(norm) + "\"}");
+        }
+    }
+
+    void InitNativeBridge() {
+        this.webViewBox.View().AddMessageHandler("zan");
+        // Form.Every requests a full native redraw even when no messages arrived.
+        // A loop participant gets the same UI-thread affinity without idle repainting.
+        nextPoll = BackendWindow.GetTickMs();
+        this.form.GetApp().RegisterLoopParticipant(this, this);
+    }
+
+    public int NextDeadline() { return nextPoll; }
+
+    public void Tick(App app, int now) {
+        if (now < nextPoll) return;
+        nextPoll = now + 16;
+        PollMessages();
+        if (filePicker != null && filePicker.IsOpen()) {
+            filePicker.RenderWindow();
+            int result = filePicker.TakeResult();
+            if (result != 0) {
+                filePicker.SweepClosed();
+                if (result == 1) HandleFilePickerResult(filePicker.SelectedPath());
+            }
+            app.RequestRedraw();
+        }
+    }
+
+    bool IsWindowMaximized() {
+        #if MACOS
+        return this.macMaximized;
+        #else
+        return this.win != null && this.win.IsMaximized();
+        #endif
+    }
+
+    #if MACOS
+    static bool MacEnsureObjc() {
+        if (macObjcReady) return macFnObjcMsgSend != 0;
+        macObjcReady = true;
+        nint objcLib = Interop.Load("/usr/lib/libobjc.A.dylib");
+        if (objcLib == 0) return false;
+        macFnObjcGetClass = Interop.Symbol(objcLib, "objc_getClass");
+        macFnSelRegister = Interop.Symbol(objcLib, "sel_registerName");
+        macFnObjcMsgSend = Interop.Symbol(objcLib, "objc_msgSend");
+        macRectBuf = NativeMemory.Alloc(32);
+        return macFnObjcGetClass != 0 && macFnSelRegister != 0 && macFnObjcMsgSend != 0 && macRectBuf != 0;
+    }
+
+    static nint MacCls(string name) {
+        if (!MacEnsureObjc()) return 0;
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == 0) return 0;
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", macFnObjcGetClass, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    static nint MacSel(string name) {
+        if (!MacEnsureObjc()) return 0;
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == 0) return 0;
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", macFnSelRegister, p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    static nint MacNsStr(string text) {
+        nint cls = MacCls("NSString");
+        nint sel = MacSel("stringWithUTF8String:");
+        if (cls == 0 || sel == 0) return 0;
+        nint utf8 = Marshal.StringToHGlobalUtf8(text != null ? text : "");
+        if (utf8 == 0) return 0;
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, cls, sel, utf8);
+        } finally {
+            Marshal.FreeHGlobal(utf8);
+        }
+    }
+
+    static bool MacReadKvcRect(nint obj, string key, out double ox, out double oy, out double ow, out double oh) {
+        ox = 0.0; oy = 0.0; ow = 0.0; oh = 0.0;
+        if (obj == 0 || !MacEnsureObjc()) return false;
+        nint nsVal = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, obj, MacSel("valueForKey:"), MacNsStr(key));
+        if (nsVal == 0) return false;
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, nsVal, MacSel("getValue:size:"), macRectBuf, 32L);
+        Span<double> d = new Span<double>(macRectBuf, 4);
+        ox = d[0];
+        oy = d[1];
+        ow = d[2];
+        oh = d[3];
+        return true;
+    }
+
+    void MacApplyWindowRect(double x, double y, double w, double h) {
+        if (this.hwnd == 0 || !MacEnsureObjc() || w < 200.0 || h < 150.0) return;
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, this.hwnd, MacSel("setContentSize:"), w, h);
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, this.hwnd, MacSel("setFrameOrigin:"), x, y);
+        if (this.form != null && this.form.GetApp() != null) {
+            this.form.GetApp().RequestRedraw();
+        }
+    }
+
+    void MacToggleMaximize() {
+        if (this.hwnd == 0 || !MacEnsureObjc()) return;
+        if (!this.macMaximized) {
+            double fx = 0.0; double fy = 0.0; double fw = 0.0; double fh = 0.0;
+            if (MacReadKvcRect(this.hwnd, "frame", out fx, out fy, out fw, out fh) && fw >= 200.0 && fh >= 150.0) {
+                this.macSavedX = fx;
+                this.macSavedY = fy;
+                this.macSavedW = fw;
+                this.macSavedH = fh;
+                this.macHasSavedFrame = true;
+            }
+            nint screen = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, this.hwnd, MacSel("screen"));
+            if (screen == 0) {
+                nint screenCls = MacCls("NSScreen");
+                if (screenCls != 0) {
+                    screen = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, screenCls, MacSel("mainScreen"));
+                }
+            }
+            if (screen != 0) {
+                double vx = 0.0; double vy = 0.0; double vw = 0.0; double vh = 0.0;
+                if (MacReadKvcRect(screen, "visibleFrame", out vx, out vy, out vw, out vh) && vw >= 400.0 && vh >= 300.0) {
+                    this.macMaximized = true;
+                    MacApplyWindowRect(vx, vy, vw, vh);
+                }
+            }
+        } else {
+            this.macMaximized = false;
+            double rx = this.macHasSavedFrame ? this.macSavedX : 120.0;
+            double ry = this.macHasSavedFrame ? this.macSavedY : 120.0;
+            double rw = this.macHasSavedFrame ? this.macSavedW : 1360.0;
+            double rh = this.macHasSavedFrame ? this.macSavedH : 860.0;
+            MacApplyWindowRect(rx, ry, rw, rh);
+        }
+    }
+    #endif
+
+    void ToggleMaximizeWindow() {
+        if (this.win == null) return;
+        #if MACOS
+        MacToggleMaximize();
+        #else
+        this.win.ToggleMaximize();
+        #endif
+    }
+
+    public void NotifyWindowState() {
+        if (this.win == null) return;
+        bool isMax = IsWindowMaximized();
+        this.lastMaximized = isMax;
+        string val = isMax ? "true" : "false";
+        string script = "window.__zan_event_dispatch && window.__zan_event_dispatch('window_state_changed', { isMaximized: " + val + " });";
+        this.webViewBox.View().EvalAsync(script);
+    }
+
+    void PollMessages() {
+        if (this.win != null) {
+            bool currMax = IsWindowMaximized();
+            if (currMax != this.lastMaximized) {
+                this.lastMaximized = currMax;
+                NotifyWindowState();
+            }
+        }
+
+        // 开发模式：前端磁盘资产有变化时自动刷新页面（保存即生效，无需重打包重编译）
+        WebServer.PollDevReload(this.webViewBox);
+        PollPicker();
+        WebView view = this.webViewBox.View();
+        long start = Environment.TickCount64;
+        for (int n = 0; n < 16 && view.MessagePending() > 0; n++) {
+            string msg = view.TakeMessage();
+            if (msg != null && msg.Length > 0) {
+                HandleIncomingMessage(msg);
+            }
+            if (Environment.TickCount64 - start >= 4) break;
+        }
+        FlushPendingEvents();
+    }
+
+    void HandleIncomingMessage(string raw) {
+        if (raw == null || raw.Length == 0) return;
+
+        // WebView.TakeMessage() 统一返回 "<handler>\t<body>" 格式（如 "zan\t{...}"），
+        // 必须剥离前缀后再解析 JSON，否则 macOS/Linux 上所有原生 RPC 都会解析失败。
+        string json = raw;
+        int tabIdx = json.IndexOf('\t');
+        if (tabIdx >= 0) {
+            string prefix = json.Substring(0, tabIdx);
+            if (!prefix.Contains("{")) {
+                json = json.Substring(tabIdx + 1);
+            }
+        }
+        if (json.Length == 0) return;
+
+        // 仅处理明确为窗口控制类型的原生指令，避免业务 RPC 误判
+        if (json.Contains("\"type\":\"window\"") || json.Contains("\"type\": \"window\"")) {
+            HandleWindowAction(json);
+            return;
+        }
+
+        // 解析标准 RPC 调用: {"id": 123, "method": "...", "params": ...}
+        JsonValue reqDoc = null;
+        try {
+            reqDoc = JsonValue.ParseLenient(json);
+        } catch (Exception ex) {
+            reqDoc = null;
+        }
+        if (reqDoc != null && reqDoc.IsObject() && reqDoc.Has("id") && reqDoc.Has("method")) {
+            string idStr = reqDoc.Str("id", "0");
+            string method = reqDoc.Str("method", "");
+            string paramPayload = "";
+            JsonValue pVal = reqDoc.Get("params");
+            if (pVal != null && !pVal.IsNull()) {
+                paramPayload = pVal.IsString() ? pVal.AsString("") : pVal.ToJson();
+            }
+
+            string resultJson = "null";
+            if (handlers.ContainsKey(method)) {
+                try {
+                    resultJson = handlers[method](paramPayload);
+                } catch (Exception ex) {
+                    JsonValue errObj = JsonValue.NewObject();
+                    errObj.PutStr("error", ex.Message);
+                    resultJson = errObj.ToJson();
+                }
+            }
+
+            string safeJsStr = EscapeForJsString(resultJson);
+            string responseJs = "window.__zan_rpc_resolve && window.__zan_rpc_resolve(" + idStr + ", JSON.parse(\"" + safeJsStr + "\"));";
+            this.webViewBox.View().EvalAsync(responseJs);
+        }
+    }
+
+    public static string EscapeForJsString(string s) {
+        if (s == null) return "null";
+        return s.Replace("\\", "\\\\")
+                .Replace("\"", "\\\"")
+                .Replace("\n", "\\n")
+                .Replace("\r", "\\r")
+                .Replace("\t", "\\t");
+    }
+
+    void HandleWindowAction(string json) {
+        if (this.win == null) return;
+
+        #if WINDOWS
+        // Register only after the page can answer. Never wait for JavaScript on the UI thread.
+        if (json.Contains("\"guardClose\"")) {
+            if (!closeGuardReady) {
+                this.form.GetApp().OnCloseGuard(() => {
+                    if (this.closeApproved) return true;
+                    this.EmitEvent("window_close_requested", "{}");
+                    return false;
+                });
+                closeGuardReady = true;
+            }
+            return;
+        }
+        #endif
+
+        // 拖拽窗口
+        if (json.Contains("\"drag\"")) {
+            #if WINDOWS
+            if (this.hwnd != 0) {
+                ReleaseCapture();
+                SendMessageW(this.hwnd, 0x00A1, 2, 0);  // WM_NCLBUTTONDOWN
+            }
+            #else
+            this.win.StartWindowDrag();
+            #endif
+            return;
+        }
+
+        // 最小化
+        if (json.Contains("\"minimize\"")) {
+            this.win.Minimize();
+            NotifyWindowState();
+            return;
+        }
+
+        // 显式最大化
+        if (json.Contains("\"maximize\"")) {
+            if (!IsWindowMaximized()) {
+                ToggleMaximizeWindow();
+            }
+            NotifyWindowState();
+            return;
+        }
+
+        // 显式还原
+        if (json.Contains("\"restore\"")) {
+            if (IsWindowMaximized()) {
+                ToggleMaximizeWindow();
+            }
+            NotifyWindowState();
+            return;
+        }
+
+        // 最大化/还原切换
+        if (json.Contains("\"toggleMaximize\"")) {
+            ToggleMaximizeWindow();
+            NotifyWindowState();
+            return;
+        }
+
+        // 请求关闭窗口（触发优雅退出生命周期）
+        if (json.Contains("\"close\"")) {
+            if (this.win != null) {
+                closeApproved = json.Contains("\"approved\":true");
+                this.win.Close();
+            }
+            return;
+        }
+
+        // 获取窗口状态
+        if (json.Contains("\"isMaximized\"")) {
+            NotifyWindowState();
+            return;
+        }
+    }
+
+    public void Register(string method, BridgeHandler handler) {
+        handlers[method] = handler;
+    }
+
+    public bool HasHandler(string method) {
+        return handlers.ContainsKey(method);
+    }
+
+    public string ExecuteHandler(string method, string payload) {
+        if (handlers.ContainsKey(method)) {
+            return handlers[method](payload);
+        }
+        return "null";
+    }
+
+    void FlushPendingEvents() {
+        // Swap queues in O(1). Never hold the producer lock while invoking WebView.
+        if (drainingNames == null) {
+            lock (eventQueueLock) {
+                if (pendingEventNames.Count == 0) return;
+                drainingNames = pendingEventNames;
+                drainingPayloads = pendingEventPayloads;
+                pendingEventNames = new List<string>();
+                pendingEventPayloads = new List<string>();
+                nextEvent = 0;
+            }
+        }
+        long start = Environment.TickCount64;
+        for (int n = 0; n < 32 && nextEvent < drainingNames.Count; n++) {
+            int i = nextEvent++;
+            EmitEvent(drainingNames[i], drainingPayloads[i]);
+            drainingPayloads[i] = "";
+            if (Environment.TickCount64 - start >= 4) break;
+        }
+        if (nextEvent >= drainingNames.Count) {
+            drainingNames = null;
+            drainingPayloads = null;
+        }
+    }
+
+    public void EmitEvent(string eventName, string dataJson) {
+        if (this.webViewBox == null) return;
+        string safeJsStr = EscapeForJsString(dataJson);
+        string js = "window.__zan_event_dispatch && window.__zan_event_dispatch(\"" + eventName + "\", JSON.parse(\"" + safeJsStr + "\"));";
+        this.webViewBox.View().EvalAsync(js);
+    }
+
+    public static void Broadcast(string eventName, string dataJson) {
+        lock (eventQueueLock) {
+            pendingEventNames.Add(eventName);
+            pendingEventPayloads.Add(dataJson != null ? dataJson : "null");
+        }
+    }
+}

@@ -1,0 +1,502 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+using System.Collections.Generic;
+
+public class ExecResult {
+    public int exitCode;
+    public string stdout;
+    public string stderr;
+    public bool timedOut;
+    public long durationMs;
+
+    public ExecResult(int exitCode, string stdout, string stderr, bool timedOut, long durationMs) {
+        this.exitCode = exitCode;
+        this.stdout = stdout;
+        this.stderr = stderr;
+        this.timedOut = timedOut;
+        this.durationMs = durationMs;
+    }
+
+    public bool IsSuccess() {
+        return !this.timedOut && this.exitCode == 0;
+    }
+
+    internal bool WorkspaceBlocked() {
+        return this.exitCode == -3 && (this.stderr == SafeExec.ProbeBusy || this.stderr == SafeExec.RecoveryRequired);
+    }
+
+    public string Summarize() {
+        if (this.timedOut) {
+            string note = this.stderr + " (" + this.durationMs + "ms)";
+            if (this.stdout != null && this.stdout.Length > 0) note += "\n" + this.stdout;
+            return note;
+        }
+        string summary = "ExitCode: " + this.exitCode + " (" + this.durationMs + "ms)";
+        if (this.stderr != null && this.stderr.Length > 0) {
+            summary += "\n[STDERR]\n" + this.stderr;
+        }
+        if (this.stdout != null && this.stdout.Length > 0) {
+            summary += "\n[STDOUT]\n" + this.stdout;
+        }
+        return summary;
+    }
+}
+
+public delegate void OutputChunkHandler(string chunk);
+
+public class SafeExec {
+    // Only the operation that created a directory owns it. Never sweep the workspace.
+    internal static string CreateToolDirectory() {
+        string temp = Path.GetTempPath();
+        if (temp == null || !Path.IsPathRooted(temp)) throw new IOException("系统临时目录不可用");
+        string dir = Path.Combine(temp, "zan-agent-" + Guid.New());
+        if (Directory.ExistsOnDisk(dir) || File.Exists(dir) || Pal.FileSystem.IsReparsePoint(dir)) throw new IOException("临时目录冲突");
+        Directory.CreateDirectory(dir);
+        if (!Directory.ExistsOnDisk(dir) || Pal.FileSystem.IsReparsePoint(dir)) throw new IOException("无法创建独立临时目录");
+        return dir;
+    }
+
+    internal static bool ReleaseToolDirectory(string dir, bool waitForExit = false) {
+        // Windows may report the DAP exit before the image mapping is released.
+        // Retry only the owned directory and recheck the boundary on every attempt.
+        int delay = 20;
+        while (true) {
+            if (dir == null || !dir.StartsWith(Path.Combine(Path.GetTempPath(), "zan-agent-")) ||
+                Path.Combine(Path.GetTempPath(), Path.GetFileName(dir)) != dir || Pal.FileSystem.IsReparsePoint(dir)) return false;
+            if (!Directory.ExistsOnDisk(dir) || Directory.DeleteRecursive(dir)) return true;
+            if (!waitForExit || delay > 320) break;
+            Thread.Sleep(delay);
+            delay = delay * 2;
+        }
+        Console.WriteLine("[ZanAgent] 临时文件仍被占用 " + dir);
+        return false;
+    }
+
+    public const int DEFAULT_TIMEOUT_MS = 30000;
+    public const int MAX_OUTPUT_LINES = 60;
+    public static bool abortRequested = false;
+    internal static bool retainAbortSignal = false;
+    public static OutputChunkHandler OnOutputChunk = null;
+    internal static object vfsProbeLock = new object();
+
+    // vfsProbeLock serializes staging. Preview only shares the short admission
+    // step, never the command, restore, or editor Gate.
+    private static object previewLock = new object();
+    private static string probeRoot = "";
+    private static long probeThread;
+    internal const string ProbeBusy = "{\"ok\":false,\"busy\":true,\"agentActive\":true,\"error\":\"Agent 正在临时验证本工程，请在验证结束后重试\"}";
+    internal const string RecoveryRequired = "{\"ok\":false,\"pendingSave\":true,\"error\":\"工程有未完成的保存，请先按 Ctrl+Q 处理未完成的保存\"}";
+
+    private static string WorkspaceKey(string root) {
+        string key = LspClient.NormalizePath(Path.GetFullPath(root));
+        #if WINDOWS
+        return key.ToLower();
+        #else
+        return key;
+        #endif
+    }
+
+    internal static string WorkspaceBlock(string root, bool command = false) {
+        if (root == null || root.Length == 0) root = ".";
+        lock (previewLock) {
+            return WorkspaceBlockLocked(root, command);
+        }
+    }
+
+    private static string WorkspaceBlockLocked(string root, bool command) {
+        if (probeRoot.Length > 0 && probeRoot == WorkspaceKey(root)) {
+            if (command && probeThread == Thread.CurrentId()) return "";
+            return ProbeBusy;
+        }
+        if (!EditorSaveBatch.Pending(root)) return "";
+        return EditorSaveBatch.AgentActive(root) ? ProbeBusy : RecoveryRequired;
+    }
+
+    internal static string Preview(MemVfs draft, string path, out string text) {
+        text = null;
+        lock (previewLock) {
+            string blocked = WorkspaceBlockLocked(draft.rootPath, false);
+            if (blocked.Length > 0) return blocked;
+            // Only project drafts may be previewed. Worker reads take vfsProbeLock.
+            if (draft.trackOriginals) return ProbeBusy;
+            text = draft.ReadText(path);
+            return "";
+        }
+    }
+
+    // Both calls run inside vfsProbeLock. Nested UI probes use the owner's
+    // already staged files and have no draft of their own.
+    internal static VfsStagedBackup StageProbe(MemVfs vfs) {
+        if (vfs == null || !vfs.HasPendingChanges()) return null;
+        lock (previewLock) {
+            if (probeRoot.Length > 0) throw new IOException("已有临时验证正在运行");
+            probeRoot = WorkspaceKey(vfs.rootPath);
+            probeThread = Thread.CurrentId();
+        }
+        VfsStagedBackup staged = null;
+        try {
+            staged = vfs.StageToDiskForProbe();
+            return staged;
+        } finally {
+            if (staged == null) { lock (previewLock) { probeRoot = ""; } }
+        }
+    }
+
+    internal static void RestoreProbe(MemVfs vfs, VfsStagedBackup backup) {
+        if (backup == null) return;
+        try { vfs.RestoreAfterProbe(backup); }
+        finally { lock (previewLock) { probeRoot = ""; } }
+    }
+
+    // Session counters only. Never collect arguments, command text or paths here.
+    private static object statsLock = new object();
+    private static int active = 0;
+    private static int peak = 0;
+    private static int finished = 0;
+    private static int cancelledCount = 0;
+    private static int timeoutCount = 0;
+    private static int failedCount = 0;
+    private static long totalMs = 0;
+    private static long totalBytes = 0;
+
+    internal static string CommandStatsJson() {
+        lock (statsLock) {
+            return "{\"active\":" + active + ",\"peak\":" + peak + ",\"finished\":" + finished +
+                ",\"cancelled\":" + cancelledCount + ",\"timeouts\":" + timeoutCount + ",\"failed\":" + failedCount +
+                ",\"durationMs\":" + totalMs + ",\"bytes\":" + totalBytes + "}";
+        }
+    }
+
+    // 跨平台空设备路径：Windows 为 nul，macOS/Linux 为 /dev/null
+    public static string NullDevice() {
+        #if WINDOWS
+        return "nul";
+        #else
+        return "/dev/null";
+        #endif
+    }
+
+    // 参数化安全执行：消除 Shell 引号与转义灾难
+    public static ExecResult Run(string program, List<string> args, string workDir, int timeoutMs) {
+        return RunInternal(program, args, workDir, timeoutMs, OnOutputChunk, true);
+    }
+
+    // 带独立流式回调参数的执行重载：避免并发场景改写全局静态 OnOutputChunk 导致竞态
+    public static ExecResult Run(string program, List<string> args, string workDir, int timeoutMs, OutputChunkHandler chunkHandler) {
+        return RunInternal(program, args, workDir, timeoutMs, chunkHandler, false);
+    }
+
+    private static ExecResult RunInternal(string program, List<string> args, string workDir, int timeoutMs, OutputChunkHandler chunkHandler, bool terminal) {
+        if (timeoutMs <= 0) timeoutMs = DEFAULT_TIMEOUT_MS;
+        long startMs = Environment.TickCount64;
+
+        string resolvedProg = program != null ? program.Trim() : "";
+        if (resolvedProg == "zanc") {
+            resolvedProg = ZanSdkLocator.ResolveZancPath();
+        }
+
+        // 构造标准化命令行
+        string fullCmd = EscapeArgument(resolvedProg);
+        if (args != null) {
+            for (int i = 0; i < args.Count; i++) {
+                fullCmd += " " + EscapeArgument(args[i]);
+            }
+        }
+
+        return Capture(fullCmd, workDir, startMs, timeoutMs, chunkHandler, terminal);
+    }
+
+    // A read may stop in the middle of a UTF-8 code point, even for short writes.
+    private static int CompleteBytes(string data) {
+        int at = data.Length - 1;
+        if (at < 0 || (data[at] & 128) == 0) return data.Length;
+        while (at > 0 && at > data.Length - 4 && (data[at] & 192) == 128) at--;
+        int lead = data[at] & 255;
+        int width = lead >= 240 ? 4 : (lead >= 224 ? 3 : (lead >= 192 ? 2 : 1));
+        return data.Length - at < width ? at : data.Length;
+    }
+
+    // Use the SDK's job / process group so a silent command can be interrupted.
+    // The shell retains support for saved build && run gates and stdin stays closed.
+    private static ExecResult Capture(string command, string cwd, long startMs, int timeoutMs, OutputChunkHandler handler, bool terminal, CancellationToken token = null, TaskCheckRun checks = null) {
+        if (token != null ? token.IsCancellationRequested : abortRequested) {
+            if (token == null && !retainAbortSignal) abortRequested = false;
+            return new ExecResult(-999, "", "Command aborted by user.", true, 0);
+        }
+        ProcessSpawn child = null;
+        long bytes = 0;
+        bool cancelled = false;
+        bool expired = false;
+        bool success = false;
+        lock (statsLock) {
+            active++;
+            if (active > peak) peak = active;
+        }
+        try {
+            #if WINDOWS
+            child = ProcessSpawn.SpawnCommandProcessor(command + " < nul", cwd, true);
+            #else
+            List<string> shell = new List<string>();
+            shell.Add("-c");
+            shell.Add("exec </dev/null; " + command);
+            child = ProcessSpawn.SpawnManaged("/bin/sh", shell, cwd);
+            #endif
+            if (child == null) return new ExecResult(-1, "", "Failed to start managed command", false, Environment.TickCount64 - startMs);
+            string head = "";
+            string tail = "";
+            string pending = "";
+            string carry = "";
+            int sent = 0;
+            int code = -1;
+            long lastFlush = startMs;
+            bool clipped = false;
+            bool waitFailed = false;
+            while (true) {
+                long now = Environment.TickCount64;
+                if (!child.HasExitCode()) {
+                    cancelled = token != null ? token.IsCancellationRequested : abortRequested;
+                    expired = now - startMs >= timeoutMs;
+                    if (cancelled || expired) {
+                        child.Kill();
+                        code = child.WaitExitCode(1500);
+                        if (!child.HasExitCode()) { waitFailed = true; break; }
+                    }
+                }
+                string raw = child.ReadAvailable(8192);
+                if (raw.Length > 0) {
+                    bytes += raw.Length;
+                    string data = carry + raw;
+                    int end = CompleteBytes(data);
+                    carry = end < data.Length ? data.Substring(end) : "";
+                    string chunk = end < data.Length ? data.Substring(0, end) : data;
+                    // SSE consumers need all complete bytes independently of the preview limit.
+                    if (!terminal && handler != null && chunk.Length > 0) handler(chunk);
+                    pending += checks == null ? chunk : checks.Filter(chunk, false);
+                } else if (child.HasExitCode()) {
+                    break; // The pipe is empty after exit, including output buffered during the wait.
+                } else {
+                    long remaining = timeoutMs - (now - startMs);
+                    int waitMs = remaining > 20 ? 20 : (int)remaining;
+                    if (waitMs < 1) continue;
+                    code = child.WaitExitCode(waitMs);
+                    if (!child.HasExitCode() && code != -258) { waitFailed = true; break; }
+                }
+                if (pending.Length == 0 || (pending.Length < 8192 && now - lastFlush < 80)) continue;
+                if (terminal && handler != null && sent < 65536) {
+                    handler(pending);
+                    sent += pending.Length;
+                    if (sent >= 65536) handler("\n[实时输出已限流，最终诊断保留末尾]\n");
+                }
+                if (head.Length < 8192) head += pending;
+                else tail += pending;
+                if (tail.Length > 57344) {
+                    int cut = tail.Length - 49152;
+                    while (cut < tail.Length && (tail[cut] & 192) == 128) cut++;
+                    tail = tail.Substring(cut);
+                    clipped = true;
+                }
+                pending = "";
+                lastFlush = now;
+            }
+            if (checks != null) pending += checks.Filter("", true);
+            if (waitFailed) child.Kill();
+            bool closed = child.Close();
+            child = null;
+            long elapsed = Environment.TickCount64 - startMs;
+            if (terminal && handler != null && sent < 65536 && pending.Length > 0) handler(pending);
+            string output = DistillOutput(head + (clipped ? "\n... [TRUNCATED BYTES] ...\n" : "") + tail + pending);
+            string cleanup = closed && !waitFailed ? "" : " Managed process cleanup not confirmed.";
+            if (cancelled || (token != null ? token.IsCancellationRequested : abortRequested)) {
+                cancelled = true;
+                if (token == null && !retainAbortSignal) abortRequested = false;
+                return new ExecResult(-999, output, "Command aborted by user." + cleanup, true, elapsed);
+            }
+            if (expired) return new ExecResult(-1, output, "Command timed out." + cleanup, true, elapsed);
+            if (cleanup.Length > 0) return new ExecResult(-1, output, cleanup.Trim(), false, elapsed);
+            success = code == 0;
+            return new ExecResult(code, output, "", false, elapsed);
+        } catch (Exception ex) {
+            return new ExecResult(-1, "", "Execution exception: " + ex.Message, false, Environment.TickCount64 - startMs);
+        } finally {
+            if (child != null) {
+                if (!child.HasExitCode()) { child.Kill(); child.WaitExitCode(1500); }
+                child.Close();
+            }
+            lock (statsLock) {
+                active--;
+                finished++;
+                totalMs += Environment.TickCount64 - startMs;
+                totalBytes += bytes;
+                if (cancelled) cancelledCount++;
+                else if (expired) timeoutCount++;
+                else if (!success) failedCount++;
+            }
+        }
+    }
+
+    // 判定门禁命令是否仅属于"弱检查"(仅语法/版本/git状态，不含可执行行为验证)
+    public static bool IsWeakProbeCommand(string commandLine) {
+        if (commandLine == null) return true;
+        string low = commandLine.Trim().ToLower();
+        if (low.Length == 0) return true;
+        if (low == "echo" || low.StartsWith("echo ")) return true;
+        if (low == "git status" || low.StartsWith("git status ")) return true;
+        if (low == "git diff" || low.StartsWith("git diff ")) return true;
+        string cmd = low.Replace("\\", "/").Replace("\"", "");
+        if ((cmd.StartsWith("zanc ") || cmd.StartsWith("zanc.exe ") || cmd.Contains("/zanc ") || cmd.Contains("/zanc.exe ")) &&
+            !cmd.Contains("&&") && !cmd.Contains("--run")) return true;
+        if (low.Contains("--gen-meta") || low.Contains("--dump-ast") || low.Contains("--check-only")) return true;
+        if (low.Contains("--version") || low == "go version") return true;
+        return false;
+    }
+
+    // 原子落盘提交：与 VFS 探针暂存互斥，杜绝并发 Worker 落盘/回滚交叉污染
+    public static int CommitVfsAtomic(MemVfs vfs) {
+        if (vfs == null) return 0;
+        lock (vfsProbeLock) {
+            return vfs.CommitToDisk();
+        }
+    }
+
+    // 执行门禁验证探针命令 (自动感知 MemVfs 脏页，验证前后零磁盘污染回滚，线程互斥安全)
+    public static ExecResult RunGateProbeWithVfs(string commandLine, string workDir, MemVfs vfs) {
+        lock (vfsProbeLock) {
+            string blocked = WorkspaceBlock(workDir, true);
+            if (blocked.Length > 0) return new ExecResult(-3, "", blocked, false, 0);
+            VfsStagedBackup backup = StageProbe(vfs);
+            try {
+                return RunGateProbe(commandLine, workDir);
+            } finally {
+                RestoreProbe(vfs, backup);
+            }
+        }
+    }
+
+    // 执行门禁验证探针命令 (通用多语言测试网关: zanc, npm test, pytest, cargo test, go test, 等)
+    internal static ExecResult TestCommand(string command, string root, CancellationToken token, TaskCheckRun checks = null) {
+        if (token == null && checks == null) return RunGateProbe(command, root);
+        string blocked = WorkspaceBlock(root, true);
+        if (blocked.Length > 0) return new ExecResult(-3, "", blocked, false, 0);
+        // Task-local cancellation and diagnostics cannot consume a worker abort or stream into another session.
+        return Capture(command, root, Environment.TickCount64, DEFAULT_TIMEOUT_MS, token == null ? OnOutputChunk : null, true, token, checks);
+    }
+
+    public static ExecResult RunGateProbe(string commandLine, string workDir) {
+        string blocked = WorkspaceBlock(workDir, true);
+        if (blocked.Length > 0) return new ExecResult(-3, "", blocked, false, 0);
+        if (commandLine == null || commandLine.Trim().Length == 0) {
+            return new ExecResult(0, "Empty probe (auto-pass)", "", false, 0);
+        }
+
+        long startMs = Environment.TickCount64;
+        string resolvedCmd = commandLine.Trim();
+        if (resolvedCmd == "zan_ui_test") {
+            string script = workDir + "/tests/ui_probe.txt";
+            LlmDriver driver = new LlmDriver(null, workDir);
+            string output = driver.RunUiTest(File.Exists(script) ? File.ReadAllText(script) : "");
+            JsonValue result = JsonValue.ParseLenient(output);
+            return new ExecResult(result != null && result.Bool("ok", false) ? 0 : 1, output, "", false, Environment.TickCount64 - startMs);
+        }
+
+        // 自动解析自研最新编译器 zanc 原生绝对路径，杜绝环境缺少 PATH 导致的虚假失败
+        if (resolvedCmd.StartsWith("zanc ") || resolvedCmd == "zanc") {
+            string zancPath = ZanSdkLocator.ResolveZancPath();
+            if (zancPath != "zanc") {
+                resolvedCmd = EscapeArgument(zancPath) + resolvedCmd.Substring(4);
+            }
+        }
+
+        // Recognize the IDE's compile-and-run template even in saved task ledgers.
+        // Resolve production inputs only after the VFS has been staged.
+        int chain = resolvedCmd.IndexOf(" && bin/");
+        if (chain > 0 && (resolvedCmd.StartsWith("zanc ") || resolvedCmd.StartsWith(EscapeArgument(ZanSdkLocator.ResolveZancPath()) + " "))) {
+            string executable = resolvedCmd.Substring(chain + 4);
+            string build = resolvedCmd.Substring(0, chain);
+            if (build.EndsWith(" -o " + executable) && !executable.Contains(" ") && !executable.Contains("..") &&
+                EscapeArgument(executable) == executable && !build.Contains("&&")) {
+                string test = build.Contains(" tests/TestApp.zan --auto-stdlib") ? "tests/TestApp.zan" :
+                    (build.Contains(" tests/verify_phase_all.zan --auto-stdlib") ? "tests/verify_phase_all.zan" : "");
+                if (test.Length > 0) {
+                    string sourcePath = (workDir == null || workDir.Length == 0 ? "." : workDir) + "/" + test;
+                    if (File.Exists(sourcePath)) {
+                        string extra = RunPublishService.TestSources(File.ReadAllText(sourcePath));
+                        if (extra == null) return new ExecResult(-2, "", "无效的 zan-test-source 声明 " + test, false, 0);
+                        build = build.Replace(" " + test + " --auto-stdlib", " " + test + extra + " --auto-stdlib");
+                    }
+                }
+                if (test.Length > 0 && (executable == "bin/tests" + ZanSdkLocator.ExeExt() || executable == "bin/verify_phase_all" + ZanSdkLocator.ExeExt())) {
+                    string dir = CreateToolDirectory();
+                    try {
+                        string output = EscapeArgument(Path.Combine(dir, Path.GetFileName(executable)));
+                        string isolated = build.Substring(0, build.Length - executable.Length) + output + " 2>&1 && " + output;
+                        return Capture(isolated, workDir, startMs, DEFAULT_TIMEOUT_MS, OnOutputChunk, true);
+                    } finally {
+                        ReleaseToolDirectory(dir);
+                    }
+                }
+                #if WINDOWS
+                executable = executable.Replace('/', '\\');
+                #endif
+                resolvedCmd = build + " 2>&1 && " + executable;
+            }
+        }
+
+        // 规范化旧版裸 --check / --gen-meta nul 为 zanc2 原生零落盘 --check-only，且严禁误伤 --check-only 与 --check-leaks
+        if (resolvedCmd.Contains(" --check ")) {
+            resolvedCmd = resolvedCmd.Replace(" --check ", " --check-only ");
+        }
+        if (resolvedCmd.EndsWith(" --check")) {
+            resolvedCmd = resolvedCmd.Substring(0, resolvedCmd.Length - 8) + " --check-only";
+        }
+        if (resolvedCmd.Contains(" --gen-meta nul ")) {
+            resolvedCmd = resolvedCmd.Replace(" --gen-meta nul ", " --check-only ");
+        }
+        if (resolvedCmd.EndsWith(" --gen-meta nul")) {
+            resolvedCmd = resolvedCmd.Substring(0, resolvedCmd.Length - 15) + " --check-only";
+        }
+
+        return Capture(resolvedCmd, workDir, startMs, DEFAULT_TIMEOUT_MS, OnOutputChunk, true);
+    }
+
+    // 参数安全转义：POSIX 采用单引号彻底隔离 Shell 元字符，Windows 转义双引号与控制字符
+    public static string EscapeArgument(string arg) {
+        if (arg == null || arg.Length == 0) return "\"\"";
+        #if WINDOWS
+        bool needQuote = arg.Contains(" ") || arg.Contains("\t") || arg.Contains("\"") ||
+                         arg.Contains("&") || arg.Contains("|") || arg.Contains("<") ||
+                         arg.Contains(">") || arg.Contains("^") || arg.Contains("%");
+        if (!needQuote) return arg;
+        return "\"" + arg.Replace("\"", "\\\"") + "\"";
+        #else
+        bool safeBare = true;
+        for (int i = 0; i < arg.Length; i++) {
+            char c = arg[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '/' || c == '.' ||
+                      c == '_' || c == '-' || c == ':' || c == '=' || c == '+' || c == '@';
+            if (!ok) {
+                safeBare = false;
+                break;
+            }
+        }
+        if (safeBare) return arg;
+        return "'" + arg.Replace("'", "'\\''") + "'";
+        #endif
+    }
+
+    // 语义防反刍：截断长日志，只保留前 5 行与后 50 行
+    public static string DistillOutput(string raw) {
+        if (raw == null) return "";
+        string norm = raw.Replace("\r\n", "\n").Replace("\r", "\n");
+        List<string> lines = norm.Split('\n');
+        if (lines.Count <= MAX_OUTPUT_LINES) return raw;
+
+        string result = "";
+        for (int i = 0; i < 5; i++) result += lines[i] + "\n";
+        result += "\n... [TRUNCATED " + (lines.Count - 55) + " LINES OF VERBOSE LOGS] ...\n\n";
+        for (int i = lines.Count - 50; i < lines.Count; i++) result += lines[i] + "\n";
+        return result;
+    }
+}

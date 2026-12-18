@@ -1,0 +1,143 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+
+// One invocation, one private stream tag. Only validated token spans are rewritten
+// in the build directory. Never interpolate source comments, paths or check names.
+internal sealed class TaskCheckRun {
+    private TaskCheckLinks links;
+    private List<int> lines;
+    private string helper = "ZanCheck" + Guid.New().Replace("-", "");
+    private string prefix;
+    private string carry = "";
+    private Dictionary<string, int> slots = new Dictionary<string, int>();
+    private Dictionary<int, bool> hits = new Dictionary<int, bool>();
+
+    private TaskTestInputs reads;
+    private int readCursor = 0;
+    internal TaskCheckRun(TaskCheckLinks checks, TaskTestInputs inputs = null) {
+        reads = inputs;
+        links = checks;
+        lines = checks.names.Keys;
+        lines.Sort();
+        prefix = "[" + helper + "-";
+    }
+
+    // The read wrapper receives the original call result, including when the
+    // call is nested in a marked assertion. Do not open any file a second time.
+    private void Copy(StringBuilder body, string source, int start, int end) {
+        while (reads != null && readCursor < reads.starts.Count && reads.starts[readCursor] < end) {
+            int left = reads.starts[readCursor];
+            int right = reads.ends[readCursor];
+            if (left < start || right > end) throw new IOException("测试资源读取范围重叠，请拆分判断条件");
+            body.Append(source.Substring(start, left - start)).Append(helper).Append(".Read").Append((200 + reads.slots[readCursor]).ToString());
+            body.Append("(").Append(source.Substring(left, right - left)).Append(")");
+            start = right;
+            readCursor++;
+        }
+        body.Append(source.Substring(start, end - start));
+    }
+
+    private void Method(StringBuilder methods, string slot, bool read) {
+        string type = read ? "string" : "bool";
+        methods.Append("private static bool s").Append(slot).Append(" = false; public static ").Append(type)
+            .Append(read ? " Read" : " Hit").Append(slot).Append("(").Append(type).Append(" value) { if (!s").Append(slot)
+            .Append(") { s").Append(slot).Append(" = true; Console.Write(\"").Append(prefix).Append(slot).Append("]\"); } return value; }\n");
+    }
+
+    // Keep the original number of lines. Evaluate an if condition once and return
+    // it unchanged. A direct assertion must return before its hit is recorded.
+    internal string Instrument(string source) {
+        StringBuilder body = new StringBuilder();
+        StringBuilder methods = new StringBuilder();
+        methods.Append("\nclass ").Append(helper).Append(" {\n");
+        int cursor = 0;
+        for (int i = 0; i < lines.Count; i++) {
+            int at = lines[i];
+            int start = links.starts[at];
+            int end = links.ends[at];
+            if (start < cursor || end <= start || end > source.Length) throw new IOException("无法确定断言范围，请核对第 " + at + " 行");
+            string slot = "" + (100 + i);
+            slots.Add(slot, at);
+            string call = helper + ".Hit" + slot;
+            Copy(body, source, cursor, start);
+            if (links.guards[at]) body.Append(call).Append("(");
+            else body.Append("{ ");
+            Copy(body, source, start, end);
+            if (links.guards[at]) body.Append(")");
+            else body.Append(" ").Append(call).Append("(true); }");
+            cursor = end;
+            Method(methods, slot, false);
+        }
+        Copy(body, source, cursor, source.Length);
+        if (reads != null) {
+            for (int i = 0; i < reads.resources.Count; i++) {
+                string slot = "" + (200 + i);
+                slots.Add(slot, -1 - i);
+                Method(methods, slot, true);
+            }
+        }
+        return body.Append(methods.ToString()).Append("}\n").ToString();
+    }
+
+    // Strip private receipts before output clipping, streaming or logging. Carry at
+    // most one partial receipt, even if the test prints a very long line.
+    internal string Filter(string chunk, bool final) {
+        string text = carry + chunk;
+        carry = "";
+        int width = prefix.Length + 4;
+        if (!final) {
+            int tail = text.LastIndexOf('[');
+            if (tail >= 0 && text.Length - tail < width) {
+                carry = text.Substring(tail);
+                text = text.Substring(0, tail);
+            }
+        }
+        int pos = text.IndexOf(prefix);
+        if (pos < 0) return text;
+        StringBuilder clean = new StringBuilder();
+        int cursor = 0;
+        while (pos >= 0 && pos + width <= text.Length) {
+            string slot = text.Substring(pos + prefix.Length, 3);
+            if (text[pos + width - 1] == ']' && slots.ContainsKey(slot)) {
+                int at = slots[slot];
+                if (!hits.ContainsKey(at)) hits.Add(at, true);
+                clean.Append(text.Substring(cursor, pos - cursor));
+                cursor = pos + width;
+            }
+            pos = text.IndexOf(prefix, pos + 1);
+        }
+        return clean.Append(text.Substring(cursor)).ToString();
+    }
+
+    private int reached = 0;
+    private string missingInput = "";
+    internal int Report(JsonValue row) {
+        int first = 0;
+        foreach (int at in lines) {
+            if (hits.ContainsKey(at)) reached++;
+            else if (first == 0) first = at;
+        }
+        if (lines.Count > 0) {
+            row.PutInt("checks", lines.Count);
+            row.PutInt("reached", reached);
+        }
+        if (reads != null && reads.resources.Count > 0) {
+            List<string> observed = new List<string>();
+            for (int i = 0; i < reads.resources.Count; i++) {
+                string path = reads.resources[i];
+                if (hits.ContainsKey(-1 - i)) observed.Add(path);
+                else if (first == 0) { missingInput = path; first = reads.firstRead[path]; }
+            }
+            if (observed.Count > 0) row.PutStr("readInputs", string.Join(",", observed));
+        }
+        return first;
+    }
+
+    internal string Missing(int at) {
+        if (missingInput.Length > 0) return "第 " + at + " 行，未确认读取 zan-test-input「" + missingInput + "」。请检查分支和提前返回。";
+        return "第 " + at + " 行，未确认执行 zan-check「" + links.names[at] + "」。已执行 " + reached + "/" + lines.Count + "。请检查分支、提前返回和测试输入。";
+    }
+}

@@ -1,0 +1,916 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+
+class VerifyPhaseAll {
+    static int passedCount = 0;
+    static int failedCount = 0;
+
+    static void Assert(bool condition, string testName, string errorDetail) {
+        if (condition) {
+            Console.WriteLine("[PASS] " + testName);
+            passedCount++;
+        } else {
+            Console.WriteLine("[FAIL] " + testName + " -> " + errorDetail);
+            failedCount++;
+        }
+    }
+
+    static void DeleteDirRecursive(string dir) {
+        if (!Directory.Exists(dir)) return;
+        try {
+            Directory.DeleteRecursive(dir);
+        } catch (Exception ex) {}
+        if (!Directory.Exists(dir)) return;
+        try {
+            List<string> files = Directory.GetFilesFiltered(dir, true);
+            for (int i = 0; i < files.Count; i++) {
+                string fn = files[i];
+                if (fn == "." || fn == "..") continue;
+                string f = dir == "." ? fn : dir + "/" + fn;
+                if (File.Exists(f)) File.Delete(f);
+            }
+            List<string> dirs = Directory.GetDirectoriesFiltered(dir, true);
+            for (int i = 0; i < dirs.Count; i++) {
+                string dn = dirs[i];
+                if (dn == "." || dn == "..") continue;
+                string d = dir == "." ? dn : dir + "/" + dn;
+                DeleteDirRecursive(d);
+            }
+            Directory.Delete(dir);
+        } catch (Exception ex) {}
+    }
+
+    public static void Main() {
+        Console.WriteLine("==================================================");
+        Console.WriteLine("   ZanAgent 生产级改造：真实闭环与端到端验证套件   ");
+        Console.WriteLine("==================================================");
+
+        TestBatchPatchSuccess();
+        TestBatchPatchAtomicityFailure();
+        TestSessionPersistenceAndRecovery();
+        TestTaskDagAndGateProbes();
+        TestZanSdkLocatorDynamicResolution();
+        TestPipelineFakeClosureElimination();
+        TestWorkbenchPathSafetyAndLspUri();
+        TestKnowledgeIndexAndAiAssistGround();
+        TestWave3WorkbenchStability();
+        TestWorkflowLoopClosure();
+        TestMonacoWebAssetsAndPublishConfig();
+        TestTokenMeteringAutopilotAndAcceptanceGates();
+        TestDeterministicEngineeringAndRoleTeam();
+
+        Console.WriteLine("\n==================================================");
+        Console.WriteLine("验证统计: " + passedCount + " 项通过, " + failedCount + " 项失败.");
+        Console.WriteLine("==================================================");
+
+        if (failedCount > 0) {
+            Environment.Exit(1);
+        }
+    }
+
+    // 1. 多文件原子补丁成功用例
+    static void TestBatchPatchSuccess() {
+        Console.WriteLine("\n--- [测试组 1] 多文件原子批量置换成功场景 ---");
+        string tempRoot = "test_vfs_batch";
+        DeleteDirRecursive(tempRoot);
+        Directory.CreateDirectory(tempRoot);
+
+        try {
+            MemVfs vfs = new MemVfs(tempRoot);
+            vfs.WriteText("src/A.zan", "public class A {\n    public int x = 1;\n}\n");
+            vfs.WriteText("src/B.zan", "public class B {\n    public int y = 2;\n}\n");
+
+            List<FilePatchItem> patches = new List<FilePatchItem>();
+            patches.Add(new FilePatchItem("src/A.zan", "public int x = 1;", "public int x = 100;", "", 0, 0, false));
+            patches.Add(new FilePatchItem("src/B.zan", "public int y = 2;", "public int y = 200;", "", 0, 0, false));
+
+            BatchPatchResult res = ChunkPatch.ApplyBatchPatch(vfs, patches);
+            Assert(res.success, "ApplyBatchPatch 整体执行成功", res.error);
+            Assert(res.appliedCount == 2, "成功置换项数应为 2", "实际: " + res.appliedCount);
+
+            string aContent = vfs.ReadText("src/A.zan");
+            string bContent = vfs.ReadText("src/B.zan");
+
+            Assert(aContent != null && aContent.Contains("public int x = 100;"), "A.zan 包含置换后的内容", aContent);
+            Assert(bContent != null && bContent.Contains("public int y = 200;"), "B.zan 包含置换后的内容", bContent);
+        } finally {
+            DeleteDirRecursive(tempRoot);
+        }
+    }
+
+    // 2. 多文件原子补丁失败熔断与零脏页回滚
+    static void TestBatchPatchAtomicityFailure() {
+        Console.WriteLine("\n--- [测试组 2] 多文件补丁失败零脏页污染强隔离场景 ---");
+        string tempRoot = "test_vfs_batch_fail";
+        DeleteDirRecursive(tempRoot);
+        Directory.CreateDirectory(tempRoot);
+
+        try {
+            MemVfs vfs = new MemVfs(tempRoot);
+            string originalA = "public class A {\n    public int x = 1;\n}\n";
+            vfs.WriteText("src/A.zan", originalA);
+
+            List<FilePatchItem> patches = new List<FilePatchItem>();
+            // 补丁 1 有效
+            patches.Add(new FilePatchItem("src/A.zan", "public int x = 1;", "public int x = 999;", "", 0, 0, false));
+            // 补丁 2 无效：检索块不存在
+            patches.Add(new FilePatchItem("src/A.zan", "NON_EXISTENT_SEARCH_BLOCK", "something", "", 0, 0, false));
+
+            BatchPatchResult res = ChunkPatch.ApplyBatchPatch(vfs, patches);
+            Assert(!res.success, "含有错误补丁时 ApplyBatchPatch 应返回失败", "意外返回成功");
+            Assert(res.failedPath.Contains("src/A.zan"), "错误路径应定位在 src/A.zan", res.failedPath);
+
+            // 核心验证：A.zan 在 VFS 中必须保持原始状态，绝对不可有中间脏数据
+            string aContent = vfs.ReadText("src/A.zan");
+            Assert(aContent == originalA, "失败熔断时 A.zan 必须零脏页修改", "A.zan 已被部分修改: " + aContent);
+        } finally {
+            DeleteDirRecursive(tempRoot);
+        }
+    }
+
+    // 3. 会话历史持久化 (WAL + JSONL) 与冷重启还原
+    static void TestSessionPersistenceAndRecovery() {
+        Console.WriteLine("\n--- [测试组 3] 会话 WAL + JSONL 磁盘持久化与冷重启还原 ---");
+        string tempProj = "test_proj_sessions";
+        DeleteDirRecursive(tempProj);
+        Directory.CreateDirectory(tempProj);
+
+        try {
+            // 步骤一：创建工程实例并添加会话与消息
+            ProjectInstance proj1 = new ProjectInstance("p1", "TestProj", tempProj);
+            SessionRecord sess = proj1.CreateSession("端到端测试会话", 0);
+            string sessId = sess.id;
+
+            TaskContext ctx1 = proj1.GetSessionContext(sessId);
+            ctx1.AddEntry("user", "帮我实现真实门禁与会话持久化", "");
+            ctx1.AddEntry("tool", "{\"status\":\"ok\",\"tool\":\"batch_patch\"}", "batch_patch");
+            ctx1.AddEntry("agent", "门禁已全部替换为 zanc 语法检查，会话落盘正常。", "");
+
+            // 验证磁盘物理文件是否真实产生
+            string walPath = tempProj + "/.zan/sessions.wal";
+            string jsonlPath = tempProj + "/.zan/sessions/" + sessId + ".jsonl";
+
+            Assert(File.Exists(walPath), "sessions.wal 索引文件真实写入磁盘", walPath);
+            Assert(File.Exists(jsonlPath), "会话 jsonl 日志文件真实写入磁盘", jsonlPath);
+
+            string walContent = File.ReadAllText(walPath);
+            Assert(walContent.Contains(sessId), "sessions.wal 包含创建的会话 ID", walContent);
+
+            string jsonlContent = File.ReadAllText(jsonlPath);
+            Assert(jsonlContent.Contains("帮我实现真实门禁"), "jsonl 包含用户消息", jsonlContent);
+            Assert(jsonlContent.Contains("batch_patch"), "jsonl 包含工具调用结果", jsonlContent);
+
+            // 步骤二：模拟进程冷重启（创建全新的 ProjectInstance 实例，不共享任何内存对象）
+            ProjectInstance proj2 = new ProjectInstance("p1", "TestProj", tempProj);
+
+            Assert(proj2.sessions.Count > 0, "冷重启后 sessions 列表成功从 WAL 恢复", "count=" + proj2.sessions.Count);
+
+            bool foundSess = false;
+            for (int i = 0; i < proj2.sessions.Count; i++) {
+                if (proj2.sessions[i].id == sessId) {
+                    foundSess = true;
+                    break;
+                }
+            }
+            Assert(foundSess, "冷重启后包含原会话 ID: " + sessId, "未找到目标会话");
+
+            TaskContext ctx2 = proj2.GetSessionContext(sessId);
+            Assert(ctx2 != null, "冷重启后会话上下文非空", "null");
+            // 初始消息(1) + 添加消息(3) = 4 条
+            Assert(ctx2.entries.Count >= 4, "冷重启后对话历史条目无损复原 (Count >= 4)", "count=" + (ctx2 != null ? ctx2.entries.Count : 0));
+
+            bool hasUserMsg = false;
+            bool hasToolMsg = false;
+            for (int i = 0; i < ctx2.entries.Count; i++) {
+                if (ctx2.entries[i].content != null && ctx2.entries[i].content.Contains("帮我实现真实门禁")) hasUserMsg = true;
+                if (ctx2.entries[i].toolName == "batch_patch") hasToolMsg = true;
+            }
+            Assert(hasUserMsg && hasToolMsg, "冷重启后用户与工具调用条目内容精确匹配", "条目未能完整回放");
+        } finally {
+            DeleteDirRecursive(tempProj);
+        }
+    }
+
+    // 4. 任务拓扑真实门禁与 DAG 状态流转
+    static void TestTaskDagAndGateProbes() {
+        Console.WriteLine("\n--- [测试组 4] 真实门禁探针与 DAG 拓扑状态机 ---");
+        string tempProj = "test_proj_dag";
+        DeleteDirRecursive(tempProj);
+        Directory.CreateDirectory(tempProj);
+
+        try {
+            ProjectInstance proj = new ProjectInstance("p_dag", "DagProj", tempProj);
+            Assert(proj.ledger.GetAllTasks().Count == 0 && !File.Exists(tempProj + "/TASKS.md"), "打开工程不预填任务", "unexpected plan");
+            proj.ledger.RegisterTask(1, 0, "检查源码", "zanc src --check-only", "");
+            proj.ledger.RegisterTask(2, 1, "构建项目", "zanc src -o bin/App", "1");
+            proj.scheduler.RefreshDag();
+            List<TaskRecord> tasks = proj.ledger.GetAllTasks();
+
+            Assert(tasks.Count == 2, "显式注册两项任务", "tasks=" + tasks.Count);
+
+            int echoProbeCount = 0;
+            int fakePassProbeCount = 0;
+            int nonzeroInitialProgressCount = 0;
+
+            for (int i = 0; i < tasks.Count; i++) {
+                TaskRecord t = tasks[i];
+                if (t.probeCommand != null && t.probeCommand.Contains("echo ")) {
+                    echoProbeCount++;
+                }
+                if (t.probeCommand != null && (t.probeCommand.Contains("|| exit 0") || t.probeCommand.Contains("|| true"))) {
+                    fakePassProbeCount++;
+                }
+                // 未完成的任务不允许有虚假的初始进度
+                if (t.state != 3 && t.progress > 0) {
+                    nonzeroInitialProgressCount++;
+                }
+            }
+
+            Assert(echoProbeCount == 0, "全量消除 echo xxx_ready 虚假门禁探针 (0 发现)", "仍存在 echo 探针数: " + echoProbeCount);
+            Assert(fakePassProbeCount == 0, "全量消除 || exit 0 / || true 假通过探针 (0 发现)", "仍存在 fake-pass 探针数: " + fakePassProbeCount);
+            Assert(nonzeroInitialProgressCount == 0, "清除所有未完成任务的虚假初始进度 (全部为 0%)", "虚假进度任务数: " + nonzeroInitialProgressCount);
+
+            // 验证 DAG 拓扑阻断与推进
+            int blockedCount = 0;
+            int readyCount = 0;
+            for (int i = 0; i < tasks.Count; i++) {
+                if (tasks[i].state == 4) blockedCount++;
+                if (tasks[i].state == 1) readyCount++;
+            }
+
+            Assert(readyCount > 0, "根任务应正确定为 READY 态 (State 1)", "readyCount=" + readyCount);
+            Assert(blockedCount > 0, "带依赖任务应正确定为 BLOCKED 态 (State 4)", "blockedCount=" + blockedCount);
+
+            // 模拟将首个 READY 任务标记为完成并驱动 DAG 刷新
+            TaskRecord firstReady = null;
+            for (int i = 0; i < tasks.Count; i++) {
+                if (tasks[i].state == 1) {
+                    firstReady = tasks[i];
+                    break;
+                }
+            }
+
+            if (firstReady != null) {
+                proj.ledger.UpdateTaskState(firstReady.id, 3, 100, 1); // 标记 COMPLETED
+                proj.scheduler.RefreshDag();
+
+                // 检查是否有前置依赖被满足的任务晋升
+                List<TaskRecord> updatedTasks = proj.ledger.GetAllTasks();
+                int newReadyCount = 0;
+                for (int i = 0; i < updatedTasks.Count; i++) {
+                    if (updatedTasks[i].state == 1) newReadyCount++;
+                }
+                Console.WriteLine("[INFO] 依赖满足后动态刷新 DAG: READY 任务数从 " + readyCount + " 动态更新为 " + newReadyCount);
+                TaskRecord nextTask = proj.ledger.GetTask(2);
+                Assert(nextTask != null && nextTask.state == 1, "前置完成后下游任务可执行", "downstream task not ready");
+            }
+        } finally {
+            DeleteDirRecursive(tempProj);
+        }
+    }
+
+    // 5. 集中式 SDK 环境路径动态解析验证
+    static void TestZanSdkLocatorDynamicResolution() {
+        Console.WriteLine("\n--- [测试组 5] 集中式 SDK 环境路径动态自适应解析 ---");
+
+        string zancPath = ZanSdkLocator.ResolveZancPath();
+        Assert(zancPath != null && zancPath.Length > 0, "ZanSdkLocator 解析编译器路径非空", zancPath);
+
+        string pkgDir = ZanSdkLocator.ResolvePackagesDir();
+        Assert(pkgDir != null && pkgDir.Length > 0, "ZanSdkLocator 解析官方包目录非空", pkgDir);
+
+        string lspPath = ZanSdkLocator.ResolveLspPath();
+        Assert(lspPath != null && lspPath.Length > 0, "ZanSdkLocator 解析 LSP 路径非空", lspPath);
+
+        string dapPath = ZanSdkLocator.ResolveDapPath();
+        Assert(dapPath != null && dapPath.Length > 0, "ZanSdkLocator 解析 DAP 路径非空", dapPath);
+
+        string gdbPath = ZanSdkLocator.ResolveGdbPath();
+        Assert(gdbPath != null && gdbPath.Length > 0, "ZanSdkLocator 解析 GDB 路径非空", gdbPath);
+
+        Console.WriteLine("[INFO] 动态解析结果概览:");
+        Console.WriteLine("  - zanc: " + zancPath);
+        Console.WriteLine("  - packages: " + pkgDir);
+        Console.WriteLine("  - lsp: " + lspPath);
+        Console.WriteLine("  - dap: " + dapPath);
+        Console.WriteLine("  - gdb: " + gdbPath);
+    }
+
+    // 6. 流水线虚假闭环彻底拔除验证 (zan_test / zan_pack_web / execute_task_step)
+    static void TestPipelineFakeClosureElimination() {
+        Console.WriteLine("\n--- [测试组 6] 流水线虚假闭环彻底拔除验证 ---");
+
+        string tempProj = "test_proj_fake_closure";
+        DeleteDirRecursive(tempProj);
+        Directory.CreateDirectory(tempProj);
+
+        string prevProjId = "";
+        try {
+            AgentEngine.Initialize();
+            ProjectInstance prevProj = AgentEngine.projectMgr.GetActiveProject();
+            if (prevProj != null) prevProjId = prevProj.id;
+            ProjectInstance p = AgentEngine.projectMgr.RegisterProject("FakeClosureTest", tempProj);
+            AgentEngine.projectMgr.SwitchProject(p.id);
+
+            // 验证 1: 没有 tests/ 目录时，zan_test 绝不允许返回 ok: true
+            string testRes = AgentEngine.DispatchAction("zan_test", "");
+            Assert(testRes.Contains("\"ok\":false"), "无 tests 目录时 zan_test 诚实返回 ok: false", testRes);
+            Assert(testRes.Contains("未找到 tests/"), "zan_test 明确提示缺少测试目录", testRes);
+
+            // 验证 2: 没有 tools/PackWeb 时，zan_pack_web 绝不允许返回 ok: true
+            string packRes = AgentEngine.DispatchAction("zan_pack_web", "");
+            Assert(packRes.Contains("\"ok\":false"), "无 PackWeb 时 zan_pack_web 诚实返回 ok: false", packRes);
+            Assert(packRes.Contains("未找到 tools/PackWeb"), "zan_pack_web 明确提示缺少打包工具", packRes);
+
+            // 验证 3: verify 步骤门禁探针失败时，execute_task_step 绝不允许冒充 completed
+            List<TaskRecord> tasks = p.ledger.GetAllTasks();
+            if (tasks.Count > 0) {
+                TaskRecord tr = tasks[0];
+                int tid = tr.id;
+                tr.probeCommand = "exit 1";
+                tr.steps.Add(new TaskStep(999, "验证阶段失败测试", "verify", "src/App.zan", "pending", "测试门禁失败熔断"));
+
+                string stepRes = AgentEngine.DispatchAction("execute_task_step", tid + ":999");
+                Assert(stepRes.Contains("\"ok\":false"), "门禁失败时 execute_task_step 诚实返回 ok: false", stepRes);
+                Assert(stepRes.Contains("\"status\":\"failed\""), "execute_task_step 状态标定为 failed", stepRes);
+            }
+        } finally {
+            if (prevProjId.Length > 0 && AgentEngine.projectMgr != null) {
+                AgentEngine.projectMgr.SwitchProject(prevProjId);
+            }
+            DeleteDirRecursive(tempProj);
+        }
+    }
+
+    // 7. 工作台路径安全校验与 LSP URI 转换验证
+    static void TestWorkbenchPathSafetyAndLspUri() {
+        Console.WriteLine("\n--- [测试组 7] 工作台路径安全与 LSP URI/Stdio 协议验证 ---");
+        string uri = LspClient.PathToUri("D:\\project\\ZanAgent\\src\\App.zan");
+        Assert(uri == "file:///D:/project/ZanAgent/src/App.zan", "Windows PathToUri 格式正确", uri);
+        string back = LspClient.UriToPath(uri);
+        Assert(back == "D:/project/ZanAgent/src/App.zan", "UriToPath 还原正确", back);
+
+        string safeBad = WorkbenchRouter.ResolveSafeProjectFile("../outside.zan");
+        Assert(safeBad == "", "ResolveSafeProjectFile 拦截目录穿越 ..", safeBad);
+        string safeAbsBad = WorkbenchRouter.ResolveSafeProjectFile("C:/Windows/System32/cmd.exe");
+        Assert(safeAbsBad == "", "ResolveSafeProjectFile 拦截工作区外绝对路径", safeAbsBad);
+        string safeRel = WorkbenchRouter.ResolveSafeProjectFile("src/App.zan");
+        Assert(safeRel.EndsWith("/src/App.zan"), "ResolveSafeProjectFile 放行工作区内相对路径", safeRel);
+
+        string delBad = WorkbenchRouter.DeleteProjectFileJson("{\"path\":\"../outside.zan\"}");
+        Assert(delBad.Contains("\"ok\":false"), "wb_delete_file 拦截越界路径删除", delBad);
+
+        string searchRes = WorkbenchRouter.SearchProjectTextJson("{\"query\":\"ZanAgentApp\",\"maxHits\":20}");
+        Assert(searchRes.Contains("\"ok\":true") && searchRes.Contains("src/App.zan"), "wb_search_text 全局检索精准命中 src/App.zan", searchRes);
+    }
+
+    // 8. 知识库索引 (symbols.json + gallery.json + packages-catalog.json) 与 AI 辅助接地上下文验证
+    static void TestKnowledgeIndexAndAiAssistGround() {
+        Console.WriteLine("\n--- [测试组 8] symbols.json / gallery.json / packages-catalog.json 索引与 AI 接地上下文验证 ---");
+        string kbJson = WorkbenchRouter.HandleKnowledgeSearch("{\"query\":\"File.ReadAllText\",\"maxSymbols\":5,\"maxGallery\":3}");
+        Assert(kbJson.Contains("\"ok\":true"), "wb_knowledge_search 返回 ok:true", kbJson);
+        Assert(kbJson.Contains("\"name\":\"File.ReadAllText\""), "symbols.json 真实命中 File.ReadAllText", kbJson);
+
+        string pkgJson = WorkbenchRouter.HandleKnowledgeSearch("{\"query\":\"http\",\"maxSymbols\":8,\"maxGallery\":4}");
+        Assert(pkgJson.Contains("\"name\":\"Zan.Net\""), "packages-catalog.json 真实命中 Zan.Net", pkgJson);
+
+        string camelJson = WorkbenchRouter.HandleKnowledgeSearch("{\"query\":\"HttpClient\",\"maxSymbols\":8,\"maxGallery\":4}");
+        Assert(camelJson.Contains("\"name\":\"Zan.Net\""), "CamelCase 拆分检索 HttpClient 真实命中 Zan.Net", camelJson);
+
+        string galJson = WorkbenchRouter.HandleKnowledgeSearch("{\"query\":\"webview\",\"maxSymbols\":3,\"maxGallery\":4}");
+        Assert(galJson.Contains("\"topic\":\"gui-webview\""), "gallery.json 真实命中 gui-webview 模板", galJson);
+
+        // 未配置 API Key 时，wb_ai_assist 必须诚实返回 noApiKey:true 且携带 grounded 上下文
+        string prevKey = AgentEngine.llmApiKey;
+        if (AgentEngine.llmDriver != null) {
+            AgentEngine.llmDriver.Configure("", "", "");
+        }
+        string assistJson = WorkbenchRouter.HandleAiAssist(
+            "{\"action\":\"fix_diags\",\"path\":\"src/App.zan\",\"line\":10,\"content\":\"string s = File.ReadAllText(\\\"a.txt\\\");\"}"
+        );
+        Assert(assistJson.Contains("\"grounded\":"), "wb_ai_assist 注入 grounded 上下文", assistJson);
+        Assert(assistJson.Contains("\"name\":\"File.ReadAllText\""), "grounded 上下文真实命中源码符号 File.ReadAllText", assistJson);
+        if (prevKey == null || prevKey.Length == 0) {
+            Assert(assistJson.Contains("\"noApiKey\":true"), "无 API Key 时 wb_ai_assist 诚实拒绝伪造并标注 noApiKey:true", assistJson);
+        }
+        WorkbenchRouter.Shutdown();
+    }
+
+    // 9. Wave 3 工作台稳定性：mtime 冲突检测、重命名、zan.proj 入口解析与工作区切换同步
+    static void TestWave3WorkbenchStability() {
+        Console.WriteLine("\n--- [测试组 9] Wave 3 mtime 冲突保护、重命名、zan.proj 与工作区切换验证 ---");
+        string tempProj = "test_wave3_proj";
+        DeleteDirRecursive(tempProj);
+        Directory.CreateDirectory(tempProj);
+        string prevProjId = "";
+        try {
+            string absRoot = Path.GetFullPath(tempProj).Replace("\\", "/");
+            File.WriteAllText(tempProj + "/zan.proj", "name = Wave3Demo\ntype = console\nentry = AppEntry.zan\noutput = out/wave3.exe\n");
+            File.WriteAllText(tempProj + "/AppEntry.zan", "using System;\nclass AppEntry { public static void Main() {} }\n");
+
+            string projName = LspClient.ReadZanProjField(absRoot, "name");
+            string projEntry = LspClient.ReadZanProjField(absRoot, "entry");
+            string projOut = LspClient.ReadZanProjField(absRoot, "output");
+            Assert(projName == "Wave3Demo", "ReadZanProjField 正确读取 name", projName);
+            Assert(projEntry == "AppEntry.zan", "ReadZanProjField 正确读取 entry", projEntry);
+            Assert(projOut == "out/wave3.exe", "ReadZanProjField 正确读取 output", projOut);
+
+            string resolvedEntry = RunPublishService.ResolveCompileTarget(absRoot, "");
+            Assert(resolvedEntry.EndsWith("/AppEntry.zan"), "ResolveCompileTarget 按 zan.proj entry 定位入口", resolvedEntry);
+
+            ProjectInstance prevProj = AgentEngine.projectMgr.GetActiveProject();
+            if (prevProj != null) prevProjId = prevProj.id;
+            ProjectInstance p = AgentEngine.projectMgr.RegisterProject("Wave3Proj", absRoot);
+            AgentEngine.projectMgr.SwitchProject(p.id);
+            WorkbenchRouter.OnWorkspaceChanged();
+
+            string wRes = WorkbenchRouter.WriteProjectFileJson("{\"path\":\"notes.txt\",\"content\":\"v1\"}");
+            Assert(wRes.Contains("\"ok\":true"), "wb_write_file 写入成功", wRes);
+
+            string stRes = WorkbenchRouter.StatProjectFileJson("{\"path\":\"notes.txt\"}");
+            Assert(stRes.Contains("\"exists\":true") && stRes.Contains("\"mtime\":"), "wb_stat_file 返回存在状态与 mtime", stRes);
+
+            string conflictRes = WorkbenchRouter.WriteProjectFileJson("{\"path\":\"notes.txt\",\"content\":\"v2\",\"expectedMtime\":1}");
+            Assert(conflictRes.Contains("\"conflict\":true") && conflictRes.Contains("\"ok\":false"), "mtime 过期时 wb_write_file 拦截覆盖并返回 conflict:true", conflictRes);
+            Assert(File.ReadAllText(tempProj + "/notes.txt") == "v1", "冲突被拦截后磁盘文件仍保留 v1", "");
+
+            string forceRes = WorkbenchRouter.WriteProjectFileJson("{\"path\":\"notes.txt\",\"content\":\"v2\",\"expectedMtime\":1,\"force\":true}");
+            Assert(forceRes.Contains("\"ok\":true"), "force:true 时允许强制覆盖", forceRes);
+            Assert(File.ReadAllText(tempProj + "/notes.txt") == "v2", "强制覆盖后磁盘内容更新为 v2", "");
+
+            string renBad = WorkbenchRouter.RenameProjectFileJson("{\"oldPath\":\"notes.txt\",\"newPath\":\"../evil.txt\"}");
+            Assert(renBad.Contains("\"ok\":false"), "wb_rename_file 拦截目录穿越", renBad);
+
+            string renOk = WorkbenchRouter.RenameProjectFileJson("{\"oldPath\":\"notes.txt\",\"newPath\":\"sub/notes2.txt\"}");
+            Assert(renOk.Contains("\"ok\":true") && File.Exists(tempProj + "/sub/notes2.txt"), "wb_rename_file 成功重命名并创建子目录", renOk);
+            Assert(!File.Exists(tempProj + "/notes.txt"), "wb_rename_file 后旧文件已移除", "");
+
+            WorkbenchRouter.DeleteProjectFileJson("{\"path\":\"sub/notes2.txt\"}");
+            Assert(!File.Exists(tempProj + "/sub/notes2.txt"), "wb_delete_file 删除成功", "");
+        } finally {
+            if (prevProjId.Length > 0 && AgentEngine.projectMgr != null) {
+                AgentEngine.projectMgr.SwitchProject(prevProjId);
+                WorkbenchRouter.OnWorkspaceChanged();
+            }
+            WorkbenchRouter.Shutdown();
+            DeleteDirRecursive(tempProj);
+        }
+    }
+
+    // 10. 自主研发闭环：VFS 感知探针/自愈、Watchdog 熔断防死循环、嵌套工具解析与无 Key 防悬空
+    static void TestWorkflowLoopClosure() {
+        Console.WriteLine("\n--- [测试组 10] 工作流循环闭环 (VFS 感知验证 / 自愈 / 熔断防死循环 / 嵌套工具解析) ---");
+        string tempProj = "test_workflow_loop";
+        DeleteDirRecursive(tempProj);
+        Directory.CreateDirectory(tempProj);
+        Directory.CreateDirectory(tempProj + "/src");
+        string prevProjId = "";
+        string prevKey = AgentEngine.llmApiKey;
+        try {
+            string absRoot = Path.GetFullPath(tempProj).Replace("\\", "/");
+            string brokenDiskCode = "using System;\nclass LoopApp { public static void Main() { List<int> a = new List<int>(); int n = \"abc\".length; } }\n";
+            string fixedVfsCode = "using System;\nclass LoopApp { public static void Main() { Console.WriteLine(\"ok\"); } }\n";
+            File.WriteAllText(tempProj + "/src/App.zan", brokenDiskCode);
+
+            // (A) VFS 感知探针：磁盘为错误代码，内存 VFS 为正确代码 -> RunGateProbeWithVfs 通过且磁盘仍保持原样
+            MemVfs vfs = new MemVfs(absRoot);
+            vfs.WriteText("src/App.zan", fixedVfsCode);
+            string zanc = ZanSdkLocator.ResolveZancPath();
+            ExecResult vfsProbe = SafeExec.RunGateProbeWithVfs(zanc + " src/App.zan --gen-meta nul", absRoot, vfs);
+            Assert(vfsProbe.IsSuccess(), "RunGateProbeWithVfs 验证内存 VFS 正确代码通过", vfsProbe.Summarize());
+            Assert(File.ReadAllText(tempProj + "/src/App.zan") == brokenDiskCode, "RunGateProbeWithVfs 验证结束后零污染还原物理磁盘", "");
+
+            // (B) SelfHealingEngine 在纯 VFS 内存下自愈并由 VFS 感知编译器确认通过
+            vfs.WriteText("src/App.zan", "using System;\nclass LoopApp { public static void Main() { string s = \"hi\"; int n = s.length; } }\n");
+            SelfHealingEngine healer = new SelfHealingEngine(vfs, absRoot);
+            SelfHealingResult healRes = healer.RunSelfHealing("src/App.zan");
+            Assert(healRes.healed, "SelfHealingEngine 闭环自愈修正 .length 并通过 VFS 感知编译验证", healRes.actionLog);
+            Assert(File.ReadAllText(tempProj + "/src/App.zan") == brokenDiskCode, "自愈过程仅驻留 MemVfs，物理磁盘保持零修改", "");
+
+            // (C) Watchdog 熔断隔离 FAILED 态防无限重试 + RetryTask 恢复
+            ZanLedger ledger = new ZanLedger(absRoot + "/.zan_loop");
+            ledger.RegisterTask(1, 0, "Failing Task", "exit 1", "");
+            ledger.RegisterTask(2, 1, "Downstream Task", "exit 0", "1");
+            TaskScheduler sched = new TaskScheduler(ledger, absRoot, vfs);
+            sched.RefreshDag();
+
+            WatchdogEngine wd = new WatchdogEngine();
+            for (int r = 0; r < WatchdogEngine.DEFAULT_MAX_RETRIES; r++) {
+                TaskRecord cand = sched.PopNextReadyTask(1, "");
+                Assert(cand != null && cand.id == 1, "第 " + (r + 1) + " 次领取到 READY 任务 #1", cand != null ? ("id=" + cand.id) : "null");
+                ExecResult failRes = sched.VerifyAndCompleteTask(1, "*");
+                Assert(!failRes.IsSuccess(), "失败探针诚实返回失败", "");
+                wd.RecordFailure(1);
+            }
+            string thrashErr = wd.CheckStallOrThrashing(1, 0, false);
+            Assert(thrashErr != null && thrashErr.Contains("THRASHING"), "连续失败达上限触发 THRASHING 熔断", thrashErr);
+            wd.TriggerHardRollback(vfs, sched, "*", 1, "THRASHING", thrashErr);
+
+            TaskRecord quarantined = ledger.GetTask(1);
+            Assert(quarantined != null && quarantined.state == 5, "熔断后任务 #1 进入 FAILED (5) 隔离态", "state=" + (quarantined != null ? quarantined.state : -1));
+            TaskRecord afterQuarantine = sched.PopNextReadyTask(1, "");
+            Assert(afterQuarantine == null, "FAILED 任务不再被 RefreshDag 重新晋升，彻底阻断死循环", afterQuarantine != null ? ("id=" + afterQuarantine.id) : "null");
+
+            bool retried = sched.RetryTask(1);
+            TaskRecord afterRetry = ledger.GetTask(1);
+            Assert(retried && afterRetry != null && afterRetry.state == 1, "RetryTask 成功将 FAILED 任务恢复为 READY (1)", "state=" + (afterRetry != null ? afterRetry.state : -1));
+
+            // (D) LlmDriver.ParseToolCalls 嵌套 JSON 括号平衡解析
+            LlmDriver drv = new LlmDriver(vfs, absRoot);
+            string nestedJson = "请执行补丁:\n{\"tool\":\"chunk_patch\",\"payload\":{\"path\":\"src/App.zan\",\"search\":\"a\",\"replace\":\"b\"}}";
+            List<ToolCallRequest> parsedTools = drv.ParseToolCalls(nestedJson);
+            Assert(parsedTools.Count == 1 && parsedTools[0].toolName == "chunk_patch", "ParseToolCalls 正确解析嵌套 JSON 工具名", "count=" + parsedTools.Count);
+            Assert(parsedTools[0].argumentPayload.Contains("\"path\":\"src/App.zan\"") && parsedTools[0].argumentPayload.Contains("\"replace\":\"b\""), "ParseToolCalls 完整提取嵌套 payload 对象", parsedTools[0].argumentPayload);
+
+            // (E) TickWorkerPool 无 API Key 时绝不抢占任务或挂起 RUNNING
+            ProjectInstance prevProj = AgentEngine.projectMgr.GetActiveProject();
+            if (prevProj != null) prevProjId = prevProj.id;
+            ProjectInstance p = AgentEngine.projectMgr.RegisterProject("LoopWorkerProj", absRoot);
+            p.ledger.ClearAllTasks();
+            p.ledger.RegisterTask(1, 0, "Worker Key Guard", zanc + " src/App.zan --gen-meta nul", "");
+            p.scheduler.RefreshDag();
+            AgentEngine.projectMgr.SwitchProject(p.id);
+            AgentEngine.llmApiKey = "";
+            if (AgentEngine.llmDriver != null) AgentEngine.llmDriver.Configure("", "", "");
+            AgentEngine.autoWorkerEnabled = true;
+
+            string tickRes = AgentEngine.TickWorkerPool();
+            TaskRecord tAfterTick = p.ledger.GetTask(1);
+            Assert(tickRes.Contains("NO_API_KEY") && !AgentEngine.autoWorkerEnabled, "无 API Key 时 TickWorkerPool 诚实返回 NO_API_KEY 并暂停托管", tickRes);
+            Assert(tAfterTick != null && tAfterTick.state == 1, "无 API Key 时任务保持 READY (1) 不悬空在 RUNNING (2)", "state=" + (tAfterTick != null ? tAfterTick.state : -1));
+
+            // (F) BuildSystemPrompt 显式工具调用协议 & 多 JSON 工具与反斜杠转义解析
+            string sysP = drv.BuildSystemPrompt("Test Task", "src/*");
+            Assert(sysP.Contains("```tool:") && sysP.Contains("参数载荷标准写法"), "BuildSystemPrompt 包含显式工具调用语法与参数格式", "");
+            string multiJson = "{\"tool\":\"mem_read\",\"payload\":\"src\\\\App.zan\"}\n{\"tool\":\"zan_check\",\"payload\":\"src/App.zan\"}";
+            List<ToolCallRequest> multiTools = drv.ParseToolCalls(multiJson);
+            Assert(multiTools.Count == 2 && multiTools[0].toolName == "mem_read" && multiTools[1].toolName == "zan_check", "ParseToolCalls 支持解析多条连续 JSON 工具调用", "count=" + multiTools.Count);
+            Assert(multiTools[0].argumentPayload == "src\\App.zan", "ParseToolCalls 正确处理双反斜杠结尾转义字符串", multiTools[0].argumentPayload);
+
+            // (G) ValidateUiTreeJson 坐标与塌陷检测 + VFS 感知 EmitIr
+            string badTree = "{\"id\":\"root\",\"x\":0,\"y\":0,\"width\":800,\"height\":600,\"children\":[{\"id\":\"btn\",\"x\":-12,\"y\":10,\"width\":0,\"height\":24}]}";
+            string uiErr = LlmDriver.ValidateUiTreeJson(badTree);
+            Assert(uiErr.Contains("负值") && uiErr.Contains("塌陷"), "ValidateUiTreeJson 精准识别负坐标与零宽塌陷控件", uiErr);
+            string goodTree = "{\"id\":\"root\",\"x\":0,\"y\":0,\"width\":800,\"height\":600,\"children\":[{\"id\":\"btn\",\"x\":10,\"y\":10,\"width\":120,\"height\":32}]}";
+            Assert(LlmDriver.ValidateUiTreeJson(goodTree) == "", "ValidateUiTreeJson 放行合法布局树", "");
+
+            vfs.WriteText("src/VfsOnly.zan", "using System;\npublic class VfsOnly { public static int Add(int a, int b) { return a + b; } public static void Main() { Console.WriteLine(Add(1, 2)); } }\n");
+            string readJsonOut = drv.DispatchTool("mem_read", "{\"path\":\"src/VfsOnly.zan\"}");
+            Assert(readJsonOut != null && readJsonOut.Contains("public static int Add"), "DispatchTool(mem_read) 兼容原生 tool_calls JSON 参数格式", readJsonOut);
+            string irRes = LspDriver.EmitIrWithVfs(absRoot, "src/VfsOnly.zan", vfs);
+            Assert(irRes.Contains("\"ok\":true") && (irRes.Contains("define ") || irRes.Contains("zanc-target-cpu")) && !File.Exists(absRoot + "/src/VfsOnly.zan"), "EmitIrWithVfs 可直接分析纯内存 VFS 源码且不污染磁盘", irRes);
+
+            // (H) 深度优化回归: \uXXXX 解码 / 严格角色交替与去重 / 兄弟控件重叠检测 / zan.proj 入口探针 / devModel 同步
+            vfs.WriteText("src/UniTest.zan", "using System;\nusing System.Collections.Generic;\npublic class UniTest {\n    public static void Run() {\n        List<string> xs = new List<string>();\n    }\n}\n");
+            string uniJson = "{\"tool\":\"chunk_patch\",\"payload\":{\"path\":\"src/UniTest.zan\",\"search\":\"List\\u003cstring\\u003e xs = new List\\u003cstring\\u003e();\",\"replace\":\"List\\u003cint\\u003e xs = new List\\u003cint\\u003e(); // \\u4e2d\"}}";
+            List<ToolCallRequest> uniTools = drv.ParseToolCalls(uniJson);
+            string uniPatchOut = uniTools.Count == 1 ? drv.DispatchTool(uniTools[0].toolName, uniTools[0].argumentPayload) : "";
+            string uniPatched = vfs.ReadText("src/UniTest.zan");
+            Assert(uniTools.Count == 1 && uniPatched != null && uniPatched.Contains("List<int>") && uniPatched.Contains("中"), "chunk_patch + ExtractJsonField 正确解码 \\uXXXX ASCII 与 UTF-8 中文转义", uniPatchOut);
+
+            TaskContext dupCtx = new TaskContext(99);
+            dupCtx.AddEntry("user", "请修复编译报错", "");
+            dupCtx.AddEntry("tool", "Tool A output", "mem_read");
+            dupCtx.AddEntry("error", "Err B", "zan_check");
+            dupCtx.AddEntry("agent", "Fixed.", "");
+            dupCtx.AddEntry("user", "再次复测", "");
+            string builtMsgs = drv.BuildChatMessagesJson("sys", "再次复测", dupCtx.SnapshotEntries());
+            Assert(!builtMsgs.Contains("\"role\":\"user\",\"content\":\"再次复测\"},{\"role\":\"user\""), "BuildChatMessagesJson 消除末尾重复 userPrompt", builtMsgs);
+            Assert(!builtMsgs.Contains("Tool A output") && !builtMsgs.Contains("Err B"), "旧工具结果和错误不会冒充用户要求", builtMsgs);
+
+            string overlapTree = "{\"id\":\"root\",\"x\":0,\"y\":0,\"width\":800,\"height\":600,\"children\":[{\"id\":\"lblA\",\"x\":20,\"y\":20,\"width\":120,\"height\":30},{\"id\":\"btnB\",\"x\":80,\"y\":25,\"width\":100,\"height\":30}]}";
+            string overlapErr = LlmDriver.ValidateUiTreeJson(overlapTree);
+            Assert(overlapErr.Contains("区域重叠") && overlapErr.Contains("lblA") && overlapErr.Contains("btnB"), "ValidateUiTreeJson 精准识别兄弟控件布局重叠", overlapErr);
+
+            p.vfs.WriteText("zan.proj", "name = CustomApp\nentry = src/CustomMain.zan\n");
+            string customProbe = AgentEngine.ResolveDefaultProbe(p, null);
+            Assert(customProbe.Contains(" src --check-only --auto-stdlib --package-project ."), "有 src 时检查整个源码目录", customProbe);
+            Directory.CreateDirectory(absRoot + "/flat");
+            ProjectInstance flat = new ProjectInstance("flat", "Flat", absRoot + "/flat");
+            flat.vfs.WriteText("zan.proj", "name = Flat\nentry = CustomMain.zan\n");
+            string flatProbe = AgentEngine.ResolveDefaultProbe(flat, null);
+            Assert(flatProbe.Contains("CustomMain.zan") && flatProbe.Contains("--check-only"), "无 src 时遵循 zan.proj entry 配置", flatProbe);
+
+            string prevModel = AgentEngine.llmModelName;
+            AgentEngine.DispatchAction("send_task_message", "{\"taskId\":1,\"devModel\":\"gpt-4o\",\"message\":\"/check\"}");
+            Assert(AgentEngine.llmDriver != null && AgentEngine.llmDriver.GetModelName() == "gpt-4o", "send_task_message 同步切换底层 llmDriver 模型名", AgentEngine.llmDriver != null ? AgentEngine.llmDriver.GetModelName() : "null");
+            AgentEngine.llmModelName = prevModel;
+            if (AgentEngine.llmDriver != null) AgentEngine.llmDriver.Configure("", "", prevModel);
+        } finally {
+            AgentEngine.llmApiKey = prevKey;
+            if (AgentEngine.llmDriver != null) AgentEngine.llmDriver.Configure(prevKey, AgentEngine.llmBaseUrl, AgentEngine.llmModelName);
+            AgentEngine.autoWorkerEnabled = false;
+            if (prevProjId.Length > 0 && AgentEngine.projectMgr != null) {
+                AgentEngine.projectMgr.SwitchProject(prevProjId);
+            }
+            DeleteDirRecursive(tempProj);
+        }
+    }
+
+    // 11. Monaco 离线二进制资源包、PublishConfigService 与 .zrp 加密资源打包验证
+    static void TestMonacoWebAssetsAndPublishConfig() {
+        Console.WriteLine("\n--- [测试组 11] Monaco 二进制资源包 / PublishConfigService / .zrp 打包验证 ---");
+        byte[] ttf = WebAssets.ReadAsset("/assets/monaco/vs/base/browser/ui/codicons/codicon/codicon.ttf");
+        Assert(ttf != null && ttf.Length == 80340, "codicon.ttf 精确二进制读取无截断 (80340 bytes)", ttf != null ? ("len=" + ttf.Length) : "null");
+        bool ttfHeaderOk = ttf != null && ttf.Length >= 4 && (ttf[0] & 255) == 0 && (ttf[1] & 255) == 1 && (ttf[2] & 255) == 0 && (ttf[3] & 255) == 0;
+        Assert(ttfHeaderOk, "codicon.ttf TTF 魔数头还原完整 (00 01 00 00)", "");
+
+        byte[] monacoMain = WebAssets.ReadAsset("/assets/monaco/vs/editor/editor.main.js");
+        byte[] monacoZh = WebAssets.ReadAsset("/assets/monaco/vs/nls.messages.zh-cn.js");
+        Assert(monacoMain != null && monacoMain.Length > 3000000, "Monaco editor.main.js 内嵌二进制完整 (>3MB)", monacoMain != null ? ("len=" + monacoMain.Length) : "null");
+        Assert(monacoZh != null && monacoZh.Length > 100000, "Monaco zh-cn 语言包内嵌完整 (>100KB)", monacoZh != null ? ("len=" + monacoZh.Length) : "null");
+
+        byte[] editorJsBytes = WebAssets.ReadAsset("/editor.js");
+        string editorJs = editorJsBytes != null ? Encoding.UTF8.GetString(editorJsBytes) : "";
+        Assert(editorJs.Contains("monaco.languages.register({ id: \"zan\"") && editorJs.Contains("openPublishStudio"), "editor.js 包含 Zan Monaco 注册与 Publish Studio 逻辑", "");
+
+        byte[] htmlBytes = WebAssets.ReadAsset("/index.html");
+        string html = htmlBytes != null ? Encoding.UTF8.GetString(htmlBytes) : "";
+        Assert(html.Contains("modalPublishStudio") && html.Contains("modalProjectConfig"), "index.html 包含发布工作室与工程配置模态框", "");
+
+        string tempProj = "test_proj_publish_cfg";
+        DeleteDirRecursive(tempProj);
+        Directory.CreateDirectory(tempProj);
+        Directory.CreateDirectory(tempProj + "/assets");
+        try {
+            string absRoot = Path.GetFullPath(tempProj).Replace("\\", "/");
+            File.WriteAllText(tempProj + "/zan.proj", "name = PubCfgDemo\ntype = gui\nentry = src/Main.zan\n");
+            File.WriteAllText(tempProj + "/assets/hello.txt", "ZanResourcePayload");
+
+            string savePayload = "{\"singleFile\":true,\"packAssets\":true,\"skins\":true,\"selectedSkins\":[\"porcelain\",\"graphite\"],\"publishPlatforms\":[\"windows-x64\",\"linux-x64\"],\"secStripSymbols\":true,\"secHideDiagnostics\":true,\"secObfStrings\":true,\"androidKeystore\":\"keys/demo.jks\",\"androidKeyAlias\":\"demo\"}";
+            string savedJson = PublishConfigService.SaveConfigJson(absRoot, savePayload);
+            Assert(savedJson.Contains("\"ok\":true") && savedJson.Contains("\"packAssets\":true"), "PublishConfigService.SaveConfigJson 成功保存并返回最新配置", savedJson);
+            Assert(File.Exists(tempProj + "/AssetPack.zan"), "启用 .zrp 打包自动生成 AssetPack.zan 密钥混洗辅助类", "");
+
+            string gotJson = PublishConfigService.GetConfigJson(absRoot);
+            Assert(gotJson.Contains("\"secHideDiagnostics\":true") && gotJson.Contains("\"secObfStrings\":true"), "GetConfigJson 正确回读安全加固标志", gotJson);
+            Assert(gotJson.Contains("[OK] keys/demo.jks (Alias: demo)"), "GetConfigJson 正确生成 Android 签名摘要", gotJson);
+
+            List<string> secArgs = PublishConfigService.ProjSecurityArgs(absRoot);
+            Assert(secArgs.Contains("--strip-symbols") && secArgs.Contains("--hide-diagnostics") && secArgs.Contains("--obfuscate-strings"), "ProjSecurityArgs 生成完整 zanc 安全旗标", "");
+
+            string outStage = tempProj + "/out_stage";
+            List<string> packLogs = new List<string>();
+            int packedCount = PublishConfigService.PackAssets(absRoot, outStage, new List<string>(), packLogs);
+            Assert(packedCount == 1 && File.Exists(outStage + "/assets/assets.zrp") && File.GetSize(outStage + "/assets/assets.zrp") > 0, "PackAssets 成功生成加密 assets.zrp 归档文件", "packedCount=" + packedCount);
+        } finally {
+            DeleteDirRecursive(tempProj);
+        }
+    }
+
+    // 12. 真实 Token 计量 / 上下文自动压缩 / Prompt 裁剪 / 后台守护与并发锁 / 严格行为验收门禁
+    static void TestTokenMeteringAutopilotAndAcceptanceGates() {
+        Console.WriteLine("\n--- [测试组 12] Token 真实计量 / 上下文压缩 / Prompt 裁剪 / 并发调度 / 严格验收门禁 ---");
+        string tempProj = "test_proj_gate_token";
+        DeleteDirRecursive(tempProj);
+        Directory.CreateDirectory(tempProj);
+        Directory.CreateDirectory(tempProj + "/src");
+        string prevProjId = "";
+        string prevKey = AgentEngine.llmApiKey;
+
+        try {
+            string absRoot = Path.GetFullPath(tempProj).Replace("\\", "/");
+            MemVfs vfs = new MemVfs(absRoot);
+            LlmDriver drv = new LlmDriver(vfs, absRoot);
+
+            // (A) 真实 SSE/JSON usage Token 解析
+            string usageJson = "{\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":312,\"completion_tokens\":88,\"total_tokens\":400,\"prompt_tokens_details\":{\"cached_tokens\":128}}}";
+            bool parsedUsage = drv.ParseUsageFromJson(usageJson);
+            Assert(parsedUsage && drv.lastPromptTokens == 312 && drv.lastCompletionTokens == 88 && drv.lastTotalTokens == 400 && drv.lastCachedTokens == 128,
+                   "ParseUsageFromJson 精准提取 prompt/completion/total/cached_tokens",
+                   "pt=" + drv.lastPromptTokens + ",ct=" + drv.lastCompletionTokens + ",tt=" + drv.lastTotalTokens + ",cached=" + drv.lastCachedTokens);
+
+            // (B) TaskContext.CompactContext 压缩 + BuildChatMessagesJson 隔离压缩统计
+            TaskContext tc = new TaskContext(77);
+            tc.AddEntry("user", "实现高性能任务队列并补齐单元测试", "");
+            for (int i = 0; i < 11; i++) {
+                tc.AddEntry("tool", "Tool call round #" + i, i % 2 == 0 ? "chunk_patch" : "gate_probe");
+            }
+            bool compacted = tc.CompactContext(4, "队列与单测", "1 个脏文件");
+            Assert(compacted && tc.entries.Count == 6 && tc.compactionCount == 1,
+                   "CompactContext 将 12 条上下文压缩至 6 条并递增 compactionCount",
+                   "count=" + tc.entries.Count + ",comp=" + tc.compactionCount);
+            string builtMsgs = drv.BuildChatMessagesJson("sys", "继续验证", tc.SnapshotEntries());
+            Assert(!builtMsgs.Contains("[会话压缩统计]") && builtMsgs.Contains("实现高性能任务队列"),
+                   "保留当前用户要求，压缩统计仅供查看", builtMsgs);
+
+            // (C) Prompt 裁剪优化：Native Tools 模式省略重复 Markdown 工具手册
+            string fullPrompt = drv.BuildSystemPrompt("构建服务端 API", "src/*", "server", false);
+            string compactPrompt = drv.BuildSystemPrompt("构建服务端 API", "src/*", "server", true);
+            Assert(compactPrompt.Length < fullPrompt.Length && compactPrompt.Contains("L6-JIT"),
+                   "BuildSystemPrompt(omitTextToolManual=true) 显著缩短提示词体积并保留 JIT 领域规范",
+                   "full=" + fullPrompt.Length + ",compact=" + compactPrompt.Length);
+
+            // (D) 弱探针判定与严格行为验收门禁 (禁止 git status / echo / 验收任务仅 --gen-meta 假通过)
+            Assert(SafeExec.IsWeakProbeCommand("zanc src/App.zan --gen-meta nul"), "IsWeakProbeCommand 识别 --gen-meta nul 为弱语法检查", "");
+            Assert(SafeExec.IsWeakProbeCommand("git status"), "IsWeakProbeCommand 识别 git status 为弱检查", "");
+            Assert(!SafeExec.IsWeakProbeCommand("zanc tests/TestApp.zan -o bin/tests.exe && bin/tests.exe"), "IsWeakProbeCommand 放行真实编译+执行测试门禁", "");
+
+            ZanLedger ledger = new ZanLedger(absRoot + "/.zan_gate");
+            ledger.RegisterTask(1, 0, "通用环境检查", "git status", "");
+            ledger.RegisterTask(2, 0, "自动化单元测试与验收", "zanc src/App.zan --gen-meta nul", "");
+            TaskScheduler sched = new TaskScheduler(ledger, absRoot, vfs);
+            sched.RefreshDag();
+
+            ExecResult gitGate = sched.VerifyAndCompleteTask(1, "*");
+            TaskRecord tGate1 = ledger.GetTask(1);
+            Assert(!gitGate.IsSuccess() && gitGate.exitCode == -2 && tGate1 != null && tGate1.state != 3,
+                   "TaskScheduler 拒绝 git status 假通过门禁", gitGate.Summarize());
+
+            ExecResult weakAccept = sched.VerifyAndCompleteTask(2, "*");
+            TaskRecord tGate2 = ledger.GetTask(2);
+            Assert(!weakAccept.IsSuccess() && weakAccept.exitCode == -2 && tGate2 != null && tGate2.state != 3,
+                   "TaskScheduler 拒绝验收/单测任务仅用 --gen-meta nul 假通关", weakAccept.Summarize());
+
+            // (E) 文件粒度并发调度：不同文件任务可并发领取，同文件任务排他等待
+            ZanLedger concLedger = new ZanLedger(absRoot + "/.zan_conc");
+            concLedger.RegisterTask(3, 0, "模块 A 并发开发", "zanc src --check-only", "", "", "src/A.zan");
+            concLedger.RegisterTask(4, 0, "模块 B 并发开发", "zanc src --check-only", "", "", "src/B.zan");
+            concLedger.RegisterTask(5, 0, "模块 A 冲突开发", "zanc src --check-only", "", "", "src/A.zan");
+            TaskScheduler concSched = new TaskScheduler(concLedger, absRoot, vfs);
+            concSched.RefreshDag();
+
+            TaskRecord w1Task = concSched.PopNextReadyTask(1, "");
+            TaskRecord w2Task = concSched.PopNextReadyTask(2, "");
+            TaskRecord w3Conflict = concSched.PopNextReadyTask(3, "");
+            Assert(w1Task != null && w1Task.id == 3 && w2Task != null && w2Task.id == 4,
+                   "TaskScheduler 支持不同文件任务并发领取 (W1->#3 src/A.zan, W2->#4 src/B.zan)",
+                   "w1=" + (w1Task != null ? w1Task.id : -1) + ",w2=" + (w2Task != null ? w2Task.id : -1));
+            Assert(w3Conflict == null,
+                   "TaskScheduler 拦截同文件冲突任务 #5 (src/A.zan 已锁定)",
+                   "w3=" + (w3Conflict != null ? w3Conflict.id : -1));
+            TaskRecord snapshot = concLedger.SnapshotWorkerTask(3, 1);
+            Assert(snapshot != null && w1Task != null && snapshot != w1Task && snapshot.steps[0] != w1Task.steps[0],
+                   "Worker 获取独立的任务及步骤快照", "任务或步骤仍被共享");
+            Assert(concLedger.SnapshotWorkerTask(3, 2) == null,
+                   "Worker 无法领取其他线程的任务", "租约归属检查失效");
+            concSched.ReleaseTaskLease(3);
+            concSched.ReleaseTaskLease(4);
+
+            // (F) 通用工程 Bootstrap 不再生成 git status/git diff 假门禁 + 无 Key 时拒绝启动后台守护 + 本地只读不虚增 Token
+            ProjectInstance prevProj = AgentEngine.projectMgr != null ? AgentEngine.projectMgr.GetActiveProject() : null;
+            if (prevProj != null) prevProjId = prevProj.id;
+            ProjectInstance p = AgentEngine.projectMgr.RegisterProject("StrictGateProj", absRoot);
+            List<TaskRecord> pTasks = p.ledger.GetAllTasks();
+            int gitProbeCnt = 0;
+            for (int i = 0; i < pTasks.Count; i++) {
+                string pc = pTasks[i].probeCommand != null ? pTasks[i].probeCommand.Trim().ToLower() : "";
+                if (pc == "git status" || pc == "git diff") gitProbeCnt++;
+            }
+            Assert(gitProbeCnt == 0, "ProjectManager 通用工程不再生成 git status/git diff 假门禁", "gitProbeCnt=" + gitProbeCnt);
+
+            AgentEngine.projectMgr.SwitchProject(p.id);
+            AgentEngine.llmApiKey = "";
+            if (AgentEngine.llmDriver != null) AgentEngine.llmDriver.Configure("", "", "");
+            string daemonGuard = AgentEngine.StartAutopilotDaemon();
+            Assert(daemonGuard.Contains("NO_API_KEY") && !AgentEngine.autoWorkerEnabled && !AgentEngine.autopilotDaemonRunning,
+                   "StartAutopilotDaemon 无 API Key 时诚实拒绝并不启动守护线程", daemonGuard);
+
+            File.WriteAllText(tempProj + "/src/App.zan", "using System;\nclass App { public static void Main() {} }\n");
+            TaskContext inspectCtx = p.GetActiveSessionContext();
+            long tokensBefore = inspectCtx.tokensUsed;
+            AgentEngine.DispatchAction("send_task_message", "{\"taskId\":1,\"message\":\"查看 src/App.zan\"}");
+            Assert(inspectCtx.tokensUsed == tokensBefore,
+                   "本地非 LLM 查看文件不再虚增伪造 tokensUsed",
+                   "before=" + tokensBefore + ",after=" + inspectCtx.tokensUsed);
+        } finally {
+            AgentEngine.llmApiKey = prevKey;
+            if (AgentEngine.llmDriver != null) AgentEngine.llmDriver.Configure(prevKey, AgentEngine.llmBaseUrl, AgentEngine.llmModelName);
+            AgentEngine.autoWorkerEnabled = false;
+            if (prevProjId.Length > 0 && AgentEngine.projectMgr != null) {
+                AgentEngine.projectMgr.SwitchProject(prevProjId);
+            }
+            DeleteDirRecursive(tempProj);
+        }
+    }
+
+    // 13. 确定性工程命令层（模板脚手架/配置/构建/测试/CLI防随机守卫）+ 多模型团队分工协作路由
+    static void TestDeterministicEngineeringAndRoleTeam() {
+        Console.WriteLine("\n--- [测试组 13] 确定性工程命令层 + 多模型团队分工路由 ---");
+        string tempBase = "test_scaffold_team_root";
+        DeleteDirRecursive(tempBase);
+        Directory.CreateDirectory(tempBase);
+        string absBase = Path.GetFullPath(tempBase).Replace("\\", "/");
+        string prevRoutingJson = AgentEngine.roleRouter.ToJson(AgentEngine.llmDriver, AgentEngine.llmModelName);
+
+        try {
+            // (A) 官方模板发现与确定性工程脚手架创建
+            List<ProjectTemplateInfo> tpls = ProjectScaffoldService.ListTemplates();
+            Assert(tpls != null && tpls.Count >= 4,
+                   "ProjectScaffoldService 可枚举官方或内置工程模板", "count=" + (tpls != null ? tpls.Count : 0));
+
+            string badCreate = ProjectScaffoldService.CreateProjectJson(absBase, "../escape_proj", "console", true);
+            Assert(badCreate.Contains("\"ok\":false"),
+                   "ProjectScaffoldService 拒绝路径穿越非法项目名", badCreate);
+
+            string createRes = ProjectScaffoldService.CreateProjectJson(absBase, "DemoCliApp", "console", true);
+            string createdRoot = absBase + "/DemoCliApp";
+            Assert(createRes.Contains("\"ok\":true") && File.Exists(createdRoot + "/zan.proj") && File.Exists(createdRoot + "/tests/test_smoke.zan"),
+                   "ProjectScaffoldService 确定性创建工程、zan.proj 与 tests/test_smoke.zan 骨架", createRes);
+
+            string projContent = File.Exists(createdRoot + "/zan.proj") ? File.ReadAllText(createdRoot + "/zan.proj") : "";
+            Assert(projContent.Contains("DemoCliApp") && !projContent.Contains("{{NAME}}"),
+                   "模板占位符 {{NAME}} 已确定性替换为工程标识符", projContent);
+
+            string dupCreate = ProjectScaffoldService.CreateProjectJson(absBase, "DemoCliApp", "console", true);
+            Assert(dupCreate.Contains("\"ok\":false"),
+                   "ProjectScaffoldService 拒绝覆盖已有 zan.proj 工程", dupCreate);
+
+            // (B) 确定性工程配置白名单 + safe_exec 手拼 zanc 拦截 + zan_build/zan_test 真实执行
+            MemVfs demoVfs = new MemVfs(createdRoot);
+            LlmDriver demoDrv = new LlmDriver(demoVfs, createdRoot);
+
+            string setOk = demoDrv.DispatchTool("zan_project_config", "{\"action\":\"set\",\"key\":\"strictMemory\",\"value\":\"1\"}");
+            string setBad = demoDrv.DispatchTool("zan_project_config", "{\"action\":\"set\",\"key\":\"evilFlag\",\"value\":\"rm -rf\"}");
+            string getCfg = demoDrv.DispatchTool("zan_project_config", "{\"action\":\"get\"}");
+            Assert(setOk.Contains("\"ok\":true") && setBad.Contains("\"ok\":false") && getCfg.Contains("\"strictMemory\":true"),
+                   "zan_project_config 支持白名单确定性读写并拦截非法配置键", setOk + " | " + setBad);
+
+            string guardRes = demoDrv.DispatchTool("safe_exec", "zanc|||src/main.zan --publish -o bin/random.exe");
+            Assert(guardRes.Contains("CLI_DETERMINISM_GUARD"),
+                   "safe_exec 物理拦截 AI 手拼 zanc --publish 随机编译命令", guardRes);
+
+            string checkRes = demoDrv.DispatchTool("zan_build", "{\"mode\":\"check\"}");
+            Assert(checkRes.Contains("\"ok\":true"),
+                   "zan_build(mode=check) 对新建模板工程确定性编译检查通过", checkRes);
+
+            string testRes = demoDrv.DispatchTool("zan_test", "{\"filter\":\"smoke\"}");
+            Assert(testRes.Contains("\"ok\":true") && testRes.Contains("\"passed\":1"),
+                   "zan_test 自动发现并编译运行 tests/test_smoke.zan 通过", testRes);
+
+            // (C) 多模型团队分工路由器：跨账号端点解析 + 回退 + 持久化 + 角色分类 + 审计裁决解析
+            LlmDriver poolDrv = new LlmDriver(demoVfs, createdRoot);
+            poolDrv.Configure("sk-default", "https://api.default.local/v1", "default-dev-model");
+            poolDrv.accounts.Add(new LlmAccount("acc_strong", "Strong Provider", "https://api.strong.local/v1", "sk-strong-key", false));
+            poolDrv.accounts.Add(new LlmAccount("acc_fast", "Fast Provider", "https://api.fast.local/v1", "sk-fast-key", false));
+            poolDrv.models.Add(new LlmModelProfile("claude-opus-arch", "Claude Opus", "acc_strong", "dev", "chat,tools", 200000, 8192, true));
+            poolDrv.models.Add(new LlmModelProfile("qwen3-coder-fast", "Qwen3 Coder", "acc_fast", "dev", "chat,tools", 128000, 8192, true));
+
+            RoleModelRouter router = new RoleModelRouter();
+            router.SetRoleBinding("architect", "claude-opus-arch", "", true);
+            router.SetRoleBinding("coder", "qwen3-coder-fast", "", true);
+            router.SetRoleBinding("tester", "", "", true); // 未绑定应优雅回退默认模型
+            router.SetRoleBinding("auditor", "claude-opus-arch", "acc_strong", true);
+
+            ResolvedRoleEndpoint epArch = router.ResolveForRole("architect", poolDrv, "", "", "");
+            ResolvedRoleEndpoint epCoder = router.ResolveForRole("coder", poolDrv, "", "", "");
+            ResolvedRoleEndpoint epTester = router.ResolveForRole("tester", poolDrv, "", "", "");
+            Assert(epArch.modelId == "claude-opus-arch" && epArch.baseUrl == "https://api.strong.local/v1" && epArch.apiKey == "sk-strong-key" && !epArch.isFallback,
+                   "RoleModelRouter 为 Architect 正确解析强模型与对应账号端点", epArch.modelId + "@" + epArch.baseUrl);
+            Assert(epCoder.modelId == "qwen3-coder-fast" && epCoder.baseUrl == "https://api.fast.local/v1" && epCoder.apiKey == "sk-fast-key",
+                   "RoleModelRouter 为 Coder 正确解析高性价比快模型端点", epCoder.modelId + "@" + epCoder.baseUrl);
+            Assert(epTester.modelId == "default-dev-model" && epTester.isFallback,
+                   "RoleModelRouter 未单独绑定的角色优雅回退全局默认开发模型", epTester.modelId);
+
+            string routingFile = absBase + "/role_routing.json";
+            bool saved = router.SaveToFile(routingFile, poolDrv, "default-dev-model");
+            RoleModelRouter reloaded = new RoleModelRouter();
+            bool loaded = reloaded.LoadFromFile(routingFile);
+            Assert(saved && loaded && reloaded.architect.modelId == "claude-opus-arch" && reloaded.coder.modelId == "qwen3-coder-fast",
+                   "RoleModelRouter 角色分工配置支持 JSON 落盘持久化与重启恢复", reloaded.architect.modelId + "/" + reloaded.coder.modelId);
+
+            TaskRecord codingTask = new TaskRecord(10, 0, 1, 0, 0, "实现订单支付核心服务", "zanc src/Order.zan --gen-meta nul", "");
+            TaskRecord testingTask = new TaskRecord(11, 0, 1, 0, 0, "编写支付模块回归测试与验收探针", "zanc tests/test_order.zan -o bin/t.exe", "");
+            Assert(RoleModelRouter.ClassifyTaskRole(codingTask) == "coder" && RoleModelRouter.ClassifyTaskRole(testingTask) == "tester",
+                   "RoleModelRouter 确定性任务分类精确区分 coder 与 tester",
+                   RoleModelRouter.ClassifyTaskRole(codingTask) + "/" + RoleModelRouter.ClassifyTaskRole(testingTask));
+
+            AuditVerdict vApprove = RoleModelRouter.ParseAuditVerdict("{\"verdict\":\"APPROVE\",\"summary\":\"接口契约完整，门禁通过\",\"issues\":[]}");
+            AuditVerdict vRejectJson = RoleModelRouter.ParseAuditVerdict("```json\n{\"verdict\":\"REJECT\",\"summary\":\"发现空指针隐患\",\"issues\":[\"OrderService.cs 缺少判空\",\"缺少边界测试\"]}\n```");
+            AuditVerdict vRejectText = RoleModelRouter.ParseAuditVerdict("VERDICT: REJECT\n- 返回值硬编码假数据\n- 未处理异常分支");
+            Assert(vApprove.approved && !vRejectJson.approved && vRejectJson.issues.Count == 2 && !vRejectText.approved && vRejectText.issues.Count == 2,
+                   "Independent Auditor 裁决解析支持 JSON APPROVE/REJECT 与文本协议双解析",
+                   "ok=" + vApprove.approved + ",jsonIssues=" + vRejectJson.issues.Count + ",txtIssues=" + vRejectText.issues.Count);
+
+            // (D) AgentEngine 动作接口、实时流动阶段与 Dashboard 透出 + Watchdog 失败计数
+            string saveTeamRes = AgentEngine.DispatchAction("save_role_routing", "{\"independentAuditEnabled\":true,\"architectEscalationEnabled\":true,\"roles\":{\"architect\":{\"modelId\":\"deepseek-reasoner\",\"enabled\":true},\"coder\":{\"modelId\":\"deepseek-chat\",\"enabled\":true},\"auditor\":{\"modelId\":\"deepseek-reasoner\",\"enabled\":true}}}");
+            AgentEngine.SetLiveFlow("auditing", "auditor", "deepseek-reasoner", 10, "实现订单支付核心服务", "独立审计官正在审查 Diff 与验收门禁");
+            string dashJson = AgentEngine.GetDashboardJson();
+            Assert(saveTeamRes.Contains("\"ok\":true") && dashJson.Contains("\"teamRoles\"") && dashJson.Contains("deepseek-chat"),
+                   "AgentEngine save_role_routing 生效且 GetDashboardJson 实时透出 teamRoles", saveTeamRes);
+            Assert(dashJson.Contains("\"liveFlow\"") && dashJson.Contains("\"stage\":\"auditing\"") && dashJson.Contains("\"role\":\"auditor\""),
+                   "AgentEngine SetLiveFlow 与 GetDashboardJson 实时透出当前流动环节状态", "");
+            AgentEngine.SetLiveFlow("idle", "idle", "", 0, "", "研发团队待命中");
+
+            byte[] uiHtmlBytes = WebAssets.ReadAsset("/index.html");
+            string uiHtml = uiHtmlBytes != null ? Encoding.UTF8.GetString(uiHtmlBytes) : "";
+            byte[] uiCssBytes = WebAssets.ReadAsset("/style.css");
+            string uiCss = uiCssBytes != null ? Encoding.UTF8.GetString(uiCssBytes) : "";
+            byte[] uiEditorBytes = WebAssets.ReadAsset("/editor.js");
+            string uiEditor = uiEditorBytes != null ? Encoding.UTF8.GetString(uiEditorBytes) : "";
+            Assert(uiHtml.Contains("agentFlowBar") && uiHtml.Contains("btnToggleTheme") && uiHtml.Contains("llmModalTabs")
+                   && uiCss.Contains(":root[data-theme=\"light\"]") && uiEditor.Contains("zan-light"),
+                   "Web 资产已内置流动进度条、亮暗双主题（含 Monaco zan-light）与双标签团队配置面板", "");
+
+            WatchdogEngine wd = new WatchdogEngine();
+            wd.RecordFailure(99);
+            wd.RecordFailure(99);
+            Assert(wd.GetFailureCount(99) == 2, "WatchdogEngine.GetFailureCount 精确记录失败次数以触发架构师升级", "cnt=" + wd.GetFailureCount(99));
+        } finally {
+            AgentEngine.roleRouter.ApplyFromJson(prevRoutingJson);
+            DeleteDirRecursive(tempBase);
+        }
+    }
+}

@@ -1,0 +1,147 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Header paths are data only. Only .zan sources are passed to the compiler.
+internal sealed class TaskTestInputs {
+    internal List<string> sources = new List<string>();
+    internal List<string> resources = new List<string>();
+    internal List<string> all = new List<string>();
+    internal Dictionary<string, int> declaration = new Dictionary<string, int>();
+    internal string error = "";
+    internal int errorLine = 0;
+
+    private static bool Valid(string path, bool resource) {
+        if (path.Length > 320 || path.Contains("..") || path.Contains("//") || path.Contains("/.")) return false;
+        if (resource) {
+            if (!path.StartsWith("src/") && !path.StartsWith("tests/") && !path.StartsWith("web/")) return false;
+            string lower = path.ToLower();
+            if (!lower.EndsWith(".sql") && !lower.EndsWith(".json") && !lower.EndsWith(".csv") && !lower.EndsWith(".txt") &&
+                !lower.EndsWith(".html") && !lower.EndsWith(".css") && !lower.EndsWith(".js")) return false;
+        } else if (!path.StartsWith("src/") || !path.EndsWith(".zan")) return false;
+        for (int i = 0; i < path.Length; i++) {
+            char c = path[i];
+            if (c < 128 && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') &&
+                c != '/' && c != '_' && c != '-' && c != '.' && c != ' ') return false;
+        }
+        return true;
+    }
+
+    internal TaskTestInputs(string source) {
+        if (source == null || !source.Contains("// zan-test-")) return;
+        int at = 0;
+        foreach (string raw in source.Split('\n')) {
+            at++;
+            string line = raw.Trim();
+            if (line.Length == 0) continue;
+            if (!line.StartsWith("//")) break;
+            bool resource = line.StartsWith("// zan-test-input:");
+            if (!resource && !line.StartsWith("// zan-test-source:")) continue;
+            string path = line.Substring(resource ? "// zan-test-input:".Length : "// zan-test-source:".Length).Trim();
+            if (declaration.ContainsKey(path) && resources.Contains(path) == resource) continue;
+            if (all.Count >= 48 || !Valid(path, resource)) {
+                errorLine = at;
+                error = resource ? "无效的 zan-test-input，请逐行声明工程内的文本资源" : "无效的 zan-test-source，请逐行声明 src/ 下的 .zan 文件";
+                return;
+            }
+            if (resource) resources.Add(path);
+            else sources.Add(path);
+            all.Add(path);
+            declaration.Add(path, at);
+        }
+    }
+
+    internal string Arguments() {
+        if (errorLine > 0) return null;
+        string args = "";
+        foreach (string path in sources) args += " " + SafeExec.EscapeArgument(path);
+        return args;
+    }
+
+    // The evidence collector hashes the staged inputs. Only check file type,
+    // location and size here so we don't hash resources twice during setup.
+    internal int CheckResources(string root) {
+        foreach (string path in resources) {
+            string full = root + "/" + path;
+            try {
+                WorkbenchRouter.ValidateProjectItemPath(root, path, false);
+                if (File.Exists(full) && File.GetSize(full) <= 2097152) continue;
+            } catch (Exception ex) {}
+            error = "测试输入缺失、超出 2 MiB 或路径无效 " + path;
+            errorLine = declaration[path];
+            return errorLine;
+        }
+        return 0;
+    }
+
+    // Consume the existing lexer stream. Only literal, unqualified File.ReadAllText
+    // calls are supported. Never infer a read from a comment or a string example.
+    private int state = 0;
+    private int start = 0;
+    private int site = 0;
+    private string previous = "";
+    private string current = "";
+    internal List<int> starts = new List<int>();
+    internal List<int> ends = new List<int>();
+    internal List<int> slots = new List<int>();
+    private List<string> repeated = new List<string>();
+    internal Dictionary<string, int> firstRead = new Dictionary<string, int>();
+
+    internal void Token(string token, int offset, int line) {
+        if (state == 1 && token == ".") state = 2;
+        else if (state == 2 && token == "ReadAllText") state = 3;
+        else if (state == 3 && token == "(") state = 4;
+        else if (state == 4 && token.Length > 2 && token.StartsWith("\"") && token.EndsWith("\"")) {
+            current = token.Substring(1, token.Length - 2);
+            state = resources.Contains(current) ? 5 : 0;
+        } else {
+            if (state == 5 && token == ")") {
+                if (starts.Count >= 128) { errorLine = site; error = "测试资源读取位置超过 128 处，请拆分测试"; return; }
+                if (!firstRead.ContainsKey(current)) firstRead.Add(current, site);
+                else if (!repeated.Contains(current)) repeated.Add(current);
+                starts.Add(start);
+                ends.Add(offset + 1);
+                slots.Add(resources.IndexOf(current));
+            }
+            state = 0;
+            if (token == "File" && previous != ".") { state = 1; start = offset; site = line; }
+        }
+        previous = token;
+    }
+
+    internal void ValidateReads() {
+        if (errorLine > 0) return;
+        foreach (string path in resources) {
+            if (firstRead.ContainsKey(path)) continue;
+            errorLine = declaration[path];
+            error = "未找到 zan-test-input 的直接读取，请核对 File.ReadAllText(\"" + path + "\")。";
+            return;
+        }
+    }
+
+    internal JsonValue Locations() {
+        JsonValue items = JsonValue.NewArray();
+        if (errorLine > 0) return items;
+        foreach (string path in all) {
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("path", path);
+            item.PutInt("line", declaration[path]);
+            item.PutBool("read", resources.Contains(path));
+            if (firstRead.ContainsKey(path) && !repeated.Contains(path)) item.PutInt("readLine", firstRead[path]);
+            items.Append(item);
+        }
+        return items;
+    }
+
+    // Rebuild display links only from a recorded entry with the same input set.
+    internal bool Describe(string entry, TaskEvidence proof, JsonValue rows) {
+        if (errorLine > 0 || !proof.links.ContainsKey(entry) || proof.links[entry] != TaskEvidence.LinkHash(all)) return false;
+        foreach (string path in all) if (!proof.files.ContainsKey(path)) return false;
+        JsonValue row = JsonValue.NewObject();
+        row.PutStr("test", entry);
+        row.Put("inputs", Locations());
+        rows.Append(row);
+        return true;
+    }
+}

@@ -1,0 +1,98 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+
+// A preview only uses ledger evidence. Rebuild the same order at run time, never
+// accept a subset or an ordering supplied by the document or the UI.
+internal sealed class TaskRegression {
+    private int remainingTasks = 128;
+    private int remainingEntries = 512;
+    private int remainingMarkers = 32768;
+
+    internal static List<string> Order(TaskAcceptance current, TaskEvidence proof, JsonValue plan = null, TaskAcceptance previous = null) {
+        List<string> first = new List<string>();
+        List<string> rest = new List<string>();
+        Dictionary<int, bool> matched = new Dictionary<int, bool>();
+        JsonValue tests = JsonValue.NewArray();
+        if (proof != null && !proof.limited) foreach (string path in proof.tests) {
+            string baseline = proof.baselines.ContainsKey(path) ? proof.baselines[path] : "";
+            int stale = 0;
+            string example = "";
+            // Skip the code digest. Each following 64 bytes is one whole marker digest.
+            for (int i = 64; i + 64 <= baseline.Length; i += 64) {
+                string hash = baseline.Substring(i, 64);
+                int index = current.MarkerIndex(hash);
+                if (index >= 0) {
+                    if (plan != null && !matched.ContainsKey(index)) matched.Add(index, true);
+                    continue;
+                }
+                stale++;
+                if (plan == null) break;
+                if (previous != null && example.Length == 0) {
+                    int old = previous.MarkerIndex(hash);
+                    if (old >= 0) example = ContextEntry.Prefix(previous.criteria[old], 160);
+                }
+            }
+            if (stale > 0) first.Add(path);
+            else rest.Add(path);
+            if (plan == null) continue;
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("path", path);
+            row.PutInt("stale", stale);
+            row.PutBool("marked", baseline.Length > 64);
+            if (example.Length > 0) row.PutStr("example", example);
+            tests.Append(row);
+        }
+        if (plan != null) {
+            plan.Put("tests", tests);
+            plan.PutInt("priority", first.Count);
+            plan.PutInt("total", current.criteria.Count);
+            plan.PutInt("missing", current.criteria.Count - matched.Keys.Count);
+            JsonValue gaps = JsonValue.NewArray();
+            int ambiguous = 0;
+            for (int i = 0; i < current.criteria.Count; i++) {
+                if (matched.ContainsKey(i)) continue;
+                string text = current.criteria[i];
+                if (current.positions[text] < 0) ambiguous++;
+                if (gaps.Count() < 6) gaps.AppendStr(ContextEntry.Prefix(text, 160));
+            }
+            plan.PutInt("ambiguous", ambiguous);
+            plan.Put("gaps", gaps);
+        }
+        foreach (string path in rest) first.Add(path);
+        return first;
+    }
+
+    // Count distinct texts, independent of line movement and generated headings.
+    private static int Difference(TaskAcceptance left, TaskAcceptance right) {
+        int count = 0;
+        foreach (string text in left.positions.Keys) if (!right.positions.ContainsKey(text)) count++;
+        return count;
+    }
+
+    internal JsonValue Preview(TaskRecord task, TaskRecord change) {
+        JsonValue plan = JsonValue.NewObject();
+        TaskEvidence proof = task.state == 3 ? task.evidence : null;
+        int count = proof == null || proof.limited ? 0 : proof.tests.Count;
+        plan.PutInt("count", count);
+        plan.PutBool("limited", proof != null && proof.limited);
+        int markers = 0;
+        if (count > 0) foreach (string path in proof.baselines.Keys) markers += proof.baselines[path].Length / 64 - 1;
+        if (remainingTasks <= 0 || count > remainingEntries || markers > remainingMarkers) {
+            plan.PutBool("skipped", true);
+            return plan;
+        }
+        remainingTasks--;
+        remainingEntries -= count;
+        remainingMarkers -= markers;
+        TaskAcceptance current = new TaskAcceptance(change == null ? task : change);
+        TaskAcceptance previous = null;
+        if (change != null) {
+            previous = new TaskAcceptance(task);
+            plan.PutInt("added", Difference(current, previous));
+            plan.PutInt("removed", Difference(previous, current));
+        }
+        Order(current, proof, plan, previous);
+        return plan;
+    }
+}

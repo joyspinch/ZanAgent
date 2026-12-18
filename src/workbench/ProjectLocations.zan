@@ -1,0 +1,152 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// Only user preferences live in the profile. No workspace path is inferred from the process cwd.
+public class ProjectLocations {
+    #if WINDOWS
+    [DllImport("shell32", EntryPoint = "SHGetFolderPathW")]
+    private static extern int GetFolder(nint window, int id, nint token, int flags, nint buffer);
+    #endif
+
+    private static string Documents() {
+        #if WINDOWS
+        nint buf = NativeMemory.Alloc(520);
+        if (buf != 0) {
+            try {
+                if (GetFolder(0, 5, 0, 0, buf) == 0) return Wide.Read(buf);
+            } finally { NativeMemory.Free(buf); }
+        }
+        string home = Environment.GetEnvironmentVariable("USERPROFILE");
+        #else
+        string home = Environment.GetEnvironmentVariable("HOME");
+        #endif
+        return home != null && home.Length > 0 ? home + "/Documents" : "";
+    }
+
+    internal static string SettingsFile() {
+        string home = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (home != null && home != "") return home + "/ZanWorkbench/project-locations.json";
+        home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home != "") return home + "/.zan-workbench/project-locations.json";
+        return "";
+    }
+
+    public static string StartWorkspace() {
+        string settings = SettingsFile();
+        if (settings == "") return ".";
+        string dir = Path.GetDirectoryName(settings) + "/Workspace";
+        try {
+            Directory.CreateDirectoryRecursive(dir);
+            if (Directory.ExistsOnDisk(dir)) return dir;
+        } catch (Exception ex) {}
+        return ".";
+    }
+
+    public static string PickerParent() {
+        string path = Locations(null).Str("parentDir", "");
+        while (path.Length > 0) {
+            if (Directory.ExistsOnDisk(path)) return path;
+            if (path.Length <= 3) break;
+            path = Path.GetDirectoryName(path);
+            if (path.Length == 2 && path[1] == ':') path += "/";
+        }
+        return Documents();
+    }
+
+    private static bool Under(string path, string dir) {
+        if (dir == null || dir.Length == 0) return false;
+        string basePath = dir.Replace("\\", "/").ToLower();
+        if (!basePath.EndsWith("/")) basePath += "/";
+        return (path.ToLower() + "/").StartsWith(basePath);
+    }
+
+    public static bool InsideSdk(string path) {
+        return Under(path, ZanSdkLocator.ResolveSdkRoot());
+    }
+
+    private static string Allowed(string value) {
+        if (value == null || value.Trim().Length == 0) return "";
+        string path = value.Trim().Replace("\\", "/");
+        if (!Path.IsPathRooted(path)) return "";
+        #if WINDOWS
+        if (!path.StartsWith("//") && (path.Length < 3 || path[1] != ':' || path[2] != '/')) return "";
+        #endif
+        try {
+            path = Path.GetFullPath(path).Replace("\\", "/");
+            while (path.EndsWith("/") && path.Length > 3) path = path.Substring(0, path.Length - 1);
+            if (InsideSdk(path) || Under(path, ZanSdkLocator.AppDirectory()) || File.Exists(path)) return "";
+            if (Under(path, Path.GetTempPath()) || Under(path, Environment.GetEnvironmentVariable("TMP")) ||
+                Under(path, Environment.GetEnvironmentVariable("TEMP"))) return "";
+            return path;
+        } catch (Exception ex) { return ""; }
+    }
+
+    private static JsonValue Read() {
+        string file = SettingsFile();
+        try {
+            if (file != "" && File.Exists(file)) {
+                JsonValue settings = JsonValue.Parse(File.ReadAllText(file));
+                if (settings != null) return settings;
+            }
+        } catch (Exception ex) {}
+        return JsonValue.NewObject();
+    }
+
+    private static bool Save(string preferred, string last) {
+        string file = SettingsFile();
+        if (file == "") return false;
+        string tmp = file + "." + WebSecurity.GenerateToken();
+        try {
+            Directory.CreateDirectoryRecursive(Path.GetDirectoryName(file));
+            JsonValue settings = JsonValue.NewObject();
+            settings.PutStr("preferred", preferred);
+            settings.PutStr("last", last);
+            File.WriteAllText(tmp, settings.ToJson());
+            File.Move(tmp, file, true);
+            return true;
+        } catch (Exception ex) {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) {}
+            return false;
+        }
+    }
+
+    public static void Remember(string created) {
+        string parent = Path.GetDirectoryName(created);
+        if (parent.Length == 2 && parent[1] == ':') parent += "/";
+        string last = Allowed(parent);
+        if (last == "") return;
+        JsonValue settings = Read();
+        if (settings.Str("last", "") != last) Save(settings.Str("preferred", ""), last);
+    }
+
+    public static JsonValue Locations(JsonValue req) {
+        JsonValue settings = Read();
+        string preferred = Allowed(settings.Str("preferred", ""));
+        string last = Allowed(settings.Str("last", ""));
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", false);
+        if (req != null && req.Get("preferred") != null) {
+            string value = req.Str("preferred", "").Trim();
+            preferred = Allowed(value);
+            if (value != "" && preferred == "") {
+                result.PutStr("error", "请填写绝对目录，避开临时目录、程序目录和 SDK");
+                return result;
+            }
+            if (!Save(preferred, last)) {
+                result.PutStr("error", "无法保存工程位置设置");
+                return result;
+            }
+        }
+        string parent = preferred;
+        if (parent == "" && last != "" && Directory.ExistsOnDisk(last)) parent = last;
+        if (parent == "") {
+            string docs = Documents();
+            if (docs != "") parent = Allowed(docs + "/ZanProjects");
+        }
+        result.PutBool("ok", true);
+        result.PutStr("preferred", preferred);
+        result.PutStr("parentDir", parent);
+        return result;
+    }
+}

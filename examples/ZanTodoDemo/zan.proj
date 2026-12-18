@@ -1,0 +1,3 @@
+name = ZanTodoDemo
+type = gui
+entry = src/MainForm.zan

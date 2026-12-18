@@ -1,0 +1,101 @@
+using System;
+
+// One system sample per second at most. Only the next batch uses a new limit.
+public class WorkerBudget {
+    private long sampledAt = -1;
+    private long previousIdle = 0;
+    private long previousTotal = 0;
+    private int cpu = -1;
+    private int memory = -1;
+    private int freeMb = -1;
+    private int limit = 0;
+    private int calm = 0;
+    private string reason = "";
+    private bool automatic = true;
+
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "GetSystemTimes")]
+    private static extern int GetSystemTimes(nint idle, nint kernel, nint user);
+    [DllImport("kernel32", EntryPoint = "GlobalMemoryStatusEx")]
+    private static extern int GlobalMemoryStatusEx(nint status);
+    #endif
+
+    private void Refresh(int cap) {
+        long now = Environment.TickCount64;
+        if (sampledAt >= 0 && now - sampledAt < 1000 && limit > 0 && limit <= cap) return;
+        cpu = -1;
+        memory = -1;
+        freeMb = -1;
+        #if WINDOWS
+        nint buf = NativeMemory.Alloc(64);
+        try {
+            if (GetSystemTimes(buf, buf + 8, buf + 16) != 0) {
+                Span<long> times = new Span<long>(buf, 3);
+                long total = times[1] + times[2];
+                long delta = total - previousTotal;
+                long idle = times[0] - previousIdle;
+                if (previousTotal > 0 && delta > 0 && idle >= 0 && idle <= delta && now - sampledAt <= 35000) {
+                    cpu = (int)((delta - idle) * 100 / delta);
+                }
+                previousTotal = total;
+                previousIdle = times[0];
+            } else previousTotal = 0;
+            new Span<int>(buf, 2)[0] = 64;
+            if (GlobalMemoryStatusEx(buf) != 0) {
+                Span<long> physical = new Span<long>(buf + 8, 2);
+                memory = new Span<int>(buf + 4, 1)[0];
+                freeMb = (int)(physical[1] / 1048576);
+            }
+        } finally { NativeMemory.Free(buf); }
+        #endif
+        sampledAt = now;
+        Decide(cap, cpu, memory, freeMb, automatic);
+    }
+
+    internal int Decide(int cap, int load, int used, int available, bool enabled) {
+        int target = cap;
+        reason = "";
+        if (!enabled) reason = "手动";
+        else if (used >= 90 || (available >= 0 && available < 1024)) {
+            target = 1;
+            reason = "内存紧张";
+        } else if (load >= 90) {
+            target = 1;
+            reason = "CPU 繁忙";
+        } else if (used >= 82 || (available >= 0 && available < 2048) || load >= 75) {
+            if (target > 2) target = 2;
+            reason = (used >= 82 || (available >= 0 && available < 2048)) ? "内存偏高" : "CPU 负载偏高";
+        } else if (load < 0 && used < 0) reason = "采样不可用";
+        if (!enabled || limit <= 0 || target <= limit || (load < 0 && used < 0)) {
+            limit = target;
+            calm = 0;
+        } else {
+            if (load >= 0 && used >= 0) calm++;
+            else calm = 0;
+            if (calm >= 2) { limit++; calm = 0; }
+            if (limit < target) reason = "逐步恢复";
+        }
+        return limit;
+    }
+
+    public void Configure(int cap, string mode) {
+        lock (this) {
+            if (mode.Length > 0) automatic = mode == "true";
+            limit = 0;
+            Decide(cap, cpu, memory, freeMb, automatic);
+        }
+    }
+
+    public int NextBatch(int cap) {
+        lock (this) { Refresh(cap); return limit; }
+    }
+
+    public string Json(int cap) {
+        lock (this) {
+            Refresh(cap);
+            return "{\"automatic\":" + (automatic ? "true" : "false") + ",\"limit\":" + limit +
+                ",\"cpu\":" + cpu + ",\"memory\":" + memory + ",\"freeMb\":" + freeMb + ",\"reason\":\"" + reason + "\"}";
+        }
+    }
+}
+

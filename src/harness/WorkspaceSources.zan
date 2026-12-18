@@ -1,0 +1,82 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+
+// Shared active-project boundary for Agent searches and the change checklist.
+public class WorkspaceSources {
+    private static bool IsIgnoredDirName(string name) {
+        if (name == null || name.Length == 0) return true;
+        return name == ".git" || name == "bin" || name == "build" || name == ".zanbuild" || name == ".zan-packages" ||
+            name == "node_modules" || name == "publish" || name == "_scratch" || name == "obj" ||
+            name == "monaco" || name == "vendor" || name == "target" || name == ".cache" || name == "dist" || name == ".zan" || name == ".build";
+    }
+
+    internal List<string> files = new List<string>();
+    internal bool limited = false;
+    private bool impact;
+    private bool documents;
+    private int folders = 0;
+    private int examined = 0;
+    private MemVfs vfs;
+    private string ext;
+    private int staged = 0;
+
+    private bool Accept(string path) {
+        if (this.ext.Length > 0 && !path.EndsWith(this.ext)) return false;
+        if (!this.impact) return true;
+        if (documents && FieldImpact.Document(path)) return !path.StartsWith(".") && !path.Contains("/.");
+        string suffix = Path.GetExtension(path).ToLower();
+        return suffix.Length > 0 && "|.zan|.sql|.proto|.json|.html|.js|.ts|.tsx|.jsx|.vue|.go|.rs|.py|".Contains("|" + suffix + "|") &&
+            !path.EndsWith(".min.js") && !path.EndsWith("WebAssets.zan") && !path.StartsWith(".") && !path.Contains("/.");
+    }
+
+    private void Collect(string folder, string prefix, int depth) {
+        if (depth > 12) { this.limited = true; return; }
+        if (this.impact && ++this.folders > 1500) { this.limited = true; return; }
+        try {
+            if (Pal.FileSystem.IsReparsePoint(folder)) return;
+            List<string> names = Directory.GetFileNames(folder);
+            if (depth > 0 && ProjectManager.Manifest(names).Length > 0) return;
+            if (names != null) {
+                foreach (string name in names) {
+                    if (this.files.Count >= 1000 || (this.impact && ++this.examined > 20000)) { this.limited = true; return; }
+                    string baseName = Path.GetFileName(name);
+                    string rel = prefix + baseName;
+                    if (!Accept(rel) || Pal.FileSystem.IsReparsePoint(folder + "/" + baseName)) continue;
+                    if (this.vfs != null && this.vfs.IsDeleted(rel)) continue;
+                    bool duplicate = false;
+                    for (int j = 0; j < this.staged; j++) if (this.files[j] == rel) duplicate = true;
+                    if (!duplicate) this.files.Add(rel);
+                }
+            }
+            List<string> dirs = Directory.GetDirectories(folder);
+            if (dirs == null) return;
+            foreach (string dir in dirs) {
+                if (this.files.Count >= 1000 || (this.impact && (this.folders >= 1500 || this.examined >= 20000))) { this.limited = true; return; }
+                string name = Path.GetFileName(dir);
+                if (IsIgnoredDirName(name.ToLower()) || (this.impact && name.StartsWith("."))) continue;
+                Collect(folder + "/" + name, prefix + name + "/", depth + 1);
+            }
+        } catch (Exception ex) { this.limited = true; }
+    }
+
+    internal static WorkspaceSources Enumerate(MemVfs vfs, string root, string dir, string ext, bool impact = false, bool documents = false) {
+        WorkspaceSources scan = new WorkspaceSources();
+        scan.vfs = vfs;
+        scan.ext = ext;
+        scan.impact = impact;
+        scan.documents = documents;
+        string prefix = dir == "." || dir.Length == 0 ? "" : dir + "/";
+        if (vfs != null) {
+            foreach (string path in vfs.GetDirtyPaths()) {
+                if (scan.files.Count >= 1000) { scan.limited = true; break; }
+                if ((prefix.Length == 0 || path.StartsWith(prefix)) && scan.Accept(path)) scan.files.Add(path);
+            }
+        }
+        scan.staged = scan.files.Count;
+        string folder = prefix.Length == 0 ? root : root + "/" + dir;
+        if (Directory.ExistsOnDisk(folder)) scan.Collect(folder, prefix, 0);
+        return scan;
+    }
+}

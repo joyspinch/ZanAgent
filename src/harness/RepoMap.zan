@@ -1,0 +1,480 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+
+public class RepoMap {
+    public string rootPath;
+    public List<FileSymbolMap> fileMaps;
+    public long lastScannedMs;
+
+    public RepoMap(string rootPath) {
+        this.rootPath = rootPath != null ? rootPath.Replace("\\", "/") : ".";
+        this.fileMaps = new List<FileSymbolMap>();
+        this.lastScannedMs = 0;
+    }
+
+    public void ScanWorkspace() {
+        ScanWorkspace(null);
+    }
+
+    internal void ScanWorkspace(RepoMap previous) {
+        Dictionary<string, FileSymbolMap> index = new Dictionary<string, FileSymbolMap>();
+        if (previous != null && previous.rootPath == this.rootPath) {
+            foreach (FileSymbolMap old in previous.fileMaps) index.Add(old.relativePath, old);
+        }
+        this.fileMaps.Clear();
+        List<string> files = new List<string>();
+        ScanDirRecursive(this.rootPath, files, 0);
+
+        for (int i = 0; i < files.Count; i++) {
+            string fullPath = files[i];
+            string rel = fullPath;
+            if (rel.StartsWith(this.rootPath)) {
+                rel = rel.Substring(this.rootPath.Length);
+                if (rel.StartsWith("/")) rel = rel.Substring(1);
+            }
+            long modified = FileInfo.GetLastWriteTime(fullPath);
+            long size = File.GetSize(fullPath);
+            if (previous != null && modified > 0 && modified < previous.lastScannedMs / 1000 && index.ContainsKey(rel) && index[rel].modified == modified && index[rel].size == size) {
+                this.fileMaps.Add(index[rel]);
+                continue;
+            }
+            FileSymbolMap fMap = ExtractSymbols(rel, fullPath);
+            fMap.modified = modified;
+            fMap.size = size;
+            if (fMap.symbols.Count > 0) {
+                this.fileMaps.Add(fMap);
+            }
+        }
+        this.lastScannedMs = DateTime.UtcNow().epochMs;
+    }
+
+    private void ScanDirRecursive(string dir, List<string> outFiles, int depth) {
+        if (depth > 6) return;
+        if (!Directory.Exists(dir) || Pal.FileSystem.IsReparsePoint(dir)) return;
+
+        List<string> files = Directory.GetFileNames(dir);
+        if (depth > 0 && ProjectManager.Manifest(files).Length > 0) return;
+        for (int i = 0; i < files.Count; i++) {
+            string name = Path.GetFileName(files[i]);
+            if (IsSourceFile(name)) {
+                string full = dir + "/" + name;
+                outFiles.Add(full);
+            }
+        }
+
+        List<string> subs = Directory.GetDirectories(dir);
+        for (int i = 0; i < subs.Count; i++) {
+            string subName = Path.GetFileName(subs[i]);
+            if (subName == "monaco" || subName == "vendor" || subName == ".cache" || subName == "." || subName == ".." || subName == ".git" || subName == ".zan" || subName == ".test_zan" ||
+                subName == ".zan-packages" || subName == "node_modules" || subName == "target" || subName == "bin" || subName == "obj" || subName == "dist" || subName == "build") {
+                continue;
+            }
+            string subDir = dir + "/" + subName;
+            ScanDirRecursive(subDir, outFiles, depth + 1);
+        }
+    }
+
+    private bool IsSourceFile(string name) {
+        string lower = name.ToLower();
+        return lower.EndsWith(".zan") || lower.EndsWith(".ts") || lower.EndsWith(".js") ||
+               lower.EndsWith(".rs") || lower.EndsWith(".go") || lower.EndsWith(".py") ||
+               lower.EndsWith(".c") || lower.EndsWith(".cpp") || lower.EndsWith(".cs") ||
+               lower.EndsWith(".java");
+    }
+
+    private FileSymbolMap ExtractSymbols(string relPath, string fullPath) {
+        FileSymbolMap fMap = new FileSymbolMap(relPath);
+        if (!File.Exists(fullPath) || File.GetSize(fullPath) > 1048576) return fMap;
+
+        return ParseSymbols(relPath, File.ReadAllText(fullPath));
+    }
+
+    private static FileSymbolMap ParseSymbols(string relPath, string content) {
+        FileSymbolMap fMap = new FileSymbolMap(relPath);
+        if (content == null || content.Length == 0) return fMap;
+
+        List<string> lines = content.Split('\n');
+        for (int i = 0; i < lines.Count && i < 800; i++) {
+            string rawLine = lines[i].Replace("\r", "");
+            string trimmed = rawLine.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith("//") || trimmed.StartsWith("#") || trimmed.StartsWith("/*")) {
+                continue;
+            }
+
+            // 识别 Class / Struct / Interface / Type
+            if ((trimmed.Contains("class ") || trimmed.Contains("struct ") || trimmed.Contains("interface ") ||
+                 trimmed.Contains("enum ") || trimmed.Contains("record ") || trimmed.StartsWith("type ")) && TypeName(trimmed).Length > 0) {
+                int brace = trimmed.IndexOf('{');
+                string decl = brace > 0 ? trimmed.Substring(0, brace).Trim() : trimmed;
+                fMap.symbols.Add(new SymbolDef("type", decl, i + 1, decl));
+                continue;
+            }
+
+            // 识别函数与方法定义 (fn, def, func, public/static 函数)
+            if (trimmed.StartsWith("fn ") || trimmed.StartsWith("pub fn ") ||
+                trimmed.StartsWith("def ") || trimmed.StartsWith("func ") ||
+                trimmed.StartsWith("public ") || trimmed.StartsWith("static ") || trimmed.StartsWith("private ") || trimmed.StartsWith("internal ") ||
+                trimmed.StartsWith("export function ") || trimmed.StartsWith("export const ")) {
+                if (trimmed.Contains("(") && !trimmed.StartsWith("if ") && !trimmed.StartsWith("for ") && !trimmed.StartsWith("while ")) {
+                    int braceIdx = trimmed.IndexOf('{');
+                    string sig = braceIdx > 0 ? trimmed.Substring(0, braceIdx).Trim() : trimmed;
+                    fMap.symbols.Add(new SymbolDef("fn", sig, i + 1, sig));
+                }
+            }
+        }
+        return fMap;
+    }
+
+    // Exact signature matches are leads only. Overloads, interfaces and unrelated types are legitimate.
+    internal string ReuseReview(MemVfs changes) {
+        Dictionary<string, string> locations = new Dictionary<string, string>();
+        List<string> paths = changes.GetDirtyPaths();
+        int added = 0;
+        int growth = 0;
+        foreach (string path in paths) {
+            if (!path.EndsWith(".zan") || added >= 80) continue;
+            string after = changes.ReadText(path);
+            if (after == null || after.Length > 1048576) continue;
+            string before = changes.OriginalText(path);
+            growth += after.Length - before.Length;
+            foreach (SymbolDef symbol in ParseSymbols(path, after).symbols) {
+                string sig = symbol.signature;
+                if (sig.Length < 5 || sig.Length > 160 || sig.Contains("=") || before.Contains(sig) || locations.ContainsKey(sig)) continue;
+                locations.Add(sig, path + ":" + symbol.line);
+                added++;
+                if (added >= 80) break;
+            }
+        }
+        if (added == 0) return "";
+        string notes = "[已分析文件净增字节 " + growth + "，新增声明候选 " + added + "，同签名只供核对复用，不能据此判定重复]\n";
+        int count = 0;
+        foreach (FileSymbolMap file in this.fileMaps) {
+            if (paths.Contains(file.relativePath)) continue;
+            foreach (SymbolDef symbol in file.symbols) {
+                if (!locations.ContainsKey(symbol.signature)) continue;
+                notes += locations[symbol.signature] + " ↔ " + file.relativePath + ":" + symbol.line + " " + symbol.signature + "\n";
+                if (++count >= 5) return notes;
+            }
+        }
+        return notes;
+    }
+
+    // 格式化输出紧凑的符号大纲文本，用于直接注入 LLM Prompt
+    public string GeneratePromptDigest(int maxLines) {
+        return GenerateTargetedDigest(null, maxLines);
+    }
+
+    // 精准 1-hop 关联符号切片：按目标文件优先与依赖关系注入，消除粗暴顺序截断导致的盲改
+    public string GenerateTargetedDigest(string targetFile, int maxLines) {
+        if (this.lastScannedMs == 0) {
+            ScanWorkspace();
+        }
+        if (maxLines <= 0) maxLines = 80;
+
+        string normTarget = targetFile != null ? targetFile.Replace("\\", "/").Trim() : "";
+        string result = "";
+        int lineCount = 0;
+
+        FileSymbolMap targetMap = null;
+        List<string> referencedTypes = new List<string>();
+
+        // 1. 先定位目标文件，提炼其自身符号，并扫描其引用的其他类型
+        if (normTarget.Length > 0) {
+            for (int i = 0; i < this.fileMaps.Count; i++) {
+                string rPath = this.fileMaps[i].relativePath.Replace("\\", "/");
+                if (rPath == normTarget) {
+                    targetMap = this.fileMaps[i];
+                    break;
+                }
+            }
+        }
+
+        if (targetMap != null) {
+            result += "【当前目标文件】 " + targetMap.relativePath + ":\n";
+            lineCount++;
+            for (int s = 0; s < targetMap.symbols.Count; s++) {
+                if (lineCount >= maxLines) break;
+                result += "  " + targetMap.symbols[s].signature + "\n";
+                lineCount++;
+            }
+
+            // 扫描该文件中使用的外部类型词汇 (1-hop 依赖探测)
+            string fullPath = this.rootPath + "/" + targetMap.relativePath;
+            if (File.Exists(fullPath)) {
+                try {
+                    string src = File.ReadAllText(fullPath);
+                    if (src != null) {
+                        for (int m = 0; m < this.fileMaps.Count; m++) {
+                            FileSymbolMap fm = this.fileMaps[m];
+                            if (fm == targetMap) continue;
+                            for (int s = 0; s < fm.symbols.Count; s++) {
+                                if (fm.symbols[s].kind == "type") {
+                                    string tName = TypeName(fm.symbols[s].name);
+                                    if (tName.Length > 0 && src.Contains(tName) && !referencedTypes.Contains(tName)) {
+                                        referencedTypes.Add(tName);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception e) {}
+            }
+        }
+
+        // 2. 注入 1-hop 直接关联的外部类型与方法签名
+        if (referencedTypes.Count > 0 && lineCount < maxLines) {
+            result += "【可能关联的类型，须用源码核对】:\n";
+            lineCount++;
+            for (int m = 0; m < this.fileMaps.Count; m++) {
+                FileSymbolMap fm = this.fileMaps[m];
+                if (fm == targetMap) continue;
+
+                bool hasRef = false;
+                for (int s = 0; s < fm.symbols.Count; s++) {
+                    if (fm.symbols[s].kind == "type") {
+                        string tName = TypeName(fm.symbols[s].name);
+                        if (referencedTypes.Contains(tName)) {
+                            hasRef = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (hasRef) {
+                    result += "  " + fm.relativePath + ":\n";
+                    lineCount++;
+                    for (int s = 0; s < fm.symbols.Count; s++) {
+                        if (lineCount >= maxLines) break;
+                        result += "    " + fm.symbols[s].signature + "\n";
+                        lineCount++;
+                    }
+                }
+                if (lineCount >= maxLines) break;
+            }
+        }
+
+        // 3. 剩余预算填充工程中其他核心类的类型声明纲要 (仅输出 type，不展开细节)
+        if (lineCount < maxLines) {
+            result += "【全工程核心类索引 (类型总览)】:\n";
+            lineCount++;
+            for (int m = 0; m < this.fileMaps.Count; m++) {
+                FileSymbolMap fm = this.fileMaps[m];
+                if (fm == targetMap) continue;
+
+                for (int s = 0; s < fm.symbols.Count; s++) {
+                    if (fm.symbols[s].kind == "type") {
+                        if (lineCount >= maxLines) break;
+                        result += "  " + fm.symbols[s].signature + "  (" + fm.relativePath + ")\n";
+                        lineCount++;
+                    }
+                }
+                if (lineCount >= maxLines) break;
+            }
+        }
+
+        return result;
+    }
+
+    // Recognize a declaration prefix only. Method parameters and constraints do not declare types.
+    internal static string TypeName(string raw) {
+        if (raw == null) return "";
+        bool found = false;
+        foreach (string word in raw.Replace("\t", " ").Split(' ')) {
+            if (word.Length == 0) continue;
+            if (found) {
+                int end = word.Length;
+                foreach (string sep in new string[] { "<", ":", "{", "(", ";" }) {
+                    int at = word.IndexOf(sep);
+                    if (at >= 0 && at < end) end = at;
+                }
+                return word.Substring(0, end);
+            }
+            if (word == "class" || word == "struct" || word == "interface" || word == "enum" || word == "record" || word == "type") found = true;
+            else if (word != "public" && word != "internal" && word != "export" && word != "static" && word != "partial" && word != "sealed" && word != "abstract" && word != "readonly") return "";
+        }
+        return "";
+    }
+
+    // 格式化为 JSON 用于 UI 拓扑展示
+    public string ToJson() {
+        string json = "[";
+        for (int i = 0; i < this.fileMaps.Count; i++) {
+            if (i > 0) json += ",";
+            FileSymbolMap fm = this.fileMaps[i];
+            json += "{\"file\":\"" + fm.relativePath + "\",\"symbols\":[";
+            for (int s = 0; s < fm.symbols.Count; s++) {
+                if (s > 0) json += ",";
+                SymbolDef sym = fm.symbols[s];
+                json += "{\"kind\":\"" + sym.kind + "\",\"name\":\"" + EscapeJson(sym.name) + "\",\"line\":" + sym.line + "}";
+            }
+            json += "]}";
+        }
+        json += "]";
+        return json;
+    }
+
+    // 根据代码工程真实 AST 与符号关系动态解算全貌拓扑图谱与调用链
+    public string GenerateDynamicTopology(List<string> dirtyFiles) {
+        if (this.lastScannedMs == 0) {
+            ScanWorkspace();
+        }
+
+        List<string> moduleNames = new List<string>();
+        List<string> moduleFiles = new List<string>();
+        List<string> moduleLayers = new List<string>();
+        List<string> moduleRoles = new List<string>();
+        List<string> mainTypes = new List<string>();
+
+        for (int i = 0; i < this.fileMaps.Count; i++) {
+            FileSymbolMap fm = this.fileMaps[i];
+            string rel = fm.relativePath.Replace("\\", "/");
+            if (rel.StartsWith("tools/") || rel.StartsWith("dist/") || rel.StartsWith("build/") || rel.EndsWith(".html")) {
+                continue;
+            }
+
+            string primaryType = "";
+            for (int s = 0; s < fm.symbols.Count; s++) {
+                if (fm.symbols[s].kind == "type") {
+                    string rawName = fm.symbols[s].name;
+                    // 提取类名
+                    List<string> parts = rawName.Split(' ');
+                    for (int p = 0; p < parts.Count; p++) {
+                        string part = parts[p].Trim();
+                        if (part.Length > 0 && part != "public" && part != "class" && part != "struct" && part != "interface" && part != "static" && part != "export") {
+                            primaryType = part;
+                            break;
+                        }
+                    }
+                    if (primaryType.Length > 0) break;
+                }
+            }
+
+            string fileNameOnly = rel;
+            int lastSlash = rel.LastIndexOf('/');
+            if (lastSlash >= 0) fileNameOnly = rel.Substring(lastSlash + 1);
+
+            string modName = primaryType.Length > 0 ? (primaryType + " (" + fileNameOnly + ")") : fileNameOnly;
+
+            // 智能架构分层判定
+            string layer = "核心调度";
+            string lowerRel = rel.ToLower();
+            if (lowerRel.Contains("app") || lowerRel.Contains("web") || lowerRel.Contains("gui") || lowerRel.Contains("ui") || lowerRel.Contains("view")) {
+                layer = "接入层";
+            } else if (lowerRel.Contains("vfs") || lowerRel.Contains("mem") || lowerRel.Contains("ledger") || lowerRel.Contains("db") || lowerRel.Contains("store") || lowerRel.Contains("data")) {
+                layer = "虚拟存储";
+            } else if (lowerRel.Contains("patch") || lowerRel.Contains("chunk") || lowerRel.Contains("diff")) {
+                layer = "代码置换";
+            } else if (lowerRel.Contains("safe") || lowerRel.Contains("exec") || lowerRel.Contains("verify") || lowerRel.Contains("test")) {
+                layer = "客观校验";
+            } else if (lowerRel.Contains("scheduler") || lowerRel.Contains("dag") || lowerRel.Contains("task")) {
+                layer = "任务拓扑";
+            } else if (lowerRel.Contains("llm") || lowerRel.Contains("driver") || lowerRel.Contains("model") || lowerRel.Contains("ai")) {
+                layer = "智能推理";
+            }
+
+            string role = "导出 " + fm.symbols.Count + " 个符号定义";
+            if (fm.symbols.Count > 0) {
+                role = "核心定义: " + fm.symbols[0].name;
+                if (fm.symbols.Count > 1) role += " 等 " + fm.symbols.Count + " 项";
+            }
+
+            moduleNames.Add(modName);
+            moduleFiles.Add(rel);
+            moduleLayers.Add(layer);
+            moduleRoles.Add(role);
+            mainTypes.Add(primaryType.Length > 0 ? primaryType : fileNameOnly);
+        }
+
+        // 如果识别出的源文件为空，保底注入核心引擎节点
+        if (moduleNames.Count == 0) {
+            moduleNames.Add("UI Shell"); moduleFiles.Add("src/App.zan"); moduleLayers.Add("接入层"); moduleRoles.Add("原生窗口宿主"); mainTypes.Add("App");
+            moduleNames.Add("AgentEngine"); moduleFiles.Add("src/AgentEngine.zan"); moduleLayers.Add("核心调度"); moduleRoles.Add("调度枢纽"); mainTypes.Add("AgentEngine");
+        }
+
+        // 序列化 modules
+        string modulesJson = "[";
+        for (int i = 0; i < moduleNames.Count; i++) {
+            if (i > 0) modulesJson += ",";
+            modulesJson += "{" +
+                "\"name\":\"" + EscapeJson(moduleNames[i]) + "\"," +
+                "\"layer\":\"" + EscapeJson(moduleLayers[i]) + "\"," +
+                "\"file\":\"" + EscapeJson(moduleFiles[i]) + "\"," +
+                "\"role\":\"" + EscapeJson(moduleRoles[i]) + "\"" +
+                "}";
+        }
+        modulesJson += "]";
+
+        // 智能解算模块间调用链关系 (扫描源码中引用主要类型)
+        string callGraphJson = "[";
+        int edgeCount = 0;
+
+        for (int i = 0; i < moduleFiles.Count; i++) {
+            string fromFile = this.rootPath + "/" + moduleFiles[i];
+            if (!File.Exists(fromFile)) continue;
+            string fromContent = File.ReadAllText(fromFile);
+            if (fromContent == null || fromContent.Length == 0) continue;
+
+            int fromLevel = GetLayerLevel(moduleLayers[i]);
+            int nodeOutCount = 0;
+
+            for (int j = 0; j < moduleFiles.Count; j++) {
+                if (i == j) continue;
+                string targetType = mainTypes[j];
+                if (targetType.Length < 3) continue;
+
+                // 1. 过滤纯数据结构/DTO类，只保留真正的服务/引擎级核心组件
+                if (IsPureDataStructure(targetType)) continue;
+
+                int toLevel = GetLayerLevel(moduleLayers[j]);
+
+                // 2. 严格遵循单向相邻分层流动纪律：只允许从左向右相邻层 (toLevel == fromLevel + 1) 或同层核心协同，禁止跨层乱穿导致中间线束杂乱
+                if (fromLevel > toLevel) continue;
+                if (toLevel - fromLevel > 1) continue; // 严禁跨越中间层飞线
+                if (fromLevel == toLevel && (moduleLayers[i] != "接入层" && moduleLayers[i] != "核心调度")) continue;
+
+                // 3. 限制单节点对外依赖边的密集度 (最多 2 条主依赖)，彻底消除全连接蜘蛛网
+                if (nodeOutCount >= 2) break;
+
+                // 检测是否在代码中实例化或显式调用目标类型 (带空格或 new 匹配更精准)
+                if (fromContent.Contains("new " + targetType) || fromContent.Contains(targetType + ".") || fromContent.Contains(targetType + " ")) {
+                    if (edgeCount > 0) callGraphJson += ",";
+                    string risk = (moduleLayers[j] == "客观校验" || moduleLayers[j] == "智能推理") ? "Medium" : "Low";
+                    string purpose = "分层协同: " + moduleNames[i] + " -> " + targetType;
+                    callGraphJson += "{" +
+                        "\"from\":\"" + EscapeJson(moduleNames[i]) + "\"," +
+                        "\"to\":\"" + EscapeJson(moduleNames[j]) + "\"," +
+                        "\"type\":\"Architectural Call\"," +
+                        "\"purpose\":\"" + EscapeJson(purpose) + "\"," +
+                        "\"risk\":\"" + risk + "\"" +
+                        "}";
+                    edgeCount++;
+                    nodeOutCount++;
+                }
+            }
+        }
+        callGraphJson += "]";
+
+        return "{\"modules\":" + modulesJson + ",\"callGraph\":" + callGraphJson + "}";
+    }
+
+    private static int GetLayerLevel(string layer) {
+        if (layer == "接入层") return 0;
+        if (layer == "核心调度") return 1;
+        if (layer == "虚拟存储" || layer == "代码置换" || layer == "状态持久") return 2;
+        if (layer == "任务拓扑" || layer == "智能推理" || layer == "客观校验") return 3;
+        return 2;
+    }
+
+    private static bool IsPureDataStructure(string typeName) {
+        string t = typeName.ToLower();
+        return t.Contains("entry") || t.Contains("record") || t.Contains("symbol") ||
+               t.Contains("step") || t.Contains("result") || t.Contains("request") ||
+               t.Contains("picker") || t.Contains("snapshot") || t.Contains("def");
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
+    }
+}

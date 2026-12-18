@@ -1,0 +1,109 @@
+using System;
+using System.Threading;
+using System.Collections.Generic;
+
+// Poll only recorded inputs. Never inspect the temporary disk image of a staged probe.
+[ThreadSafe]
+internal sealed class TaskEvidenceMonitor {
+    private weak ProjectInstance owner;
+    internal TaskEvidenceMonitor(ProjectInstance owner) { this.owner = owner; }
+    private object checkLock = new object();
+    private bool running = false;
+    private bool again = false;
+    private long next = 0;
+    private int cursor = 0;
+
+    internal void Schedule(bool force, string paths = "") {
+        ProjectInstance project = owner;
+        if (project == null) return;
+        lock (this) {
+            if (running) { if (force) again = true; return; }
+            if (!force && Environment.TickCount64 < next) return;
+            if (EditorSaveBatch.Pending(project.rootPath)) return;
+            next = Environment.TickCount64 + 6000;
+            bool any = false;
+            foreach (TaskRecord task in project.ledger.GetAllTasks()) {
+                if (task.evidence != null) { any = true; break; }
+            }
+            if (!any) return;
+            running = true;
+            if (!Thread.Start(() => { Run(force, paths); })) { running = false; next = 0; }
+        }
+    }
+
+    private void Run(bool force, string paths) {
+        ProjectInstance project = owner;
+        try {
+            while (true) {
+                if (project == null || AgentEngine.projectMgr.GetActiveProject() != project) return;
+                if (Check(!force, paths)) AgentEngine.Broadcast("task_evidence_changed", "{}");
+                lock (this) {
+                    if (!again) break;
+                    again = false;
+                    force = true;
+                    paths = "";
+                }
+            }
+        } catch (Exception ex) { AgentEngine.AddLog("验收记录核对失败 " + ex.Message); }
+        finally {
+            bool repeat = false;
+            lock (this) { repeat = again; again = false; running = false; }
+            if (repeat) Schedule(true);
+        }
+    }
+
+    internal bool Check(bool incremental = false, string paths = "") {
+        ProjectInstance project = owner;
+        if (project == null || EditorSaveBatch.Pending(project.rootPath)) return false;
+        List<string> changed = paths.ToLower().Split('\n');
+        lock (checkLock) {
+            List<TaskRecord> tasks = project.ledger.GetAllTasks();
+            Dictionary<string, string> disk = new Dictionary<string, string>();
+            Dictionary<int, TaskEvidence> before = new Dictionary<int, TaskEvidence>();
+            Dictionary<int, TaskEvidence> after = new Dictionary<int, TaskEvidence>();
+            Dictionary<int, string> reasons = new Dictionary<int, string>();
+            int start = incremental && cursor < tasks.Count ? cursor : 0;
+            for (int i = 0; i < tasks.Count; i++) {
+                int at = (start + i) % tasks.Count;
+                TaskRecord task = tasks[at];
+                TaskEvidence proof = task.evidence;
+                if (proof == null || task.state != 3) continue;
+                if (paths.Length > 0) {
+                    bool hit = false;
+                    foreach (string key in proof.files.Keys) if (changed.Contains(key.ToLower())) hit = true;
+                    if (!hit) continue;
+                }
+                if (incremental && disk.Keys.Count >= 32) { cursor = at; break; }
+                if (incremental && AgentEngine.projectMgr.GetActiveProject() != project) return false;
+                TaskEvidence snapshot = new TaskEvidence(proof.kind);
+                snapshot.limited = proof.limited;
+                snapshot.tests = proof.tests;
+                snapshot.links = proof.links;
+                snapshot.baselines = proof.baselines;
+                snapshot.assertions = proof.assertions;
+                snapshot.bindings = proof.bindings;
+                string reason = "";
+                foreach (string path in proof.files.Keys) {
+                    if (!disk.ContainsKey(path)) {
+                        lock (SafeExec.vfsProbeLock) {
+                            // A prior probe may have failed to restore while this scan waited.
+                            if (EditorSaveBatch.Pending(project.rootPath)) return false;
+                            disk.Add(path, TaskEvidence.Disk(project.rootPath, path));
+                        }
+                    }
+                    string hash = disk[path];
+                    snapshot.files.Add(path, hash);
+                    if (proof.files[path] == hash || reason.Length > 0) continue;
+                    string change = hash == "-" ? "已删除或移动" : (hash == "!" ? "无法核对" : "内容已变化");
+                    reason = (path.StartsWith("tests/") ? "测试文件" : "交付文件") + change + " · " + path;
+                }
+                if (reason.Length == 0) continue;
+                before.Add(task.id, proof);
+                after.Add(task.id, snapshot);
+                reasons.Add(task.id, reason);
+            }
+            if (reasons.Keys.Count == 0 || EditorSaveBatch.Pending(project.rootPath)) return false;
+            return project.document.Invalidate(project, before, after, reasons);
+        }
+    }
+}

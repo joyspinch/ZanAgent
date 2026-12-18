@@ -1,0 +1,241 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Metadata only. Never pass messages, tool arguments, responses or API endpoints here.
+public class AgentActivity {
+    private static object journalLock = new object();
+    // One bounded in-memory window for the running application. Keep the serialized
+    // metadata separate from usage.jsonl, and invalidate outstanding calls on clear.
+    private static List<string> details = new List<string>();
+    private static List<string> owners = new List<string>();
+    private static int detailBytes = 0;
+    private static int serial = 0;
+    // Ignore results still in flight when their project/session was cleared or paused.
+    private static List<string> invalidated = new List<string>();
+    private static List<int> cutoffs = new List<int>();
+    private static int expired = 0;
+
+    internal static void BeginTrace(RequestContextTrace trace) {
+        lock (journalLock) {
+            trace.run = ++serial;
+        }
+    }
+
+    private static string Owner(string root, string session) { return root + "\n" + session; }
+
+    internal static void Forget(string root, string session) {
+        lock (journalLock) { ForgetLocked(root, session); }
+    }
+
+    private static void ForgetLocked(string root, string session) {
+        Invalidate(root, session);
+        for (int i = owners.Count - 1; i >= 0; i--) {
+            if (session == null ? !owners[i].StartsWith(Owner(root, "")) : owners[i] != Owner(root, session)) continue;
+            detailBytes -= details[i].Length;
+            details.RemoveAt(i);
+            owners.RemoveAt(i);
+        }
+    }
+
+    private static void Invalidate(string root, string session) {
+        if (invalidated.Count >= 128) {
+            expired = cutoffs[0];
+            invalidated.RemoveAt(0);
+            cutoffs.RemoveAt(0);
+        }
+        invalidated.Add(Owner(root, session == null ? "" : session));
+        cutoffs.Add(serial);
+    }
+
+    private static bool Invalidated(string root, RequestContextTrace trace) {
+        if (trace.run <= expired) return true;
+        for (int i = cutoffs.Count - 1; i >= 0 && cutoffs[i] >= trace.run; i--) {
+            if (invalidated[i] == Owner(root, "") || invalidated[i] == Owner(root, trace.session)) return true;
+        }
+        return false;
+    }
+
+    private static void Remember(string root, JsonValue row, RequestContextTrace trace, int messages, int tools) {
+        if (trace == null) return;
+        string data = trace.Snapshot(row, messages, tools);
+        if (data.Length > 65536) return;
+        while (details.Count >= 96 || detailBytes + data.Length > 262144) {
+            detailBytes -= details[0].Length;
+            details.RemoveAt(0);
+            owners.RemoveAt(0);
+        }
+        details.Add(data);
+        owners.Add(Owner(root, trace.session));
+        detailBytes += data.Length;
+    }
+
+    private static string Folder(string root) { return root + "/.zan/local-agent"; }
+
+    private static JsonValue Event(string kind, string name, string role, int task, bool ok, long ms) {
+        JsonValue row = JsonValue.NewObject();
+        row.PutInt("at", DateTime.UtcNow().epochMs);
+        row.PutStr("kind", kind);
+        row.PutStr("name", name);
+        row.PutStr("role", role);
+        row.PutInt("task", task);
+        row.PutBool("ok", ok);
+        row.PutInt("ms", ms);
+        return row;
+    }
+
+    private static void Append(string root, JsonValue row, RequestContextTrace trace = null, int messages = 0, int tools = 0) {
+        try {
+            lock (journalLock) {
+                if (trace != null && Invalidated(root, trace)) return;
+                string folder = Folder(root);
+                if (!Directory.Exists(root + "/.zan") || File.Exists(folder + "/paused")) return;
+                if (!Directory.Exists(folder)) Directory.CreateDirectory(folder);
+                string path = folder + "/usage.jsonl";
+                if (File.Exists(path) && File.GetSize(path) >= 131072) File.Move(path, path + ".prev", true);
+                File.AppendAllText(path, row.ToJson() + "\n");
+                Remember(root, row, trace, messages, tools);
+            }
+        } catch (Exception ex) { /* A logging failure must not retry a completed operation. */ }
+    }
+
+    public static void Model(string root, string model, string role, int task, bool ok, long ms, int input, int output, int total, int cached, RequestContextTrace trace, int messages, int tools) {
+        string label = model != null && model.Length <= 96 && !model.Contains("://") && !model.StartsWith("sk-") ? model : "model";
+        JsonValue row = Event("model", label, role, task, ok, ms);
+        row.PutInt("input", input);
+        row.PutInt("output", output);
+        row.PutInt("cached", cached);
+        row.PutInt("tokens", total > 0 ? total : input + output);
+        row.PutBool("estimated", total <= 0);
+        Append(root, row, trace, messages, tools);
+    }
+
+    internal static string ToolLabel(string name) {
+        string allowed = "|list_files|search_code|mem_read|mem_write|chunk_patch|batch_patch|zan_diff|zan_api|zan_graph|zan_pkg_list|zan_lsp_hover|zan_check|zan_build|zan_test|gate_probe|ask_user_confirm|zan_check_leaks|zan_emit_ir|zan_debug_bt|zan_ui_test|zan_web_test|safe_exec|zan_publish|zan_project_config|zan_templates_list|zan_project_create|zan_pkg_install|";
+        if (name == null || name.Contains("|") || !allowed.Contains("|" + name + "|")) name = "other";
+        return name;
+    }
+
+    public static void Tool(string root, string name, string role, int task, bool ok, long ms) {
+        Append(root, Event("tool", ToolLabel(name), role, task, ok, ms));
+    }
+
+    public static void Committed(string root, string role, int task, int count, bool audited, bool tested) {
+        JsonValue row = Event("commit", tested ? "zan_test" : "zan_build", role, task, true, 0);
+        row.PutInt("files", count);
+        row.PutBool("audited", audited);
+        Append(root, row);
+    }
+
+    private static string ReadSmall(string path) {
+        if (!File.Exists(path)) return "";
+        if (File.GetSize(path) > 524288) return "";
+        return File.ReadAllText(path);
+    }
+
+    public static string Handle(ProjectInstance proj, string payload) {
+        try {
+            JsonValue req = JsonValue.Parse(payload);
+            if (req == null || !req.IsObject() || req.Str("project", "") != proj.id) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+            string op = req.Str("op", "");
+            JsonValue result = JsonValue.NewObject();
+            result.PutBool("ok", true);
+            if (op == "skillPreview") {
+                if (req.Str("session", "") != proj.activeSessionId) return "{\"ok\":false,\"error\":\"会话已切换\"}";
+                string sdk = ZanSdkLocator.ResolveSdkRoot();
+                SkillSelection selected = SkillSelection.Read(sdk, req.Str("skillId", ""));
+                if (selected == null) return "{\"ok\":false,\"error\":\"技能不可用，请重新选择或移除\"}";
+                result.PutStr("excerpt", QualityGuide.Reference(sdk, proj.rootPath, new List<string>(), null, selected));
+                return result.ToJson();
+            }
+            if (op == "catalog") {
+                result.Put("skills", SkillSelection.Catalog(ZanSdkLocator.ResolveSdkRoot()));
+                // Do not read usage logs, return arguments or execute project recipes here.
+                JsonValue names = JsonValue.NewArray();
+                try {
+                    string path = Folder(proj.rootPath) + "/workflows.json";
+                    if (File.Exists(path)) {
+                        JsonValue list = JsonValue.Parse(ReadSmall(path));
+                        if (list == null || !list.IsArray() || list.Count() > 40) throw new Exception("invalid library");
+                        for (int i = 0; i < list.Count(); i++) {
+                            string name = list.At(i).Str("name", "");
+                            if (name.Trim().Length > 0 && name.Length <= 256) names.Append(JsonValue.NewStr(name));
+                        }
+                    }
+                } catch (Exception ex) { result.PutBool("libraryError", true); }
+                result.Put("workflows", names);
+                return result.ToJson();
+            }
+            if (op == "check") {
+                if (proj.vfs.HasPendingChanges()) return "{\"ok\":false,\"error\":\"Agent 仍有未提交的修改，请先处理再检查磁盘工程\"}";
+                LlmDriver driver = new LlmDriver(new MemVfs(proj.rootPath), proj.rootPath);
+                driver.activityRole = "local";
+                string message = driver.DispatchTool("zan_check", "");
+                result.PutBool("ok", message.StartsWith("PASS:"));
+                result.PutStr("error", message.Length > 2000 ? message.Substring(0, 2000) : message);
+                return result.ToJson();
+            }
+            if (op == "run") {
+                // Only an operation signature. Never persist a recipe name, argument or hash of its contents.
+                string signature = req.Str("sequence", "");
+                if (signature.Length < 1 || signature.Length > 50) return "{\"ok\":false}";
+                for (int i = 0; i < signature.Length; i++) {
+                    if (!"OSFRC".Contains(signature.Substring(i, 1))) return "{\"ok\":false}";
+                }
+                JsonValue summary = Event("run", signature, "local", 0, req.Bool("ok", false), req.Int("ms", 0));
+                summary.PutInt("completed", req.Int("completed", 0));
+                Append(proj.rootPath, summary);
+                return result.ToJson();
+            }
+            if (op == "step") {
+                string name = req.Str("name", "");
+                if (name != "open" && name != "search" && name != "format" && name != "replace") return "{\"ok\":false}";
+                Append(proj.rootPath, Event("tool", name, "local", 0, req.Bool("ok", false), req.Int("ms", 0)));
+                return result.ToJson();
+            }
+            lock (journalLock) {
+                string dir = Folder(proj.rootPath);
+                string log = dir + "/usage.jsonl";
+                string library = dir + "/workflows.json";
+                string paused = dir + "/paused";
+                if (op == "contexts") {
+                    string session = req.Str("session", "");
+                    if (session.Length == 0 || session != proj.activeSessionId) return "{\"ok\":false,\"error\":\"会话已切换\"}";
+                    List<string> matches = new List<string>();
+                    string active = Owner(proj.rootPath, session);
+                    string shared = Owner(proj.rootPath, "");
+                    for (int i = details.Count - 1; i >= 0; i--) {
+                        if (owners[i] == active || owners[i] == shared) matches.Add(details[i]);
+                    }
+                    result.PutStr("rows", "[" + string.Join(",", matches) + "]");
+                    result.PutBool("paused", File.Exists(paused));
+                } else if (op == "read") {
+                    result.PutStr("usage", ReadSmall(log + ".prev") + "\n" + ReadSmall(log));
+                    result.PutStr("library", ReadSmall(library));
+                    result.PutBool("paused", File.Exists(paused));
+                } else if (op == "clear") {
+                    if (File.Exists(log)) File.Delete(log);
+                    if (File.Exists(log + ".prev")) File.Delete(log + ".prev");
+                    ForgetLocked(proj.rootPath, null);
+                } else if (op == "pause" || op == "resume") {
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    if (op == "pause") File.WriteAllText(paused, "1");
+                    else if (File.Exists(paused)) File.Delete(paused);
+                    Invalidate(proj.rootPath, null);
+                } else if (op == "save") {
+                    JsonValue data = req.Get("library");
+                    if (data == null || !data.IsArray() || data.Count() > 40 || payload.Length > 196608 || data.ToJson().Length > 60000) return "{\"ok\":false,\"error\":\"工作流库过大\"}";
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    if ((File.Exists(library) && File.GetSize(library) > 524288) || req.Str("previous", "") != ReadSmall(library)) {
+                        return "{\"ok\":false,\"error\":\"工作流库已变更，请重新打开面板后再保存\"}";
+                    }
+                    File.WriteAllText(library + ".tmp", data.ToJson());
+                    File.Move(library + ".tmp", library, true);
+                    result.PutStr("library", data.ToJson());
+                } else return "{\"ok\":false}";
+            }
+            return result.ToJson();
+        } catch (Exception ex) { return "{\"ok\":false,\"error\":\"无法访问本地工作流或记录\"}"; }
+    }
+}

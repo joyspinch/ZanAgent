@@ -1,0 +1,210 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+
+// Select one SDK for this process. A partial bundled SDK must never borrow host tools.
+public class ZanSdkLocator {
+    private static string cachedSdkRoot = null;
+    private static bool bundled = false;
+
+    public static string ExeExt() {
+        #if WINDOWS
+        return ".exe";
+        #else
+        return "";
+        #endif
+    }
+
+    public static string NullDevice() {
+        #if WINDOWS
+        return "nul";
+        #else
+        return "/dev/null";
+        #endif
+    }
+
+    public static string AppDirectory() {
+        string exe = Environment.ProcessPath;
+        if (exe == null || exe.Length == 0) return NormalizeDir(Environment.CurrentDirectory);
+        return NormalizeDir(Path.GetDirectoryName(exe));
+    }
+
+    public static string SdkVersion() {
+        string root = ResolveSdkRoot();
+        if (root != null && File.Exists(root + "/VERSION")) return File.ReadAllText(root + "/VERSION").Trim();
+        return "";
+    }
+
+    public static void Initialize() {
+        string root = ResolveSdkRoot();
+        if (!bundled) return;
+        #if WINDOWS
+        string separator = ";";
+        #else
+        string separator = ":";
+        #endif
+        string path = Environment.GetEnvironmentVariable("PATH");
+        string tools = root + "/toolchain" + separator + root + "/tools";
+        if (path != null && path.Length > 0) tools += separator + path;
+        Environment.SetEnvironmentVariable("PATH", tools);
+        Environment.SetEnvironmentVariable("ZAN_HOME", root);
+        Environment.SetEnvironmentVariable("ZAN_SDK_PATH", root);
+        Environment.SetEnvironmentVariable("ZAN_TOOLCHAIN_DIR", root + "/toolchain");
+        Environment.SetEnvironmentVariable("ZAN_STDLIB_DIR", root + "/stdlib");
+        Environment.SetEnvironmentVariable("ZAN_PACKAGES_PATH", root + "/packages");
+        Environment.SetEnvironmentVariable("ZAN_TEMPLATES_PATH", root + "/templates");
+        Environment.SetEnvironmentVariable("ZANC_PATH", ResolveZancPath());
+        Environment.SetEnvironmentVariable("ZAN_LSP_PATH", ResolveLspPath());
+        Environment.SetEnvironmentVariable("ZAN_DAP_PATH", ResolveDapPath());
+        Environment.SetEnvironmentVariable("GDB_PATH", ResolveGdbPath());
+        Environment.SetEnvironmentVariable("ZAN_KNOWLEDGE_PATH", ResolveKnowledgePath());
+    }
+
+    public static string ResolveSdkRoot() {
+        if (cachedSdkRoot != null) return cachedSdkRoot;
+        string app = AppDirectory();
+        if (Environment.GetEnvironmentVariable("ZAN_AGENT_EXTERNAL_SDK") != "1" && Directory.ExistsOnDisk(app + "/sdk")) {
+            bundled = true;
+            cachedSdkRoot = app + "/sdk";
+            return cachedSdkRoot;
+        }
+        string[] candidates = new string[] {
+            Environment.GetEnvironmentVariable("ZAN_HOME"), Environment.GetEnvironmentVariable("ZAN_SDK_PATH"),
+            app, app + "/..", app + "/../zan-lang", app + "/../../zan-lang", app + "/../../../zan-lang"
+        };
+        string ext = ExeExt();
+        for (int i = 0; i < candidates.Length; i++) {
+            string c = candidates[i];
+            if (c == null || c.Trim().Length == 0) continue;
+            c = NormalizeDir(Path.GetFullPath(c.Trim()));
+            if (File.Exists(c + "/toolchain/zanc" + ext) || File.Exists(c + "/build/zanc" + ext) ||
+                File.Exists(c + "/bin/zanc" + ext) || File.Exists(c + "/zanc" + ext)) {
+                cachedSdkRoot = c;
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static string OverridePath(string key, bool folder) {
+        if (bundled) return "";
+        string value = Environment.GetEnvironmentVariable(key);
+        if (value == null || value.Trim().Length == 0) return "";
+        string path = NormalizeDir(Path.GetFullPath(value.Trim()));
+        if (folder ? Directory.ExistsOnDisk(path) : File.Exists(path)) return path;
+        return "";
+    }
+
+    private static string Tool(string key, string name) {
+        string root = ResolveSdkRoot();
+        string exe = name + ExeExt();
+        if (bundled) return root + "/toolchain/" + exe;
+        string path = OverridePath(key, false);
+        if (path.Length > 0) return path;
+        if (root != null) {
+            string[] dirs = new string[] { "/toolchain/", "/build/", "/bin/", "/" };
+            for (int i = 0; i < dirs.Length; i++) {
+                path = root + dirs[i] + exe;
+                if (File.Exists(path)) return path;
+            }
+        }
+        return name == "zanc" ? name : exe;
+    }
+
+    public static string ResolveZancPath() { return Tool("ZANC_PATH", "zanc"); }
+    public static string ResolveLspPath() { return Tool("ZAN_LSP_PATH", "zan-lsp"); }
+    public static string ResolveDapPath() { return Tool("ZAN_DAP_PATH", "zan-dap"); }
+
+    private static string Folder(string key, string name) {
+        string root = ResolveSdkRoot();
+        string path = OverridePath(key, true);
+        if (path.Length > 0) return path;
+        return root != null ? root + "/" + name : "";
+    }
+
+    public static string ResolveTemplatesDir() { return Folder("ZAN_TEMPLATES_PATH", "templates"); }
+    public static string ResolvePackagesDir() { return Folder("ZAN_PACKAGES_PATH", "packages"); }
+    public static string SharedPackagesDir() { return AppDirectory() + "/packages"; }
+    public static string ResolveStdlibDir() { return Folder("ZAN_STDLIB_DIR", "stdlib"); }
+
+    public static List<string> PackageRoots() {
+        List<string> roots = new List<string>();
+        string sdk = ResolvePackagesDir();
+        string shared = SharedPackagesDir();
+        if (sdk.Length > 0 && Directory.ExistsOnDisk(sdk)) roots.Add(sdk);
+        if (sdk != shared && Directory.ExistsOnDisk(shared)) roots.Add(shared);
+        return roots;
+    }
+
+    public static void AppendPackageArgs(List<string> args) {
+        List<string> roots = PackageRoots();
+        for (int i = 0; i < roots.Count; i++) {
+            args.Add("--pkg-dir");
+            args.Add(roots[i]);
+        }
+    }
+
+    public static string PkgDirArg() {
+        List<string> roots = PackageRoots();
+        string flags = "";
+        for (int i = 0; i < roots.Count; i++) flags += " --pkg-dir " + SafeExec.EscapeArgument(roots[i]);
+        return flags;
+    }
+
+    public static string ResolveKnowledgePath() {
+        string root = ResolveSdkRoot();
+        string path = OverridePath("ZAN_KNOWLEDGE_PATH", false);
+        if (path.Length > 0) return path;
+        if (root == null) return null;
+        if (bundled || File.Exists(root + "/knowledge/symbols.json")) return root + "/knowledge/symbols.json";
+        if (File.Exists(root + "/build/knowledge/symbols.json")) return root + "/build/knowledge/symbols.json";
+        return null;
+    }
+
+    public static string ResolveGdbPath() {
+        string root = ResolveSdkRoot();
+        string ext = ExeExt();
+        if (bundled) return root + "/toolchain/debugger/bin/gdb" + ext;
+        string path = OverridePath("GDB_PATH", false);
+        if (path.Length == 0) path = OverridePath("LLDB_MI_PATH", false);
+        if (path.Length > 0) return path;
+        if (root != null) {
+            string[] sdkCandidates = new string[] {
+                root + "/toolchain/debugger/bin/gdb" + ext,
+                root + "/toolchain/debugger/bin/lldb-mi" + ext,
+                root + "/bin/gdb" + ext,
+                root + "/bin/lldb-mi" + ext
+            };
+            for (int i = 0; i < sdkCandidates.Length; i++) {
+                if (File.Exists(sdkCandidates[i])) {
+                    return sdkCandidates[i];
+                }
+            }
+        }
+
+        #if !WINDOWS
+        string[] unixCandidates = new string[] {
+            "/opt/homebrew/bin/lldb-mi",
+            "/usr/local/bin/lldb-mi",
+            "/opt/homebrew/bin/gdb",
+            "/usr/local/bin/gdb",
+            "/usr/bin/lldb-mi",
+            "/usr/bin/gdb"
+        };
+        for (int i = 0; i < unixCandidates.Length; i++) {
+            if (File.Exists(unixCandidates[i])) {
+                return unixCandidates[i];
+            }
+        }
+        #endif
+
+        return "gdb" + ext;
+    }
+
+    private static string NormalizeDir(string d) {
+        if (d == null) return "";
+        string norm = d.Replace("\\", "/");
+        if (norm.EndsWith("/")) norm = norm.Substring(0, norm.Length - 1);
+        return norm;
+    }
+}

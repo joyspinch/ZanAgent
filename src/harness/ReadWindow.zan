@@ -1,0 +1,25 @@
+// A worker remembers only hashes and positions. No source survives in the read log.
+public class ReadWindow {
+    internal string path;
+    internal string fingerprint;
+    internal int first;
+    internal int last;
+    internal bool wholeHash;
+
+    internal ReadWindow(string path, int first, int last, string fingerprint, bool wholeHash) {
+        this.path = path;
+        this.first = first;
+        this.last = last;
+        this.fingerprint = fingerprint;
+        this.wholeHash = wholeHash;
+    }
+
+    internal string Label() {
+        return this.path + (this.first == 0 ? "#全文" : "#" + this.first + "+" + (this.last - this.first + 1));
+    }
+
+    internal bool Includes(ReadWindow next) {
+        if (this.first == next.first && this.last == next.last) return true;
+        return this.wholeHash && next.first > 0 && (this.first == 0 || (this.first <= next.first && this.last >= next.last));
+    }
+}

@@ -1,0 +1,56 @@
+using System;
+
+// Query only while a launched companion is waiting. Matching its PID prevents
+// a stale instance on the same port from releasing the next startup step.
+public class SolutionListener {
+    #if WINDOWS
+    [DllImport("iphlpapi", EntryPoint = "GetExtendedTcpTable")]
+    private static extern int GetExtendedTcpTable(nint table, nint size, int sort, int family, int kind, int reserved);
+
+    // Windows TCP_TABLE_OWNER_PID_LISTENER. MIB_TCPROW_OWNER_PID is 6 DWORDs,
+    // MIB_TCP6ROW_OWNER_PID is 14. Both store the port in network byte order.
+    private static int CheckFamily(int pid, int port, int family) {
+        int capacity = 4096;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            nint block = NativeMemory.Alloc(capacity + 4);
+            if (block == 0) return -1;
+            try {
+                Span<int> words = new Span<int>(block, 1 + capacity / 4);
+                words[0] = capacity;
+                int rc = GetExtendedTcpTable(block + 4, block, 0, family, 3, 0);
+                if (rc == 122 && words[0] > capacity && words[0] <= 4194304) {
+                    capacity = words[0] + 512;
+                    continue;
+                }
+                if (rc != 0) return -1;
+                int stride = family == 2 ? 6 : 14;
+                int count = words[1];
+                if (count < 0 || count > (capacity - 4) / (4 * stride)) return -1;
+                int offset = family == 2 ? 2 : 5;
+                for (int i = 0; i < count; i++) {
+                    int row = 2 + i * stride;
+                    if (words[row + stride - 1] != pid) continue;
+                    int raw = words[row + offset];
+                    if ((raw & 255) * 256 + ((raw >> 8) & 255) == port) return 1;
+                }
+                return 0;
+            } finally { NativeMemory.Free(block); }
+        }
+        return -1;
+    }
+    #endif
+
+    // 1 = listening, 0 = not yet, -1 = cannot check.
+    internal static int Check(int pid, int port) {
+        #if WINDOWS
+        if (pid <= 0) return -1;
+        int v4 = CheckFamily(pid, port, 2);
+        if (v4 == 1) return 1;
+        int v6 = CheckFamily(pid, port, 23);
+        if (v6 == 1) return 1;
+        return v4 < 0 && v6 < 0 ? -1 : 0;
+        #else
+        return -1;
+        #endif
+    }
+}

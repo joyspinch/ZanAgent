@@ -1,0 +1,23 @@
+# 任务清单与交付台账 (TASKS.md)
+
+> 本文件与 Zan Harness 状态双向同步，保持团队开发透明度。
+
+- [x] T-01: 工程架构搭建与自研最新编译器构建基线 (P0) (probe: zanc src/App.zan --gen-meta nul)
+- [x] T-02: 内存虚拟文件系统 (MemVfs) 零磁盘 I/O 隔离沙箱 (P0) (probe: zanc src/harness/MemVfs.zan --gen-meta nul)
+- [x] T-03: COW 脏页快照审查与差异提取器 (P0) (probe: zanc src/harness/MemVfs.zan --gen-meta nul)
+- [x] T-04: 定长预写日志持久化账本 (ZanLedger) 与无损崩溃恢复 (P0) (probe: zanc src/harness/ZanLedger.zan --gen-meta nul)
+- [x] T-05: 源码语法树定位与契约边界提取 (P0) (probe: zanc src/harness/RepoMap.zan --gen-meta nul)
+- [x] T-06: 抗缩进语义代码块模糊置换引擎 (ChunkPatch) (P0) (probe: zanc src/harness/ChunkPatch.zan --gen-meta nul)
+- [x] T-07: 差异审查与多文件原子合并引擎 (P1) (deps: 6) (probe: zanc src/harness/ChunkPatch.zan --gen-meta nul)
+- [x] T-08: 依赖入度解算与 DAG 动态调度器 (TaskScheduler) (P1) (deps: 1) (probe: zanc src/harness/TaskScheduler.zan --gen-meta nul)
+- [x] T-09: 空间哈希桶网格 (Spatial Hash Grid) O(1) 瞬时拾取 (P1) (deps: 8) (probe: zanc src/harness/TaskScheduler.zan --gen-meta nul)
+- [x] T-10: 视锥裁剪与 3 级自适应 LOD 视距分层 (P1) (deps: 9) (probe: zanc src/App.zan --gen-meta nul)
+- [x] T-11: 战斗机形顶层发光导引箭头与流光脉冲粒子流 (P1) (deps: 10) (probe: zanc src/App.zan --gen-meta nul)
+- [x] T-12: LLM 流式通信与 Think 深度思考链解析 (P1) (deps: 1) (probe: zanc src/harness/LlmDriver.zan --gen-meta nul)
+- [x] T-13: Genesis 语义上下文注入与精准提示词裁剪 (P1) (deps: 12) (probe: zanc src/harness/TaskContext.zan --gen-meta nul)
+- [x] T-14: 历史对话渐进式摘要压缩与状态还原 (P1) (deps: 13) (probe: zanc src/harness/TaskContext.zan --gen-meta nul)
+- [x] T-15: 核心子系统集成联调与 PathLease 并发防踩踏验证 (P0) (deps: 4,7,11,14) (probe: zanc src/App.zan --gen-meta nul)
+- [x] T-16: 原生多工作区抽屉挂载与跨工程上下文隔离 (P1) (deps: 15) (probe: zanc src/harness/ProjectManager.zan --gen-meta nul)
+- [x] T-17: TASKS.md 自动双向同步与无缝平滑切入攻坚 (P1) (deps: 15) (probe: zanc src/harness/ProjectManager.zan --gen-meta nul)
+- [x] T-18: 自动化客观测试探针 (SafeExec) 门禁沙盒与绿灯原子落盘 (P0) (deps: 16,17) (probe: zanc src/harness/SafeExec.zan --gen-meta nul)
+- [x] T-19: 端到端自动化回归验收与无头原生安装包构建交付 (P2) (deps: 18) (probe: bin/ZanAgent.exe --version)

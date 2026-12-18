@@ -1,0 +1,144 @@
+<style>
+body.todo-root {
+  background-color: #0f172a;
+  color: #f1f5f9;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+}
+.header-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.title-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.app-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.app-sub {
+  font-size: 12px;
+  color: #94a3b8;
+}
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.kpi-card {
+  background-color: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.kpi-label {
+  font-size: 12px;
+  color: #94a3b8;
+}
+.kpi-val {
+  font-size: 22px;
+  font-weight: 700;
+  color: #60a5fa;
+}
+.input-row {
+  display: flex;
+  flex-direction: row;
+  gap: 10px;
+  align-items: center;
+}
+.task-input {
+  flex-grow: 1;
+  min-width: 0;
+  height: 36px;
+}
+.btn-primary {
+  background-color: #2563eb;
+  color: #ffffff;
+  border-radius: 6px;
+  padding: 6px 16px;
+  height: 36px;
+}
+.btn-secondary {
+  background-color: #1e293b;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 6px 14px;
+  height: 34px;
+}
+.main-card {
+  background-color: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-grow: 1;
+  min-height: 0;
+}
+.status-bar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+}
+.status-text {
+  font-size: 12px;
+  color: #94a3b8;
+}
+</style>
+<body class="todo-root" data-win-title="Zan.Gui 流式任务看板示例" data-win-w="860" data-win-h="580">
+  <div id="headerRow" class="header-row">
+    <div id="titleCol" class="title-col">
+      <label id="lblTitle" class="app-title">Zan.Gui 流式任务看板</label>
+      <label id="lblSub" class="app-sub">响应式 Flex / Grid 布局 · AOT [HtmlView] 原生窗口测试程序</label>
+    </div>
+    <button id="btnReset" class="btn-secondary" @click="OnReset">重置示例</button>
+  </div>
+
+  <div id="kpiGrid" class="kpi-grid">
+    <card id="cardTotal" class="kpi-card">
+      <label class="kpi-label">总任务数</label>
+      <label id="lblTotal" class="kpi-val" :text="TotalText">3</label>
+    </card>
+    <card id="cardDone" class="kpi-card">
+      <label class="kpi-label">已完成</label>
+      <label id="lblDone" class="kpi-val" :text="DoneText">1</label>
+    </card>
+    <card id="cardRate" class="kpi-card">
+      <label class="kpi-label">完成进度</label>
+      <label id="lblRate" class="kpi-val" :text="RateText">33%</label>
+    </card>
+  </div>
+
+  <div id="inputRow" class="input-row">
+    <input id="txtNewTask" class="task-input" type="text" placeholder="输入新的待办任务标题..." bind="NewTaskTitle" />
+    <button id="btnAdd" class="btn-primary" @click="OnAddTask">添加任务</button>
+    <button id="btnCompleteOne" class="btn-secondary" @click="OnCompleteNext">完成下一项</button>
+  </div>
+
+  <card id="listCard" class="main-card">
+    <label id="lblListHeader" class="kpi-label">当前任务列表</label>
+    <label id="lblTaskBoard" :text="BoardText">1. [已完成] 搭建 Zan.Gui 流式布局窗口\n2. [进行中] 验证 AOT [HtmlView] 响应式绑定\n3. [待开始] 编译并运行原生 macOS 桌面程序</label>
+    <progress id="progRate" value="33" max="100"></progress>
+  </card>
+
+  <div id="statusBar" class="status-bar">
+    <label id="lblStatus" class="status-text" :text="StatusText">就绪 · 可点击上方按钮交互测试</label>
+    <button id="btnClearDone" class="btn-secondary" @click="OnClearCompleted">清理已完成</button>
+  </div>
+</body>

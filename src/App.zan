@@ -1,0 +1,188 @@
+using System;
+using System.IO;
+using Zan.Json;
+using Zan.Gui;
+using Zan.Gui.Markup.Forms;
+using Zan.Gui.WebView;
+
+class ZanAgentApp {
+    public static WebViewBox MainWebBox;
+    static WebBridge bridge;
+
+    public static void Main(string[] args) {
+        #if PUBLISH
+        bool isDevMode = false;
+        #else
+        bool isDevMode = true;
+        #endif
+        if (args != null && args.Length == 1 && args[0] == "--version") {
+            Console.WriteLine("ZanAgent " + WebUpdater.CURRENT_VERSION + " " + WebUpdater.GetPlatformName() +
+                (isDevMode ? " development" : " publish"));
+            return;
+        }
+        ZanSdkLocator.Initialize();
+        // Finish disk-backed startup before creating an HWND that must pump messages.
+        // 0. 初始化 Agent 原生调度引擎与遥测状态机
+        AgentEngine.Initialize();
+
+        // 跨平台版本更新自检：启动时自动清理上一版本遗留的 .old 临时备份文件
+        WebUpdater.CleanupOldFiles();
+
+        // 2. 安全加固：清除危险环境变量，阻断通过外部注入调试参数
+        WebSecurity.SanitizeEnvironment(isDevMode);
+
+        // 3. 启动本地全随机端口微服务（带 128 位 Token 隔离，资产全内存解密无临时文件）
+        string startUrl = WebServer.StartAndVerify(isDevMode);
+
+        Form form = CreateHost();
+        form.GetApp().CenterWindow();
+        form.GetApp().SetChromeVisible(false);
+        MainWebBox = new WebViewBox();
+        MainWebBox.GrowFill = true;
+        MainWebBox.InlineStyle("width: 100%; height: 100%; flex: 1; min-width: 0; min-height: 0;");
+        form.Add(MainWebBox);
+        OnLoad(form, isDevMode, startUrl);
+        // Let Form handle close and stop the message loop before waiting for tools.
+        try {
+            form.Run();
+        } finally {
+            WebServer.Stop();
+            WorkbenchRouter.Shutdown();
+        }
+    }
+
+    static Form CreateHost() {
+        #if WINDOWS
+        // The native surface only hosts WebView2. Avoid bringing up a second GPU
+        // renderer for it. Keep explicit user settings and child process defaults.
+        WebView2.IsAvailable();
+        string previous = Environment.GetEnvironmentVariable("ZAN_GUI_BACKEND");
+        if (previous == null || previous.Length == 0) {
+            Environment.SetEnvironmentVariable("ZAN_GUI_BACKEND", "cpu");
+            try {
+                return Form.Create("Zan Workbench", 1360, 860);
+            } finally {
+                Environment.SetEnvironmentVariable("ZAN_GUI_BACKEND", previous);
+            }
+        }
+        #endif
+        return Form.Create("Zan Workbench", 1360, 860);
+    }
+
+    static void OnLoad(Form form, bool isDevMode, string startUrl) {
+        // 4. 配置 WebView 跨平台底层安全策略
+        WebSecurity.ConfigureWebViewSecurity(MainWebBox.View(), isDevMode);
+
+        // 5. 初始化双向 IPC 消息通信桥与无边框原生拖拽
+        bridge = new WebBridge(form, MainWebBox);
+        AgentEngine.OnBroadcastEvent = (string eventName, string dataJson) => {
+            WebBridge.Broadcast(eventName, dataJson);
+        };
+        AgentEngine.OnOpenFolderPicker = () => {
+            if (bridge != null) {
+                bridge.RequestPicker("browse_folder", "");
+            }
+        };
+
+        // 注册 Agent 作战指挥舱的核心 RPC 接口
+        bridge.Register("getDashboardState", (string payload) => {
+            return AgentEngine.GetDashboardJson(payload);
+        });
+
+        bridge.Register("dispatchAction", (string payload) => {
+            string action = "";
+            string subPayload = "";
+            if (payload != null && payload.Contains(":")) {
+                int colon = payload.IndexOf(':');
+                action = payload.Substring(0, colon);
+                subPayload = payload.Substring(colon + 1);
+            } else if (payload != null) {
+                action = payload;
+            }
+            return AgentEngine.DispatchAction(action, subPayload);
+        });
+
+        bridge.Register("getSystemInfo", (string payload) => {
+            return "{\"os\":\"" + WebUpdater.GetPlatformName() + "\",\"version\":\"" + WebUpdater.CURRENT_VERSION + "\",\"engine\":\"Zan Native Micro-Kernel\",\"vfs\":\"Mem-CAS Active\"}";
+        });
+
+        bridge.Register("getAppVersion", (string payload) => {
+            return WebUpdater.GetVersionInfo();
+        });
+
+        bridge.Register("checkUpdate", (string payload) => {
+            // 诚实返回版本状态，拒绝假更新画饼
+            return "{\"hasUpdate\":false,\"latestVersion\":\"" + WebUpdater.CURRENT_VERSION + "\",\"message\":\"当前已是最新版本 (v" + WebUpdater.CURRENT_VERSION + ")，或未配置远程发布服务器。\"}";
+        });
+
+        bridge.Register("applyUpdate", (string payload) => {
+            string pkgPath = payload != null && payload.Trim().Length > 0 ? payload.Trim() : "update_package.tmp";
+            if (!File.Exists(pkgPath)) {
+                return "{\"success\":false,\"error\":\"未检测到有效更新安装包: " + pkgPath + "\"}";
+            }
+            bool success = WebUpdater.ApplyBinaryUpdate(pkgPath);
+            return "{\"success\":" + (success ? "true" : "false") + "}";
+        });
+
+        bridge.Register("greet", (string payload) => {
+            return "{\"message\":\"ZanAgent Native Backend Ready (v" + WebUpdater.CURRENT_VERSION + ")\"}";
+        });
+
+        // 注册编码/LSP/DAP/运行发布工作台 RPC 路由
+        WorkbenchRouter.Register(bridge);
+
+        // 6. 导航到本地全内存解密的虚拟网页入口
+        // 本地服务的端口每次启动都不同，WebView 的 localStorage 无法跨端口共享。
+        string themeFile = WorkbenchThemeFile();
+        string layoutFile = themeFile.Length > 0 ? Path.GetDirectoryName(themeFile) + "/layout.json" : "";
+        bridge.Register("workbenchLayout", (string payload) => {
+            if (layoutFile.Length == 0) return "null";
+            try {
+                if (payload == "read") {
+                    if (File.Exists(layoutFile) && File.GetSize(layoutFile) <= 1024) {
+                        JsonValue doc = JsonValue.Parse(File.ReadAllText(layoutFile));
+                        if (doc != null && doc.IsObject()) return doc.ToJson();
+                    }
+                    return "{}";
+                }
+                if (payload.Length > 1024) return "false";
+                JsonValue sizes = JsonValue.Parse(payload);
+                if (sizes == null || !sizes.IsObject()) return "false";
+                JsonValue clean = JsonValue.NewObject();
+                foreach (string key in new string[] { "left", "right", "ai", "bottom", "md", "stack", "watch", "composer", "palette", "properties" }) {
+                    int size = sizes.Int(key, 0);
+                    if (size > 0 && size <= 8192) clean.PutInt(key, size);
+                }
+                string folder = Path.GetDirectoryName(layoutFile);
+                if (!Directory.Exists(folder)) Directory.CreateDirectory(folder);
+                File.WriteAllText(layoutFile, clean.ToJson());
+                return "true";
+            } catch (Exception ex) { return "null"; }
+        });
+        bridge.Register("saveWorkbenchTheme", (string mode) => {
+            if (themeFile == "" || (mode != "light" && mode != "dark")) return "false";
+            try {
+                string folder = Path.GetDirectoryName(themeFile);
+                if (!Directory.Exists(folder)) Directory.CreateDirectory(folder);
+                File.WriteAllText(themeFile, mode);
+                return "true";
+            } catch (Exception ex) { return "false"; }
+        });
+        if (isDevMode) Console.WriteLine("[zan-webapp] dev server: " + startUrl);
+        try {
+            if (themeFile != "" && File.Exists(themeFile)) {
+                string mode = File.ReadAllText(themeFile).Trim();
+                if (mode == "light" || mode == "dark") startUrl = startUrl + "#theme=" + mode;
+            }
+        } catch (Exception ex) {}
+        MainWebBox.Navigate(startUrl);
+    }
+
+    static string WorkbenchThemeFile() {
+        string home = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (home != null && home != "") return home + "/ZanWorkbench/theme.txt";
+        home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home != "") return home + "/.zan-workbench/theme.txt";
+        return "";
+    }
+}

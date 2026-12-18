@@ -1,0 +1,445 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+
+public class ProjectInstance {
+    public string id;
+    public string name;
+    public string rootPath;
+    public MemVfs vfs;
+    public ZanLedger ledger;
+    public TaskScheduler scheduler;
+    public Dictionary<int, TaskContext> contexts;
+    public List<SessionRecord> sessions;
+    public Dictionary<string, TaskContext> sessionContexts;
+    public string activeSessionId;
+    public RepoMap repoMap;
+
+    public ProjectInstance(string id, string name, string rootPath) {
+        this.id = id;
+        this.name = name;
+        this.rootPath = rootPath != null ? rootPath.Replace("\\", "/") : ".";
+        this.vfs = new MemVfs(this.rootPath);
+        // Interactive drafts outlive individual turns. Pin only edited paths.
+        this.vfs.trackDrafts = true;
+        this.repoMap = new RepoMap(this.rootPath);
+
+        string dbDir = rootPath + "/.zan";
+        this.ledger = new ZanLedger(dbDir);
+        this.scheduler = new TaskScheduler(this.ledger, rootPath, this.vfs);
+        this.contexts = new Dictionary<int, TaskContext>();
+        this.sessions = new List<SessionRecord>();
+        this.sessionContexts = new Dictionary<string, TaskContext>();
+        this.activeSessionId = "";
+
+        this.recheck = new TaskRecheck(this);
+        this.verification = new TaskEvidenceMonitor(this);
+        this.document = new TaskDocument(this.rootPath);
+        // Opening a project must not manufacture requirements or a task document.
+        this.document.Load(this.ledger);
+        this.scheduler.RefreshDag();
+        InitDefaultSessions();
+    }
+
+    private void InitDefaultSessions() {
+        if (LoadPersistedSessions()) {
+            return;
+        }
+
+        // Other tasks get a session when opened, not a JSONL file on every startup.
+        List<TaskRecord> tasks = this.ledger.GetAllTasks();
+        if (tasks.Count > 0) CreateSession("会话: " + tasks[0].title, tasks[0].id);
+        else CreateSession("主工作区自由探索", 0);
+    }
+
+    internal TaskDocument document;
+    internal TaskEvidenceMonitor verification;
+    internal TaskRecheck recheck;
+
+    public bool TryLoadTasksFromMarkdown(string rootPath) {
+        if (rootPath != this.rootPath) return false;
+        return this.document.Load(this.ledger) && this.document.Status().Length == 0;
+    }
+
+    public void SyncTasksToMarkdown(string rootPath) {
+        this.document.Publish(this.ledger);
+    }
+
+    public TaskContext GetContext(int taskId) {
+        lock (this.contexts) {
+            if (this.contexts.ContainsKey(taskId)) {
+                return this.contexts[taskId];
+            }
+            TaskContext ctx = new TaskContext(taskId);
+            // 初始化一条系统欢迎引导
+            TaskRecord t = this.ledger.GetTask(taskId);
+            string tName = t != null ? t.title : ("Task #" + taskId);
+            ctx.AddEntry("system", "任务已激活: " + tName + "。环境: 隔离内存 VFS (零磁盘破坏)。输入需求或点击'启动攻坚'执行。", "");
+            this.contexts.Add(taskId, ctx);
+            return ctx;
+        }
+    }
+
+    // ==========================================
+    // 会话历史与元数据磁盘持久化 (WAL + JSONL)
+    // ==========================================
+    private string GetSessionsDir() {
+        return this.rootPath + "/.zan/sessions";
+    }
+
+    private string GetSessionsWalPath() {
+        return this.rootPath + "/.zan/sessions.wal";
+    }
+
+    private object historyLock = new object();
+    public long historyBytes = 0;
+    public const int SessionBudget = 262144;
+    public const int ProjectBudget = 4194304;
+
+    private string HistoryPath(string id) { return GetSessionsDir() + "/" + id + ".jsonl"; }
+
+    private SessionRecord FindSession(string id) {
+        for (int i = 0; i < this.sessions.Count; i++) {
+            if (this.sessions[i].id == id) return this.sessions[i];
+        }
+        return null;
+    }
+
+    private long MeasureHistory() {
+        long size = 0;
+        string dir = GetSessionsDir();
+        if (!Directory.Exists(dir)) return 0;
+        List<string> paths = Directory.GetFiles(dir);
+        for (int i = 0; i < paths.Count; i++) {
+            string name = Path.GetFileName(paths[i]);
+            if (name.EndsWith(".jsonl")) size += FileInfo.GetLength(dir + "/" + name);
+        }
+        return size;
+    }
+
+    // The UI can compact live entries freely. Never rewrite a saved transcript from
+    // that lossy window, or a previously skipped message could reappear on disk.
+    private void BindHistory(SessionRecord rec, TaskContext ctx) {
+        ctx.onEntryAdded = (ContextEntry entry) => {
+            lock (this.historyLock) {
+                if (!this.sessionContexts.ContainsKey(rec.id) || this.sessionContexts[rec.id] != ctx) return;
+                if (entry.toolName == "no_model") return;
+                if (rec.temporary) {
+                    rec.messageCount++;
+                    rec.updatedAt = DateTime.UtcNow().epochMs;
+                    return;
+                }
+                if (rec.storageNotice.Length > 0) return;
+                try {
+                    string path = HistoryPath(rec.id);
+                    string line = entry.HistoryLine();
+                    int bytes = Encoding.UTF8.GetByteCount(line);
+                    long oldSize = File.Exists(path) ? FileInfo.GetLength(path) : 0;
+                    if (oldSize != rec.storedBytes) {
+                        rec.storageNotice = "会话文件已在外部修改，暂停保存";
+                        return;
+                    }
+                    // Include pre-existing files even if another window created them after startup.
+                    if (oldSize == 0 || this.historyBytes + bytes > ProjectBudget) this.historyBytes = MeasureHistory();
+                    if (oldSize + bytes > SessionBudget || this.historyBytes + bytes > ProjectBudget) {
+                        rec.storageNotice = "容量不足，后续消息仅在内存中保留";
+                        return;
+                    }
+                    if (!Directory.Exists(GetSessionsDir())) Directory.CreateDirectory(GetSessionsDir());
+                    File.AppendAllText(path, line);
+                    rec.storedBytes = FileInfo.GetLength(path);
+                    this.historyBytes += rec.storedBytes - oldSize;
+                    rec.messageCount++;
+                    rec.updatedAt = DateTime.UtcNow().epochMs;
+                    if (entry.role == "user" && rec.summary.Length == 0) {
+                        rec.summary = entry.content.Length > 50 ? ContextEntry.Prefix(entry.content, 50) + "…" : entry.content;
+                    }
+                    SaveSessionsIndex();
+                } catch (Exception ex) { rec.storageNotice = "写入失败，后续消息仅在内存中保留"; }
+            }
+        };
+    }
+
+    private bool SaveSessionsIndex() {
+        try {
+            string dbDir = this.rootPath + "/.zan";
+            if (!Directory.Exists(dbDir)) Directory.CreateDirectory(dbDir);
+            SessionRecord active = GetActiveSession();
+            string content = "ACTIVE|" + (active != null && !active.temporary ? active.id : "") + "\n";
+            for (int i = 0; i < this.sessions.Count; i++) {
+                if (!this.sessions[i].temporary) content += this.sessions[i].ToWalLine() + "\n";
+            }
+            string path = GetSessionsWalPath();
+            File.WriteAllText(path + ".tmp", content);
+            File.Move(path + ".tmp", path, true);
+            return true;
+        } catch (Exception ex) {
+            SessionRecord rec = GetActiveSession();
+            if (rec != null) rec.storageNotice = "会话索引保存失败";
+            return false;
+        }
+    }
+
+    private bool LoadPersistedSessions() {
+        string walPath = GetSessionsWalPath();
+        this.historyBytes = MeasureHistory();
+        if (!File.Exists(walPath)) return false;
+        List<string> lines = File.ReadAllText(walPath).Split('\n');
+        string active = "";
+        for (int i = 0; i < lines.Count; i++) {
+            string line = lines[i].Trim();
+            if (line.StartsWith("ACTIVE|")) { active = line.Substring(7).Trim(); continue; }
+            SessionRecord rec = SessionRecord.FromWalLine(line);
+            if (rec == null || FindSession(rec.id) != null) continue;
+            string path = HistoryPath(rec.id);
+            rec.storedBytes = File.Exists(path) ? FileInfo.GetLength(path) : 0;
+            if (rec.storedBytes >= SessionBudget) rec.storageNotice = "已达到单会话容量，暂停保存";
+            this.sessions.Add(rec);
+        }
+        if (this.sessions.Count == 0) return false;
+        this.activeSessionId = FindSession(active) != null ? active : this.sessions[0].id;
+        return true;
+    }
+
+    private TaskContext OpenHistory(SessionRecord rec) {
+        TaskContext ctx = new TaskContext(rec.taskId);
+        ctx.traceSession = rec.id;
+        if (!rec.temporary && rec.storedBytes > 0) {
+            try {
+                if (rec.storedBytes > ProjectBudget) {
+                    rec.storageNotice = "旧文件超过 4 MiB，未加载，请在工程目录中查看";
+                } else {
+                    List<string> lines = File.ReadAllText(HistoryPath(rec.id)).Split('\n');
+                    int start = lines.Count > 161 ? lines.Count - 161 : 0;
+                    if (start > 0) ctx.AddEntry("system", "仅显示最近 160 条记录，原文件保留。", "");
+                    for (int i = start; i < lines.Count; i++) {
+                        if (lines[i].Length == 0) continue;
+                        ContextEntry entry = ContextEntry.FromJson(lines[i]);
+                        if (entry != null) ctx.entries.Add(entry);
+                        else rec.storageNotice = "已跳过损坏的历史记录，暂停保存";
+                    }
+                }
+            } catch (Exception ex) { rec.storageNotice = "读取历史失败，暂停保存"; }
+        }
+        if (ctx.GetEntryCount() == 0 || ctx.entries[0].role != "system") {
+            ctx.entries.Insert(0, new ContextEntry("system", rec.temporary ? "临时会话，关闭工程后不保留对话。" : "会话已就绪。重启前的对话仅供查看。", ""));
+        }
+        this.sessionContexts.Add(rec.id, ctx);
+        BindHistory(rec, ctx);
+        return ctx;
+    }
+
+    public SessionRecord CreateSession(string title, int taskId) {
+        return CreateSession(title, taskId, false);
+    }
+
+    public SessionRecord CreateSession(string title, int taskId, bool temporary) {
+        lock (this.historyLock) {
+            string id = "sess_" + DateTime.UtcNow().epochMs + "_" + this.sessions.Count;
+            while (FindSession(id) != null || File.Exists(HistoryPath(id))) id += "_";
+            if (title != null && title.Length > 120) title = ContextEntry.Prefix(title, 120);
+            SessionRecord rec = new SessionRecord(id, title, taskId);
+            rec.temporary = temporary;
+            this.sessions.Add(rec);
+            this.activeSessionId = id;
+            OpenHistory(rec);
+            if (!temporary) SaveSessionsIndex();
+            return rec;
+        }
+    }
+
+    public SessionRecord GetActiveSession() {
+        if (this.sessions.Count == 0) return null;
+        for (int i = 0; i < this.sessions.Count; i++) {
+            if (this.sessions[i].id == this.activeSessionId) return this.sessions[i];
+        }
+        return this.sessions[0];
+    }
+
+    public TaskContext GetActiveSessionContext() {
+        return GetSessionContext(this.activeSessionId);
+    }
+
+    public TaskContext GetSessionContext(string id) {
+        lock (this.historyLock) {
+            SessionRecord rec = FindSession(id);
+            if (rec == null) rec = GetActiveSession();
+            if (rec == null) return GetContext(1);
+            if (this.sessionContexts.ContainsKey(rec.id)) return this.sessionContexts[rec.id];
+            return OpenHistory(rec);
+        }
+    }
+
+    public bool SelectSession(string id) {
+        lock (this.historyLock) {
+            SessionRecord rec = FindSession(id);
+            if (rec == null) return false;
+            this.activeSessionId = id;
+            if (!rec.temporary) SaveSessionsIndex();
+            return true;
+        }
+    }
+
+    // Delete the selected transcript only. Invalidate callbacks from its old context.
+    public bool ClearHistory(string id, bool removeSession) {
+        lock (this.historyLock) {
+            SessionRecord rec = FindSession(id);
+            if (rec == null || (removeSession && this.sessions.Count <= 1)) return false;
+            if (!rec.temporary) {
+                try {
+                    string path = HistoryPath(id);
+                    if (File.Exists(path)) {
+                        if (FileInfo.GetLength(path) != rec.storedBytes) return false;
+                        File.Delete(path);
+                        if (File.Exists(path)) return false;
+                    }
+                    this.historyBytes = MeasureHistory();
+                } catch (Exception ex) { return false; }
+            }
+            if (this.sessionContexts.ContainsKey(id)) {
+                this.sessionContexts[id].onEntryAdded = null;
+                this.sessionContexts.Remove(id);
+            }
+            AgentActivity.Forget(this.rootPath, id);
+            rec.storedBytes = 0;
+            rec.messageCount = 0;
+            rec.tokensUsed = 0;
+            rec.summary = "";
+            rec.storageNotice = "";
+            if (removeSession) {
+                this.sessions.Remove(rec);
+                if (this.activeSessionId == id) this.activeSessionId = this.sessions[0].id;
+            }
+            return rec.temporary || SaveSessionsIndex();
+        }
+    }
+
+    public bool DeleteSession(string id) { return ClearHistory(id, true); }
+
+    public string SessionsToJson() {
+        string json = "[";
+        for (int i = 0; i < this.sessions.Count; i++) {
+            if (i > 0) json += ",";
+            json += this.sessions[i].ToJson();
+        }
+        json += "]";
+        return json;
+    }
+
+    public string ToJson() {
+        return "{" +
+            "\"id\":\"" + this.id + "\"," +
+            "\"name\":\"" + EscapeJson(this.name) + "\"," +
+            "\"rootPath\":\"" + EscapeJson(this.rootPath) + "\"," +
+            "\"dirtyFilesCount\":" + this.vfs.GetDirtyPaths().Count + "," +
+            "\"tasksCount\":" + this.ledger.GetAllTasks().Count +
+            "}";
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
+    }
+}
+
+public class ProjectManager {
+    public List<ProjectInstance> projects;
+    public int activeProjectIndex;
+
+    public ProjectManager() {
+        this.projects = new List<ProjectInstance>();
+        this.activeProjectIndex = 0;
+
+        // 默认预注册当前工作区项目 (智能兼容从工程根目录或从 bin 目录启动)
+        string defaultRoot = ".";
+        if (!File.Exists("./zan.proj") && !File.Exists("./TASKS.md")) {
+            if (File.Exists("../zan.proj") || File.Exists("../TASKS.md")) {
+                defaultRoot = "..";
+            } else if (File.Exists("sdk/.zanagent-sdk") &&
+                       LspClient.NormalizePath(Path.GetFullPath(".")).ToLower() == ZanSdkLocator.AppDirectory().ToLower()) {
+                // Opening an unpacked distribution must not index the bundled SDK as user code.
+                defaultRoot = ProjectLocations.StartWorkspace();
+            }
+        }
+        RegisterProject(Path.GetFileName(Path.GetFullPath(defaultRoot)), defaultRoot);
+    }
+
+    // Only explicit manifests establish a project boundary. Listing is read-only.
+    internal static string Manifest(List<string> files) {
+        if (files == null) return "";
+        if (files.Contains("zan.proj")) return "zan.proj";
+        if (files.Contains("package.json")) return "package.json";
+        if (files.Contains("go.mod")) return "go.mod";
+        if (files.Contains("Cargo.toml")) return "Cargo.toml";
+        if (files.Contains("pyproject.toml")) return "pyproject.toml";
+        return "";
+    }
+
+    private int nextId = 1;
+    public ProjectInstance RegisterProject(string name, string rootPath) {
+        string norm = LspClient.NormalizePath(Path.GetFullPath(rootPath));
+        foreach (ProjectInstance existing in this.projects) {
+            #if WINDOWS
+            if (existing.rootPath.ToLower() == norm.ToLower()) return existing;
+            #else
+            if (existing.rootPath == norm) return existing;
+            #endif
+        }
+        string id = "proj_" + this.nextId;
+        this.nextId++;
+        ProjectInstance p = new ProjectInstance(id, name, norm);
+        this.projects.Add(p);
+        return p;
+    }
+
+    public ProjectInstance GetActiveProject() {
+        if (this.projects.Count == 0) return null;
+        if (this.activeProjectIndex < 0 || this.activeProjectIndex >= this.projects.Count) {
+            this.activeProjectIndex = 0;
+        }
+        return this.projects[this.activeProjectIndex];
+    }
+
+    public bool SwitchProject(string id) {
+        for (int i = 0; i < this.projects.Count; i++) {
+            if (this.projects[i].id == id) {
+                this.activeProjectIndex = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public bool RemoveProject(string id) {
+        if (this.projects.Count <= 1) return false; // 至少保留一个工作区
+        for (int i = 0; i < this.projects.Count; i++) {
+            if (this.projects[i].id == id) {
+                AgentActivity.Forget(this.projects[i].rootPath, null);
+                this.projects.RemoveAt(i);
+                if (i < this.activeProjectIndex) this.activeProjectIndex--;
+                if (this.activeProjectIndex >= this.projects.Count) {
+                    this.activeProjectIndex = this.projects.Count - 1;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public string ToJson() {
+        string listJson = "[";
+        for (int i = 0; i < this.projects.Count; i++) {
+            if (i > 0) listJson += ",";
+            listJson += this.projects[i].ToJson();
+        }
+        listJson += "]";
+
+        ProjectInstance active = GetActiveProject();
+
+        return "{" +
+            "\"activeProjectId\":\"" + (active != null ? active.id : "") + "\"," +
+            "\"projects\":" + listJson +
+            "}";
+    }
+}

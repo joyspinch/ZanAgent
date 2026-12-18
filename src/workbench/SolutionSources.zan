@@ -1,0 +1,155 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+
+// One directory per request keeps cancellation independent of project size.
+// A caller cannot choose an arbitrary file, follow a link or cross a nested manifest.
+public class SolutionSources {
+    static bool Include(string name, bool zan, bool review) {
+        if (name.StartsWith(".") || name.Contains("..") || name.Contains(":")) return false;
+        if (review && (name.ToLower().EndsWith(".md") || name.ToLower().EndsWith(".markdown"))) return true;
+        if (zan) return name.EndsWith(".sql") || (name.EndsWith(".zan") && name != "WebAssets.zan");
+        return !name.EndsWith(".min.js") && !name.EndsWith(".d.ts") &&
+            (name.EndsWith(".ts") || name.EndsWith(".tsx") || name.EndsWith(".js") || name.EndsWith(".jsx") || name.EndsWith(".vue"));
+    }
+
+    static bool Child(string root, string parent, string name) {
+        if (WorkbenchRouter.ShouldIgnoreDir(name) || name.Contains(":") || name.Contains("..") || name.Contains("\\")) return false;
+        string dir = root + "/" + (parent.Length == 0 ? "" : parent + "/") + name;
+        if (Pal.FileSystem.IsReparsePoint(dir)) return false;
+        if (parent == "packages" && ZanPackageCatalog.PackageSourceDir(dir).Length > 0) return false;
+        return ProjectManager.Manifest(Directory.GetFileNames(dir)).Length == 0;
+    }
+
+    internal static string Read(JsonValue req) {
+        JsonValue result = JsonValue.NewObject();
+        string error = "";
+        try { error = ReadDirectory(req, result); }
+        catch (Exception ex) { error = WorkbenchRouter.SourceRetry(); }
+        if (error.Length == 0) return result.ToJson();
+        // The HTTP panel aggregates skipped projects. Surface retryable failures
+        // separately, after releasing the file gate and only to this workspace.
+        JsonValue notice = JsonValue.Parse(error);
+        if (notice.Bool("retry", false) || notice.Bool("agentActive", false) || notice.Bool("pendingSave", false)) {
+            notice.PutStr("root", req.Str("expectedRoot", ""));
+            WebBridge.Broadcast("solution_sources_retry", notice.ToJson());
+        }
+        return error;
+    }
+
+    // The active project may be a sibling. Only the solution and the project
+    // that actually owns this source can have staged these files.
+    static string Blocked(string root, string baseDir) {
+        string blocked = WorkbenchRouter.SourceBlock(root);
+        if (blocked.Length > 0) return blocked;
+        return WorkbenchRouter.SourceBlock(baseDir);
+    }
+
+    static string ReadDirectory(JsonValue req, JsonValue result) {
+        string active = WorkbenchRouter.GetActiveProjectRoot();
+        string root = req.Str("root", "");
+        string project = req.Str("path", "");
+        string error = "{\"ok\":false,\"error\":\"项目已变化或目录不在分析范围内\"}";
+        if (req.Str("expectedRoot", "") != active || !SolutionProjects.AcceptRoot(root, active)) return error;
+        string marker = SolutionProjects.Manifest(root, project);
+        if (marker != "zan.proj" && marker != "package.json") return error;
+        string baseDir = root + "/" + project;
+        string blocked = Blocked(root, baseDir);
+        if (blocked.Length > 0) return blocked;
+        string relative = req.Str("directory", "");
+        string dir = baseDir;
+        int depth = 0;
+        if (relative.Length > 0) {
+            List<string> parts = relative.Split('/');
+            depth = parts.Count;
+            if (depth > 32) return error;
+            string parent = "";
+            foreach (string part in parts) {
+                List<string> children = Directory.GetDirectories(dir);
+                if (children == null || !children.Contains(part) || !Child(baseDir, parent, part)) return error;
+                parent = parent.Length == 0 ? part : parent + "/" + part;
+                dir = baseDir + "/" + parent;
+            }
+        }
+        JsonValue folders = JsonValue.NewArray();
+        JsonValue files = JsonValue.NewArray();
+        string only = req.Str("only", "");
+        int offset = req.Int("offset", 0);
+        int skipped = 0;
+        int bytes = 0;
+        int next = -1;
+        if (offset < 0) return error;
+        if (offset == 0 && only.Length == 0) {
+            List<string> dirs = Directory.GetDirectories(dir);
+            if (dirs == null) return error;
+            dirs.Sort();
+            for (int i = 0; i < dirs.Count; i++) {
+                if (i >= 512) { skipped += dirs.Count - i; break; }
+                if (!Child(baseDir, relative, dirs[i])) continue;
+                if (depth == 32) skipped++;
+                else folders.Append(JsonValue.NewStr(dirs[i]));
+            }
+        }
+        List<string> names = Directory.GetFileNames(dir);
+        if (names == null || offset > names.Count) return error;
+        names.Sort();
+        JsonValue known = req.Get("known");
+        bool review = req.Bool("reviewLinks", false);
+        long now = DateTime.UtcNow().epochMs / 1000;
+        for (int i = offset; i < names.Count; i++) {
+            string name = names[i];
+            if ((only.Length > 0 && name != only) || !Include(name, marker == "zan.proj", review)) continue;
+            string full = dir + "/" + name;
+            long size = 0;
+            string text = null;
+            string stamp = "";
+            bool unchanged = false;
+            if (files.Count() >= 96) { next = i; break; }
+            lock (EditorSaveBatch.Gate) {
+                blocked = Blocked(root, baseDir);
+                if (blocked.Length > 0) return blocked;
+                size = Pal.FileSystem.IsReparsePoint(full) ? -1 : FileInfo.GetLength(full);
+                if (size >= 0 && size <= 393216 && bytes + size <= 524288) {
+                    long modified = FileInfo.GetLastWriteTime(full);
+                    // Never cache a file still inside its modification second.
+                    stamp = modified > 0 && modified < now ? "" + modified + "/" + size : "";
+                    unchanged = only.Length == 0 && stamp.Length > 0 && known != null && known.Str(name, "") == stamp;
+                    if (!unchanged) {
+                        text = File.ReadAllText(full);
+                        if (text == null || FileInfo.GetLastWriteTime(full) != modified || FileInfo.GetLength(full) != size)
+                            return WorkbenchRouter.SourceRetry();
+                    }
+                }
+            }
+            if (size < 0 || size > 393216) { skipped++; continue; }
+            if (bytes + size > 524288) { next = i; break; }
+            JsonValue file = JsonValue.NewObject();
+            file.PutStr("name", name);
+            file.PutStr("stamp", stamp);
+            if (unchanged) {
+                file.PutBool("unchanged", true);
+            } else {
+                file.PutStr("source", text);
+                if (review && marker == "zan.proj" && RunPublishService.IsTestEntry(relative + "/" + name)) {
+                    TaskTestInputs inputs = new TaskTestInputs(text);
+                    file.Put("testInputs", inputs.Locations());
+                    if (inputs.errorLine > 0) file.PutBool("invalidInputs", true);
+                }
+                bytes += (int)size;
+            }
+            files.Append(file);
+        }
+        if (WorkbenchRouter.GetActiveProjectRoot() != active) return error;
+        blocked = Blocked(root, baseDir);
+        if (blocked.Length > 0) return blocked;
+        result.PutBool("ok", true);
+        result.Put("directories", folders);
+        result.Put("files", files);
+        result.PutInt("next", next);
+        result.PutInt("bytes", bytes);
+        result.PutInt("skipped", skipped);
+        return "";
+    }
+}
