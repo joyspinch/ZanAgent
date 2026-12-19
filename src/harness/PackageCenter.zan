@@ -116,6 +116,13 @@ public class PackageCenter {
                 row.PutStr("version", pkg.Str("version", ""));
                 row.PutStr("pricing", pkg.Str("pricing", ""));
                 row.PutStr("summary", pkg.Str("zh", ""));
+                row.PutStr("author", pkg.Str("author", ""));
+                string url = pkg.Str("purchase", "");
+                if (pkg.Str("pricing", "") == "paid" && url.StartsWith("https://") && url.Length <= 2048 &&
+                    !url.Contains("@") && !url.Contains("\\") && !url.Contains("\n") && !url.Contains("\r")) {
+                    row.PutStr("purchase", url);
+                    row.PutStr("licenseHint", "请用户向作者获取凭证，在依赖包的授权管理中导入。不要索取凭证内容或代付。");
+                }
                 row.PutBool("downloadable", Trusted(pkg));
                 matches.Append(row);
             }
@@ -195,6 +202,7 @@ public class PackageCenter {
         result.PutStr("pricing", this.releases[name].Str("pricing", ""));
         result.Put("added", added);
         result.Put("requiresLicense", paid);
+        if (paid.Count() > 0) result.PutStr("licenseHint", "请先用 zan_pkg_list 查看授权。缺少授权时提示用户联系作者并在依赖包中导入，禁止代付或索取凭证。");
         return result.ToJson();
     }
 

@@ -1,0 +1,71 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// Native user selection is the only source of file paths. A short-lived single-use
+// handle lets the loopback worker run zanc without blocking the picker message pump.
+public class PackageGrantPicker {
+    private static object gate = new object();
+    private static string ticket = "";
+    private static string selection = "";
+    private static long deadline;
+    private static string context = "";
+    private static string session = "";
+
+    public static void Begin(WebBridge bridge, string payload) {
+        JsonValue request = JsonValue.Parse(payload);
+        if (request == null || !request.IsObject()) return;
+        string name = request.Str("name", "");
+        string version = request.Str("version", "");
+        string id = request.Str("id", "");
+        if (name == "" || version == "" || id == "" || request.Str("root", "") != WorkbenchRouter.GetActiveProjectRoot() ||
+            (bridge.filePicker != null && bridge.filePicker.IsOpen())) {
+            Notify(id, "");
+            return;
+        }
+        lock (gate) {
+            ticket = "";
+            selection = "";
+            context = payload;
+            session = WebSecurity.GenerateToken();
+        }
+        string action = request.Bool("replace", false) ? "替换已有授权" : "导入授权";
+        bridge.OpenZanFilePicker(session, ProjectLocations.PickerParent(), ".license", action + " · " + name + "@" + version);
+    }
+
+    private static void Notify(string id, string token) {
+        JsonValue reply = JsonValue.NewObject();
+        reply.PutStr("id", id);
+        reply.PutStr("ticket", token);
+        WebBridge.Broadcast("package_grant_picked", reply.ToJson());
+    }
+
+    public static bool Finish(string purpose, string path) {
+        lock (gate) {
+            if (session == "" || purpose != session) return false;
+            session = "";
+            selection = path;
+            ticket = path != "" ? WebSecurity.GenerateToken() : "";
+            deadline = Environment.TickCount64 + 60000L;
+            Notify(JsonValue.Parse(context).Str("id", ""), ticket);
+            return true;
+        }
+    }
+
+    public static string Apply(string token) {
+        string path = "";
+        string payload = "";
+        lock (gate) {
+            if (ticket == "" || ticket != token || deadline < Environment.TickCount64) return PackageGrants.Failure("changed").ToJson();
+            ticket = "";
+            path = selection;
+            selection = "";
+            payload = context;
+            context = "";
+        }
+        JsonValue request = JsonValue.Parse(payload);
+        string root = WorkbenchRouter.GetActiveProjectRoot();
+        if (request.Str("root", "") != root) return PackageGrants.Failure("changed").ToJson();
+        return PackageGrants.Import(root, request.Str("name", ""), request.Str("version", ""), path, request.Bool("replace", false)).ToJson();
+    }
+}

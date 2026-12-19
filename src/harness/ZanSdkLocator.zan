@@ -36,6 +36,17 @@ public class ZanSdkLocator {
     }
 
     public static void Initialize() {
+        // Process-local fallback, inherited by checks, debugger and publish jobs.
+        string licenseDir = Environment.GetEnvironmentVariable("ZAN_LICENSE_DIR");
+        if (licenseDir == null || licenseDir == "") {
+            #if WINDOWS
+            string home = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            if (Path.IsPathRooted(home)) Environment.SetEnvironmentVariable("ZAN_LICENSE_DIR", home + "/Zan/licenses");
+            #else
+            string home = Environment.GetEnvironmentVariable("HOME");
+            if (Path.IsPathRooted(home)) Environment.SetEnvironmentVariable("ZAN_LICENSE_DIR", home + "/.zan/licenses");
+            #endif
+        }
         string root = ResolveSdkRoot();
         if (!bundled) return;
         #if WINDOWS

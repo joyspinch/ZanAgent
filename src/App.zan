@@ -130,6 +130,12 @@ class ZanAgentApp {
 
         // 注册编码/LSP/DAP/运行发布工作台 RPC 路由
         WorkbenchRouter.Register(bridge);
+        bridge.Register("wb_package_license_pick", (string payload) => {
+            return bridge.RequestPicker("package_license", payload);
+        });
+        bridge.Register("wb_package_license_apply", (string token) => {
+            return PackageGrantPicker.Apply(token);
+        });
 
         // 6. 导航到本地全内存解密的虚拟网页入口
         // 本地服务的端口每次启动都不同，WebView 的 localStorage 无法跨端口共享。

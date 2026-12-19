@@ -1,0 +1,107 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Diagnostics;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Ask the selected SDK to validate the actual host module. Do not read certificates
+// in the agent or pass command output, customer identifiers or paths to the model.
+public class PackageGrants {
+    public static JsonValue Failure(string status) {
+        JsonValue value = JsonValue.NewObject();
+        value.PutBool("ok", false);
+        value.PutStr("status", status);
+        return value;
+    }
+
+    private static bool SafeDirectory(string root) {
+        string dir = Environment.GetEnvironmentVariable("ZAN_LICENSE_DIR");
+        if (!Path.IsPathRooted(dir)) return false;
+        string path = Path.GetFullPath(dir).Replace("\\", "/").ToLower() + "/";
+        string project = Path.GetFullPath(root).Replace("\\", "/").ToLower();
+        if (!project.EndsWith("/")) project += "/";
+        if (path.StartsWith(project)) return false;
+        string ancestor = Path.GetFullPath(dir);
+        while (ancestor != null && ancestor.Length > 0) {
+            if (Pal.FileSystem.IsReparsePoint(ancestor)) return false;
+            string parent = Path.GetDirectoryName(ancestor);
+            if (parent == ancestor) break;
+            ancestor = parent;
+        }
+        return true;
+    }
+
+    private static JsonValue Inspect(string root, string dir, string name, string selected, bool replace) {
+        try {
+            if (!SafeDirectory(root)) return Failure("directory");
+            string compiler = ZanSdkLocator.ResolveZancPath();
+            if (!Path.IsPathRooted(compiler) || !File.Exists(compiler)) return Failure("sdk");
+            List<string> args = new List<string> {"--package-license", dir};
+            if (selected != "") {
+                if (!Path.IsPathRooted(selected) || !selected.ToLower().EndsWith(".license") ||
+                    Pal.FileSystem.IsReparsePoint(selected)) return Failure("invalid");
+                args.Add("--import-license");
+                args.Add(selected);
+                if (replace) args.Add("--replace");
+            }
+            ProcessResult result = Process.CaptureSafe(compiler, args, 30000);
+            if (result.lines == null || result.lines.Count != 1) return Failure("sdk");
+            JsonValue doc = JsonValue.Parse(result.lines[0]);
+            if (doc == null || !doc.IsObject() || !doc.Has("status")) return Failure("sdk");
+            if (doc.Str("name", "") != name) return Failure("invalid");
+            string state = doc.Str("status", "invalid");
+            JsonValue row = Failure(state);
+            row.PutStr("version", doc.Str("version", ""));
+            row.PutBool("existing", doc.Bool("existing", false));
+            row.Put("expires", doc.Get("expires"));
+            if (result.exitCode == 0 && doc.Bool("ok", false) && (state == "paid" || state == "trial")) row.Set("ok", JsonValue.NewBool(true));
+            return row;
+        } catch (Exception) { return Failure("io"); }
+    }
+
+    public static JsonValue List(string root) {
+        JsonValue rows = JsonValue.NewArray();
+        HashSet<string> seen = new HashSet<string>();
+        List<string> stores = ZanSdkLocator.PackageRoots();
+        stores.Add(root + "/packages");
+        stores.Add(root + "/.zan-packages");
+        for (int i = 0; i < stores.Count; i++) {
+            string store = stores[i];
+            if (!Directory.ExistsOnDisk(store) || Pal.FileSystem.IsReparsePoint(store)) continue;
+            List<string> names = new List<string>();
+            ZanPackageCatalog.Find(store, "", names);
+            for (int j = 0; j < names.Count; j++) {
+                string name = names[j];
+                if (!seen.Add(name.ToLower())) continue;
+                string dir = Directory.ExistsOnDisk(store + "/src") ? store : store + "/" + name;
+                string file = dir + "/zan.pkg";
+                if (!File.Exists(file)) file = dir + "/zan.json";
+                JsonValue row = null;
+                try {
+                    if (!Directory.ExistsOnDisk(dir + "/protected-zmod")) {
+                        if (!File.Exists(file)) continue;
+                        if (Pal.FileSystem.IsReparsePoint(file) || File.GetSize(file) > 1048576) continue;
+                        string text = File.ReadAllText(file);
+                        if (!text.Contains("license_key") && !(text.Contains("pricing") && text.Contains("paid"))) continue;
+                    }
+                    row = Inspect(root, dir, name, "", false);
+                } catch (Exception) { row = Failure("io"); }
+                row.PutStr("name", name);
+                rows.Append(row);
+            }
+        }
+        return rows;
+    }
+
+    public static JsonValue Import(string root, string name, string version, string selected, bool replace) {
+        if (name == "" || version == "" || selected == "") return Failure("invalid");
+        string source = ZanPackageCatalog.FindSource(root, name, new List<string>());
+        if (source == "") return Failure("changed");
+        string dir = Path.GetFileName(source) == "src" ? Path.GetDirectoryName(source) : source;
+        JsonValue current = Inspect(root, dir, name, "", false);
+        if (!current.Has("version")) return current;
+        if (current.Str("version", "") != version) return Failure("changed");
+        return Inspect(root, dir, name, selected, replace);
+    }
+}

@@ -133,7 +133,8 @@ public class WebBridge : AppLoopOwner, AppLoopParticipant {
             pickerRequest = "";
             pickerPayload = "";
         }
-        if (method.Length > 0) ExecuteHandler(method, payload);
+        if (method == "package_license") PackageGrantPicker.Begin(this, payload);
+        else if (method.Length > 0) ExecuteHandler(method, payload);
     }
 
     public string LastWindowState() {
@@ -151,6 +152,7 @@ public class WebBridge : AppLoopOwner, AppLoopParticipant {
     }
 
     public void OpenZanFolderPicker() {
+        if (filePicker != null && filePicker.IsOpen()) return;
         this.pickerPurpose = "project_folder";
         EnsureFilePicker();
         string startDir = ProjectLocations.PickerParent();
@@ -158,6 +160,7 @@ public class WebBridge : AppLoopOwner, AppLoopParticipant {
     }
 
     public void OpenZanFilePicker(string purpose, string startDir, string extFilter, string title) {
+        if (filePicker != null && filePicker.IsOpen()) return;
         this.pickerPurpose = (purpose != null && purpose.Length > 0) ? purpose : "file";
         EnsureFilePicker();
         string initDir = (startDir != null && startDir.Length > 0 && Directory.ExistsOnDisk(startDir)) ? startDir : Directory.GetCurrentDirectory();
@@ -192,16 +195,20 @@ public class WebBridge : AppLoopOwner, AppLoopParticipant {
     public void Tick(App app, int now) {
         if (now < nextPoll) return;
         nextPoll = now + 16;
-        PollMessages();
-        if (filePicker != null && filePicker.IsOpen()) {
-            filePicker.RenderWindow();
+        // The native close event can finish a picker between ticks. Consume its
+        // result before a queued request can change the purpose or reset it.
+        if (filePicker != null) {
+            bool active = filePicker.IsOpen();
+            if (active) filePicker.RenderWindow();
             int result = filePicker.TakeResult();
             if (result != 0) {
                 filePicker.SweepClosed();
-                if (result == 1) HandleFilePickerResult(filePicker.SelectedPath());
+                string picked = result == 1 ? filePicker.SelectedPath() : "";
+                if (!PackageGrantPicker.Finish(this.pickerPurpose, picked) && result == 1) HandleFilePickerResult(picked);
             }
-            app.RequestRedraw();
+            if (active || result != 0) app.RequestRedraw();
         }
+        PollMessages();
     }
 
     bool IsWindowMaximized() {

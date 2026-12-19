@@ -1,0 +1,24 @@
+#modalPkgMgr .modal-dialog {width:min(780px,95vw);max-width:95vw;height:min(680px,88vh);display:flex;flex-direction:column}
+#modalPkgMgr .modal-header,#modalPkgMgr .modal-footer,#modalPkgMgr nav,#modalPkgMgr .pkg-tools {display:flex;align-items:center;gap:10px;flex:none;justify-content:flex-start;padding:12px 18px}
+#modalPkgMgr .modal-header strong {font-size:16px}
+#modalPkgMgr .modal-header button,#btnRefreshPackages,#btnClosePkgMgrModal2 {margin-left:auto}
+#modalPkgMgr nav {padding-block:0;border-bottom:1px solid var(--border);gap:16px}
+#modalPkgMgr nav [aria-pressed] {border:0;background:none;padding:11px 2px;color:var(--text-secondary);font:inherit;font-size:13px;cursor:pointer;border-bottom:2px solid transparent}
+#modalPkgMgr nav [aria-pressed=true] {color:var(--accent);border-bottom-color:currentColor;font-weight:600}
+#modalPkgMgr [hidden] {display:none!important}
+#pkgSearchInput {min-width:0;flex:1}
+#pkgPricing {width:auto}
+#modalPkgMgr .modal-body {flex:1;overflow:auto;padding:0 18px 14px;min-height:0}
+#modalPkgMgr .modal-footer,#pkgInstalledCountBadge,#modalPkgMgr h3,#availablePkgList,#installedPkgList {font-size:12px;color:var(--text-secondary);line-height:1.6}
+#modalPkgMgr h3 {margin:5px 0 8px;font-weight:600}
+#pkgLocalSection {margin-bottom:16px}
+#pkgInstallStatusBox:not(:empty) {margin:0 18px 10px;padding:9px 12px;background:var(--bg-panel-tint);border-left:3px solid var(--accent);font-size:12px;max-height:15vh;overflow:auto;overflow-wrap:anywhere}
+#modalPkgMgr .pkg-row {flex-wrap:wrap;margin-bottom:6px;gap:7px 10px;padding:10px 12px}
+#modalPkgMgr .pkg-info {flex:1 1 165px;overflow-wrap:anywhere;min-width:0;user-select:text}
+#modalPkgMgr .pkg-info strong {font-size:13px;color:var(--text-primary)}
+#modalPkgMgr .pkg-info small {display:block;font-size:12px;line-height:1.5;color:var(--text-secondary);margin-top:3px}
+#modalPkgMgr .pkg-state {font-size:12px;border-radius:4px;padding:2px 7px;background:var(--bg-panel-tint);color:var(--text-secondary)}
+#modalPkgMgr .pkg-state.warn {color:var(--warning,#cf8d32)}
+#modalPkgMgr .pkg-state.valid {color:var(--success,#33a678)}
+#modalPkgMgr .pkg-row a {color:var(--accent);overflow-wrap:anywhere;max-width:100%;user-select:text}
+@media(max-width:520px){#modalPkgMgr nav {gap:9px;padding-inline:10px}#modalPkgMgr .modal-header {gap:6px}#pkgInstalledCountBadge{display:none}#modalPkgMgr .pkg-info{flex-basis:100%}}
