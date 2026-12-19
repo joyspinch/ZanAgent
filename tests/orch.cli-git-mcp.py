@@ -154,15 +154,21 @@ def main():
         cleared = run_orch("plan", "clear", "--repo", str(repo_a))
         assert cleared["ok"] is True and cleared["cleared"] is True
 
-        # 2b. Real multi-repo wave execution (orch run --all) + failure isolation
+        # 2b. Real multi-repo wave execution (orch run --all) + parallel wave + failure isolation
         run_orch("plan", "add", "w1:a", "repo_a", "Verify repo_a git", "--probe", "git rev-parse --short HEAD", "--repo", str(repo_a), "--repo", str(repo_b))
-        run_orch("plan", "add", "w2:b", "repo_b", "Verify repo_b git", "--deps", "w1:a", "--probe", "git rev-parse --short HEAD", "--repo", str(repo_a), "--repo", str(repo_b))
+        run_orch("plan", "add", "w1:b", "repo_b", "Verify repo_b git", "--probe", "git rev-parse --short HEAD", "--repo", str(repo_a), "--repo", str(repo_b))
+        run_orch("plan", "add", "w2:merge", "repo_a", "Downstream merge check", "--deps", "w1:a,w1:b", "--probe", "echo MERGE_OK", "--repo", str(repo_a), "--repo", str(repo_b))
         wave_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b))
         assert wave_run["ok"] is True
         assert wave_run["wavesExecuted"] == 2
-        assert wave_run["succeededCount"] == 2
+        assert wave_run["succeededCount"] == 3
         assert wave_run["failedCount"] == 0
-        assert wave_run["plan"]["completedNodes"] == 2
+        assert wave_run["parallelWaves"] is True
+        assert wave_run["maxWaveConcurrency"] == 2
+        assert wave_run["plan"]["completedNodes"] == 3
+        by_id = {r["id"]: r for r in wave_run["results"]}
+        assert by_id["w1:a"]["wave"] == 1 and by_id["w1:b"]["wave"] == 1 and by_id["w2:merge"]["wave"] == 2
+        assert "MERGE_OK" in by_id["w2:merge"]["output"]
 
         # Failing probe must halt downstream wave
         run_orch("plan", "clear", "--repo", str(repo_a))

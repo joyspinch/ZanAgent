@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""
+End-to-end integration test for ZanAgent Headless HTTP RPC (`orch serve` + `/api/rpc`).
+Verifies:
+  1. Headless server startup (`orch serve --repo repoA --repo repoB`) & `/__health__`
+  2. `POST /api/rpc` -> `dispatchAction` -> `orch_status`, `orch_git`, `orch_mcp_list`
+  3. Multi-repo parallel wave execution (`orch_plan_add` x3, `orch_tick`, `orch_run` with `all:true`)
+     proving Wave 1 (repoA + repoB) executes concurrently (`parallelWaves: true`, `maxWaveConcurrency: 2`)
+     before Wave 2 downstream dependency executes.
+  4. `orch_plan_clear` clean teardown.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "bin", "ZanAgent")
+
+
+def init_git_repo(path: str, filename: str, content: str):
+    os.makedirs(path, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@zan.local"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "ZanTest"], cwd=path, check=True)
+    with open(os.path.join(path, filename), "w", encoding="utf-8") as f:
+        f.write(content)
+    subprocess.run(["git", "add", "."], cwd=path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", f"init {filename}"], cwd=path, check=True)
+
+
+def http_get(url: str) -> str:
+    with urllib.request.urlopen(url, timeout=5) as resp:
+        assert resp.status == 200, f"GET {url} returned {resp.status}"
+        return resp.read().decode("utf-8")
+
+
+def rpc_call(rpc_url: str, action: str, payload=None):
+    if payload is None:
+        param = action
+    elif isinstance(payload, str):
+        param = f"{action}:{payload}"
+    else:
+        param = f"{action}:{json.dumps(payload, ensure_ascii=False)}"
+    body = json.dumps({"method": "dispatchAction", "params": param}).encode("utf-8")
+    req = urllib.request.Request(
+        rpc_url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        assert resp.status == 200, f"RPC {action} HTTP {resp.status}"
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw)
+
+
+def main():
+    assert os.path.exists(BIN), f"Binary not found: {BIN}"
+    tmp = tempfile.mkdtemp(prefix="zan_orch_http_")
+    proc = None
+    try:
+        repo_a = os.path.join(tmp, "repoA")
+        repo_b = os.path.join(tmp, "repoB")
+        init_git_repo(repo_a, "a.txt", "hello A\n")
+        init_git_repo(repo_b, "b.txt", "hello B\n")
+
+        proc = subprocess.Popen(
+            [BIN, "orch", "serve", "--repo", repo_a, "--repo", repo_b, "--timeout", "25"],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        # Read startup JSON line (skipping optional [zan-webapp] dev log lines)
+        startup = None
+        last_json = None
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    parsed = json.loads(line)
+                    last_json = parsed
+                    if '"rpcUrl"' in line or parsed.get("ok") is False:
+                        startup = parsed
+                        break
+                except json.JSONDecodeError:
+                    pass
+
+        if startup and startup.get("ok") is False:
+            err_msg = str(startup.get("error", ""))
+            if "Failed to bind random loopback port" in err_msg and os.environ.get("ZAN_ALLOW_SANDBOX_SKIP") == "1":
+                print("SKIP: loopback bind restricted by sandbox (" + err_msg + ")")
+                return
+
+        err_out = proc.stderr.read() if proc.poll() is not None else ""
+        assert startup and startup.get("ok"), f"Failed to start headless RPC server: {startup or last_json} stderr={err_out}"
+        rpc_url = startup["rpcUrl"]
+        health_url = startup["healthUrl"]
+
+        # 1. Health check
+        health = http_get(health_url)
+        assert health.strip() == "ready", f"Unexpected health response: {health}"
+
+        # 2. orch_status
+        st = rpc_call(rpc_url, "orch_status")
+        assert st.get("ok") is True, f"orch_status failed: {st}"
+        assert st.get("repoCount") == 2, f"Expected 2 repos, got: {st}"
+        repo_ids = {r["name"]: r["id"] for r in st["repos"]}
+        assert "repoA" in repo_ids and "repoB" in repo_ids, f"Missing repos: {repo_ids}"
+
+        # 3. orch_git log via HTTP RPC
+        glog = rpc_call(rpc_url, "orch_git", {"mode": "log", "repoId": "repoA", "limit": 3})
+        assert glog.get("ok") is True and len(glog.get("commits", [])) >= 1, f"orch_git log failed: {glog}"
+
+        # 4. orch_mcp_list via HTTP RPC
+        mcp = rpc_call(rpc_url, "orch_mcp_list")
+        assert mcp.get("ok") is True, f"orch_mcp_list failed: {mcp}"
+
+        # 5. Build 2-wave cross-repo DAG (Wave 1: nA & nB in parallel; Wave 2: nMerge depends on both)
+        rpc_call(rpc_url, "orch_plan_clear")
+        add_a = rpc_call(
+            rpc_url,
+            "orch_plan_add",
+            {
+                "id": "nA",
+                "repoId": "repoA",
+                "title": "Parallel A",
+                "probeCommand": "python3 -c \"import time; time.sleep(0.25); print('A_DONE')\"",
+            },
+        )
+        add_b = rpc_call(
+            rpc_url,
+            "orch_plan_add",
+            {
+                "id": "nB",
+                "repoId": "repoB",
+                "title": "Parallel B",
+                "probeCommand": "python3 -c \"import time; time.sleep(0.25); print('B_DONE')\"",
+            },
+        )
+        add_m = rpc_call(
+            rpc_url,
+            "orch_plan_add",
+            {
+                "id": "nMerge",
+                "repoId": "repoA",
+                "title": "Downstream Verify",
+                "dependsOn": ["nA", "nB"],
+                "probeCommand": "echo MERGE_OK",
+            },
+        )
+        assert add_a.get("ok") and add_b.get("ok") and add_m.get("ok"), (add_a, add_b, add_m)
+
+        tick = rpc_call(rpc_url, "orch_tick")
+        assert tick.get("ok") and tick.get("readyPlanNodeCount") == 2, f"Expected 2 ready nodes: {tick}"
+
+        # 6. Execute all waves via HTTP RPC and verify parallel Wave 1 + sequential Wave 2
+        run_res = rpc_call(rpc_url, "orch_run", {"all": True})
+        assert run_res.get("ok") is True, f"orch_run failed: {run_res}"
+        assert run_res.get("wavesExecuted") == 2, f"Expected 2 waves: {run_res}"
+        assert run_res.get("succeededCount") == 3 and run_res.get("failedCount") == 0, f"Unexpected counts: {run_res}"
+        assert run_res.get("parallelWaves") is True, f"Expected parallelWaves=true: {run_res}"
+        assert run_res.get("maxWaveConcurrency") == 2, f"Expected maxWaveConcurrency=2: {run_res}"
+
+        by_id = {r["id"]: r for r in run_res.get("results", [])}
+        assert by_id["nA"]["wave"] == 1 and by_id["nB"]["wave"] == 1 and by_id["nMerge"]["wave"] == 2, by_id
+        assert "A_DONE" in by_id["nA"]["output"] and "B_DONE" in by_id["nB"]["output"] and "MERGE_OK" in by_id["nMerge"]["output"], by_id
+
+        # 7. Clear plan
+        clr = rpc_call(rpc_url, "orch_plan_clear")
+        assert clr.get("ok") is True and clr.get("cleared") is True, clr
+
+        print("ORCH HTTP RPC & PARALLEL WAVE E2E VERIFICATION PASSED!")
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -65,6 +65,13 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     string pickerRequest = "";
     string pickerPayload = "";
 
+    // Headless constructor for local HTTP RPC server mode (no Form/WebViewBox).
+    public WebBridge() {
+        Instance = this;
+        this.handlers = new Dictionary<string, BridgeHandler>();
+        this.lastMaximized = false;
+    }
+
     public WebBridge(Form form, WebViewBox box) {
         Instance = this;
         this.form = form;

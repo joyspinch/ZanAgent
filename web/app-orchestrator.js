@@ -77,6 +77,35 @@
     pre.textContent = text == null ? "" : String(text);
   }
 
+  function appendOutputLine(title, line) {
+    const box = $("orchOutputBox");
+    const head = $("orchOutputTitle");
+    const pre = $("orchOutputPre");
+    if (!box || !pre) return;
+    box.style.display = "block";
+    if (head && title) head.textContent = title;
+    pre.textContent = pre.textContent ? (pre.textContent + "\n" + line) : line;
+  }
+
+  function handleOrchEvent(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const t = ev.type || "";
+    if (t === "node_start") {
+      const line = `[Wave ${ev.wave}] ▶ 开始 ${ev.id} (${ev.repoId}) ${ev.title || ""}`.trim();
+      appendOutputLine("跨仓波次实时执行流", line);
+      setStatusHint(`执行中: Wave ${ev.wave} · ${ev.id} (${ev.repoId})`, false);
+    } else if (t === "node_done") {
+      const mark = ev.ok ? "✓" : "✗";
+      const extra = ev.error ? ` ${ev.error}` : ` exit=${ev.exitCode}, ${ev.durationMs}ms`;
+      const line = `[Wave ${ev.wave}] ${mark} 完成 ${ev.id} (${ev.repoId}) -> ${ev.state} (${extra.trim()})`;
+      appendOutputLine("跨仓波次实时执行流", line);
+    } else if (t === "wave_done") {
+      const mode = Number(ev.concurrency || 1) > 1 ? `并行 ${ev.concurrency} 仓` : "单仓";
+      const line = `[Wave ${ev.wave}] ══ 波次汇总 (${mode}): 成功 ${ev.succeeded || 0} / 失败 ${ev.failed || 0}`;
+      appendOutputLine("跨仓波次实时执行流", line);
+    }
+  }
+
   function stateBadgeStyle(nodeState) {
     const st = String(nodeState || "PENDING").toUpperCase();
     if (st === "COMPLETED") return "background: rgba(63,185,80,0.16); color: var(--green);";
@@ -353,6 +382,7 @@
 
   async function runWave(runAll) {
     const label = runAll ? "全部波次" : "下一波次";
+    setOutput(`跨仓波次实时执行流 (${label})`, "正在调度跨仓波次...");
     setStatusHint(`正在执行跨仓 DAG ${label} (orch_run)...`, false);
     try {
       const res = await invokeOrch("orch_run", { all: !!runAll });
@@ -362,8 +392,9 @@
         return;
       }
       const results = Array.isArray(res.results) ? res.results : [];
+      const modeTag = res.parallelWaves ? `并行最大 ${Number(res.maxWaveConcurrency || 2)} 仓` : "顺序";
       const lines = [
-        `执行波次: ${Number(res.wavesExecuted || 0)} · 节点: ${Number(res.executedCount || 0)} (成功 ${Number(res.succeededCount || 0)} / 失败 ${Number(res.failedCount || 0)})`,
+        `执行波次: ${Number(res.wavesExecuted || 0)} (${modeTag}, 总耗时 ${Number(res.totalDurationMs || 0)}ms) · 节点: ${Number(res.executedCount || 0)} (成功 ${Number(res.succeededCount || 0)} / 失败 ${Number(res.failedCount || 0)})`,
         ""
       ];
       results.forEach(r => {
@@ -520,6 +551,11 @@
     if (!modal || modal.__orchBound) return;
     modal.__orchBound = true;
 
+    if (global.zan && typeof global.zan.on === "function" && !global.__zanOrchEventSubscribed) {
+      global.__zanOrchEventSubscribed = true;
+      global.zan.on("orch_event", handleOrchEvent);
+    }
+
     const triggers = [$("btnOpenOrchModal"), $("btnDrawerOrchModal")].filter(Boolean);
     triggers.forEach(btn => btn.addEventListener("click", () => open("repos")));
 
@@ -591,6 +627,7 @@
     inspectMcpTools,
     callMcpTool,
     renderStatus,
+    handleOrchEvent,
     bindEvents
   };
 })(typeof window !== "undefined" ? window : globalThis);

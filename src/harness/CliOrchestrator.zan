@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
+using System.Threading;
 using Zan.Json;
 
 // Headless CLI router for cross-repository orchestration, Git inspection, and MCP tool linkage.
@@ -28,6 +29,7 @@ public class CliOrchestrator {
         string depsArg = "";
         string probeArg = "";
         int taskIdArg = 0;
+        int timeoutSec = 30;
 
         for (int i = 1; i < args.Length; i++) {
             string a = args[i];
@@ -47,6 +49,8 @@ public class CliOrchestrator {
                 probeArg = args[++i];
             } else if (a == "--task" && i + 1 < args.Length) {
                 taskIdArg = ParseIntSafe(args[++i], 0);
+            } else if (a == "--timeout" && i + 1 < args.Length) {
+                timeoutSec = ParseIntSafe(args[++i], 30);
             } else {
                 pos.Add(a);
             }
@@ -79,6 +83,10 @@ public class CliOrchestrator {
             Console.WriteLine(runJson);
             JsonValue parsed = JsonValue.ParseLenient(runJson);
             return (parsed != null && parsed.Bool("ok", false)) ? 0 : 1;
+        }
+
+        if (sub == "serve") {
+            return RunHeadlessRpcServer(repos, timeoutSec);
         }
 
         if (sub == "git") {
@@ -226,12 +234,70 @@ public class CliOrchestrator {
         try { return int.Parse(s.Trim()); } catch (Exception ex) { return defVal; }
     }
 
+    private static int RunHeadlessRpcServer(List<string> repos, int timeoutSec) {
+        try {
+            AgentEngine.Initialize();
+            if (repos != null && repos.Count > 0 && AgentEngine.projectMgr != null) {
+                AgentEngine.projectMgr.projects.Clear();
+                AgentEngine.projectMgr.activeProjectIndex = 0;
+                for (int i = 0; i < repos.Count; i++) {
+                    string full = Path.GetFullPath(repos[i]).Replace("\\", "/");
+                    string name = Path.GetFileName(full);
+                    if (name == null || name.Length == 0) name = "repo_" + (i + 1);
+                    AgentEngine.projectMgr.RegisterProject(name, full);
+                }
+            }
+            string startUrl = WebServer.StartAndVerify(true);
+            WebBridge bridge = new WebBridge();
+            bridge.Register("getDashboardState", (string payload) => {
+                return AgentEngine.GetDashboardJson(payload);
+            });
+            bridge.Register("dispatchAction", (string payload) => {
+                string action = "";
+                string subPayload = "";
+                if (payload != null && payload.Contains(":")) {
+                    int colon = payload.IndexOf(':');
+                    action = payload.Substring(0, colon);
+                    subPayload = payload.Substring(colon + 1);
+                } else if (payload != null) {
+                    action = payload;
+                }
+                return AgentEngine.DispatchAction(action, subPayload);
+            });
+
+            string baseUrl = startUrl.EndsWith("/index.html") ? startUrl.Substring(0, startUrl.Length - 11) : startUrl;
+            JsonValue info = JsonValue.NewObject();
+            info.PutBool("ok", true);
+            info.PutStr("url", startUrl);
+            info.PutStr("rpcUrl", baseUrl + "/api/rpc");
+            info.PutStr("healthUrl", baseUrl + "/__health__");
+            Console.WriteLine(info.ToJson());
+
+            int waitMs = timeoutSec > 0 ? timeoutSec * 1000 : 30000;
+            int elapsed = 0;
+            while (elapsed < waitMs) {
+                Thread.Sleep(100);
+                elapsed += 100;
+            }
+            WebServer.Stop();
+            return 0;
+        } catch (Exception ex) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", ex.Message);
+            Console.WriteLine(err.ToJson());
+            return 1;
+        }
+    }
+
     private static void PrintUsage() {
         Console.WriteLine("ZanAgent Cross-Repository Orchestrator CLI");
         Console.WriteLine("Usage:");
         Console.WriteLine("  ZanAgent --version");
         Console.WriteLine("  ZanAgent orch status [--repo <path> ...]");
         Console.WriteLine("  ZanAgent orch tick [--repo <path> ...]");
+        Console.WriteLine("  ZanAgent orch run [--repo <path> ...] [--all]");
+        Console.WriteLine("  ZanAgent orch serve [--repo <path> ...] [--timeout <sec>]");
         Console.WriteLine("  ZanAgent orch git [status|diff|log|summary] [--repo <path>] [--staged] [--path <file>] [--limit <n>]");
         Console.WriteLine("  ZanAgent orch mcp list [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp tools <server> [--repo <path>]");

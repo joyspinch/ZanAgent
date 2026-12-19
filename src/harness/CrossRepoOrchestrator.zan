@@ -1,7 +1,34 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
+using System.Threading;
 using Zan.Json;
+
+public delegate void OrchEventHandler(string eventJson);
+
+public class WaveNodeJob {
+    public CrossRepoNode node;
+    public ProjectInstance proj;
+    public int wave;
+    public bool ok;
+    public string state;
+    public int exitCode;
+    public int durationMs;
+    public string output;
+    public string error;
+
+    public WaveNodeJob(CrossRepoNode node, ProjectInstance proj, int wave) {
+        this.node = node;
+        this.proj = proj;
+        this.wave = wave;
+        this.ok = false;
+        this.state = "PENDING";
+        this.exitCode = -1;
+        this.durationMs = 0;
+        this.output = "";
+        this.error = "";
+    }
+}
 
 // Single node in a cross-repository DAG execution plan.
 public class CrossRepoNode {
@@ -428,14 +455,117 @@ public class CrossRepoOrchestrator {
         return res.ToJson();
     }
 
-    // Execute ready cross-repo plan nodes wave-by-wave in their target repositories.
+    private static void EmitOrchEvent(OrchEventHandler onEvent, object eventLock, JsonValue payload) {
+        if (onEvent == null || payload == null) return;
+        string json = payload.ToJson();
+        lock (eventLock) {
+            try { onEvent(json); } catch (Exception ex) {}
+        }
+    }
+
+    private static void ExecuteSingleNode(WaveNodeJob job, OrchEventHandler onEvent, object eventLock) {
+        CrossRepoNode node = job.node;
+        ProjectInstance proj = job.proj;
+
+        JsonValue startEv = JsonValue.NewObject();
+        startEv.PutStr("type", "node_start");
+        startEv.PutInt("wave", job.wave);
+        startEv.PutStr("id", node.id);
+        startEv.PutStr("repoId", node.repoId);
+        startEv.PutStr("title", node.title);
+        EmitOrchEvent(onEvent, eventLock, startEv);
+
+        if (proj == null) {
+            node.state = "BLOCKED";
+            job.ok = false;
+            job.state = "BLOCKED";
+            job.error = "目标仓库未挂载: " + node.repoId;
+        } else {
+            string blocked = SafeExec.WorkspaceBlock(proj.rootPath);
+            if (blocked.Length > 0) {
+                node.state = "BLOCKED";
+                job.ok = false;
+                job.state = "BLOCKED";
+                job.error = "目标仓库工作区被占用";
+            } else {
+                node.state = "RUNNING";
+                if (node.probeCommand.Length > 0) {
+                    ExecResult er = SafeExec.RunGateProbe(node.probeCommand, proj.rootPath);
+                    bool pass = er.IsSuccess();
+                    node.state = pass ? "COMPLETED" : "FAILED";
+                    job.ok = pass;
+                    job.state = node.state;
+                    job.exitCode = er.exitCode;
+                    job.durationMs = (int)er.durationMs;
+                    string outText = er.stdout != null && er.stdout.Length > 0 ? er.stdout : (er.stderr != null ? er.stderr : "");
+                    if (outText.Length > 800) outText = outText.Substring(0, 800) + "...";
+                    job.output = outText;
+                } else {
+                    node.state = "COMPLETED";
+                    job.ok = true;
+                    job.state = "COMPLETED";
+                    job.exitCode = 0;
+                    job.output = "里程碑节点已自动放行";
+                }
+            }
+        }
+
+        JsonValue doneEv = JsonValue.NewObject();
+        doneEv.PutStr("type", "node_done");
+        doneEv.PutInt("wave", job.wave);
+        doneEv.PutStr("id", node.id);
+        doneEv.PutStr("repoId", node.repoId);
+        doneEv.PutBool("ok", job.ok);
+        doneEv.PutStr("state", job.state);
+        doneEv.PutInt("exitCode", job.exitCode);
+        doneEv.PutInt("durationMs", job.durationMs);
+        if (job.error.Length > 0) doneEv.PutStr("error", job.error);
+        if (job.output.Length > 0) doneEv.PutStr("output", job.output);
+        EmitOrchEvent(onEvent, eventLock, doneEv);
+    }
+
+    private static object waveRunLock = new object();
+    private static object waveQueueLock = new object();
+    private static object waveEventLock = new object();
+    private static List<List<WaveNodeJob>> wavePendingBuckets = null;
+    private static int waveNextBucket = 0;
+    private static int waveRemainingBuckets = 0;
+    private static OrchEventHandler waveActiveHandler = null;
+
+    private static void WaveBucketWorkerProc() {
+        List<WaveNodeJob> bucket = null;
+        lock (waveQueueLock) {
+            if (wavePendingBuckets != null && waveNextBucket < wavePendingBuckets.Count) {
+                bucket = wavePendingBuckets[waveNextBucket];
+                waveNextBucket++;
+            }
+        }
+        try {
+            if (bucket != null) {
+                for (int k = 0; k < bucket.Count; k++) {
+                    ExecuteSingleNode(bucket[k], waveActiveHandler, waveEventLock);
+                }
+            }
+        } finally {
+            lock (waveQueueLock) {
+                waveRemainingBuckets--;
+            }
+        }
+    }
+
+    // Execute ready cross-repo plan nodes wave-by-wave (parallel across distinct repos, sequential per repo).
     public static string RunWaveJson(ProjectManager pm, bool runAllWaves) {
+        return RunWaveJson(pm, runAllWaves, null);
+    }
+
+    public static string RunWaveJson(ProjectManager pm, bool runAllWaves, OrchEventHandler onEvent) {
         JsonValue res = JsonValue.NewObject();
         if (pm == null) {
             res.PutBool("ok", false);
             res.PutStr("error", "ProjectManager 未初始化");
             return res.ToJson();
         }
+        long totalStart = Environment.TickCount64;
         string planPath = PlanFilePath(pm);
         CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
         plan.SyncFromLedgers(pm);
@@ -444,69 +574,100 @@ public class CrossRepoOrchestrator {
         int wavesRun = 0;
         int succeeded = 0;
         int failed = 0;
+        int maxConcurrency = 0;
         int maxWaves = runAllWaves ? 16 : 1;
 
         while (wavesRun < maxWaves) {
             List<CrossRepoNode> ready = plan.GetReadyNodes(pm);
             if (ready.Count == 0) break;
             wavesRun++;
-            bool waveHadFailure = false;
 
+            // Group wave nodes by target repository so distinct repos run in parallel
+            // while same-repo nodes stay serialized to avoid workspace contention.
+            List<WaveNodeJob> jobs = new List<WaveNodeJob>();
+            List<string> bucketKeys = new List<string>();
+            Dictionary<string, List<WaveNodeJob>> buckets = new Dictionary<string, List<WaveNodeJob>>();
             for (int i = 0; i < ready.Count; i++) {
                 CrossRepoNode node = ready[i];
                 ProjectInstance proj = FindProject(pm, node.repoId);
+                WaveNodeJob job = new WaveNodeJob(node, proj, wavesRun);
+                jobs.Add(job);
+                string bKey = proj != null ? proj.rootPath : ("__missing__:" + node.repoId);
+                if (!buckets.ContainsKey(bKey)) {
+                    buckets[bKey] = new List<WaveNodeJob>();
+                    bucketKeys.Add(bKey);
+                }
+                buckets[bKey].Add(job);
+            }
+
+            int bucketCount = bucketKeys.Count;
+            if (bucketCount > maxConcurrency) maxConcurrency = bucketCount;
+
+            if (bucketCount <= 1) {
+                for (int i = 0; i < jobs.Count; i++) {
+                    ExecuteSingleNode(jobs[i], onEvent, waveEventLock);
+                }
+            } else {
+                List<List<WaveNodeJob>> bucketList = new List<List<WaveNodeJob>>();
+                for (int b = 0; b < bucketCount; b++) {
+                    bucketList.Add(buckets[bucketKeys[b]]);
+                }
+                lock (waveRunLock) {
+                    lock (waveQueueLock) {
+                        wavePendingBuckets = bucketList;
+                        waveNextBucket = 0;
+                        waveRemainingBuckets = bucketCount;
+                        waveActiveHandler = onEvent;
+                    }
+                    for (int b = 0; b < bucketCount; b++) {
+                        bool started = Thread.Start(WaveBucketWorkerProc);
+                        if (!started) {
+                            WaveBucketWorkerProc();
+                        }
+                    }
+                    while (true) {
+                        int left = 0;
+                        lock (waveQueueLock) { left = waveRemainingBuckets; }
+                        if (left <= 0) break;
+                        Thread.Sleep(15);
+                    }
+                    lock (waveQueueLock) {
+                        wavePendingBuckets = null;
+                        waveActiveHandler = null;
+                    }
+                }
+            }
+
+            bool waveHadFailure = false;
+            int waveOk = 0;
+            int waveFail = 0;
+            for (int i = 0; i < jobs.Count; i++) {
+                WaveNodeJob job = jobs[i];
                 JsonValue row = JsonValue.NewObject();
-                row.PutStr("id", node.id);
-                row.PutStr("repoId", node.repoId);
-                row.PutInt("wave", wavesRun);
-
-                if (proj == null) {
-                    node.state = "BLOCKED";
-                    row.PutBool("ok", false);
-                    row.PutStr("state", "BLOCKED");
-                    row.PutStr("error", "目标仓库未挂载: " + node.repoId);
-                    executed.Append(row);
-                    failed++;
-                    waveHadFailure = true;
-                    continue;
-                }
-
-                string blocked = SafeExec.WorkspaceBlock(proj.rootPath);
-                if (blocked.Length > 0) {
-                    node.state = "BLOCKED";
-                    row.PutBool("ok", false);
-                    row.PutStr("state", "BLOCKED");
-                    row.PutStr("error", "目标仓库工作区被占用");
-                    executed.Append(row);
-                    failed++;
-                    waveHadFailure = true;
-                    continue;
-                }
-
-                node.state = "RUNNING";
-                if (node.probeCommand.Length > 0) {
-                    ExecResult er = SafeExec.RunGateProbe(node.probeCommand, proj.rootPath);
-                    bool pass = er.IsSuccess();
-                    node.state = pass ? "COMPLETED" : "FAILED";
-                    row.PutBool("ok", pass);
-                    row.PutStr("state", node.state);
-                    row.PutInt("exitCode", er.exitCode);
-                    row.PutInt("durationMs", (int)er.durationMs);
-                    string outText = er.stdout != null && er.stdout.Length > 0 ? er.stdout : (er.stderr != null ? er.stderr : "");
-                    if (outText.Length > 800) outText = outText.Substring(0, 800) + "...";
-                    row.PutStr("output", outText);
-                    if (pass) succeeded++;
-                    else { failed++; waveHadFailure = true; }
+                row.PutStr("id", job.node.id);
+                row.PutStr("repoId", job.node.repoId);
+                row.PutInt("wave", job.wave);
+                row.PutBool("ok", job.ok);
+                row.PutStr("state", job.state);
+                if (job.error.Length > 0) {
+                    row.PutStr("error", job.error);
                 } else {
-                    node.state = "COMPLETED";
-                    row.PutBool("ok", true);
-                    row.PutStr("state", "COMPLETED");
-                    row.PutInt("exitCode", 0);
-                    row.PutStr("output", "里程碑节点已自动放行");
-                    succeeded++;
+                    row.PutInt("exitCode", job.exitCode);
+                    row.PutInt("durationMs", job.durationMs);
+                    row.PutStr("output", job.output);
                 }
                 executed.Append(row);
+                if (job.ok) { succeeded++; waveOk++; }
+                else { failed++; waveFail++; waveHadFailure = true; }
             }
+
+            JsonValue waveEv = JsonValue.NewObject();
+            waveEv.PutStr("type", "wave_done");
+            waveEv.PutInt("wave", wavesRun);
+            waveEv.PutInt("succeeded", waveOk);
+            waveEv.PutInt("failed", waveFail);
+            waveEv.PutInt("concurrency", bucketCount);
+            EmitOrchEvent(onEvent, waveEventLock, waveEv);
 
             plan.SaveToFile(planPath);
             if (!runAllWaves || waveHadFailure) break;
@@ -517,6 +678,9 @@ public class CrossRepoOrchestrator {
         res.PutInt("executedCount", executed.Count());
         res.PutInt("succeededCount", succeeded);
         res.PutInt("failedCount", failed);
+        res.PutBool("parallelWaves", maxConcurrency > 1);
+        res.PutInt("maxWaveConcurrency", maxConcurrency);
+        res.PutInt("totalDurationMs", (int)(Environment.TickCount64 - totalStart));
         res.Put("results", executed);
         res.Put("plan", plan.ToJson(pm));
         return res.ToJson();

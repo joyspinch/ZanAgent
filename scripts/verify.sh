@@ -10,13 +10,13 @@ if [ "${1:-}" = "--skip-build" ]; then
 fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    echo "==> [1/4] Build ZanAgent & check version"
+    echo "==> [1/5] Build ZanAgent & check version"
     BUILD_LOG="$(mktemp)"
     trap 'rm -f "$BUILD_LOG"' EXIT
     bash scripts/build.sh 2>&1 | tee "$BUILD_LOG"
     ./bin/ZanAgent --version
 
-    echo "==> [2/4] Check compiler warning gate (zero S0203, <= 37 total)"
+    echo "==> [2/5] Check compiler warning gate (zero S0203, <= 37 total)"
     if grep -q "warning: \[S0203\]" "$BUILD_LOG"; then
         echo "FAIL: S0203 null-safety warning detected!" >&2
         grep "warning: \[S0203\]" "$BUILD_LOG" >&2
@@ -29,14 +29,17 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     fi
     echo "PASS: Compiler warnings = ${WARN_COUNT:-0} (baseline <= 37, 0 S0203)"
 else
-    echo "==> [1-2/4] Skipping build (--skip-build); verifying existing binary"
+    echo "==> [1-2/5] Skipping build (--skip-build); verifying existing binary"
     ./bin/ZanAgent --version
 fi
 
-echo "==> [3/4] Run Cross-Repo Orchestrator (CLI/Git/MCP/DAG/Wave) E2E test"
+echo "==> [3/5] Run Cross-Repo Orchestrator (CLI/Git/MCP/DAG/Wave) E2E test"
 python3 tests/orch.cli-git-mcp.py
 
-echo "==> [4/4] Run Frontend JSC Runtime Smoke Check (if jsc available)"
+echo "==> [4/5] Run Headless HTTP RPC & Parallel Wave E2E test"
+python3 tests/orch.http-rpc.py
+
+echo "==> [5/5] Run Frontend JSC Runtime Smoke Check (if jsc available)"
 JSC_BIN="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
 if [ -x "$JSC_BIN" ]; then
     "$JSC_BIN" -e '
@@ -50,8 +53,11 @@ if [ -x "$JSC_BIN" ]; then
         load("web/zan-intellisense.js");
         load("web/app-orchestrator.js");
         if (typeof window.ZanIntelliSense === "undefined" && typeof ZanIntelliSense === "undefined") throw new Error("ZanIntelliSense missing");
-        if (typeof window.ZanOrchestrator === "undefined" || typeof window.ZanOrchestrator.renderStatus !== "function") throw new Error("ZanOrchestrator missing");
+        if (typeof window.ZanOrchestrator === "undefined" || typeof window.ZanOrchestrator.renderStatus !== "function" || typeof window.ZanOrchestrator.handleOrchEvent !== "function") throw new Error("ZanOrchestrator missing");
         window.ZanOrchestrator.renderStatus({ ok: true, repoCount: 1, dirtyGitRepos: 0, totalTasks: 1, readyTasks: 1, repos: [], mcpServers: [], plan: { totalNodes: 0, completedNodes: 0, readyCount: 0, waves: [], nodes: [] } });
+        window.ZanOrchestrator.handleOrchEvent({ type: "node_start", wave: 1, id: "n1", repoId: "r1", title: "Build" });
+        window.ZanOrchestrator.handleOrchEvent({ type: "node_done", wave: 1, id: "n1", repoId: "r1", ok: true, state: "COMPLETED", exitCode: 0, durationMs: 12 });
+        window.ZanOrchestrator.handleOrchEvent({ type: "wave_done", wave: 1, succeeded: 1, failed: 0, concurrency: 2 });
         print("PASS: JSC frontend module load check passed");
     '
 else

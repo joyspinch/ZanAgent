@@ -783,7 +783,9 @@ public partial class AgentEngine {
             } else if (payload != null && payload.Trim().ToLower() == "all") {
                 runAll = true;
             }
-            return CrossRepoOrchestrator.RunWaveJson(projectMgr, runAll);
+            return CrossRepoOrchestrator.RunWaveJson(projectMgr, runAll, (string evJson) => {
+                Broadcast("orch_event", evJson);
+            });
         }
         if (action == "orch_git") {
             string mode = "status";
