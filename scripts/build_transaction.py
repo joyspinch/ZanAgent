@@ -383,17 +383,19 @@ def publish(run, compiler, packages, flags):
     dest = 'bin/publish'
     checked(ROOT / dest, directory=True)
     (ROOT / dest).mkdir(exist_ok=True)
-    for name in (*GENERATED, f'{dest}/{APP}', f'{dest}/web_assets.bin', f'{dest}/{LOADER}', f'{dest}/build.json'):
-        checked(ROOT / name)
-    receipt = [sys.executable, '-B', 'scripts/package_windows.py']
+    check_list = [*GENERATED, f'{dest}/{APP}', f'{dest}/web_assets.bin', f'{dest}/build.json']
     if WINDOWS:
-        stamp = run([*receipt, '--inputs', compiler], cwd=ROOT, text=True, stdout=subprocess.PIPE).stdout.strip()
+        check_list.append(f'{dest}/{LOADER}')
+    for name in check_list:
+        checked(ROOT / name)
+    packager = 'scripts/package_windows.py' if WINDOWS else 'scripts/package_unix.py'
+    receipt = [sys.executable, '-B', packager]
+    stamp = run([*receipt, '--inputs', compiler], cwd=ROOT, text=True, stdout=subprocess.PIPE).stdout.strip()
     with scratch() as tmp:
         compile_app(run, ROOT, compiler, packages, flags, dest, tmp / ('PackWeb' + EXT))
-    if WINDOWS:
-        if (compiler.parent / LOADER).is_file():
-            shutil.copyfile(compiler.parent / LOADER, ROOT / dest / LOADER)
-        run([*receipt, '--record', compiler, stamp], cwd=ROOT)
+    if WINDOWS and (compiler.parent / LOADER).is_file():
+        shutil.copyfile(compiler.parent / LOADER, ROOT / dest / LOADER)
+    run([*receipt, '--record', compiler, stamp], cwd=ROOT)
 
 
 def main(zanc, packages, dest, *flags):
