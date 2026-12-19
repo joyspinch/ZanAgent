@@ -1,0 +1,834 @@
+/* ====== Publish Studio & Project Config Modals ====== */
+.publish-studio-dialog {
+  width: 820px;
+  max-width: 95vw;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.publish-studio-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pub-meta-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  background: var(--bg-panel-tint);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+.pub-meta-label {
+  color: var(--text-muted);
+}
+
+.pub-section {
+  background: var(--bg-subtle-tint);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.pub-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.pub-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pub-preset-btns {
+  display: flex;
+  gap: 4px;
+}
+
+.pub-targets-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px 12px;
+}
+
+.pub-options-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+}
+
+.pub-check-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.pub-check-item input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+.pub-signing-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.pub-sign-pill {
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: rgba(88, 166, 255, 0.10);
+  border: 1px solid rgba(88, 166, 255, 0.25);
+  color: var(--text-secondary);
+}
+
+.pub-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pub-progress-bar {
+  flex: 1;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--bg-subtle-tint);
+  overflow: hidden;
+}
+
+.pub-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #2f81f7, var(--green));
+  transition: width 0.2s ease;
+}
+
+.pub-progress-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+  min-width: 110px;
+  text-align: right;
+}
+
+.pub-artifacts-box {
+  background: rgba(63, 185, 80, 0.06);
+  border: 1px solid rgba(63, 185, 80, 0.28);
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+
+.pub-artifacts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pub-artifact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--green);
+}
+
+.pub-studio-log {
+  height: 150px;
+  overflow-y: auto;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.project-config-dialog {
+  width: 780px;
+  max-width: 95vw;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.cfg-tabs-bar {
+  display: flex;
+  gap: 4px;
+  padding: 8px 18px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-panel-tint);
+  flex-shrink: 0;
+}
+
+.cfg-tab-btn {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  padding: 7px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cfg-tab-btn.active {
+  color: var(--text-primary);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+.project-config-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 18px;
+}
+
+.cfg-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 14px;
+}
+
+.cfg-checks-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 14px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel-tint);
+}
+
+.cfg-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: var(--bg-panel-tint);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cfg-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cfg-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.cfg-skins-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+/* ==================== 新建项目向导 & 多模型开发团队路由 ==================== */
+.tpl-toolbar { display: flex; align-items: center; gap: 8px; }
+.tpl-toolbar input { flex: 1; }
+.tpl-hint, #createProjPreviewPath { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; user-select: text; }
+#modalCreateProj .modal-body > * { flex-shrink: 0; }
+.tpl-toolbar #tplCategory {width:155px;flex:none;cursor:pointer;}
+.tpl-toolbar #tplCategory option {background:var(--bg-surface);color:var(--text-primary);}
+#modalCreateProj .modal-header > div {min-width:0;}
+#modalCreateProj .modal-body > :last-child {gap:8px;flex-wrap:wrap;}
+.tpl-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  height: clamp(180px, 33vh, 320px);
+  flex: none;
+  align-content: start;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.tpl-card {
+  text-align: left;
+  font: inherit;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--bg-subtle-tint);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.tpl-card:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.tpl-card.selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.tpl-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tpl-card-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpl-card-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle-tint);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.tpl-card-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+@media (max-width: 660px) {
+  .tpl-toolbar {flex-wrap:wrap;}
+  .tpl-toolbar #tplSearch {flex:1 0 100%;}
+  .tpl-card-grid, #modalCreateProj .create-proj-form-grid {grid-template-columns:minmax(0,1fr);}
+}
+
+.create-proj-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+  gap: 10px;
+}
+
+.team-routing-box {
+  width: 100%;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(88, 166, 255, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.team-routing-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.team-routing-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.team-role-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.team-role-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.team-role-select {
+  height: 32px;
+  padding: 4px 10px;
+  font-size: 12px;
+  width: 100%;
+}
+
+/* Keep the selector flexible. The drawer owns the full, selectable path. */
+.app-header-main .btn, .app-header-main .project-drawer-trigger {height:28px;min-width:0;}
+.app-header-main .btn {flex:none;}
+.app-header-main .project-drawer-trigger {font-family:inherit;max-width:220px;}
+.app-header-main .proj-badge-icon,.app-header-main .proj-caret {flex:none;}
+.app-header-main .header-center {gap:4px;white-space:nowrap;}
+.app-header-main .header-right .btn-outline {background:transparent;border-color:transparent;}
+.app-header-main .header-right .btn-outline:hover {background:var(--bg-subtle-tint);}
+.app-header-main :is(#btnOpenLlmModal,#btnRefresh) {width:30px;justify-content:center;font-size:16px;}
+.drawer-path {font-size:11px;color:var(--text-secondary);word-break:break-all;user-select:text;max-height:5em;overflow:auto;}
+.project-drawer-panel {max-width:calc(100vw - 16px);max-height:calc(100vh - 68px);overflow:auto;}
+.app-header-main button:focus-visible,.editor-topbar button:focus-visible {outline:2px solid var(--accent);outline-offset:-2px;}
+@media (max-width: 1310px) {
+  .app-header-main .brand-title {display:none;}
+}
+@media (max-width: 1120px) {
+  .app-header-main {grid-template-columns:minmax(0,1fr) auto auto;gap:10px;}
+  .app-header-main .mode-tab-btn {padding-inline:8px;}
+  .app-header-main #btnOpenCreateProjModal {display:none;}
+}
+@media (max-width: 938px) {
+  .app-header-main {grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;padding:6px 8px;}
+  .app-header-main .header-center {grid-area:2 / 1 / 3 / -1;justify-content:center;}
+  .app-header-main .header-right {grid-area:1 / 2;}
+}
+@media (max-width: 620px) {
+  .app-header-main .app-brand,.app-header-main .mode-tab-btn svg {display:none;}
+  .app-header-main .header-right,.app-header-main .workspace-selector {gap:1px;}
+  .app-header-main .header-right .btn {padding-inline:4px;}
+  .app-header-main .window-controls {margin-left:2px;padding-left:2px;}
+  .app-header-main .mode-tab-btn {padding-inline:6px;}
+}
+@media (max-width: 480px) {
+  .app-header-main {grid-template-columns:minmax(0,1fr);}
+  .app-header-main .header-right {grid-area:1 / 1;justify-self:stretch;justify-content:space-between;}
+  .app-header-main .header-center {grid-row:3;flex-wrap:wrap;}
+}
+.project-drawer-panel {
+  z-index: 99990 !important;
+  box-shadow: var(--shadow-popover) !important;
+}
+
+/* 全宽自定义 Portal 下拉框解锁宽度与清晰高度 */
+.custom-select-box.full-width .custom-select-trigger {
+  min-width: 0;
+  max-width: none;
+  width: 100%;
+  height: 32px;
+  line-height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.custom-select-box.compact-select .custom-select-trigger {
+  min-width: 78px;
+  max-width: 140px;
+  height: 26px;
+  line-height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+/* ==================== 实时流动的 Agent 研发流水线状态条 ==================== */
+.agent-flow-bar {
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 14px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.flow-pipeline-steps {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.flow-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+
+.flow-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border);
+  flex-shrink: 0;
+  transition: all 0.2s ease;
+}
+
+.flow-step-icon {
+  font-size: 11.5px;
+  line-height: 1;
+}
+
+.flow-step-label {
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.flow-step.done {
+  color: var(--green);
+}
+
+.flow-step.done .flow-dot {
+  background: var(--green);
+}
+
+.flow-step.active {
+  color: var(--accent);
+  background: rgba(88, 166, 255, 0.14);
+  border-color: rgba(88, 166, 255, 0.45);
+  font-weight: 600;
+}
+
+.flow-step.active .flow-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.28);
+  animation: flowDotPulse 1.4s ease-in-out infinite;
+}
+
+.flow-step.blocked {
+  color: var(--red);
+  background: rgba(248, 81, 73, 0.12);
+  border-color: rgba(248, 81, 73, 0.45);
+}
+
+.flow-step.blocked .flow-dot {
+  background: var(--red);
+}
+
+.flow-connector {
+  width: 24px;
+  height: 2px;
+  background: var(--border-subtle);
+  position: relative;
+  overflow: hidden;
+  border-radius: 2px;
+  margin: 0 2px;
+}
+
+.flow-connector.done {
+  background: rgba(63, 185, 80, 0.55);
+}
+
+.flow-connector.flowing {
+  background: rgba(88, 166, 255, 0.25);
+}
+
+.flow-connector.flowing .flow-stream {
+  position: absolute;
+  top: 0;
+  left: -100%;
+  width: 100%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: flowStreamMove 1.1s linear infinite;
+}
+
+@keyframes flowStreamMove {
+  0% { left: -100%; }
+  100% { left: 100%; }
+}
+
+@keyframes flowDotPulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.35); opacity: 0.7; }
+}
+
+.flow-live-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  justify-content: flex-end;
+}
+
+.flow-role-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle-tint);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.agent-flow-bar[data-stage="architect"] .flow-role-pill,
+.agent-flow-bar[data-stage="coding"] .flow-role-pill,
+.agent-flow-bar[data-stage="testing"] .flow-role-pill,
+.agent-flow-bar[data-stage="auditing"] .flow-role-pill,
+.agent-flow-bar[data-stage="committing"] .flow-role-pill {
+  background: rgba(88, 166, 255, 0.14);
+  border-color: rgba(88, 166, 255, 0.4);
+  color: var(--accent);
+}
+
+.agent-flow-bar[data-stage="blocked"] .flow-role-pill {
+  background: rgba(248, 81, 73, 0.14);
+  border-color: rgba(248, 81, 73, 0.45);
+  color: var(--red);
+}
+
+.flow-detail-text {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.flow-team-btn {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--accent);
+  padding: 2px 7px;
+}
+
+.agent-flow-bar[data-stage="idle"] {display:none;}
+.agent-flow-bar .flow-role-pill {max-width:40%;overflow:hidden;text-overflow:ellipsis;}
+@media (max-width:1120px) {
+  .flow-pipeline-steps .flow-step:not(.active):not(.blocked), .flow-pipeline-steps .flow-connector {display:none;}
+}
+@media (max-width:620px) {
+  .agent-flow-bar .flow-pipeline-steps {display:none;}
+}
+
+/* ==================== 双标签页宽敞模型与团队分工弹窗 ==================== */
+.llm-modal-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-panel-tint);
+  border: 1px solid var(--border-subtle);
+}
+
+.llm-tab-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.llm-tab-btn:hover {
+  color: var(--text-primary);
+}
+
+.llm-tab-btn.active {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+
+.team-pane-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle-tint);
+  margin-bottom: 14px;
+}
+
+.team-toggles-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.team-toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.team-cards-2col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.team-role-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.team-role-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.team-role-icon {
+  font-size: 20px;
+  line-height: 1;
+}
+
+.team-role-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.team-role-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.team-role-card-head .meta-badge {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.team-fallback-section {
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--bg-subtle-tint);
+}
+
+.team-fallback-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.team-fallback-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.team-fallback-item label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.llm-modal-footer-clean {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel-tint);
+}
+
+/* Elevated controls and scrims need less shadow on light surfaces. */
+:root[data-theme="light"] .app-header-container { box-shadow: 0 1px 4px rgba(15,23,42,.06); }
+:root[data-theme="light"] :is(.modal-backdrop,.quick-open-backdrop) { background: rgba(15,23,42,.35); }
+:root[data-theme="light"] :is(#projectMap,#architecturePreview,#pausePreview,#sdkPreview,#extractDialog,#impactLookup)::backdrop { background: rgba(15,23,42,.35); }
+
+/* Use the bundled Monaco Codicon font before the editor initializes. */
+[data-wb-icon]::before {
+  display: inline-block;
+  font: normal normal normal 1em/1 codicon;
+  text-align: center;
+}
+
+[data-wb-icon="arrow-right"]::before { content: "\ea9c"; }
+[data-wb-icon="beaker"]::before { content: "\ea79"; }
+[data-wb-icon="circle-filled"]::before { content: "\ea71"; }
+[data-wb-icon="cloud"]::before { content: "\ebaa"; }
+[data-wb-icon="debug"]::before { content: "\ead8"; }
+[data-wb-icon="debug-continue"]::before { content: "\eacf"; }
+[data-wb-icon="debug-pause"]::before { content: "\ead1"; }
+[data-wb-icon="debug-step-into"]::before { content: "\ead4"; }
+[data-wb-icon="debug-step-out"]::before { content: "\ead5"; }
+[data-wb-icon="debug-step-over"]::before { content: "\ead6"; }
+[data-wb-icon="debug-stop"]::before { content: "\ead7"; }
+[data-wb-icon="device-desktop"]::before { content: "\ea7a"; }
+[data-wb-icon="edit"]::before { content: "\ea73"; }
+[data-wb-icon="error"]::before { content: "\ea87"; }
+[data-wb-icon="eye"]::before { content: "\ea70"; }
+[data-wb-icon="eye-closed"]::before { content: "\eae7"; }
+[data-wb-icon="file"]::before { content: "\ea7b"; }
+[data-wb-icon="file-code"]::before { content: "\eae9"; }
+[data-wb-icon="folder"]::before { content: "\ea83"; }
+[data-wb-icon="folder-opened"]::before { content: "\eaf7"; }
+[data-wb-icon="gear"]::before { content: "\eaf8"; }
+[data-wb-icon="git-branch"]::before { content: "\ea68"; }
+[data-wb-icon="globe"]::before { content: "\eb01"; }
+[data-wb-icon="go-to-file"]::before { content: "\ea94"; }
+[data-wb-icon="info"]::before { content: "\ea74"; }
+[data-wb-icon="json"]::before { content: "\eb0f"; }
+[data-wb-icon="list-tree"]::before { content: "\eb86"; }
+[data-wb-icon="loading"]::before { content: "\eb19"; }
+[data-wb-icon="note"]::before { content: "\eb26"; }
+[data-wb-icon="organization"]::before { content: "\ea7e"; }
+[data-wb-icon="package"]::before { content: "\eb29"; }
+[data-wb-icon="play"]::before { content: "\eb2c"; }
+[data-wb-icon="plug"]::before { content: "\eb2d"; }
+[data-wb-icon="references"]::before { content: "\eb36"; }
+[data-wb-icon="save"]::before { content: "\eb4b"; }
+[data-wb-icon="search"]::before { content: "\ea6d"; }
+[data-wb-icon="server"]::before { content: "\eb50"; }
+[data-wb-icon="symbol-color"]::before { content: "\eb5c"; }
+[data-wb-icon="symbol-method"]::before { content: "\ea8c"; }
+[data-wb-icon="tools"]::before { content: "\eb6d"; }
+[data-wb-icon="trash"]::before { content: "\ea81"; }
+[data-wb-icon="type-hierarchy"]::before { content: "\ebb9"; }
+[data-wb-icon="warning"]::before { content: "\ea6c"; }
+[data-wb-icon="zap"]::before { content: "\ea86"; }
+
