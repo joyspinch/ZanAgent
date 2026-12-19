@@ -6,7 +6,6 @@
 ## 架构治理与单文件瘦身
 
 - [ ] T-24 (P2): 拆分前端超大单文件：`web/editor.js`（9,483 行）、`web/style.css`（8,916 行）、`web/app.js`（7,407 行）、`web/zan-intellisense.js`（2,705 行）、`web/designer.js`（2,705 行）
-- [ ] T-25 (P2): 精简 422 KB 的 `README.md` 为入口文档，将详细操作手册与冲突恢复规范拆入 `docs/`；评估裁剪 `web/assets/monaco/vs/language/typescript/tsWorker.js`（5.7 MB）
 
 ## 产品能力演进
 
