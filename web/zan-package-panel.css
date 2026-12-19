@@ -21,4 +21,7 @@
 #modalPkgMgr .pkg-state.warn {color:var(--warning,#cf8d32)}
 #modalPkgMgr .pkg-state.valid {color:var(--success,#33a678)}
 #modalPkgMgr .pkg-row a {color:var(--accent);overflow-wrap:anywhere;max-width:100%;user-select:text}
+#modalPkgMgr .pkg-detail {flex:1 0 100%;min-width:0;overflow-wrap:anywhere;border-top:1px solid var(--border);padding-top:8px;line-height:1.85;user-select:text}
+#modalPkgMgr .pkg-links {display:flex;align-items:center;gap:5px 15px;flex-wrap:wrap;margin-top:6px}
+#modalPkgMgr .pkg-links button[aria-pressed=true],#modalPkgMgr .pkg-row button[aria-expanded=true] {color:var(--accent);border-color:currentColor}
 @media(max-width:520px){#modalPkgMgr nav {gap:9px;padding-inline:10px}#modalPkgMgr .modal-header {gap:6px}#pkgInstalledCountBadge{display:none}#modalPkgMgr .pkg-info{flex-basis:100%}}

@@ -59,6 +59,74 @@
       a.href=url.href; a.target='_blank'; a.rel='noopener noreferrer'; a.title=url.href;
       row.append(a);
     }
+    function packageDetails(item,pkg) {
+      const name=/^[A-Za-z]\w*(?:\.\w+)*$/;
+      if(typeof pkg.name!=='string' || !name.test(pkg.name) || pkg.name.length>127) return;
+      const official=pkg.downloadable===true && pkg.publisherId==='official';
+      const publisher=(official || /^[a-f0-9]{64}$/.test(pkg.publisherId||'')) ? pkg.publisherId : '';
+      const key=`zan.package.watch.${publisher}.${pkg.name}`;
+      let version;
+      try {version=global.localStorage.getItem(key);} catch {}
+      const badge=node('span','pkg-state warn','版本有变化');
+      badge.hidden=!version || version===pkg.version;
+      item.append(badge);
+      const toggle=button(item,'详情',()=>{
+        if(panel.hidden) {
+          if(!panel.childElementCount) populate();
+          if(version && version!==pkg.version) remember(true);
+        }
+        panel.hidden=!panel.hidden;
+        toggle.setAttribute('aria-expanded',String(!panel.hidden));
+        toggle.textContent=panel.hidden?'详情':'收起';
+      });
+      toggle.setAttribute('aria-expanded','false');
+      toggle.setAttribute('aria-label',pkg.name+' 详情');
+      const panel=node('div','pkg-detail','');
+      panel.id='pkg-detail-'+pkg.name;
+      toggle.setAttribute('aria-controls',panel.id);
+      panel.hidden=true;
+      item.append(panel);
+      function remember(active) {
+        try {
+          if(active) global.localStorage.setItem(key,pkg.version);
+          else global.localStorage.removeItem(key);
+          version=active?pkg.version:null;
+          badge.hidden=true;
+        } catch {message('当前窗口无法保存版本关注设置。');}
+      }
+      function webLink(parent,text,path) {
+        const a=node('a','',text+' ↗');
+        a.href='https://www.zanlang.top/zh-cn/'+path;
+        a.target='_blank';a.rel='noopener noreferrer';
+        parent.append(a);
+      }
+      function populate() {
+        const links=node('div','pkg-links','');
+        webLink(links,'官网详情与课程',`packages/${pkg.name}/`);
+        if(publisher) webLink(links,official?'官方主页':'发布者主页',`publishers/${publisher}/`);
+        if(version!==undefined && pkg.version) {
+          const watch=button(links,version?'取消关注':'关注版本变化',()=>{
+            remember(!version);
+            watch.textContent=version?'取消关注':'关注版本变化';
+            watch.setAttribute('aria-pressed',String(!!version));
+          });
+          watch.setAttribute('aria-pressed',String(!!version));
+        }
+        panel.append(node('div','',`目录版本 ${pkg.version||'未知'} · 许可协议 ${pkg.license||'未提供'}`));
+        if(version && version!==pkg.version) panel.append(node('div','',`上次查看 ${version}，工程副本保持原样。`));
+        if(publisher && !official) panel.append(node('div','font-mono',`发布者指纹 ${publisher}`));
+        if(Array.isArray(pkg.dependencies)) {
+          const deps=node('div','pkg-links',`直接依赖 ${pkg.dependencies.length}`);
+          for(const dep of pkg.dependencies) {
+            const [id,v]=String(dep).split('@');
+            if(name.test(id) && /^\d+\.\d+\.\d+$/.test(v)) webLink(deps,dep,`packages/${id}/#v${v}`);
+          }
+          panel.append(deps);
+        }
+        if(pkg.pricing==='paid') panel.append(node('div','','开发或调试前请向作者获取授权。下载不会产生订单。'));
+        panel.append(links);
+      }
+    }
     function row(parent,name,description,tag,tone='') {
       const item=node('div','pkg-row',''), info=node('div','pkg-info','');
       info.append(node('strong','font-mono',name));
@@ -99,13 +167,14 @@
       } else if (mode===1) {
         if (!catalog) {list.textContent=loading?'正在连接包中心…':'包中心暂不可用，请刷新重试。';return;}
         for (const pkg of catalog) {
-          if (!matches([pkg.name,pkg.summary,pkg.author].join(' ')) || (pricing.value && pricing.value!==pkg.pricing)) continue;
+          if (!matches([pkg.name,pkg.summary,pkg.author,pkg.license].join(' ')) || (pricing.value && pricing.value!==pkg.pricing)) continue;
           const saved=data.installed.includes(pkg.name);
           const desc=[pkg.version,pkg.author,pkg.summary].filter(Boolean).join(' · ');
           const item=row(list,pkg.name,desc,(pkg.pricing==='free'?'免费':'付费')+(saved?' · 工程已有':!pkg.downloadable?' · 仅展示':''));
           link(item,pkg);
           if (pkg.downloadable && !saved) button(item,'下载到工程',()=>install(pkg.name,true)).classList.add('btn-install-pkg');
           if (grants.some(g=>g.name===pkg.name)) button(item,'管理授权',()=>manage(pkg.name));
+          packageDetails(item,pkg);
         }
       } else {
         for (const grant of grants.filter(g=>matches(`${g.name} ${g.version||''}`))) {

@@ -5,7 +5,7 @@ public class PackageGrantProbe {
     public static void Main(string[] args) {
         ZanSdkLocator.Initialize();
         if (args[0] == "list") Console.WriteLine(ZanPackageCatalog.ListJson(args[1]));
-        if (args[0] == "search") Console.WriteLine(PackageCenter.Search("charts"));
+        if (args[0] == "search") Console.WriteLine(PackageCenter.Search(args.Length > 1 ? args[1] : "charts"));
         if (args[0] == "import") Console.WriteLine(PackageGrants.Import(args[1], args[2], args[3], args[4], args[5] == "replace").ToJson());
         if (args[0] == "ticket") Console.WriteLine(PackageGrantPicker.Apply(args[1]));
     }

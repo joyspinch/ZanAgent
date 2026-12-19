@@ -51,8 +51,10 @@ test('Agent imports a local grant and shares its status with the actual compiler
   writeFileSync(main,'using Demo.Charts; class Program { static int Main() { return Chart.Count()-42; } }');
   const purchase='https://example.com/store';
   writeFileSync(env.ZAN_PACKAGE_CENTER_FILE,JSON.stringify({schema:1,packages:[
-    {name,version,author:'Vendor',search:'demo.charts',pricing:'paid',purchase},
-    {name:'Other.Charts',version,search:'other.charts',pricing:'paid',purchase:'http://example.com'}]}));
+    {name,version,author:'Vendor',search:'demo.charts',pricing:'paid',purchase,
+      details:'https://example.com/fake',license:'Commercial',publisherId:'a'.repeat(64),dependencies:['Zan.Json@1.0.0']},
+    {name:'Other.Charts',version,search:'other.charts',pricing:'paid',purchase:'http://example.com',
+      publisherId:'official',dependencies:['bad/url@1.2.3']}]}));
   const agent=(...args)=>{
     const out=run(probe,args);
     assert.ok(!out.includes(key) && !out.includes('buyer42') && !out.includes('new grant.license'));
@@ -63,7 +65,31 @@ test('Agent imports a local grant and shares its status with the actual compiler
   const build=(mode,fail)=>run(zanc,[main,'--auto-stdlib','--package-project',project,mode,'-o',join(root,'app-out'+ext)],fail);
   const [first,second]=agent('search').packages;
   assert.equal(first.purchase,purchase);assert.equal(first.author,'Vendor');assert.equal(first.downloadable,false);
+  assert.equal(first.details,'https://www.zanlang.top/zh-cn/packages/Demo.Charts/');
+  assert.equal(first.license,'Commercial');assert.equal(first.publisherId,'a'.repeat(64));
+  assert.deepEqual(first.dependencies,['Zan.Json@1.0.0']);
+  assert.equal(second.publisherId,undefined);assert.equal(second.dependencies,undefined);
   assert.equal(second.purchase,undefined);
+  // Optional cross-repository check against an already built, read-only site.
+  if(process.env.ZAN_TEST_SITE) {
+    const source=join(resolve(process.env.ZAN_TEST_SITE),'api/v1/packages.json');
+    const snapshot=JSON.parse(readFileSync(source,'utf8')).packages;
+    const fixture=env.ZAN_PACKAGE_CENTER_FILE;
+    env.ZAN_PACKAGE_CENTER_FILE=source;
+    const result=agent('search','').packages;
+    env.ZAN_PACKAGE_CENTER_FILE=fixture;
+    assert.ok(result.length>0);
+    assert.equal(result.length,snapshot.length);
+    for(const [i,pkg] of snapshot.entries()) {
+      const row=result[i];
+      assert.equal(row.name,pkg.name);
+      assert.equal(row.license,pkg.license);
+      assert.equal(row.publisherId,pkg.publisherId,pkg.name);
+      assert.deepEqual(row.dependencies,pkg.dependencies,pkg.name);
+      assert.equal(row.details,`https://www.zanlang.top/zh-cn/packages/${pkg.name}/`);
+    }
+    t.diagnostic(`Matched ${result.length} package details against the site build`);
+  }
   assert.equal(agent('ticket','unknown').ok,false);
   assert.equal(list().status,'missing');
   build('--check-only',true);

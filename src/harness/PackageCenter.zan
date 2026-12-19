@@ -102,6 +102,31 @@ public class PackageCenter {
         return result.ToJson();
     }
 
+    // The web origin is fixed. A catalog entry cannot choose where the package
+    // and publisher links lead, or replace the independent download checks.
+    private static void AddDetails(JsonValue row, JsonValue pkg) {
+        string name = pkg.Str("name", "");
+        string alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+        if (!Allowed(name, alphabet) || name.StartsWith(".") || name.EndsWith(".") || name.Contains("..")) return;
+        row.PutStr("details", "https://www.zanlang.top/zh-cn/packages/" + name + "/");
+        row.PutStr("license", pkg.Str("license", ""));
+        string publisher = pkg.Str("publisherId", "");
+        if ((publisher == "official" && Trusted(pkg)) ||
+            (publisher.Length == 64 && Allowed(publisher, "0123456789abcdef"))) {
+            row.PutStr("publisherId", publisher);
+        }
+        JsonValue deps = pkg.Get("dependencies");
+        if (deps == null || !deps.IsArray() || deps.Count() > 64) return;
+        JsonValue items = JsonValue.NewArray();
+        for (int i = 0; i < deps.Count(); i++) {
+            string value = deps.At(i).AsString("");
+            List<string> pair = value.Split("@");
+            if (pair.Count != 2 || !Allowed(pair[0], alphabet) || !Allowed(pair[1], "0123456789.")) return;
+            items.Append(JsonValue.NewStr(value));
+        }
+        row.Put("dependencies", items);
+    }
+
     public static string Search(string query) {
         try {
             PackageCenter center = new PackageCenter(ReadCatalog());
@@ -117,6 +142,7 @@ public class PackageCenter {
                 row.PutStr("pricing", pkg.Str("pricing", ""));
                 row.PutStr("summary", pkg.Str("zh", ""));
                 row.PutStr("author", pkg.Str("author", ""));
+                AddDetails(row, pkg);
                 string url = pkg.Str("purchase", "");
                 if (pkg.Str("pricing", "") == "paid" && url.StartsWith("https://") && url.Length <= 2048 &&
                     !url.Contains("@") && !url.Contains("\\") && !url.Contains("\n") && !url.Contains("\r")) {
