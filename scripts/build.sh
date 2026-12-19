@@ -33,6 +33,25 @@ SDK_ROOT=""
 if [[ -n "$ZANC" && -d "$(dirname "$ZANC")" ]]; then
     SDK_ROOT="$(cd "$(dirname "$ZANC")/.." && pwd)"
 fi
+if [ "$(uname -s)" = "Darwin" ] && [ -z "${ZAN_LLVM_LIB:-}" ]; then
+    cmake_llvm=""
+    if [[ -n "$ZANC" && -f "$(dirname "$ZANC")/CMakeCache.txt" ]]; then
+        cmake_llvm="$(sed -n 's/^LLVM_DIR:[^=]*=\(.*\)\/cmake\/llvm$/\1/p' "$(dirname "$ZANC")/CMakeCache.txt" | head -n 1)"
+    fi
+    for llvm_lib in \
+        "$cmake_llvm" \
+        "${HOME}/.homebrew/opt/llvm/lib" \
+        "/opt/homebrew/opt/llvm/lib" \
+        "/usr/local/opt/llvm/lib"; do
+        if [ -n "$llvm_lib" ] && [ -f "${llvm_lib}/libLLVM.dylib" ]; then
+            export ZAN_LLVM_LIB="${llvm_lib}/libLLVM.dylib"
+            if [ -z "${DYLD_FALLBACK_LIBRARY_PATH:-}" ]; then
+                export DYLD_FALLBACK_LIBRARY_PATH="${llvm_lib}"
+            fi
+            break
+        fi
+    done
+fi
 if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/stdlib" ]]; then
     export ZAN_HOME="$SDK_ROOT" ZAN_STDLIB_DIR="$SDK_ROOT/stdlib" ZAN_TOOLCHAIN_DIR="$SDK_ROOT/toolchain"
     if [ "$EXE_EXT" = ".exe" ]; then
@@ -40,10 +59,14 @@ if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/stdlib" ]]; then
     fi
 fi
 pkg_dir=""
-if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/packages" ]]; then
+if [[ -n "$ZAN_PACKAGES_PATH" && -d "$ZAN_PACKAGES_PATH" ]]; then
+    pkg_dir="$ZAN_PACKAGES_PATH"
+elif [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/packages" ]]; then
     pkg_dir="$SDK_ROOT/packages"
 elif [ -d "$ROOT_DIR/.zan-packages" ]; then
     pkg_dir="$ROOT_DIR/.zan-packages"
+elif [ -d "$ROOT_DIR/../zan-packages-split" ]; then
+    pkg_dir="$ROOT_DIR/../zan-packages-split"
 fi
 
 dest=bin

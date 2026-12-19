@@ -1037,24 +1037,23 @@ public class PublishConfigService {
 
     public static void RevealInFileManager(string path) {
         if (path == null || path.Length == 0) return;
+        bool isDir = Directory.ExistsOnDisk(path) && !File.Exists(path);
+        List<string> args = new List<string>();
         #if WINDOWS
-        if (Directory.ExistsOnDisk(path) && !File.Exists(path)) {
-            Process.RunDetached($"explorer.exe {ToWinPath(path)}");
+        string winPath = ToWinPath(path);
+        if (isDir) {
+            args.Add(winPath);
         } else {
-            Process.RunDetached($"explorer.exe /select, {ToWinPath(path)}");
+            args.Add("/select," + winPath);
         }
+        Process.StartDetachedSafe("explorer.exe", args);
         #elif MACOS
-        if (Directory.ExistsOnDisk(path) && !File.Exists(path)) {
-            Process.RunDetached($"open {path}");
-        } else {
-            Process.RunDetached($"open -R {path}");
-        }
+        if (!isDir) args.Add("-R");
+        args.Add(path);
+        Process.StartDetachedSafe("/usr/bin/open", args);
         #else
-        if (Directory.ExistsOnDisk(path) && !File.Exists(path)) {
-            Process.RunDetached($"xdg-open {path}");
-        } else {
-            Process.RunDetached($"xdg-open {Path.GetDirectoryName(path)}");
-        }
+        args.Add(isDir ? path : Path.GetDirectoryName(path));
+        Process.StartDetachedSafe("xdg-open", args);
         #endif
     }
 

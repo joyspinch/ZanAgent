@@ -826,12 +826,12 @@ public class RunPublishService {
     int RunShellAndStream(string cmd, string cwd) {
         if (Stopping()) throw new IOException("任务停止");
 #if WINDOWS
-        ProcessSpawn p = ProcessSpawn.SpawnCommandProcessor(cmd, cwd, true);
+        ProcessSpawn? p = ProcessSpawn.SpawnCommandProcessor(cmd, cwd, true);
 #else
         List<string> shArgs = new List<string>();
         shArgs.Add("-c");
         shArgs.Add(cmd);
-        ProcessSpawn p = ProcessSpawn.SpawnManaged("/bin/sh", shArgs, cwd);
+        ProcessSpawn? p = ProcessSpawn.SpawnManaged("/bin/sh", shArgs, cwd);
 #endif
         if (p == null) return -1;
         return DrainSpawn(p);
@@ -847,7 +847,7 @@ public class RunPublishService {
 
     int RunAndStream(string exe, List<string> args, string cwd) {
         if (Stopping()) throw new IOException("任务停止");
-        ProcessSpawn p = ProcessSpawn.SpawnManaged(exe, args, cwd);
+        ProcessSpawn? p = ProcessSpawn.SpawnManaged(exe, args, cwd);
         if (p == null) {
             EmitOutput("[错误] 无法启动进程: " + exe + "\n");
             return -1;

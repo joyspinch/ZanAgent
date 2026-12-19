@@ -62,7 +62,7 @@ public class ProjectDiagnostics {
         List<string> args = RunPublishService.BuildDeterministicArgs(root, "", "check", "");
         if (args.Count == 0) return Failure("未找到工程入口，请检查 zan.proj 和 src 目录");
         args.Add("--diagnostics-format=jsonl");
-        ProcessSpawn proc = ProcessSpawn.SpawnManaged(ZanSdkLocator.ResolveZancPath(), args, root);
+        ProcessSpawn? proc = ProcessSpawn.SpawnManaged(ZanSdkLocator.ResolveZancPath(), args, root);
         if (proc == null) return Failure("无法启动 zanc");
         StringBuilder output = new StringBuilder();
         long started = Environment.TickCount64;

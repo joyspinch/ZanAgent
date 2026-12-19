@@ -115,7 +115,7 @@ internal sealed class DesignerPreview {
             for (int step = 0; step < 2; step = step + 1) {
                 bool build = step == 0;
                 if (Cancelled()) return;
-                ProcessSpawn proc = ProcessSpawn.SpawnManaged(build ? zanc : exe, args, dir);
+                ProcessSpawn? proc = ProcessSpawn.SpawnManaged(build ? zanc : exe, args, dir);
                 if (proc == null) throw new IOException(build ? "无法启动 zanc 编译器" : "无法启动原生窗口");
                 try {
                     lock (this) {

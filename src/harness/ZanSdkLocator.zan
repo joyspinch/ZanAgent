@@ -135,7 +135,23 @@ public class ZanSdkLocator {
     }
 
     public static string ResolveTemplatesDir() { return Folder("ZAN_TEMPLATES_PATH", "templates"); }
-    public static string ResolvePackagesDir() { return Folder("ZAN_PACKAGES_PATH", "packages"); }
+    public static string ResolvePackagesDir() {
+        string dir = Folder("ZAN_PACKAGES_PATH", "packages");
+        if (dir.Length > 0 && Directory.ExistsOnDisk(dir)) return dir;
+        if (!bundled) {
+            string app = AppDirectory();
+            string[] splitCands = new string[] {
+                app + "/../zan-packages-split",
+                app + "/../../zan-packages-split",
+                app + "/../../../zan-packages-split"
+            };
+            for (int i = 0; i < splitCands.Length; i++) {
+                string c = NormalizeDir(Path.GetFullPath(splitCands[i]));
+                if (Directory.ExistsOnDisk(c)) return c;
+            }
+        }
+        return dir;
+    }
     public static string SharedPackagesDir() { return AppDirectory() + "/packages"; }
     public static string ResolveStdlibDir() { return Folder("ZAN_STDLIB_DIR", "stdlib"); }
 

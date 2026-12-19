@@ -56,7 +56,7 @@ public class RpcStdioTransport {
     public bool Start(string exe, List<string> args, string cwd) {
         Stop();
         if (exe == null || exe.Length == 0) return false;
-        ProcessSpawn child = ProcessSpawn.SpawnManaged(exe, args, cwd != null ? cwd : "");
+        ProcessSpawn? child = ProcessSpawn.SpawnManaged(exe, args, cwd != null ? cwd : "");
         if (child == null) return false;
 
         int session = 0;
