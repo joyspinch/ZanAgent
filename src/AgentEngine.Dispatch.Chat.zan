@@ -1,0 +1,551 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+
+public partial class AgentEngine {
+    private static string DispatchChat(string action, string payload, JsonValue chat, ProjectInstance proj) {
+        if (action == "get_project_files") {
+            List<string> fileEntries = new List<string>();
+            ScanDirRecursive(proj.rootPath, proj.rootPath, fileEntries);
+            string filesJson = "[";
+            for (int i = 0; i < fileEntries.Count && i < 200; i++) {
+                if (i > 0) filesJson += ",";
+                filesJson += fileEntries[i];
+            }
+            filesJson += "]";
+            return "{\"ok\":true,\"files\":" + filesJson + "}";
+        }
+
+        if (action == "get_repomap") {
+            proj.repoMap.ScanWorkspace();
+            return "{\"ok\":true,\"symbols\":" + proj.repoMap.ToJson() + ",\"digest\":\"" + EscapeJson(proj.repoMap.GeneratePromptDigest(100)) + "\"}";
+        }
+
+        if (action == "send_task_message") {
+            if (isTaskRunning) {
+                return "{\"ok\":false,\"busy\":true,\"error\":\"当前已有后台任务正在执行，请等待完成或点击中止。\"}";
+            }
+            isTaskRunning = true;
+            SafeExec.abortRequested = false;
+            int tid = activeTaskId;
+            string msg = "";
+            string persona = "fullstack";
+            string devModel = "";
+            string visionModel = "";
+            string attName = "";
+            string attType = "";
+            string attData = "";
+
+            if (payload != null && payload.StartsWith("{")) {
+                string tidStr = ExtractJsonField(payload, "taskId");
+                if (tidStr.Length > 0) tid = ParseInt(tidStr, activeTaskId);
+                persona = ExtractJsonField(payload, "persona");
+                if (persona.Length == 0) persona = "fullstack";
+                devModel = ExtractJsonField(payload, "devModel");
+                visionModel = ExtractJsonField(payload, "visionModel");
+                if (devModel.Length > 0) {
+                    llmModelName = devModel;
+                    if (llmDriver != null) llmDriver.Configure("", "", devModel);
+                }
+                if (visionModel.Length > 0) {
+                    if (visionModel == "off") {
+                        llmVisionEnabled = false;
+                    } else {
+                        llmVisionEnabled = true;
+                        llmVisionModel = visionModel;
+                    }
+                    if (llmDriver != null) llmDriver.ConfigureVision(llmVisionEnabled, llmVisionModel);
+                }
+                msg = DraftString(chat, "message");
+                attName = ExtractJsonField(payload, "attachmentName");
+                attType = ExtractJsonField(payload, "attachmentType");
+                attData = ExtractJsonField(payload, "attachmentData");
+            } else if (payload != null && payload.Contains("|")) {
+                int firstPipe = payload.IndexOf('|');
+                string tidStr = payload.Substring(0, firstPipe);
+                msg = payload.Substring(firstPipe + 1);
+                tid = ParseInt(tidStr, activeTaskId);
+            } else if (payload != null) {
+                msg = payload;
+            }
+
+            // 优先挂接当前激活会话的独立微上下文
+            TaskContext ctx = proj.GetActiveSessionContext();
+            SessionRecord curSess = proj.GetActiveSession();
+            if (curSess != null) tid = curSess.taskId;
+            SkillSelection selectedSkill = null;
+            string reviewed = "";
+            if (payload != null && payload.StartsWith("{")) {
+                if (chat == null || !chat.IsObject() || chat.Str("projectId", proj.id) != proj.id || chat.Str("sessionId", proj.activeSessionId) != proj.activeSessionId) {
+                    isTaskRunning = false;
+                    return "{\"ok\":false,\"error\":\"会话已切换或消息格式无效，请重新检查\"}";
+                }
+                JsonValue snapshot = chat.Get("debugSnapshot");
+                if (chat.Get("skillId") != null) {
+                    msg = chat.Str("message", "").Trim();
+                    if (snapshot != null || msg.Length == 0 || (msg.StartsWith("/") && msg != "/code" && !msg.StartsWith("/code ")) ||
+                        chat.Str("projectId", "") != proj.id || chat.Str("sessionId", "") != proj.activeSessionId) {
+                        isTaskRunning = false;
+                        return "{\"ok\":false,\"error\":\"本次技能仅支持当前会话的普通问题或 /code\"}";
+                    }
+                    selectedSkill = SkillSelection.Read(ZanSdkLocator.ResolveSdkRoot(), chat.Str("skillId", ""));
+                    if (selectedSkill == null || llmDriver == null || !llmDriver.HasApiKey()) {
+                        isTaskRunning = false;
+                        return selectedSkill == null ? "{\"ok\":false,\"error\":\"技能不可用，请重新选择或移除\"}" : "{\"ok\":false,\"error\":\"请先配置模型，或移除本次技能\"}";
+                    }
+                }
+                if (snapshot != null) {
+                    msg = chat.Str("message", "");
+                    if (llmDriver == null || !llmDriver.HasApiKey() || msg.Trim().Length == 0 || msg.Trim().StartsWith("/") ||
+                        attName.Length > 0 || chat.Bool("includeHistory", false)) {
+                        isTaskRunning = false;
+                        return "{\"ok\":false,\"error\":\"请先配置模型，使用普通问题单独分析暂停现场\"}";
+                    }
+                    JsonValue pauseRef = snapshot.Bool("includeSource", false) ? JsonValue.NewObject() : null;
+                    string pause = WorkbenchRouter.ReviewPause(snapshot, pauseRef);
+                    if (pause.Length == 0 || pause != snapshot.Str("preview", "") || chat.Str("projectId", "") != proj.id ||
+                        chat.Str("sessionId", "") != proj.activeSessionId) {
+                        isTaskRunning = false;
+                        return "{\"ok\":false,\"error\":\"暂停现场或源码已改变，请重新预览\"}";
+                    }
+                    ctx.AddEntry("user", msg, "pause_analysis");
+                    lock (bgLock) {
+                        bgChatCtx = ctx;
+                        bgChatScope = proj.id + "|" + ctx.traceSession;
+                        bgChatUserMsg = msg;
+                        bgChatPause = pause;
+                        bgChatPauseRef = pauseRef;
+                        bgChatTaskId = tid;
+                    }
+                    bgChatRunning = true;
+                    Thread.Start(ChatLlmWorkerProc);
+                    return "{\"ok\":true,\"status\":\"ASYNC_STARTED\",\"taskId\":" + tid + "}";
+                }
+                if (chat.Bool("includeHistory", false)) {
+                    reviewed = ctx.ReviewedExcerpt(chat.Str("historyText", ""), chat.Long("historyAt", 0));
+                    if (reviewed.Length == 0 || msg.StartsWith("/") || llmDriver == null || !llmDriver.HasApiKey()) {
+                        isTaskRunning = false;
+                        return "{\"ok\":false,\"error\":\"无法引用，请核对原话、模型配置，并使用普通消息\"}";
+                    }
+                }
+            }
+
+            // These synchronous commands use the ordinary chat envelope. Only
+            // consume the message after the nested tool accepts the request.
+            bool heal = msg.StartsWith("/heal") || msg.StartsWith("/fix");
+            bool leaks = msg.StartsWith("/leak");
+            bool ir = msg.StartsWith("/ir");
+            if (heal || leaks || ir || msg.StartsWith("/ast")) {
+                try {
+                    string raw;
+                    string title;
+                    string tag;
+                    string status;
+                    if (heal) {
+                        raw = DispatchAction("zan_self_heal", "");
+                        title = "Zan 自主闭环自愈引擎执行报告";
+                        tag = "self_healing";
+                        status = "HEAL_DONE";
+                    } else if (leaks) {
+                        raw = DispatchAction("zan_check_leaks", msg.Length > 6 ? msg.Substring(6).Trim() : "");
+                        title = "Zan ARC 内存泄漏与静态对象扫描报告 (--check-leaks)";
+                        tag = "zan_leaks";
+                        status = "LEAKS_DONE";
+                    } else if (ir) {
+                        raw = DispatchAction("zan_emit_ir", msg.Substring(3).Trim());
+                        title = "Zan LLVM IR 底层表示与内存布局导出 (--emit-ir)";
+                        tag = "zan_ir";
+                        status = "IR_DONE";
+                    } else {
+                        raw = DispatchAction("zan_dump_ast", msg.Substring(4).Trim());
+                        title = "Zan 源码语法树 AST 导出 (--dump-ast)";
+                        tag = "zan_ast";
+                        status = "AST_DONE";
+                    }
+                    JsonValue result = JsonValue.Parse(raw);
+                    if (result == null || !result.IsObject()) return "{\"ok\":false,\"error\":\"无法确认工具结果，请刷新核对\"}";
+                    if (result.Bool("busy", false) || result.Bool("pendingSave", false) ||
+                        (result.Has("executed") && !result.Bool("executed", false)))
+                        return DraftReceipt(raw);
+
+                    if (attName.Length > 0) ctx.AddEntryWithAttachment("user", msg, "", attName, attType, attData);
+                    else ctx.AddEntry("user", msg, "");
+                    bool ok = result.Bool("ok", false);
+                    ctx.AddEntry(ok ? "agent" : "error", "### " + title + "\n\n```json\n" + raw + "\n```", tag);
+                    if (!ok) return "{\"ok\":false,\"error\":\"" + EscapeJson(result.Str("error", "操作未通过，请查看会话报告")) + "\"}";
+                    return "{\"ok\":true,\"status\":\"" + status + "\"}";
+                } finally {
+                    isTaskRunning = false;
+                }
+            }
+
+            if (attName.Length > 0) {
+                ctx.AddEntryWithAttachment("user", msg, "", attName, attType, attData);
+            } else {
+                ctx.AddEntry("user", msg, "");
+            }
+
+            // 响应商业级快捷指令
+            if (msg.StartsWith("/api ")) {
+                string q = msg.Substring(5).Trim();
+                string outStr = LspDriver.QueryOfficialApi(q);
+                ctx.AddEntry("agent", "### Zan 官方标准库与生态包符号检索: `" + q + "`\n\n```text\n" + outStr + "\n```", "zan_api");
+                AddLog("[SLASH /api] Searched official symbol index for: " + q);
+                isTaskRunning = false;
+                return "{\"ok\":true,\"status\":\"API_LOOKUP_DONE\"}";
+            }
+
+            if (msg == "/spec" || msg == "/plan" || msg.StartsWith("/spec ") || msg.StartsWith("/plan ")) {
+                string req = msg.Length > 5 ? msg.Substring(5).Trim() : "";
+                string res = DispatchAction("plan_project_dag", req);
+                JsonValue result = JsonValue.Parse(res);
+                isTaskRunning = false;
+                if (result == null || !result.Bool("ok", false)) {
+                    ctx.AddEntry("error", result != null ? result.Str("error", "任务规划失败") : "任务规划失败", "spec_planner");
+                    return res;
+                }
+                ctx.AddEntry("agent", "已更新任务清单和 TASKS.md，共 " + result.Int("count", 0) + " 项。开启托管前请核对依赖、必改文件和验收条件。", "spec_planner");
+                return msg.StartsWith("/spec") ? "{\"ok\":true,\"status\":\"SPEC_DONE\"}" : "{\"ok\":true,\"status\":\"PLAN_DONE\"}";
+            }
+
+            if (msg.StartsWith("/review") || msg.StartsWith("/audit")) {
+                AddLog("[SLASH /review] Performing static code review on MemVfs dirty pages");
+                ReviewReport report = null;
+                lock (SafeExec.vfsProbeLock) {
+                    CodeReviewer reviewer = new CodeReviewer();
+                    report = reviewer.AuditVfsDirtyFiles(proj.vfs);
+                }
+                string summary = "本次新增 " + report.blockCount + " 处需修复，" + report.warnCount + " 处提醒。完整位置见变更面板。";
+                ctx.AddEntry("agent", summary + "\n" + report.Summary() + "\n仅静态检查，未运行编译和测试。", "code_reviewer");
+                isTaskRunning = false;
+                return "{\"ok\":true,\"status\":\"REVIEW_DONE\"}";
+            }
+
+            if (msg == "/reset") {
+                ctx.ForgetHistory();
+                if (llmDriver != null) llmDriver.ResetReadState();
+                AddLog("[SLASH /reset] History excluded from subsequent requests.");
+                isTaskRunning = false;
+                return "{\"ok\":true,\"status\":\"RESET_DONE\"}";
+            }
+
+            if (msg.StartsWith("/fork")) {
+                string res = DispatchAction("fork_session", "");
+                AddLog("[SLASH /fork] Forked current session into new exploration branch.");
+                isTaskRunning = false;
+                return "{\"ok\":true,\"status\":\"FORK_DONE\"}";
+            }
+
+            if (msg.StartsWith("/scaffold")) {
+                string sub = msg.Length > 9 ? msg.Substring(9).Trim() : "";
+                string res = DispatchAction("zan_scaffold", sub);
+                JsonValue created = JsonValue.Parse(res);
+                bool ok = created.Bool("ok", false);
+                string message = ok ? "已从模板创建工程 `" + created.Str("rootPath", "") + "`，入口 `" + created.Str("entry", "") + "`" : created.Str("error", "创建工程失败");
+                ctx.AddEntry("agent", message, "zan_scaffold");
+                AddLog("[SLASH /scaffold] " + message);
+                isTaskRunning = false;
+                if (!ok) return res;
+                return "{\"ok\":true,\"status\":\"SCAFFOLD_DONE\"}";
+            }
+
+            if (msg.StartsWith("/pkg")) {
+                string sub = msg.Length > 4 ? msg.Substring(4).Trim() : "list";
+                if (sub.StartsWith("install ")) {
+                    string pkgName = sub.Substring(8).Trim();
+                    string res = DispatchAction("zan_pkg_install", pkgName);
+                    ctx.AddEntry("agent", "### Zan 包安装结果: `" + pkgName + "`\n\n```json\n" + res + "\n```", "package-install");
+                    isTaskRunning = false;
+                    return res;
+                } else {
+                    string res = DispatchAction("zan_pkg_list", "");
+                    ctx.AddEntry("agent", "### Zan 项目依赖包清单与官方生态\n\n```json\n" + res + "\n```", "package-list");
+                    isTaskRunning = false;
+                    return res;
+                }
+            }
+
+            if (msg.StartsWith("/build")) {
+                string zanc = ResolveZancPath();
+                string exeName = proj.name.Replace(" ", "_");
+                string outBin = "bin/" + exeName + ZanSdkLocator.ExeExt();
+                string cmd = SafeExec.EscapeArgument(zanc) + " . --auto-stdlib" + ZanSdkLocator.PkgDirArg() + " -o " + outBin;
+                if (File.Exists(proj.rootPath + "/scripts/build.sh")) cmd = "bash scripts/build.sh";
+                ExecResult res = SafeExec.RunGateProbe(cmd, proj.rootPath);
+                string outStr = res.IsSuccess() ? ("✓ 原生二进制发布出包成功: `" + outBin + "`") : ("✗ 出包失败 (ExitCode " + res.exitCode + "):\n\n```text\n" + res.Summarize() + "\n```");
+                ctx.AddEntry("agent", "### Zan 原生构建发布\n\n" + outStr, "build");
+                AddLog("[SLASH /build] Build release: ExitCode=" + res.exitCode);
+                isTaskRunning = false;
+                return "{\"ok\":true,\"status\":\"BUILD_DONE\"}";
+            }
+
+            if (msg.StartsWith("/lsp")) {
+                string sym = msg.Length > 4 ? msg.Substring(4).Trim() : "";
+                if (sym.StartsWith("hover ")) sym = sym.Substring(6).Trim();
+                string res = DispatchAction("zan_lsp_hover", sym);
+                ctx.AddEntry("agent", "### Zan LSP 语言服务与符号查阅: `" + sym + "`\n\n```json\n" + res + "\n```\n*提示: 权威源自官方编译器标准库与语言服务符号定义，零幻觉。*", "zan_lsp");
+                AddLog("[SLASH /lsp] LSP hover query for: " + sym);
+                isTaskRunning = false;
+                return "{\"ok\":true,\"status\":\"LSP_DONE\"}";
+            }
+
+            if (msg.StartsWith("/debug") || msg.StartsWith("/dap")) {
+                string subArg = msg.Length > 6 ? msg.Substring(6).Trim() : "";
+                string res = DispatchAction("zan_gdb_bt", subArg);
+                ctx.AddEntry("agent", "### Zan 原生调试与 GDB 堆栈溯源报告\n\n```json\n" + res + "\n```\n*提示: 非侵入式捕获 0xC0000005 空指针与 ARC Use-After-Free，输出源级代码行号。*", "zan_debug");
+                AddLog("[SLASH /debug] GDB backtrace analysis executed");
+                isTaskRunning = false;
+                return "{\"ok\":true,\"status\":\"DEBUG_DONE\"}";
+            }
+
+            if (msg.StartsWith("/image") || msg.StartsWith("/img")) {
+                string prompt = msg.Length > 6 ? msg.Substring(6).Trim() : "应用主界面图标";
+                if (msg.StartsWith("/img ")) prompt = msg.Substring(5).Trim();
+                string timestamp = DateTime.Now().epochMs.ToString();
+                string outPath = "assets/gen_" + timestamp + ".png";
+                string res = DispatchAction("generate_image", prompt + "|" + outPath + "|1024x1024");
+                string agentMsg = "### AI 生图模型生成交付\n\n- **生图提示词**: " + prompt + "\n- **保存路径**: `" + outPath + "`\n- **渲染参数**: 1024x1024\n\n```json\n" + res + "\n```\n\n*提示: 图片已落盘，可直接在 Zan.Gui 或 WebBox 中通过 `<img src=\"" + outPath + "\">` 引用。*";
+                ctx.AddEntry("agent", agentMsg, "generate_image");
+                AddLog("[SLASH /image] Generated image asset for: " + prompt);
+                isTaskRunning = false;
+                return "{\"ok\":true,\"status\":\"IMAGE_DONE\",\"path\":\"" + outPath + "\"}";
+            }
+
+            if (msg.StartsWith("/code")) {
+                msg = msg.Length > 5 ? msg.Substring(5).Trim() : "请基于当前任务目标，在 MemVfs 沙箱中完成代码实现并通过门禁验证。";
+                if (msg.Length == 0) msg = "请基于当前任务目标，在 MemVfs 沙箱中完成代码实现并通过门禁验证。";
+            }
+
+            TaskRecord task = proj.ledger.GetTask(tid);
+            string tTitle = task != null ? task.title : "自由探索";
+            string probeCmd = ResolveDefaultProbe(proj, task);
+
+            // 1. 如果已配置有效 LLM API Key，后台线程驱动真实大模型自主循环（不阻塞 UI 主线程）
+            if (llmDriver != null && llmDriver.HasApiKey()) {
+                string activeModel = (attType == "image" && llmVisionEnabled && llmVisionModel.Length > 0) ? llmVisionModel : llmModelName;
+                AddLog("[LLM] Invoking model " + activeModel + " with persona [" + persona + "]" + (attType == "image" ? " [Vision MultiModal]" : ""));
+                string targetHintFile = "src/App.zan";
+                if (task != null && task.steps != null && task.steps.Count > 0 && task.steps[0].targetFile != null && task.steps[0].targetFile.Length > 0) {
+                    targetHintFile = task.steps[0].targetFile;
+                }
+                string repoDigest = proj.repoMap.GenerateTargetedDigest(targetHintFile, 80);
+
+                // 根据专家角色定制优化开发提示词
+                string personaPrompt = "【全栈攻坚模式】：严谨思考，读写绑定，大块置换，客观验证驱动交付。";
+                if (persona == "architect") {
+                    personaPrompt = "【架构设计模式】：优先思考模块依赖解耦、高内聚低耦合、接口契约清晰度与分层职责唯一性。";
+                } else if (persona == "tdd") {
+                    personaPrompt = "【TDD 极速修Bug模式】：以客观测试探针为唯一裁决标准，直奔报错行根因，进行最小破坏精准置换。";
+                } else if (persona == "refactor") {
+                    personaPrompt = "【安全重构模式】：依托 MemVfs 零磁盘破坏沙箱，大胆重组架构逻辑，遇到任何门禁失败立即瞬时回滚。";
+                }
+
+                string sysPrompt = llmDriver.BuildSystemPrompt(tTitle, task != null ? proj.scheduler.ResolvePrimaryScope(task) : "src/*", null, true) +
+                    "\n\n[PERSONA: " + persona.ToUpper() + "] " + personaPrompt +
+                    "\n\n[REPO_1HOP]\n" + repoDigest;
+
+                ArchitectureIndex architecture = WorkbenchRouter.ChatArchitecture(payload);
+                lock (bgLock) {
+                    bgChatCtx = ctx;
+                    bgChatScope = proj.id + "|" + ctx.traceSession;
+                    bgChatSysPrompt = sysPrompt;
+                    bgChatUserMsg = (task != null && task.requirements.Length > 0 ? task.requirements + "\n" : "") + msg;
+                    bgChatSkill = selectedSkill;
+                    bgChatExcerpt = reviewed;
+                    bgChatArchitecture = architecture;
+                    bgChatProbeCmd = probeCmd;
+                    bgChatTaskId = tid;
+                }
+                bgChatRunning = true;
+                Thread.Start(ChatLlmWorkerProc);
+                return "{\"ok\":true,\"status\":\"ASYNC_STARTED\",\"taskId\":" + tid + "}";
+            }
+
+            string msgLower = msg.ToLower();
+
+            // 模式 1: 开发者请求阅读/查看源码文件
+            if (msgLower.Contains("查看") || msgLower.Contains("read") || msgLower.Contains("分析") || msgLower.Contains("文件") || msgLower.Contains(".zan") || msgLower.Contains(".js") || msgLower.Contains(".json") || msgLower.Contains(".rs") || msgLower.Contains(".go") || msgLower.Contains(".py") || msgLower.Contains(".md")) {
+                string targetFile = "src/App.zan";
+                List<string> words = msg.Split(' ');
+                for (int i = 0; i < words.Count; i++) {
+                    string w = words[i].Trim();
+                    if (w.Contains(".") && (w.EndsWith(".zan") || w.EndsWith(".js") || w.EndsWith(".json") || w.EndsWith(".rs") || w.EndsWith(".go") || w.EndsWith(".py") || w.EndsWith(".md"))) {
+                        targetFile = w;
+                        break;
+                    }
+                }
+
+                string content = null;
+                string blocked = SafeExec.Preview(proj.vfs, targetFile, out content);
+                if (blocked.Length > 0) {
+                    isTaskRunning = false;
+                    return blocked;
+                }
+                if (content == null) {
+                    content = "// (文件在工作区中暂未创建或为空: " + targetFile + ")";
+                }
+
+                string excerpt = content.Length > 1200 ? (content.Substring(0, 1200) + "\n... [截断，共 " + content.Length + " 字节]") : content;
+                string toolJson = "{\"tool\":\"mem_read\",\"target\":\"" + EscapeJson(targetFile) + "\",\"content\":\"" + EscapeJson(excerpt) + "\"}";
+                ctx.AddEntry("tool", toolJson, "mem_read");
+
+                string response = "<think>\n开发者请求检索工作区文件: " + targetFile + "。\n已通过 Mem-VFS 纯内存读取，正在分析接口规范、依赖契约与实现...\n</think>\n\n" +
+                    "### 源码检索与分析报告\n" +
+                    "- **目标文件**: `" + targetFile + "`\n" +
+                    "- **存储状态**: Mem-VFS 纯内存流转 (0 磁盘 I/O)\n\n" +
+                    "#### 模块概览\n" +
+                    "```" + (targetFile.EndsWith(".zan") ? "csharp" : (targetFile.EndsWith(".js") ? "javascript" : "plaintext")) + "\n" +
+                    excerpt + "\n" +
+                    "```\n\n" +
+                    "当前模块已装载入上下文。可以随时对其下发 `chunk_patch` 差异置换指令或执行客观门禁验证。";
+
+                ctx.AddEntry("agent", response, "mem_read");
+                AddLog("[AGENT] Inspected file via MemVfs: " + targetFile);
+                isTaskRunning = false;
+                return "{\"ok\":true,\"status\":\"INSPECTED\"}";
+            }
+
+            // 模式 2: 开发者仅要求跑门禁验证/测试
+            if (msgLower.Contains("测试") || msgLower.Contains("门禁") || msgLower.Contains("test") || msgLower.Contains("check") || msgLower.Contains("probe") || msgLower.Contains("verify")) {
+                ctx.AddEntry("system", "请求运行门禁验证 " + probeCmd, "");
+                AddLog("[GATE PROBE] Verification requested for Task #" + tid + ": " + probeCmd);
+
+                ExecResult res = null;
+                int committed = 0;
+                string error = VerifyDraft(proj, tid, probeCmd, false, out res, out committed, proj.activeSessionId, proj.vfs.draftRevision);
+                if (error.Length > 0) {
+                    isTaskRunning = false;
+                    JsonValue refusal = JsonValue.Parse(error);
+                    ctx.AddEntry("error", refusal.Str("error", "验证未完成。使用 /review 查看待处理位置。"), "SafeExec");
+                    return error;
+                }
+                bool pass = res.IsSuccess();
+                string statusStr = pass ? "PASSED (0)" : ("FAILED (" + res.exitCode + ")");
+                string outputSummary = res.Summarize();
+
+                string toolJson = "{\"tool\":\"safe_exec\",\"command\":\"" + EscapeJson(probeCmd) + "\",\"exitCode\":" + res.exitCode + ",\"output\":\"" + EscapeJson(outputSummary) + "\"}";
+                ctx.AddEntry("tool", toolJson, "safe_exec");
+
+                string response = "<think>\n收到门禁执行指令: " + probeCmd + "。\n正在安全沙箱环境隔离执行并捕获 exitCode 与终端标准输出流...\n探针执行退出码: " + res.exitCode + "。\n</think>\n\n" +
+                    "### 门禁校验结论\n" +
+                    "- **验证命令**: `" + probeCmd + "`\n" +
+                    "- **执行状态**: " + (pass ? "**通过 (PASSED)**" : "**未通过 (FAILED)**") + "\n" +
+                    "- **退出码**: `" + res.exitCode + "`\n\n" +
+                    "```sh\n" + outputSummary + "\n```";
+
+                ctx.AddEntry("agent", response, "safe_exec");
+                isTaskRunning = false;
+                return "{\"ok\":" + (pass ? "true" : "false") + ",\"exitCode\":" + res.exitCode + "}";
+            }
+
+            // 模式 3: 未配置 LLM API Key 或模型不可用时的实事求是引导 (严禁伪造虚假模块或假装门禁通过)
+            string tip = "### 未配置大模型 API Key 或模型未就绪\n\n" +
+                "当前系统处于**纯本地原生工具链辅助模式**。Agent 拒绝生成虚假代码以冒充功能达成。\n\n" +
+                "**建议操作**：\n" +
+                "1. 点击右上角 **「模型配置」**，填入有效的 API Key (支持 DeepSeek / OpenAI / Ollama 等兼容端点)。\n" +
+                "2. 或使用受控快捷指令进行本地工程管理：\n" +
+                "   - `/check` - 执行快速语法与类型静态检查\n" +
+                "   - `/test` - 运行当前任务的客观门禁验证探针 (`" + probeCmd + "`)\n" +
+                "   - `/api <符号>` - 零幻觉查询 Zan 官方标准库真实声明\n" +
+                "   - `/review` - 检查待保存变更中的新增问题\n" +
+                "   - `/build` - 编译当前工程原生可执行二进制\n";
+            ctx.AddEntry("agent", tip, "no_model");
+            AddLog("[NOTICE] No valid LLM API key configured. Refusing to forge fake code.");
+            isTaskRunning = false;
+            return "{\"ok\":false,\"status\":\"NO_LLM_KEY\",\"message\":\"未配置大模型 API Key，已拒绝生成虚假代码。\"}";
+        }
+
+        if (action == "set_worker_count" || action == "set_worker_auto") {
+            bool mode = action == "set_worker_auto";
+            if (mode && payload != "true" && payload != "false") return "{\"ok\":false,\"error\":\"无效的调度模式\"}";
+            int slots = mode ? workerCount : ParseInt(payload, 0);
+            if (slots < 1 || slots > 4) return "{\"ok\":false,\"error\":\"并发数范围为 1 至 4\"}";
+            lock (workerPoolLock) {
+                if (autoWorkerEnabled || isWorkerTickRunning || autopilotDaemonRunning) return "{\"ok\":false,\"error\":\"请先暂停托管并等待当前任务结束\"}";
+                if (!mode) workerCount = slots;
+                workerBudget.Configure(workerCount, mode ? payload : "");
+            }
+            return "{\"ok\":true,\"workerCount\":" + workerCount + ",\"workerBudget\":" + workerBudget.Json(workerCount) + "}";
+        }
+
+        if (action == "toggle_auto_worker") {
+            if (!autoWorkerEnabled) {
+                string startRes = StartAutopilotDaemon(payload);
+                AddLog("[AUTOPILOT] Background Worker Daemon: " + (autoWorkerEnabled ? "ACTIVE" : "BLOCKED"));
+                return startRes;
+            }
+            autoWorkerEnabled = false;
+            if (autopilotDaemonRunning) SafeExec.abortRequested = true;
+            AddLog("[AUTOPILOT] Background Worker Pool is now PAUSED (Autopilot OFF)");
+            return "{\"ok\":true,\"autoWorkerEnabled\":false,\"autopilotDaemonRunning\":" + (autopilotDaemonRunning ? "true" : "false") + "}";
+        }
+
+        if (action == "start_autopilot") {
+            return StartAutopilotDaemon(payload);
+        }
+
+        if (action == "stop_autopilot") {
+            autoWorkerEnabled = false;
+            if (autopilotDaemonRunning) SafeExec.abortRequested = true;
+            AddLog("[AUTOPILOT] Stop signal issued for background worker daemon.");
+            return "{\"ok\":true,\"autoWorkerEnabled\":false,\"autopilotDaemonRunning\":" + (autopilotDaemonRunning ? "true" : "false") + "}";
+        }
+
+        if (action == "tick_worker_pool") {
+            return StartWorkerPoolAsync();
+        }
+
+        if (action == "get_diff") {
+            lock (SafeExec.vfsProbeLock) {
+                string diff = payload != null && payload.Trim().Length > 0 ? proj.vfs.GenerateFileDiff(payload.Trim()) : proj.vfs.GenerateUnifiedDiff();
+                return "{\"ok\":true,\"projectId\":\"" + EscapeJson(proj.id) + "\",\"revision\":" + proj.vfs.draftRevision + ",\"diff\":\"" + EscapeJson(diff) + "\"}";
+            }
+        }
+
+        if (action == "rollback_vfs") {
+            proj.vfs.Rollback();
+            TaskContext ctx = proj.GetContext(activeTaskId);
+            ctx.AddEntry("system", "手动回滚完成: 内存所有脏页已清空，文件恢复到干净初始状态。", "");
+            AddLog("[VFS ROLLBACK] Memory modifications discarded. VFS state is clean.");
+            return "{\"ok\":true}";
+        }
+
+        if (action == "create_checkpoint") {
+            string label = payload != null && payload.Trim().Length > 0 ? payload.Trim() : "Manual Checkpoint";
+            int idx = proj.vfs.CreateNamedSnapshot(label);
+            AddLog("[CHECKPOINT] Created snapshot #" + idx + " [" + label + "]");
+            return "{\"ok\":true,\"index\":" + idx + "}";
+        }
+
+        if (action == "restore_checkpoint") {
+            int idx = ParseInt(payload, -1);
+            bool ok = proj.vfs.RestoreSnapshotAt(idx);
+            if (ok) {
+                AddLog("[TIME-TRAVEL] Successfully rewound VFS state to checkpoint #" + idx);
+            }
+            return "{\"ok\":" + (ok ? "true" : "false") + "}";
+        }
+
+        if (action == "get_checkpoints") {
+            return "{\"ok\":true,\"checkpoints\":" + proj.vfs.GetSnapshotsJson() + "}";
+        }
+
+        if (action == "read_file_content") {
+            string filePath = payload != null ? payload.Trim() : "";
+            if (filePath.Length == 0) {
+                return "{\"ok\":false,\"error\":\"File path is empty\"}";
+            }
+            string content = null;
+            string blocked = SafeExec.Preview(proj.vfs, filePath, out content);
+            if (blocked.Length > 0) return blocked;
+            if (content == null) {
+                return "{\"ok\":false,\"error\":\"File not found or unreadable: " + EscapeJson(filePath) + "\"}";
+            }
+            return "{\"ok\":true,\"path\":\"" + EscapeJson(filePath) + "\",\"content\":\"" + EscapeJson(content) + "\"}";
+        }
+        return null;
+    }
+}

@@ -1,0 +1,386 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+
+public partial class AgentEngine {
+    private static string DispatchLlm(string action, string payload, ProjectInstance proj) {
+        if (action == "get_llm_config") {
+            string imgM = llmDriver != null ? llmDriver.imageModelName : "dall-e-3";
+            return "{" +
+                "\"provider\":\"" + EscapeJson(llmProvider) + "\"," +
+                "\"baseUrl\":\"" + EscapeJson(llmBaseUrl) + "\"," +
+                "\"apiKey\":\"" + EscapeJson(llmApiKey) + "\"," +
+                "\"modelName\":\"" + EscapeJson(llmModelName) + "\"," +
+                "\"visionEnabled\":" + (llmVisionEnabled ? "true" : "false") + "," +
+                "\"visionModel\":\"" + EscapeJson(llmVisionModel) + "\"," +
+                "\"imageModelName\":\"" + EscapeJson(imgM) + "\"" +
+                "}";
+        }
+
+        if (action == "get_llm_accounts") {
+            if (llmDriver == null) {
+                llmDriver = new LlmDriver(proj.vfs, proj.rootPath);
+                llmDriver.Configure(llmApiKey, llmBaseUrl, llmModelName);
+            }
+            string json = "[";
+            for (int i = 0; i < llmDriver.accounts.Count; i++) {
+                if (i > 0) json += ",";
+                json += llmDriver.accounts[i].ToJson();
+            }
+            json += "]";
+            return json;
+        }
+
+        if (action == "get_llm_models") {
+            if (llmDriver == null) {
+                llmDriver = new LlmDriver(proj.vfs, proj.rootPath);
+                llmDriver.Configure(llmApiKey, llmBaseUrl, llmModelName);
+            }
+            string json = "[";
+            for (int i = 0; i < llmDriver.models.Count; i++) {
+                if (i > 0) json += ",";
+                json += llmDriver.models[i].ToJson();
+            }
+            json += "]";
+            return json;
+        }
+
+        if (action == "save_llm_account") {
+            if (llmDriver == null) {
+                llmDriver = new LlmDriver(proj.vfs, proj.rootPath);
+                llmDriver.Configure(llmApiKey, llmBaseUrl, llmModelName);
+            }
+            if (payload != null && payload.StartsWith("{")) {
+                string accId = ExtractJsonField(payload, "id");
+                string accName = ExtractJsonField(payload, "name");
+                string accUrl = ExtractJsonField(payload, "baseUrl");
+                string accKey = ExtractJsonField(payload, "apiKey");
+                string isDefStr = ExtractJsonField(payload, "isDefault");
+                bool isDef = isDefStr == "true";
+
+                if (accId.Length == 0) accId = "acc_" + (llmDriver.accounts.Count + 1);
+                if (accName.Length == 0) accName = "新建账户 " + accId;
+
+                bool found = false;
+                for (int i = 0; i < llmDriver.accounts.Count; i++) {
+                    if (llmDriver.accounts[i].id == accId) {
+                        llmDriver.accounts[i].name = accName;
+                        llmDriver.accounts[i].baseUrl = accUrl;
+                        if (accKey.Length > 0) llmDriver.accounts[i].apiKey = accKey;
+                        llmDriver.accounts[i].isDefault = isDef;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    llmDriver.accounts.Add(new LlmAccount(accId, accName, accUrl, accKey, isDef));
+                }
+                AddLog("[CONFIG] Saved provider account: " + accName + " (" + accId + ")");
+                return "{\"ok\":true,\"id\":\"" + EscapeJson(accId) + "\"}";
+            }
+            return "{\"ok\":false,\"error\":\"Invalid account payload\"}";
+        }
+
+        if (action == "delete_llm_account") {
+            if (llmDriver != null && payload != null) {
+                string accId = payload.Trim();
+                for (int i = 0; i < llmDriver.accounts.Count; i++) {
+                    if (llmDriver.accounts[i].id == accId) {
+                        llmDriver.accounts.RemoveAt(i);
+                        AddLog("[CONFIG] Deleted provider account: " + accId);
+                        return "{\"ok\":true}";
+                    }
+                }
+            }
+            return "{\"ok\":false,\"error\":\"Account not found\"}";
+        }
+
+
+        if (action == "save_llm_model") {
+            if (llmDriver != null && payload != null && payload.StartsWith("{")) {
+                string mId = ExtractJsonField(payload, "id");
+                string mName = ExtractJsonField(payload, "name");
+                string accId = ExtractJsonField(payload, "accountId");
+                string cat = ExtractJsonField(payload, "category");
+                string caps = ExtractJsonField(payload, "capabilities");
+                string ctxStr = ExtractJsonField(payload, "contextWindow");
+                string maxTokStr = ExtractJsonField(payload, "maxTokens");
+                string enStr = ExtractJsonField(payload, "enabled");
+
+                int ctxWin = ParseInt(ctxStr, 65536);
+                int maxTok = ParseInt(maxTokStr, 4096);
+                bool en = enStr != "false";
+                if (cat.Length == 0) cat = "dev";
+                if (caps.Length == 0) caps = "chat";
+                if (mName.Length == 0) mName = mId;
+
+                bool found = false;
+                for (int i = 0; i < llmDriver.models.Count; i++) {
+                    if (llmDriver.models[i].id == mId && llmDriver.models[i].category == cat) {
+                        llmDriver.models[i].name = mName;
+                        llmDriver.models[i].accountId = accId;
+                        llmDriver.models[i].capabilities = caps;
+                        llmDriver.models[i].contextWindow = ctxWin;
+                        llmDriver.models[i].maxTokens = maxTok;
+                        llmDriver.models[i].enabled = en;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    llmDriver.models.Add(new LlmModelProfile(mId, mName, accId, cat, caps, ctxWin, maxTok, en));
+                }
+                AddLog("[CONFIG] Saved model profile: " + mName + " [" + cat + "] (Context: " + ctxWin + " tokens)");
+                return "{\"ok\":true,\"id\":\"" + EscapeJson(mId) + "\"}";
+            }
+            return "{\"ok\":false,\"error\":\"Invalid model payload\"}";
+        }
+
+        if (action == "delete_llm_model") {
+            if (llmDriver != null && payload != null) {
+                string mId = payload.Trim();
+                for (int i = 0; i < llmDriver.models.Count; i++) {
+                    if (llmDriver.models[i].id == mId) {
+                        llmDriver.models.RemoveAt(i);
+                        AddLog("[CONFIG] Deleted model profile: " + mId);
+                        return "{\"ok\":true}";
+                    }
+                }
+            }
+            return "{\"ok\":false,\"error\":\"Model profile not found\"}";
+        }
+
+        if (action == "generate_image") {
+            if (llmDriver == null) return "{\"ok\":false,\"error\":\"LlmDriver not initialized\"}";
+            string prompt = "";
+            string outPath = "assets/image.png";
+            string size = "1024x1024";
+            string mId = llmDriver.imageModelName;
+
+            if (payload != null && payload.StartsWith("{")) {
+                prompt = ExtractJsonField(payload, "prompt");
+                string p = ExtractJsonField(payload, "path");
+                if (p.Length > 0) outPath = p;
+                string s = ExtractJsonField(payload, "size");
+                if (s.Length > 0) size = s;
+                string m = ExtractJsonField(payload, "model");
+                if (m.Length > 0) mId = m;
+            } else if (payload != null && payload.Contains("|")) {
+                List<string> parts = payload.Split('|');
+                if (parts.Count > 0) prompt = parts[0].Trim();
+                if (parts.Count > 1 && parts[1].Trim().Length > 0) outPath = parts[1].Trim();
+                if (parts.Count > 2 && parts[2].Trim().Length > 0) size = parts[2].Trim();
+            } else if (payload != null) {
+                prompt = payload.Trim();
+            }
+
+            string res = llmDriver.GenerateImage(mId, prompt, size, outPath);
+            AddLog("[IMAGE GEN] Generated image for prompt: " + prompt + " -> " + outPath);
+            return res;
+        }
+
+        if (action == "save_llm_config") {
+            if (payload != null && payload.StartsWith("{")) {
+                string p = ExtractJsonField(payload, "provider");
+                string u = ExtractJsonField(payload, "baseUrl");
+                string k = ExtractJsonField(payload, "apiKey");
+                string m = ExtractJsonField(payload, "modelName");
+                string vEn = ExtractJsonField(payload, "visionEnabled");
+                string vm = ExtractJsonField(payload, "visionModel");
+                string imgM = ExtractJsonField(payload, "imageModelName");
+                if (p.Length > 0) llmProvider = p;
+                if (u.Length > 0) llmBaseUrl = u;
+                if (k.Length > 0) llmApiKey = k;
+                if (m.Length > 0) llmModelName = m;
+                if (vEn == "true") llmVisionEnabled = true;
+                else if (vEn == "false") llmVisionEnabled = false;
+                if (vm.Length > 0) llmVisionModel = vm;
+                if (llmDriver != null) {
+                    llmDriver.Configure(llmApiKey, llmBaseUrl, llmModelName);
+                    llmDriver.ConfigureVision(llmVisionEnabled, llmVisionModel);
+                    if (imgM.Length > 0) llmDriver.ConfigureImageGen(imgM);
+                }
+                AddLog("[CONFIG] Updated LLM configuration: Provider=" + llmProvider + ", Model=" + llmModelName + " (" + (llmApiKey.Length > 0 ? "Key Configured" : "No Key") + ")");
+            }
+            return "{\"ok\":true}";
+        }
+
+        if (action == "get_role_routing") {
+            return roleRouter.ToJson(llmDriver, llmModelName);
+        }
+
+        if (action == "save_role_routing") {
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                bool ok = roleRouter.ApplyFromJson(payload);
+                if (ok) {
+                    roleRouter.SaveToFile(GetRoleRoutingConfigPath(), llmDriver, llmModelName);
+                    string summary = "Architect=" + roleRouter.ResolveForRole("architect", llmDriver, llmApiKey, llmBaseUrl, llmModelName).modelId +
+                        ", Coder=" + roleRouter.ResolveForRole("coder", llmDriver, llmApiKey, llmBaseUrl, llmModelName).modelId +
+                        ", Tester=" + roleRouter.ResolveForRole("tester", llmDriver, llmApiKey, llmBaseUrl, llmModelName).modelId +
+                        ", Auditor=" + roleRouter.ResolveForRole("auditor", llmDriver, llmApiKey, llmBaseUrl, llmModelName).modelId +
+                        " (IndependentAudit=" + (roleRouter.independentAuditEnabled ? "ON" : "OFF") + ")";
+                    AddLog("[TEAM] 已更新并持久化多模型分工路由: " + summary);
+                    return "{\"ok\":true,\"teamRoles\":" + roleRouter.ToJson(llmDriver, llmModelName) + "}";
+                }
+            }
+            return "{\"ok\":false,\"error\":\"无效的角色路由配置载荷\"}";
+        }
+
+        if (action == "pull_remote_models") {
+            if (payload == null || !payload.StartsWith("{")) {
+                return "{\"ok\":false,\"error\":\"无效的请求载荷\"}";
+            }
+            string u = ExtractJsonField(payload, "baseUrl");
+            string k = ExtractJsonField(payload, "apiKey");
+            string p = ExtractJsonField(payload, "provider");
+            if (u == null || u.Trim().Length == 0) {
+                return "{\"ok\":false,\"error\":\"Base URL 不能为空\"}";
+            }
+            string baseUrl = u.Trim();
+            while (baseUrl.EndsWith("/")) {
+                baseUrl = baseUrl.Substring(0, baseUrl.Length - 1);
+            }
+            string endpoint = baseUrl;
+            if (!endpoint.EndsWith("/models") && !endpoint.EndsWith("/tags")) {
+                if (endpoint.Contains(":11434") && !endpoint.EndsWith("/v1")) {
+                    endpoint = endpoint + "/api/tags";
+                } else {
+                    endpoint = endpoint + "/models";
+                }
+            }
+
+            List<string> curlArgs = new List<string>();
+            curlArgs.Add("-s");
+            curlArgs.Add("-m");
+            curlArgs.Add("12");
+            if (k != null && k.Trim().Length > 0) {
+                curlArgs.Add("-H");
+                curlArgs.Add("Authorization: Bearer " + k.Trim());
+            }
+            curlArgs.Add(endpoint);
+
+            AddLog("[LLM HUB] Fetching remote models from: " + endpoint);
+            ExecResult res = SafeExec.Run("curl", curlArgs, proj.rootPath, 15000, null);
+            if (res.exitCode != 0 || res.stdout == null || res.stdout.Trim().Length == 0) {
+                return "{\"ok\":false,\"error\":\"网络请求失败 (ExitCode: " + res.exitCode + ")\"}";
+            }
+
+            string raw = res.stdout.Trim();
+            if (raw.Contains("\"error\"") && !raw.Contains("\"data\"") && !raw.Contains("\"models\"")) {
+                string errMsg = ExtractJsonField(raw, "message");
+                if (errMsg.Length == 0) errMsg = ExtractJsonField(raw, "error");
+                if (errMsg.Length == 0) errMsg = "远程端点返回错误响应";
+                return "{\"ok\":false,\"error\":\"" + EscapeJson(errMsg) + "\"}";
+            }
+
+            // 解析模型列表 (兼容 OpenAI 标准 {\"data\":[{\"id\":\"...\"}, ...]} 及 Ollama {\"models\":[{\"name\":\"...\"}, ...]})
+            List<string> modelIds = new List<string>();
+            string searchKey = raw.Contains("\"data\"") ? "\"id\"" : (raw.Contains("\"models\"") ? "\"name\"" : "\"id\"");
+            int searchIdx = 0;
+            while (searchIdx < raw.Length) {
+                int keyPos = raw.IndexOf(searchKey, searchIdx);
+                if (keyPos < 0) break;
+                int colonPos = raw.IndexOf(':', keyPos);
+                if (colonPos < 0) break;
+                int quote1 = raw.IndexOf('\"', colonPos);
+                if (quote1 < 0) break;
+                int quote2 = raw.IndexOf('\"', quote1 + 1);
+                if (quote2 < 0) break;
+                string mId = raw.Substring(quote1 + 1, quote2 - quote1 - 1).Trim();
+                if (mId.Length > 0 && !modelIds.Contains(mId)) {
+                    modelIds.Add(mId);
+                }
+                searchIdx = quote2 + 1;
+            }
+
+            if (modelIds.Count == 0) {
+                return "{\"ok\":false,\"error\":\"未能从端点解析出模型列表，请确认端点协议是否兼容 /models\"}";
+            }
+
+            // 构造模型 profile 列表并智能推导 category、capabilities、contextWindow
+            string modelsJson = "[";
+            for (int i = 0; i < modelIds.Count; i++) {
+                string id = modelIds[i];
+                string lower = id.ToLower();
+                string cat = "dev";
+                string caps = "chat";
+                bool isVision = false;
+                int ctx = 131072;
+
+                if (lower.Contains("dall-e") || lower.Contains("image") || lower.Contains("flux") || lower.Contains("stable-diffusion") || lower.Contains("wanx")) {
+                    cat = "image_gen";
+                    caps = "image_gen";
+                    ctx = 4096;
+                } else {
+                    if (lower.Contains("vl") || lower.Contains("vision") || lower.Contains("4o") || lower.Contains("sonnet") || lower.Contains("gemini") || lower.Contains("qvq") || lower.Contains("pixtral") || lower.Contains("omni")) {
+                        isVision = true;
+                        caps = "chat,vision";
+                    }
+                    if (lower.Contains("r1") || lower.Contains("reasoner") || lower.Contains("o1") || lower.Contains("o3") || lower.Contains("deepseek-r1")) {
+                        if (caps.Length > 0) caps += ",reasoning";
+                        else caps = "reasoning";
+                    }
+                    if (lower.Contains("1m") || lower.Contains("1000k")) ctx = 1000000;
+                    else if (lower.Contains("200k") || lower.Contains("claude-3") || lower.Contains("claude-3-5") || lower.Contains("claude-3-7")) ctx = 200000;
+                    else if (lower.Contains("128k") || lower.Contains("deepseek") || lower.Contains("qwen") || lower.Contains("gpt-4")) ctx = 131072;
+                    else if (lower.Contains("64k") || lower.Contains("glm")) ctx = 65536;
+                    else if (lower.Contains("32k") || lower.Contains("ollama") || lower.Contains("llama")) ctx = 32768;
+                }
+
+                if (i > 0) modelsJson += ",";
+                modelsJson += "{\"id\":\"" + EscapeJson(id) + "\"," +
+                              "\"name\":\"" + EscapeJson(id) + "\"," +
+                              "\"category\":\"" + cat + "\"," +
+                              "\"capabilities\":\"" + caps + "\"," +
+                              "\"supportsVision\":" + (isVision ? "true" : "false") + "," +
+                              "\"contextWindow\":" + ctx + "," +
+                              "\"maxTokens\":8192," +
+                              "\"enabled\":true}";
+            }
+            modelsJson += "]";
+
+            AddLog("[LLM HUB] Successfully pulled " + modelIds.Count + " models from " + endpoint);
+            return "{\"ok\":true,\"count\":" + modelIds.Count + ",\"models\":" + modelsJson + "}";
+        }
+
+        if (action == "test_llm_connection") {
+            if (payload == null || !payload.StartsWith("{")) {
+                return "{\"ok\":false,\"error\":\"无效的请求参数\"}";
+            }
+            string u = ExtractJsonField(payload, "baseUrl");
+            string k = ExtractJsonField(payload, "apiKey");
+            if (u == null || u.Trim().Length == 0) {
+                return "{\"ok\":false,\"error\":\"Base URL 不能为空\"}";
+            }
+            string baseUrl = u.Trim();
+            while (baseUrl.EndsWith("/")) {
+                baseUrl = baseUrl.Substring(0, baseUrl.Length - 1);
+            }
+            string endpoint = baseUrl;
+            if (!endpoint.EndsWith("/models") && !endpoint.EndsWith("/tags")) {
+                if (endpoint.Contains(":11434") && !endpoint.EndsWith("/v1")) {
+                    endpoint = endpoint + "/api/tags";
+                } else {
+                    endpoint = endpoint + "/models";
+                }
+            }
+            List<string> curlArgs = new List<string>();
+            curlArgs.Add("-s");
+            curlArgs.Add("-i");
+            curlArgs.Add("-m");
+            curlArgs.Add("6");
+            if (k != null && k.Trim().Length > 0) {
+                curlArgs.Add("-H");
+                curlArgs.Add("Authorization: Bearer " + k.Trim());
+            }
+            curlArgs.Add(endpoint);
+            ExecResult res = SafeExec.Run("curl", curlArgs, proj.rootPath, 8000, null);
+            bool isSuccess = res.exitCode == 0 && res.stdout != null && (res.stdout.Contains("200 OK") || res.stdout.Contains("\"data\"") || res.stdout.Contains("\"models\""));
+            return "{\"ok\":" + (isSuccess ? "true" : "false") + ",\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
+        }
+        return null;
+    }
+}

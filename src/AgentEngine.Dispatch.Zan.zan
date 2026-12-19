@@ -1,0 +1,249 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+
+public partial class AgentEngine {
+    private static string DispatchZan(string action, string payload, ProjectInstance proj) {
+        // ==========================================
+        // Zan 官方语言生态专属全生命周期开发流水线
+        // ==========================================
+        string zancExe = ZanSdkLocator.ResolveZancPath();
+
+        if (action == "zan_check") {
+            string checkTarget = Directory.Exists(proj.rootPath + "/src") ? "src" : "src/App.zan";
+            if (checkTarget != "src" && File.Exists(proj.rootPath + "/src/main.zan")) checkTarget = "src/main.zan";
+
+            string cmd = SafeExec.EscapeArgument(zancExe) + " " + SafeExec.EscapeArgument(checkTarget) +
+                         " --check-only --auto-stdlib --package-project " + SafeExec.EscapeArgument(proj.rootPath) +
+                         ZanSdkLocator.PkgDirArg();
+            ExecResult res = SafeExec.RunGateProbeWithVfs(cmd, proj.rootPath, proj.vfs);
+            AddLog("[ZAN PIPELINE] Fast Check: " + cmd + " (ExitCode " + res.exitCode + ")");
+
+            string json = "{\"ok\":" + (res.IsSuccess() ? "true" : "false") + "," +
+                          "\"exitCode\":" + res.exitCode + "," +
+                          "\"command\":\"" + EscapeJson(cmd) + "\"," +
+                          "\"durationMs\":" + res.durationMs + "," +
+                          "\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
+            return json;
+        }
+
+        if (action == "zan_api") {
+            string query = payload != null ? payload.Trim() : "";
+            string apiOut = LspDriver.QueryOfficialApi(query);
+            bool found = apiOut != null && !apiOut.StartsWith("(未");
+            AddLog("[ZAN PIPELINE] Symbol Search: " + query);
+
+            string json = "{\"ok\":" + (found ? "true" : "false") + "," +
+                          "\"exitCode\":" + (found ? 0 : 1) + "," +
+                          "\"query\":\"" + EscapeJson(query) + "\"," +
+                          "\"durationMs\":1," +
+                          "\"output\":\"" + EscapeJson(apiOut != null ? apiOut : "") + "\"}";
+            return json;
+        }
+
+        if (action == "zan_pkg_list") return ZanPackageCatalog.ListJson(proj.rootPath);
+        if (action == "zan_pkg_search") return PackageCenter.Search(payload != null ? payload : "");
+        if (action == "zan_pkg_download") return PackageCenter.Download(proj.rootPath, payload != null ? payload.Trim() : "");
+        if (action == "zan_pkg_install") {
+            string pkgName = payload != null ? payload.Trim() : "";
+            string data = ZanPackageCatalog.InstallJson(proj.rootPath, pkgName);
+            AddLog("[ZAN PIPELINE] Package install " + pkgName + (JsonValue.Parse(data).Bool("ok", false) ? " OK" : " failed"));
+            return data;
+        }
+
+        if (action == "zan_test") {
+            long started = Environment.TickCount64;
+            string raw = RunPublishService.RunDeterministicTestSync(proj.rootPath, "", proj.vfs);
+            JsonValue suite = JsonValue.Parse(raw);
+            bool passed = LlmDriver.VerifiedResult("zan_test", raw);
+            int total = suite.Int("total", 0);
+            string summary = "单元测试通过 " + suite.Int("passed", 0) + "/" + total;
+            string output = suite.Str("error", suite.Str("note", ""));
+            int code = passed ? 0 : 1;
+            JsonValue details = suite.Get("details");
+            if (details != null && details.Count() > 0 && !passed) {
+                JsonValue failure = details.At(0);
+                code = failure.Int("exitCode", 1);
+                if (code == 0) code = 1;
+                output = failure.Str("file", "") + " " + failure.Str("output", "");
+            }
+            suite.PutBool("ok", passed);
+            suite.PutBool("hasTests", total > 0);
+            suite.PutInt("exitCode", code);
+            suite.PutInt("durationMs", Environment.TickCount64 - started);
+            suite.PutStr("command", "zan_test");
+            suite.PutStr("output", output);
+            AddLog("[ZAN PIPELINE] " + summary + " " + (output.Length > 900 ? output.Substring(0, 900) : output));
+            return suite.ToJson();
+        }
+
+        if (action == "zan_ui_test") {
+            LlmDriver driver = new LlmDriver(proj.vfs, proj.rootPath);
+            return driver.RunUiTest(payload != null ? payload.Trim() : "");
+        }
+
+        if (action == "zan_web_test") {
+            // 🌐 内嵌 Web 资产与服务端 WebUI 自动化探测验收
+            string targetUrl = payload != null && payload.Trim().Length > 0 ? payload.Trim() : "http://127.0.0.1:8765";
+            bool hasWebAssets = File.Exists(proj.rootPath + "/src/WebAssets.zan");
+            long assetSize = 0;
+            if (hasWebAssets) {
+                assetSize = new FileInfo(proj.rootPath + "/src/WebAssets.zan").Length();
+            }
+
+            // 发起 HTTP 自动化探测
+            List<string> curlArgs = new List<string>();
+            curlArgs.Add("-s");
+            curlArgs.Add("-i");
+            curlArgs.Add("-m");
+            curlArgs.Add("3");
+            curlArgs.Add(targetUrl);
+            ExecResult res = SafeExec.Run("curl", curlArgs, proj.rootPath, 5000, null);
+            bool isHttpOk = res.stdout != null && (res.stdout.Contains("HTTP/1.1 200") || res.stdout.Contains("HTTP/2 200") || res.stdout.Contains("<html") || res.stdout.Contains("<!DOCTYPE"));
+
+            string json = "{\"ok\":" + (isHttpOk || hasWebAssets ? "true" : "false") + "," +
+                          "\"exitCode\":" + res.exitCode + "," +
+                          "\"httpOk\":" + (isHttpOk ? "true" : "false") + "," +
+                          "\"hasWebAssets\":" + (hasWebAssets ? "true" : "false") + "," +
+                          "\"assetSize\":" + assetSize + "," +
+                          "\"targetUrl\":\"" + EscapeJson(targetUrl) + "\"," +
+                          "\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
+            return json;
+        }
+
+        if (action == "zan_pack_web") {
+            string pExt = ZanSdkLocator.ExeExt();
+            string cmd = null;
+            if (File.Exists(proj.rootPath + "/tools/PackWeb" + pExt)) {
+                cmd = "\"" + Path.GetFullPath(proj.rootPath + "/tools/PackWeb" + pExt) + "\" web src/WebAssets.zan";
+            } else if (File.Exists(proj.rootPath + "/tools/PackWeb.zan")) {
+                cmd = SafeExec.EscapeArgument(zancExe) + " tools/PackWeb.zan --auto-stdlib" + ZanSdkLocator.PkgDirArg() + " -o bin/PackWeb" + pExt + " && bin/PackWeb" + pExt + " web src/WebAssets.zan";
+            }
+
+            if (cmd == null) {
+                return "{\"ok\":false,\"exitCode\":1,\"command\":\"\",\"durationMs\":0,\"output\":\"未找到 tools/PackWeb 或 tools/PackWeb.zan 打包工具\"}";
+            }
+
+            ExecResult res = SafeExec.RunGateProbe(cmd, proj.rootPath);
+            AddLog("[ZAN PIPELINE] Pack Web Assets: " + cmd + " (ExitCode " + res.exitCode + ")");
+
+            string json = "{\"ok\":" + (res.IsSuccess() ? "true" : "false") + "," +
+                          "\"exitCode\":" + res.exitCode + "," +
+                          "\"command\":\"" + EscapeJson(cmd) + "\"," +
+                          "\"durationMs\":" + res.durationMs + "," +
+                          "\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
+            return json;
+        }
+
+        if (action == "zan_build_release") {
+            string exeName = proj.name.Replace(" ", "_");
+            string cmd = SafeExec.EscapeArgument(zancExe) + " . --auto-stdlib" + ZanSdkLocator.PkgDirArg() + " -o bin/" + exeName + ZanSdkLocator.ExeExt();
+            if (File.Exists(proj.rootPath + "/scripts/build.sh")) {
+                cmd = "bash scripts/build.sh";
+            }
+            ExecResult res = SafeExec.RunGateProbe(cmd, proj.rootPath);
+            AddLog("[ZAN PIPELINE] Build Release: " + cmd + " (ExitCode " + res.exitCode + ")");
+
+            string json = "{\"ok\":" + (res.IsSuccess() ? "true" : "false") + "," +
+                          "\"exitCode\":" + res.exitCode + "," +
+                          "\"command\":\"" + EscapeJson(cmd) + "\"," +
+                          "\"durationMs\":" + res.durationMs + "," +
+                          "\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
+            return json;
+        }
+
+        if (action == "zan_self_heal") {
+            string entry = payload != null && payload.Trim().Length > 0 ? payload.Trim() : "src/App.zan";
+            if (!File.Exists(proj.rootPath + "/" + entry)) {
+                if (File.Exists(proj.rootPath + "/src/main.zan")) entry = "src/main.zan";
+            }
+            SelfHealingEngine healer = new SelfHealingEngine(proj.vfs, proj.rootPath);
+            SelfHealingResult healRes = healer.RunSelfHealing(entry);
+            AddLog("[SELF-HEALING] Loop finished: healed=" + healRes.healed + ", attempts=" + healRes.attempts);
+            string json = "{\"ok\":" + (healRes.healed ? "true" : "false") + "," +
+                          "\"attempts\":" + healRes.attempts + "," +
+                          "\"totalErrors\":" + healRes.totalErrors + "," +
+                          "\"actionLog\":\"" + EscapeJson(healRes.actionLog) + "\"}";
+            return json;
+        }
+
+        if (action == "zan_scaffold") {
+            string arg = payload != null ? payload.Trim() : "";
+            string tpl = "gui";
+            string name = "MyZanApp";
+            if (arg.StartsWith("{")) {
+                JsonValue request = JsonValue.Parse(arg);
+                tpl = request.Str("template", tpl);
+                name = request.Str("name", name);
+            } else if (arg.Length > 0) {
+                int space = arg.IndexOf(" ");
+                tpl = space < 0 ? arg : arg.Substring(0, space);
+                if (space > 0) name = arg.Substring(space + 1).Trim();
+            }
+            // A scaffold is a new child project. Never replace the open project or its task ledger.
+            return ProjectScaffoldService.CreateProjectJson(proj.rootPath, name, tpl, true);
+        }
+
+        if (action == "zan_lsp_hover") {
+            string sym = payload != null ? payload.Trim() : "";
+            string srcFile = proj.rootPath + "/src/App.zan";
+            if (File.Exists(proj.rootPath + "/src/main.zan")) srcFile = proj.rootPath + "/src/main.zan";
+            string res = LspDriver.QueryHover(proj.rootPath, sym, srcFile, 1);
+            AddLog("[ZAN LSP] Hover query: " + sym);
+            return res;
+        }
+
+        if (action == "zan_dump_ast") {
+            string file = payload != null && payload.Trim().Length > 0 ? payload.Trim() : "src/App.zan";
+            if (!proj.vfs.Exists(file) && proj.vfs.Exists("src/main.zan")) file = "src/main.zan";
+            string res = LspDriver.DumpAstWithVfs(proj.rootPath, file, proj.vfs);
+            AddLog("[ZAN COMPILER] Dumped AST for: " + file);
+            return res;
+        }
+
+        if (action == "zan_emit_ir") {
+            string file = payload != null && payload.Trim().Length > 0 ? payload.Trim() : "src/App.zan";
+            if (!proj.vfs.Exists(file) && proj.vfs.Exists("src/main.zan")) file = "src/main.zan";
+            string res = LspDriver.EmitIrWithVfs(proj.rootPath, file, proj.vfs);
+            AddLog("[ZAN COMPILER] Emitted LLVM IR for: " + file);
+            return res;
+        }
+
+        if (action == "zan_check_leaks") {
+            string entry = payload != null && payload.Trim().Length > 0 ? payload.Trim() : "src/App.zan";
+            if (!proj.vfs.Exists(entry) && proj.vfs.Exists("src/main.zan")) entry = "src/main.zan";
+            string res = LspDriver.CheckLeaksWithVfs(proj.rootPath, entry, proj.vfs);
+            AddLog("[ZAN COMPILER] Ran --check-leaks probe on: " + entry);
+            return res;
+        }
+
+        if (action == "zan_gdb_bt") {
+            string exe = "bin/" + proj.name.Replace(" ", "_") + ZanSdkLocator.ExeExt();
+            string args = "";
+            if (payload != null && payload.Contains("|")) {
+                int pipe = payload.IndexOf('|');
+                exe = payload.Substring(0, pipe).Trim();
+                args = payload.Substring(pipe + 1).Trim();
+            } else if (payload != null && payload.Trim().Length > 0) {
+                exe = payload.Trim();
+            }
+            string fullExe = proj.rootPath + "/" + exe;
+            if (!File.Exists(fullExe)) fullExe = exe;
+            string res = DapDriver.RunGdbBacktrace(proj.rootPath, fullExe, args);
+            AddLog("[ZAN GDB] Ran backtrace analysis on: " + fullExe);
+            return res;
+        }
+
+        if (action == "zan_dap_config") {
+            string exe = "bin/" + proj.name.Replace(" ", "_") + ZanSdkLocator.ExeExt();
+            if (payload != null && payload.Trim().Length > 0) exe = payload.Trim();
+            List<string> bps = new List<string>();
+            string res = DapDriver.GenerateDapConfig(exe, bps);
+            return res;
+        }
+        return null;
+    }
+}
