@@ -1,0 +1,670 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+
+public partial class AgentEngine {
+    private static string DraftError(string message) {
+        return "{\"ok\":false,\"executed\":false,\"finalized\":false,\"committed\":0,\"error\":\"" + EscapeJson(message) + "\"}";
+    }
+
+    // Preserve the original busy, pendingSave and review fields. A rejected
+    // command must not consume an input or create a chat turn.
+    private static string DraftReceipt(string raw, bool executed = false, int committed = 0, bool finalized = false, ExecResult result = null) {
+        JsonValue reply = JsonValue.Parse(raw);
+        if (reply == null || !reply.IsObject()) return DraftError("无法确认执行结果，请刷新核对");
+        if (!reply.Has("executed")) reply.PutBool("executed", executed);
+        if (!reply.Has("committed")) reply.PutInt("committed", committed);
+        if (!reply.Has("finalized")) reply.PutBool("finalized", finalized);
+        if (result != null && !reply.Has("exitCode")) reply.PutInt("exitCode", result.exitCode);
+        if (!reply.Bool("ok", false) && reply.Str("error", "") == "") reply.Set("error", JsonValue.NewStr("操作未完成，请核对执行日志"));
+        return reply.ToJson();
+    }
+
+    private static string DraftBlock(ProjectInstance proj, string session, int revision) {
+        SessionRecord current = proj.GetActiveSession();
+        if (projectMgr.GetActiveProject() != proj || current == null || session == "" || current.id != session || proj.activeSessionId != session)
+            return DraftError("工程或会话已切换，请刷新后重试");
+        if (revision < 0 || proj.vfs.draftRevision != revision) return DraftError("草稿已更新，请重新检查差异后再操作");
+        if (SafeExec.abortRequested) return DraftError("操作已停止");
+        if (proj.recheck.Busy()) return TaskRecheck.BusyReply();
+        return SafeExec.WorkspaceBlock(proj.rootPath);
+    }
+
+    private static string ReviewChanges(ProjectInstance proj, List<string> selected, bool save, string session, int revision) {
+        lock (SafeExec.vfsProbeLock) {
+            string blocked = DraftBlock(proj, session, revision);
+            if (blocked != "") return blocked;
+            if (selected != null) {
+                List<string> pending = proj.vfs.GetChangedPaths();
+                if (selected.Count == 0) return DraftError("请勾选文件");
+                foreach (string path in selected) {
+                    if (!pending.Contains(path)) return DraftError("待保存文件已变化，请刷新后重新选择");
+                }
+            }
+            CodeReviewer reviewer = new CodeReviewer();
+            ReviewReport report = reviewer.AuditVfsDirtyFiles(proj.vfs, selected);
+            if (save && !report.passed) return BlockedReview(report);
+            blocked = DraftBlock(proj, session, revision);
+            if (blocked != "") return blocked;
+            int committed = 0;
+            if (save && proj.vfs.HasPendingChanges()) {
+                committed = selected == null ? proj.vfs.CommitToDisk() : proj.vfs.CommitSelectedFiles(selected);
+            }
+            return "{\"ok\":true,\"committed\":" + committed + ",\"report\":" + report.ToJson() + "}";
+        }
+    }
+
+    private static string BlockedReview(ReviewReport report) {
+        AddLog("[REVIEW] 已保留草稿，拦截 " + report.blockCount + " 处问题");
+        return "{\"ok\":false,\"blocked\":true,\"error\":\"未保存，已保留草稿。请检查以下位置。\",\"report\":" + report.ToJson() + "}";
+    }
+
+    // VerifyTaskWithVfs restores the staged disk in finally. A failed gate
+    // never owns the user's undo stack. Do not take schedulerLock under the probe lock.
+    private static string VerifyDraft(ProjectInstance proj, int tid, string command, bool finalize, out ExecResult res, out int committed,
+        string session, int revision) {
+        res = null;
+        committed = 0;
+        TaskRecord task = proj.ledger.GetTask(tid);
+        int version = proj.ledger.Revision();
+        try {
+            lock (SafeExec.vfsProbeLock) {
+                string blocked = DraftBlock(proj, session, revision);
+                if (blocked != "") return blocked;
+                CodeReviewer reviewer = new CodeReviewer();
+                ReviewReport report = reviewer.AuditVfsDirtyFiles(proj.vfs);
+                if (!report.passed) return BlockedReview(report);
+                // Legacy numeric probes also serve as a preflight before a task exists.
+                if (task != null && report.warnCount > 0) proj.GetContext(tid).AddEntry("system", report.Summary(), "review_warnings");
+            }
+            if (task == null) return DraftError("任务不存在，请重新选择任务");
+            if (finalize && (task.review != "" || !proj.scheduler.AreDependenciesSatisfied(task)))
+                return DraftError("请先复核任务并完成前置依赖");
+            if (finalize && proj.document.Status(true).Length > 0) return DraftError("请先同步 TASKS.md，已保留草稿");
+            res = proj.scheduler.VerifyTaskWithVfs(tid, proj.vfs, command);
+            if (res.WorkspaceBlocked()) return res.stderr;
+            if (!res.IsSuccess()) {
+                if (proj.ledger.GetTask(tid) != task || proj.ledger.Revision() != version) return DraftError("任务已更新，请重新运行测试");
+                return "";
+            }
+            if (finalize && proj.document.Status(true).Length > 0) return DraftError("请先同步 TASKS.md，已保留草稿");
+            TaskEvidence proof = null;
+            lock (SafeExec.vfsProbeLock) {
+                string blocked = DraftBlock(proj, session, revision);
+                if (blocked != "") return blocked;
+                if (proj.ledger.GetTask(tid) != task || proj.ledger.Revision() != version)
+                    return DraftError("任务已更新，请重新运行测试");
+                if (!finalize) return "";
+                if (!proj.scheduler.CurrentDependencies(task)) return DraftError("前置任务的交付文件或验收已变化，请先复核");
+                proof = TaskEvidence.Capture(proj.vfs, "gate");
+                if (proj.vfs.HasPendingChanges()) committed = proj.vfs.CommitToDisk();
+            }
+            proj.scheduler.FinishManualTask(tid, proof);
+            if (task.state != 3 || task.evidence != proof || task.review != "") return DraftError("请核对文件和任务进度，完成状态未确认");
+            return "";
+        } catch (ProbeStageException ex) {
+            return DraftError(ex.Message);
+        } catch (Exception ex) {
+            return DraftError((committed > 0 ? "文件已保存，请核对任务进度 " : "审查、验证或写入失败 ") + ex.Message);
+        }
+    }
+
+    private static bool ProbeExecuted(ExecResult result) {
+        return result != null && (result.exitCode >= 0 || result.timedOut);
+    }
+
+    private static string ProbeFailure(ExecResult result) {
+        if (result == null) return "验证未启动";
+        if (result.timedOut) return "验证已停止或超时，草稿已保留";
+        if (result.exitCode < 0 && result.stderr != "") return result.stderr;
+        return "验证未通过 (ExitCode " + result.exitCode + ")，草稿已保留";
+    }
+
+    private static string RunManualProbe(ProjectInstance proj, int tid, int sid, bool finalize, string session, int revision) {
+        TaskRecord task = proj.ledger.GetTask(tid);
+        string command = task == null ? "" : ResolveDefaultProbe(proj, task);
+        ExecResult res = null;
+        int committed = 0;
+        string failure = VerifyDraft(proj, tid, command, finalize, out res, out committed, session, revision);
+        bool executed = ProbeExecuted(res);
+        if (failure != "" && !executed) return DraftReceipt(failure);
+        if (!executed) return DraftError(ProbeFailure(res));
+        bool pass = res.IsSuccess() && failure == "";
+        bool finished = pass && finalize;
+        JsonValue reply = failure == "" ? JsonValue.NewObject() : JsonValue.Parse(failure);
+        if (reply == null) return DraftError("无法确认验证结果，请刷新核对");
+        reply.Set("ok", JsonValue.NewBool(pass));
+        reply.Set("executed", JsonValue.NewBool(true));
+        reply.Set("committed", JsonValue.NewInt(committed));
+        reply.Set("finalized", JsonValue.NewBool(finished));
+        reply.PutInt("exitCode", res.exitCode);
+        if (!pass && failure == "") reply.PutStr("error", ProbeFailure(res));
+        if (sid > 0) {
+            reply.PutInt("stepId", sid);
+            reply.PutStr("status", pass ? "completed" : "failed");
+        }
+        string summary = pass ? (finished ? "门禁通过，已保存 " + committed + " 个文件并完成任务" : "门禁通过，仅验证，未提交") : reply.Str("error", "验证未通过");
+        try {
+            if (sid > 0 && failure == "" && task != null && proj.ledger.GetTask(tid) == task && (finished || task.state != 3)) {
+                proj.ledger.UpdateTaskStep(tid, sid, pass ? "completed" : "failed", summary);
+            }
+            if (finished) {
+                proj.verification.Check();
+                proj.SyncTasksToMarkdown(proj.rootPath);
+                string notice = proj.document.Status();
+                if (notice != "") reply.PutStr("warning", notice);
+            }
+            AppendWorkerContextEntry(proj, tid, pass ? "system" : "error", summary + "\n" + res.Summarize(), "ExitCode=" + res.exitCode);
+            AddLog("[GATE PROBE RESULT] Task #" + tid + " " + summary);
+        } catch (Exception ex) { reply.PutStr("warning", "请刷新核对任务进度和日志 " + ex.Message); }
+        return reply.ToJson();
+    }
+
+    // Reserve the operation, never the monitor itself, across a synchronous probe.
+    private static object draftAdmission = new object();
+    private static int draftUsers = 0;
+    private static bool draftExclusive = false;
+    private static bool manualRunning = false;
+
+    public static string DispatchAction(string action, string payload) {
+        bool single = action == "discard_dirty_file";
+        bool discard = single || action == "rollback_and_reset";
+        bool chatAction = action == "send_task_message";
+        string command = "";
+        JsonValue request = null;
+        if (discard || chatAction) {
+            // Only the outer chat envelope is JSON. Leave taskId|text and plain text intact.
+            string raw = payload == null ? "" : payload;
+            if (discard || raw.Trim().StartsWith("{")) {
+                if (chatAction) payload = raw.Trim();
+                try { request = JsonValue.Parse(raw); }
+                catch (Exception ex) { return DraftError("请求格式无效，请刷新后重试"); }
+                if (request == null || !request.IsObject()) return DraftError("请求格式无效，请刷新后重试");
+                if (chatAction) {
+                    discard = request.Str("message", "") == "/rollback";
+                    if (discard && (request.Has("skillId") || request.Has("debugSnapshot") || request.Bool("includeHistory", false) ||
+                        request.Str("attachmentName", "") != "")) return "{\"ok\":false,\"error\":\"请单独发送 /rollback\"}";
+                }
+            } else {
+                // Legacy chat accepted a bare command or a numeric task id followed by '|'.
+                int pipe = raw.IndexOf('|');
+                discard = raw == "/rollback";
+                if (pipe > 0 && raw.Substring(pipe + 1) == "/rollback") {
+                    discard = true;
+                    for (int i = 0; i < pipe; i++) {
+                        if (raw[i] < '0' || raw[i] > '9') { discard = false; break; }
+                    }
+                }
+            }
+            if (chatAction && !discard) {
+                int sep = raw.IndexOf('|');
+                string msg = request != null ? DraftString(request, "message") : (sep >= 0 ? raw.Substring(sep + 1) : raw);
+                if (request == null && sep >= 0 && (raw.StartsWith("/test") || raw.StartsWith("/commit") || raw.StartsWith("/check")))
+                    return DraftError("保存或测试命令不接受额外参数");
+                string text = msg.Trim();
+                if (text.StartsWith("/commit") || text.StartsWith("/check") || text.StartsWith("/test")) {
+                    if (text != msg || (text != "/commit" && text != "/check" && text != "/test" && text != "/test ui" &&
+                        text != "/test gui" && text != "/test web" && text != "/test webui")) return DraftError("请单独发送有效的保存或测试命令");
+                    if (request == null && sep >= 0 && LegacyId(raw.Substring(0, sep)) < 0) return DraftError("任务编号无效");
+                    command = text;
+                }
+            }
+        }
+        bool manual = command != "" || action == "execute_task_step" || action == "run_task_probe" || action == "commit_disk" ||
+            action == "commit_selected_files" || action == "review_changes" || action == "audit_vfs";
+        bool usesDraft = discard || chatAction || manual || action == "read_file_content" || action == "resolve_user_confirm" ||
+            action == "get_diff" || action == "recheck_task" || action == "sync_tasks_md" || action == "create_task" || action == "retry_task" ||
+            action == "plan_project_dag" || action == "apply_project_dag" || action == "plan_task_steps" ||
+            action == "create_checkpoint" || action == "restore_checkpoint" || action == "rollback_vfs" ||
+            action == "switch_project" || action == "add_project" || action == "remove_project" || action == "select_task" ||
+            action == "temporary_session" || action == "create_session" || action == "select_session" || action == "fork_session" ||
+            action == "forget_history" || action == "clear_history" || action == "delete_session" || action == "reset_context" ||
+            action == "tick_worker_pool" || action == "start_autopilot" || action == "toggle_auto_worker" ||
+            (action != null && action.StartsWith("zan_") && action != "zan_api");
+        if (!usesDraft) return DispatchCore(action, payload, null);
+        bool exclusive = manual || discard || action == "clear_history" || action == "delete_session" || action == "reset_context";
+        lock (draftAdmission) {
+            if (draftExclusive || (exclusive && draftUsers > 0)) return "{\"ok\":false,\"busy\":true,\"executed\":false,\"committed\":0,\"finalized\":false,\"error\":\"工程或草稿正在使用，请稍后重试\"}";
+            if (exclusive) draftExclusive = true;
+            else draftUsers++;
+        }
+        try {
+            if (discard) return DiscardDraft(action, request);
+            if (!manual) {
+                try { return DispatchCore(action, payload, request); }
+                catch (ProbeStageException ex) { return DraftError(ex.Message); }
+            }
+            ProjectInstance proj = projectMgr != null ? projectMgr.GetActiveProject() : null;
+            if (proj == null) return DraftError("没有活动工程");
+            string blocked = SafeExec.WorkspaceBlock(proj.rootPath);
+            if (blocked != "") return DraftReceipt(blocked);
+            if (proj.recheck.Busy()) return DraftReceipt(TaskRecheck.BusyReply());
+            if (autopilotDaemonRunning || WorkbenchRouter.IsWorkspaceBusy())
+                return DraftReceipt("{\"ok\":false,\"busy\":true,\"error\":\"任务正在进行，请稍后重试\"}");
+            lock (draftAdmission) {
+                manualRunning = true;
+                isTaskRunning = true;
+                SafeExec.abortRequested = false;
+            }
+            try { return ManualDraft(proj, action, payload == null ? "" : payload.Trim(), command, request); }
+            catch (ProbeStageException ex) { return DraftError(ex.Message); }
+            catch (Exception ex) { return DraftError("审查、验证或写入失败 " + ex.Message); }
+        } finally {
+            lock (draftAdmission) {
+                if (manual && manualRunning) {
+                    manualRunning = false;
+                    isTaskRunning = false;
+                }
+                if (exclusive) draftExclusive = false;
+                else draftUsers--;
+            }
+        }
+    }
+
+    private static int LegacyId(string raw) {
+        string text = raw.Trim();
+        if (text.StartsWith("T-") || text.StartsWith("t-")) text = text.Substring(2);
+        if (text.Length == 0) return -1;
+        for (int i = 0; i < text.Length; i++) if (text[i] < '0' || text[i] > '9') return -1;
+        int start = 0;
+        while (start + 1 < text.Length && text[start] == '0') start++;
+        text = text.Substring(start);
+        if (text.Length > 10) return -1;
+        int value = ParseInt(text, -1);
+        return value >= 0 && value.ToString() == text ? value : -1;
+    }
+
+    // Command envelopes are flat. JsonValue normalizes some integer spellings.
+    // Check all numeric tokens, including taskId and stepId, before narrowing.
+    private static bool DraftEnvelope(JsonValue request, string raw) {
+        if (request == null || !request.IsObject() || request.Count() > 16 || request.keys == null) return false;
+        List<string> seen = new List<string>();
+        foreach (string key in request.keys) {
+            if (seen.Contains(key)) return false;
+            seen.Add(key);
+        }
+        bool quoted = false;
+        int fields = 0;
+        for (int i = 1; i < raw.Length; i++) {
+            char c = raw[i];
+            if (quoted && c == '\\') { i++; continue; }
+            if (c == '"') { quoted = !quoted; continue; }
+            if (quoted) continue;
+            if (c == ':') fields++;
+            if (c == '{' || c == '[' || c == '-' || c == '+' || c == '.') return false;
+            if (c >= '0' && c <= '9') {
+                if (c == '0' && i + 1 < raw.Length && raw[i+1] >= '0' && raw[i+1] <= '9') return false;
+                while (i + 1 < raw.Length && raw[i+1] >= '0' && raw[i+1] <= '9') i++;
+                if (i + 1 < raw.Length && (raw[i+1] == 'e' || raw[i+1] == 'E')) return false;
+            }
+        }
+        return !quoted && fields == seen.Count;
+    }
+
+    private static string ManualDraft(ProjectInstance proj, string action, string raw, string command, JsonValue request) {
+        string invalid = DraftError("请求格式或版本无效，请刷新后重试");
+        string session = proj.activeSessionId;
+        int revision = proj.vfs.draftRevision;
+        bool chat = command != "";
+        bool probe = action == "run_task_probe";
+        bool step = action == "execute_task_step";
+        bool partial = action == "commit_selected_files" || (action == "review_changes" && raw != "");
+        if (!chat && raw.StartsWith("{")) request = JsonValue.Parse(raw);
+        if (request != null) {
+            if (!DraftEnvelope(request, raw)) return invalid;
+            if (DraftString(request, "projectId") != proj.id) return DraftError("工程已切换，请刷新后重试");
+            if (chat || probe || step || request.Has("sessionId")) {
+                if (DraftString(request, "sessionId") != session) return DraftError("会话已切换，请刷新后重试");
+            }
+            revision = DraftNumber(request, "revision");
+            if (revision < 0) return invalid;
+            if (chat) {
+                foreach (string key in request.keys) {
+                    if (key == "message" || key == "projectId" || key == "sessionId" || key == "revision") continue;
+                    if (key == "taskId" && DraftNumber(request, key) >= 0) continue;
+                    JsonValue field = request.Get(key);
+                    if (field == null || !field.IsString()) return invalid;
+                    if (key == "persona" || key == "devModel" || key == "visionModel") continue;
+                    if ((key == "attachmentName" || key == "attachmentType" || key == "attachmentData") && field.AsString("") == "") continue;
+                    return DraftError("请单独发送保存或测试命令，不要携带附件、引用或技能");
+                }
+            } else if (probe || step) {
+                if (request.Count() != 5) return invalid;
+            } else {
+                int fields = partial ? 3 : 2;
+                if (request.Has("sessionId")) fields++;
+                if (request.Count() != fields) return invalid;
+                if (partial) raw = DraftString(request, "paths");
+            }
+        } else if (!chat && (raw.StartsWith("{") || raw.StartsWith("[") || raw.StartsWith("\"") ||
+            (!probe && !step && !partial && raw != ""))) return invalid;
+        // Saves and probes have their own locked admission immediately before review.
+        if (step || (chat && command != "/commit")) {
+            string blocked = "";
+            lock (SafeExec.vfsProbeLock) { blocked = DraftBlock(proj, session, revision); }
+            if (blocked != "") return DraftReceipt(blocked);
+        }
+        if (step || probe || command == "/test") {
+            int tid = activeTaskId;
+            int sid = 0;
+            bool finalize = probe;
+            if (request != null) {
+                if (!chat || request.Has("taskId")) tid = DraftNumber(request, "taskId");
+                if (tid != activeTaskId) return DraftError("任务已切换，请重新选择任务");
+                SessionRecord active = proj.GetActiveSession();
+                if (active == null || active.taskId != tid) return DraftError("当前会话与任务不匹配，请重新选择任务");
+                if (probe) {
+                    JsonValue flag = request.Get("finalize");
+                    if (flag == null || !flag.IsBool()) return invalid;
+                    finalize = request.Bool("finalize", false);
+                }
+                if (step) sid = DraftNumber(request, "stepId");
+            } else if (step) {
+                char separator = raw.Contains("|") ? '|' : ':';
+                List<string> ids = raw.Split(separator);
+                if (ids.Count != 2) return invalid;
+                tid = LegacyId(ids[0]);
+                sid = LegacyId(ids[1]);
+            } else if (probe) tid = LegacyId(raw);
+            else {
+                SessionRecord active = proj.GetActiveSession();
+                if (active != null) tid = active.taskId;
+                else if (raw.IndexOf('|') > 0) tid = LegacyId(raw.Substring(0, raw.IndexOf('|')));
+            }
+            TaskRecord task = proj.ledger.GetTask(tid);
+            if (chat && (tid <= 0 || task == null))
+                return DraftReceipt("{\"ok\":false,\"status\":\"PROBE_DONE\",\"exitCode\":-1,\"error\":\"没有可验证的任务，请先选择任务\"}");
+            if (tid <= 0 || (step && sid <= 0)) return invalid;
+            if (task == null && (!probe || request != null)) return DraftError("任务不存在，请重新选择任务");
+            if (step) {
+                if (task == null || task.state == 3 || task.review != "") return DraftError("请先复核或重新排队，再执行任务步骤");
+                return ExecuteStep(proj, task, sid, session, revision);
+            }
+            if (probe) return RunManualProbe(proj, tid, 0, finalize, session, revision);
+            return ChatVerification(proj, command, session, revision, task);
+        }
+        if (chat && command != "/commit") return ChatVerification(proj, command, session, revision, null);
+        List<string> paths = null;
+        if (partial) {
+            if (raw == "" || raw.StartsWith("|") || raw.EndsWith("|") || raw.Contains("||")) return invalid;
+            paths = new List<string>();
+            foreach (string item in raw.Split('|')) {
+                string path = proj.vfs.NormalizePath(item);
+                if (path == "" || path.StartsWith("/") || path.Contains(":") || ("/" + path + "/").Contains("/../") ||
+                    (request != null && path != item) || paths.Contains(path)) return invalid;
+                paths.Add(path);
+            }
+        }
+        bool save = chat || action == "commit_disk" || action == "commit_selected_files";
+        TaskContext ctx = chat ? proj.GetSessionContext(session) : null;
+        string result = ReviewChanges(proj, paths, save, session, revision);
+        JsonValue reply = JsonValue.Parse(result);
+        if (reply == null || !reply.Bool("ok", false)) return DraftReceipt(result);
+        int count = reply.Int("committed", 0);
+        if (chat) reply.PutStr("status", "COMMIT_DONE");
+        try {
+            if (chat) {
+                ctx.AddEntry("user", command, "");
+                ctx.AddEntry("agent", "审查通过，已保存 " + count + " 个文件。", "MemVfs");
+            } else if (count > 0) proj.GetContext(activeTaskId).AddEntry("system", "提交前审查通过，已保存 " + count + " 个文件。", "CodeReviewer");
+        } catch (Exception ex) { reply.PutStr("warning", "请核对会话记录 " + ex.Message); }
+        return DraftReceipt(reply.ToJson(), true, count, save);
+    }
+
+    private static string ChatVerification(ProjectInstance proj, string command, string session, int revision, TaskRecord task) {
+        TaskContext ctx = proj.GetSessionContext(session);
+        ExecResult res = null;
+        string status = "PROBE_DONE";
+        string tool = "SafeExec";
+        string summary = "";
+        bool pass = false;
+        JsonValue reply = JsonValue.NewObject();
+        if (command == "/check" || command == "/test") {
+            if (command == "/check") {
+                status = "CHECK_DONE";
+                tool = "zan_check";
+                string target = Directory.Exists(proj.rootPath + "/src") ? "src" : (File.Exists(proj.rootPath + "/src/main.zan") ? "src/main.zan" : "src/App.zan");
+                string cmd = SafeExec.EscapeArgument(ResolveZancPath()) + " " + SafeExec.EscapeArgument(target) + " --check-only --auto-stdlib --package-project " + SafeExec.EscapeArgument(proj.rootPath) + ZanSdkLocator.PkgDirArg();
+                res = SafeExec.RunGateProbeWithVfs(cmd, proj.rootPath, proj.vfs);
+            } else {
+                if (task == null) return DraftError("请先选择任务");
+                res = proj.scheduler.VerifyTaskWithVfs(task.id, proj.vfs, ResolveDefaultProbe(proj, task));
+            }
+            if (res.WorkspaceBlocked()) return DraftReceipt(res.stderr);
+            if (!ProbeExecuted(res)) return DraftError(ProbeFailure(res));
+            pass = res.IsSuccess();
+            summary = (command == "/check" ? "### Zan 语法与类型极速快检" : "### 客观测试门禁探针") + "\n\n```text\n" + res.Summarize() + "\n```";
+            if (!pass) reply.PutStr("error", ProbeFailure(res));
+        } else {
+            bool ui = command == "/test ui" || command == "/test gui";
+            tool = ui ? "zan_ui_test" : "zan_web_test";
+            status = ui ? "UI_TEST_DONE" : "WEB_TEST_DONE";
+            // Already admitted. Re-entering DispatchAction would collide with our own reservation.
+            string raw = DispatchCore(tool, "", null);
+            JsonValue test = JsonValue.Parse(raw);
+            if (test == null || !test.IsObject()) return DraftError("无法确认验证结果，请刷新核对");
+            if (test.Bool("busy", false) || test.Bool("pendingSave", false)) return DraftReceipt(raw);
+            pass = test.Bool("ok", false) && (!test.Has("exitCode") || test.Int("exitCode", -1) == 0);
+            if (test.Has("exitCode")) reply.PutInt("exitCode", test.Int("exitCode", -1));
+            if (test.Has("stage")) reply.PutStr("stage", test.Str("stage", ""));
+            if (!pass) reply.PutStr("error", test.Str("error", "验证未通过，请查看会话日志"));
+            summary = (ui ? "### Zan 原生 GUI 无头验收结果 (UiDriver)" : "### Zan Web/内嵌 WebUI 自动化探测结果") + "\n\n```json\n" + raw + "\n```";
+        }
+        string changed = DraftBlock(proj, session, revision);
+        if (pass && changed != "") {
+            pass = false;
+            reply.PutStr("error", "工程、会话或草稿已变化，请重新验证");
+        }
+        reply.PutBool("ok", pass);
+        reply.PutStr("status", status);
+        try {
+            ctx.AddEntry("user", command, "");
+            ctx.AddEntry(pass ? "agent" : "error", summary, tool);
+            AddLog("[SLASH " + command + "] " + (pass ? "PASS" : "FAIL"));
+        } catch (Exception ex) { reply.PutStr("warning", "请核对会话记录 " + ex.Message); }
+        return DraftReceipt(reply.ToJson(), true, 0, false, res);
+    }
+
+    private static string ExecuteStep(ProjectInstance proj, TaskRecord task, int sid, string session, int revision) {
+        int tid = task.id;
+        TaskStep step = null;
+        for (int i = 0; i < task.steps.Count; i++) {
+            if (task.steps[i].stepId == sid) {
+                step = task.steps[i];
+                break;
+            }
+        }
+
+        if (step == null) return DraftError("Step not found");
+
+        if (step.actionType == "commit") return RunManualProbe(proj, tid, sid, true, session, revision);
+        if (step.actionType != "explore" && step.actionType != "verify" && step.actionType != "patch") return DraftError("未知任务步骤");
+        TaskContext ctx = proj.GetContext(tid);
+        AddLog("[STEP EXEC] Executing Task #" + tid + " Step #" + sid + " [" + step.title + "]");
+        ctx.AddEntry("system", "启动单步攻坚: [Step #" + sid + "] " + step.title + " (类型: " + step.actionType + ")", "");
+
+        if (step.actionType == "explore") {
+            string f = step.targetFile.Length > 0 ? step.targetFile : "src/App.zan";
+            string content = null;
+            string blocked = SafeExec.Preview(proj.vfs, f, out content);
+            if (blocked.Length > 0) return DraftReceipt(blocked);
+            if (content == null) content = "// (文件在工作区中暂未创建或为空: " + f + ")";
+            string excerpt = content.Length > 800 ? (content.Substring(0, 800) + "\n... [截断]") : content;
+            ctx.AddEntry("tool", "{\"tool\":\"mem_read\",\"target\":\"" + EscapeJson(f) + "\",\"content\":\"" + EscapeJson(excerpt) + "\"}", "mem_read");
+            proj.ledger.UpdateTaskState(tid, 2, 25, 1);
+            proj.ledger.UpdateTaskStep(tid, sid, "completed", "已完成源码与契约检索 (" + f + ")");
+            ctx.AddEntry("agent", "已完成 Step #" + sid + " 契约分析与上下文检索。目标文件 `" + f + "` 结构已就绪。", "");
+            return DraftReceipt("{\"ok\":true,\"status\":\"completed\",\"stepId\":" + sid + "}", true);
+        } else if (step.actionType == "verify") {
+            int version = proj.ledger.Revision();
+            string probe = ResolveDefaultProbe(proj, task);
+            ExecResult res = SafeExec.RunGateProbeWithVfs(probe, proj.rootPath, proj.vfs);
+            if (res.WorkspaceBlocked()) return DraftReceipt(res.stderr);
+            if (!ProbeExecuted(res)) return DraftError(ProbeFailure(res));
+            string changed = DraftBlock(proj, session, revision);
+            if (changed != "" || proj.ledger.GetTask(tid) != task || proj.ledger.Revision() != version || task.review != "")
+                return DraftReceipt("{\"ok\":false,\"error\":\"任务或草稿已变化，请重新验证\"}", true, 0, false, res);
+            ctx.AddEntry("tool", "{\"tool\":\"safe_exec\",\"command\":\"" + EscapeJson(probe) + "\",\"exitCode\":" + res.exitCode + ",\"output\":\"" + EscapeJson(res.Summarize()) + "\"}", "safe_exec");
+            if (res.IsSuccess()) {
+                proj.ledger.UpdateTaskState(tid, 2, 50, 1);
+                proj.ledger.UpdateTaskStep(tid, sid, "completed", "门禁探针通过 (ExitCode 0)");
+                ctx.AddEntry("agent", "门禁探针通过，客观验证正常 (ExitCode 0)。", "");
+                return DraftReceipt("{\"ok\":true,\"status\":\"completed\",\"stepId\":" + sid + "}", true, 0, false, res);
+            } else {
+                proj.ledger.UpdateTaskStep(tid, sid, "failed", "门禁探针未通过 (ExitCode " + res.exitCode + ")");
+                ctx.AddEntry("error", "门禁探针未通过 (ExitCode " + res.exitCode + "):\n" + res.Summarize(), "");
+                return DraftReceipt("{\"ok\":false,\"status\":\"failed\",\"stepId\":" + sid + ",\"exitCode\":" + res.exitCode + ",\"error\":\"门禁探针校验失败\"}", true, 0, false, res);
+            }
+        } else {
+            if (llmDriver == null || !llmDriver.HasApiKey()) {
+                ctx.AddEntry("error", "执行 Step #" + sid + " 失败: 未配置大模型 API Key，系统拒绝伪造虚假代码。请在模型配置中填入有效密钥。", "");
+                return DraftError("未配置 API Key，无法生成真实代码补丁");
+            }
+            string f = step.targetFile.Length > 0 ? step.targetFile : "src/App.zan";
+            string repoDigest = proj.repoMap.GenerateTargetedDigest(f, 80);
+            string sysPrompt = llmDriver.BuildSystemPrompt(task.title, proj.scheduler.ResolvePrimaryScope(task)) + "\n\n[WORKSPACE REPOMAP]\n" + repoDigest;
+            string prompt = task.requirements + "\n请执行任务 #" + tid + " 的单步攻坚 [Step #" + sid + "]: " + step.title + "\n目标文件: " + f + "\n请使用 chunk_patch 对其进行精准代码置换并确保通过编译。";
+            string llmResp = llmDriver.RunAutonomousLoop(ctx, sysPrompt, prompt, 12, task.probeCommand);
+            if (llmResp == null || llmResp.StartsWith("ERROR:") || llmResp.StartsWith("API ERROR:") || llmResp.StartsWith("【挂起等待用户确认】")) {
+                proj.ledger.UpdateTaskStep(tid, sid, "failed", "LLM 生成失败: " + (llmResp != null ? llmResp : "空响应"));
+                ctx.AddEntry("error", "执行 Step #" + sid + " 失败: " + llmResp, "");
+                return DraftReceipt("{\"ok\":false,\"status\":\"failed\",\"stepId\":" + sid + ",\"error\":\"" + EscapeJson(llmResp != null ? llmResp : "空响应") + "\"}", true);
+            }
+            proj.ledger.UpdateTaskState(tid, 2, 75, 1);
+            proj.ledger.UpdateTaskStep(tid, sid, "completed", "已通过 LLM 自主循环生成代码补丁");
+            return DraftReceipt("{\"ok\":true,\"status\":\"completed\",\"stepId\":" + sid + ",\"output\":\"" + EscapeJson(llmResp) + "\"}", true);
+        }
+    }
+
+    private static int DraftNumber(JsonValue request, string name) {
+        JsonValue value = request.Get(name);
+        // The SDK keeps oversized integers, fractions and exponents as raw
+        // tokens. Only narrow a parsed integer after checking its full value.
+        if (value == null || !value.IsInt() || !value.numIsInt) return -1;
+        long number = value.AsLong(-1);
+        return number >= 0 && number <= int.MaxValue ? (int)number : -1;
+    }
+
+    private static string DraftString(JsonValue request, string name) {
+        JsonValue value = request.Get(name);
+        return value != null && value.IsString() ? value.AsString("") : "";
+    }
+
+    // After validating the flat clear request, total is its only number.
+    // The JSON decoder normalizes leading zeros, so check its spelling too.
+    private static bool MatchesTotalToken(string payload, int total) {
+        bool quoted = false;
+        for (int i = 0; i < payload.Length; i++) {
+            if (quoted && payload[i] == '\\') { i++; continue; }
+            if (payload[i] == '"') { quoted = !quoted; continue; }
+            if (quoted) continue;
+            if (payload[i] == '-') return false;
+            if (payload[i] < '0' || payload[i] > '9') continue;
+            int start = i;
+            while (i < payload.Length && payload[i] >= '0' && payload[i] <= '9') i++;
+            return payload.Substring(start, i - start) == total.ToString();
+        }
+        return false;
+    }
+
+    // Legacy clear: project|activeSession. Legacy delete: exact session id.
+    // JSON always requires a complete confirmation for the requested action.
+    private static string HistoryAction(ProjectInstance proj, bool remove, string payload) {
+        string invalid = "{\"ok\":false,\"error\":\"会话请求无效，请刷新后重新确认\"}";
+        string raw = payload == null ? "" : payload.Trim();
+        string id = proj.activeSessionId;
+        string version = "";
+        int total = -1;
+        if (raw.StartsWith("{")) {
+            try {
+                JsonValue req = JsonValue.Parse(payload);
+                if (req == null || !req.IsObject() || req.Count() != (remove ? 3 : 4)) return invalid;
+                if (DraftString(req, "projectId") != proj.id) return "{\"ok\":false,\"error\":\"工程已切换，请重新确认\"}";
+                id = DraftString(req, "sessionId");
+                version = DraftString(req, remove ? "deleteVersion" : "historyVersion");
+                if (id == "" || version.Trim() == "") return invalid;
+                if (!remove) {
+                    total = DraftNumber(req, "total");
+                    if (total < 0 || !MatchesTotalToken(payload, total)) return invalid;
+                }
+            } catch (Exception ex) { return invalid; }
+        } else if (remove) {
+            if (!raw.StartsWith("sess_")) return invalid;
+            id = raw;
+        } else if (payload != proj.id + "|" + id) {
+            return "{\"ok\":false,\"error\":\"工程或会话已切换，请重新确认\"}";
+        }
+        if (projectMgr.GetActiveProject() != proj) return "{\"ok\":false,\"error\":\"工程已切换，请重新确认\"}";
+        bool active = id == proj.activeSessionId;
+        string error = remove ? proj.DeleteHistory(id, version) : proj.ClearConfirmedHistory(id, version, total);
+        if (error != "") return "{\"ok\":false,\"error\":\"" + EscapeJson(error) + "\"}";
+        if (active && llmDriver != null) llmDriver.ResetReadState();
+        if (remove) AddLog("[SESSION] Removed session: " + id + " (success)");
+        return "{\"ok\":true}";
+    }
+
+    private static string DiscardBlock(ProjectInstance proj, string action, string session, int revision) {
+        SessionRecord active = proj.GetActiveSession();
+        if (projectMgr.GetActiveProject() != proj || session == "" || session != proj.activeSessionId || active == null || active.id != session)
+            return "{\"ok\":false,\"error\":\"工程或会话已切换，请重新确认\"}";
+        if (revision != proj.vfs.draftRevision) return "{\"ok\":false,\"error\":\"草稿已更新，请重新确认\"}";
+        if (proj.recheck.Blocks(action)) return TaskRecheck.BusyReply();
+        if (autopilotDaemonRunning || WorkbenchRouter.IsWorkspaceBusy())
+            return "{\"ok\":false,\"busy\":true,\"error\":\"任务正在进行，请稍后重试\"}";
+        return SafeExec.WorkspaceBlock(proj.rootPath);
+    }
+
+    private static string DiscardDraft(string action, JsonValue request) {
+        ProjectInstance proj = projectMgr != null ? projectMgr.GetActiveProject() : null;
+        if (proj == null) return "{\"ok\":false,\"error\":\"没有活动工程\"}";
+        bool single = action == "discard_dirty_file";
+        bool slash = action == "send_task_message";
+        string session = proj.activeSessionId;
+        int revision = proj.vfs.draftRevision;
+        string version = "";
+        int total = -1;
+        string path = "";
+        string invalid = "{\"ok\":false,\"error\":\"放弃请求无效，请刷新后重新确认\"}";
+        try {
+            // Direct actions always require the entire confirmation. Old chat
+            // envelopes supplied project/session only, never a partial fingerprint.
+            if (!slash && (request == null || request.Count() != (single ? 4 : 5))) return invalid;
+            if (request != null) {
+                if (DraftString(request, "projectId") != proj.id || DraftString(request, "sessionId") != session)
+                    return "{\"ok\":false,\"error\":\"工程或会话已切换，请重新确认\"}";
+                if (!slash || request.Has("revision") || request.Has("historyVersion") || request.Has("total")) {
+                    revision = DraftNumber(request, "revision");
+                    if (revision < 0) return invalid;
+                    if (!single) {
+                        version = DraftString(request, "historyVersion");
+                        total = DraftNumber(request, "total");
+                        if (version == "" || total < 0) return invalid;
+                    }
+                }
+                if (single) {
+                    path = DraftString(request, "path");
+                    if (path == "" || path != proj.vfs.NormalizePath(path)) return invalid;
+                }
+            }
+            string blocked = DiscardBlock(proj, action, session, revision);
+            if (blocked != "") return blocked;
+            lock (SafeExec.vfsProbeLock) {
+                blocked = DiscardBlock(proj, action, session, revision);
+                if (blocked != "") return blocked;
+                if (single) {
+                    if (!proj.vfs.DiscardDirtyFile(path)) return "{\"ok\":false,\"error\":\"文件已不在草稿中，请刷新后重试\"}";
+                } else {
+                    string error = proj.ClearConfirmedHistory(session, version, total);
+                    if (error != "") return "{\"ok\":false,\"error\":\"" + EscapeJson(error) + "\"}";
+                    proj.vfs.DiscardAllDrafts();
+                    if (llmDriver != null) llmDriver.ResetReadState();
+                }
+            }
+        } catch (Exception ex) { return "{\"ok\":false,\"error\":\"放弃失败，请核对会话和草稿后重试\"}"; }
+        return slash ? "{\"ok\":true,\"status\":\"ROLLBACK_DONE\"}" : "{\"ok\":true}";
+    }
+
+}
