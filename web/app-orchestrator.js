@@ -1,0 +1,596 @@
+/**
+ * ZanOrchestrator — Cross-Repo Orchestration, Git Status & Local MCP Tool Panel.
+ * Wires the Workbench UI modal (#modalOrchestrator) to backend `orch_*` RPCs:
+ *   orch_status, orch_tick, orch_run, orch_git,
+ *   orch_mcp_list, orch_mcp_tools, orch_mcp_call,
+ *   orch_plan_status, orch_plan_add, orch_plan_state, orch_plan_clear.
+ */
+(function (global) {
+  "use strict";
+
+  const state = {
+    activeTab: "repos",
+    lastStatus: null,
+    selectedMcpServer: "",
+    mcpToolsCache: new Map(),
+    busy: false
+  };
+
+  function $(id) {
+    return typeof document !== "undefined" && document.getElementById
+      ? document.getElementById(id)
+      : null;
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function toast(message, type) {
+    if (typeof global.showToast === "function") {
+      global.showToast(message, type);
+    }
+  }
+
+  async function invokeOrch(action, payloadObj) {
+    const payload = payloadObj === undefined || payloadObj === null
+      ? ""
+      : (typeof payloadObj === "string" ? payloadObj : JSON.stringify(payloadObj));
+    const param = payload ? (action + ":" + payload) : action;
+    let raw;
+    if (global.zan && typeof global.zan.invoke === "function") {
+      raw = await global.zan.invoke("dispatchAction", param);
+    } else if (typeof global.callNative === "function") {
+      raw = await global.callNative("dispatchAction", param);
+    } else {
+      throw new Error("未检测到原生桥接通道 (zan.invoke)");
+    }
+    if (typeof raw === "string") {
+      try {
+        return JSON.parse(raw);
+      } catch (_) {
+        return { ok: false, error: raw };
+      }
+    }
+    return raw || { ok: false, error: "空响应" };
+  }
+
+  function setStatusHint(text, isError) {
+    const el = $("orchStatusHint");
+    if (!el) return;
+    el.textContent = text || "";
+    el.style.color = isError ? "var(--red)" : "var(--text-muted)";
+  }
+
+  function setOutput(title, text) {
+    const box = $("orchOutputBox");
+    const head = $("orchOutputTitle");
+    const pre = $("orchOutputPre");
+    if (!box || !pre) return;
+    box.style.display = "block";
+    if (head) head.textContent = title || "执行输出";
+    pre.textContent = text == null ? "" : String(text);
+  }
+
+  function stateBadgeStyle(nodeState) {
+    const st = String(nodeState || "PENDING").toUpperCase();
+    if (st === "COMPLETED") return "background: rgba(63,185,80,0.16); color: var(--green);";
+    if (st === "RUNNING") return "background: rgba(210,153,34,0.18); color: var(--amber);";
+    if (st === "READY") return "background: rgba(88,166,255,0.16); color: var(--accent);";
+    if (st === "FAILED" || st === "BLOCKED") return "background: rgba(248,81,73,0.16); color: var(--red);";
+    return "background: var(--border-subtle); color: var(--text-muted);";
+  }
+
+  function switchTab(tabName) {
+    state.activeTab = tabName || "repos";
+    const tabs = document.querySelectorAll ? document.querySelectorAll("[data-orch-tab]") : [];
+    tabs.forEach(btn => {
+      const active = btn.dataset && btn.dataset.orchTab === state.activeTab;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    const panes = {
+      repos: $("orchPaneRepos"),
+      plan: $("orchPanePlan"),
+      mcp: $("orchPaneMcp")
+    };
+    Object.keys(panes).forEach(key => {
+      if (panes[key]) panes[key].style.display = key === state.activeTab ? "flex" : "none";
+    });
+  }
+
+  function renderSummary(data) {
+    const strip = $("orchSummaryStrip");
+    if (!strip || !data) return;
+    const plan = data.plan || {};
+    const mcpCount = Array.isArray(data.mcpServers) ? data.mcpServers.length : 0;
+    const availMcp = Array.isArray(data.mcpServers)
+      ? data.mcpServers.filter(s => s && s.available).length
+      : 0;
+    strip.innerHTML = [
+      `<span class="meta-badge badge-blue font-mono">仓库: ${Number(data.repoCount || 0)}</span>`,
+      `<span class="meta-badge font-mono" style="${Number(data.dirtyGitRepos || 0) > 0 ? "color: var(--amber);" : "color: var(--green);"}">Git 变更仓: ${Number(data.dirtyGitRepos || 0)}</span>`,
+      `<span class="meta-badge font-mono">待办任务: ${Number(data.readyTasks || 0)} / ${Number(data.totalTasks || 0)}</span>`,
+      `<span class="meta-badge font-mono">DAG 节点: ${Number(plan.completedNodes || 0)} / ${Number(plan.totalNodes || 0)} (就绪 ${Number(plan.readyCount || 0)})</span>`,
+      `<span class="meta-badge font-mono">MCP 服务: ${availMcp} / ${mcpCount}</span>`
+    ].join("");
+  }
+
+  function renderRepos(data) {
+    const list = $("orchReposList");
+    const repoSelect = $("orchNodeRepoId");
+    if (!list) return;
+    const repos = Array.isArray(data && data.repos) ? data.repos : [];
+
+    if (repoSelect) {
+      const prev = repoSelect.value;
+      repoSelect.innerHTML = repos.length
+        ? repos.map(r => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)} (${escapeHtml(r.id)})</option>`).join("")
+        : `<option value="">暂无已挂载仓库</option>`;
+      if (prev && repos.some(r => r.id === prev)) repoSelect.value = prev;
+    }
+
+    if (!repos.length) {
+      list.innerHTML = `<div class="drawer-empty">尚未挂载工程目录，请先在左上角「工程」下拉面板挂载目录。</div>`;
+      return;
+    }
+
+    list.innerHTML = repos.map(repo => {
+      const g = repo.git || {};
+      const isRepo = !!g.isRepo;
+      const dirty = !!g.dirty;
+      const branch = g.branch || "-";
+      const head = g.head || "-";
+      const aheadBehind = (g.ahead || g.behind) ? ` ↑${g.ahead || 0} ↓${g.behind || 0}` : "";
+      const gitBadge = !isRepo
+        ? `<span class="meta-badge font-mono">非 Git 目录</span>`
+        : dirty
+          ? `<span class="meta-badge font-mono" style="background: rgba(210,153,34,0.16); color: var(--amber);">脏工作区 (+${Number(g.staged || 0)}S / ${Number(g.unstaged || 0)}M / ${Number(g.untracked || 0)}U)</span>`
+          : `<span class="meta-badge badge-green font-mono">工作区整洁</span>`;
+      const changed = Array.isArray(g.changedFiles) ? g.changedFiles : [];
+      const changedPreview = changed.length
+        ? `<div class="font-mono" style="margin-top: 6px; font-size: 11px; color: var(--text-muted); white-space: pre-wrap;">变更文件: ${escapeHtml(changed.slice(0, 8).join(", "))}${changed.length > 8 ? ` 等共 ${changed.length} 个` : ""}</div>`
+        : "";
+      return `
+        <div style="border: 1px solid var(--border-subtle); border-radius: 6px; padding: 10px 12px; background: var(--bg-panel-tint);">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <strong style="font-size: 13px; color: var(--text-primary);">${escapeHtml(repo.name || repo.id)}</strong>
+              ${repo.active ? `<span class="meta-badge badge-blue">当前活跃</span>` : ""}
+              ${gitBadge}
+              <span class="meta-badge font-mono">${escapeHtml(branch)}@${escapeHtml(head)}${escapeHtml(aheadBehind)}</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <button type="button" class="btn btn-xs btn-outline font-mono" data-orch-git="diff" data-repo-id="${escapeHtml(repo.id)}">Git Diff</button>
+              <button type="button" class="btn btn-xs btn-outline font-mono" data-orch-git="log" data-repo-id="${escapeHtml(repo.id)}">Git Log</button>
+            </div>
+          </div>
+          <div class="font-mono" style="font-size: 11px; color: var(--text-muted); margin-top: 4px; word-break: break-all;">${escapeHtml(repo.rootPath || "")}</div>
+          <div style="display: flex; gap: 12px; margin-top: 6px; font-size: 11px; color: var(--text-secondary);">
+            <span>任务: ${Number(repo.completedTasks || 0)}/${Number(repo.totalTasks || 0)} (就绪 ${Number(repo.readyTasks || 0)})</span>
+            <span>VFS 草稿: ${Number(repo.vfsDirtyFiles || 0)}</span>
+          </div>
+          ${changedPreview}
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderPlan(data) {
+    const wavesBox = $("orchPlanWaves");
+    const nodesBox = $("orchPlanNodes");
+    if (!wavesBox || !nodesBox) return;
+    const plan = (data && data.plan) ? data.plan : {};
+    const waves = Array.isArray(plan.waves) ? plan.waves : [];
+    const nodes = Array.isArray(plan.nodes) ? plan.nodes : [];
+
+    if (!waves.length) {
+      wavesBox.innerHTML = `<span style="font-size: 11px; color: var(--text-muted);">暂无波次拓扑（添加跨仓节点后自动按依赖分层）</span>`;
+    } else {
+      wavesBox.innerHTML = waves.map((waveIds, idx) => {
+        const items = Array.isArray(waveIds) ? waveIds : [];
+        return `<span class="meta-badge font-mono" style="background: var(--bg-panel-tint); border: 1px solid var(--border-subtle);">Wave ${idx + 1}: ${escapeHtml(items.join(", "))}</span>`;
+      }).join(`<span style="color: var(--text-muted); font-size: 11px;">→</span>`);
+    }
+
+    if (!nodes.length) {
+      nodesBox.innerHTML = `<div class="drawer-empty">当前跨仓 DAG 计划为空。可在上方添加节点，指定所属仓库、依赖节点与验证命令（probeCommand），再点击「执行下一波」或「执行全部波次」。</div>`;
+      return;
+    }
+
+    nodesBox.innerHTML = nodes.map(node => {
+      const deps = Array.isArray(node.dependsOn) && node.dependsOn.length ? node.dependsOn.join(", ") : "无";
+      const probe = node.probeCommand ? `<div class="font-mono" style="font-size: 11px; color: var(--accent); margin-top: 4px; word-break: break-all;">$ ${escapeHtml(node.probeCommand)}</div>` : "";
+      return `
+        <div style="border: 1px solid var(--border-subtle); border-radius: 6px; padding: 9px 11px; background: var(--bg-panel-tint); display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;">
+          <div style="min-width: 0; flex: 1;">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <code class="font-mono" style="font-size: 12px; font-weight: 600; color: var(--text-primary);">${escapeHtml(node.id)}</code>
+              <span class="meta-badge font-mono" style="${stateBadgeStyle(node.state)}">${escapeHtml(node.state || "PENDING")}</span>
+              <span class="meta-badge font-mono">repo: ${escapeHtml(node.repoId || "-")}</span>
+              ${node.taskId ? `<span class="meta-badge font-mono">#${Number(node.taskId)}</span>` : ""}
+            </div>
+            <div style="font-size: 12px; color: var(--text-primary); margin-top: 4px;">${escapeHtml(node.title || "")}</div>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">前置依赖: <span class="font-mono">${escapeHtml(deps)}</span></div>
+            ${probe}
+          </div>
+          <div style="display: flex; gap: 4px; flex-shrink: 0;">
+            ${node.state !== "COMPLETED" ? `<button type="button" class="btn btn-xs btn-outline" data-orch-node-state="COMPLETED" data-node-id="${escapeHtml(node.id)}">标记完成</button>` : ""}
+            ${node.state !== "READY" && node.state !== "PENDING" ? `<button type="button" class="btn btn-xs btn-ghost" data-orch-node-state="READY" data-node-id="${escapeHtml(node.id)}">重置就绪</button>` : ""}
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderMcp(data) {
+    const list = $("orchMcpList");
+    if (!list) return;
+    const servers = Array.isArray(data && data.mcpServers) ? data.mcpServers : [];
+    if (!servers.length) {
+      list.innerHTML = `<div class="drawer-empty">未发现本地 MCP 服务。可在工程根目录配置 .mcp.json 或 .zan/mcp-servers.json，或确保 SDK zan-mcp 可用。</div>`;
+      return;
+    }
+
+    list.innerHTML = servers.map(srv => {
+      const args = Array.isArray(srv.args) ? srv.args.join(" ") : "";
+      const cmdLine = [srv.command || "", args].filter(Boolean).join(" ");
+      const availBadge = srv.available
+        ? `<span class="meta-badge badge-green">可用</span>`
+        : `<span class="meta-badge" style="background: rgba(248,81,73,0.16); color: var(--red);">不可用</span>`;
+      const selected = state.selectedMcpServer === srv.name;
+      return `
+        <div style="border: 1px solid ${selected ? "var(--accent)" : "var(--border-subtle)"}; border-radius: 6px; padding: 9px 11px; background: var(--bg-panel-tint);">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <strong class="font-mono" style="font-size: 12.5px; color: var(--text-primary);">${escapeHtml(srv.name)}</strong>
+              ${availBadge}
+              <span class="meta-badge font-mono">${escapeHtml(srv.source || "config")}</span>
+            </div>
+            <button type="button" class="btn btn-xs btn-outline" data-orch-mcp-tools="${escapeHtml(srv.name)}" ${srv.available ? "" : "disabled"}>拉取工具 (tools/list)</button>
+          </div>
+          <div class="font-mono" style="font-size: 11px; color: var(--text-muted); margin-top: 4px; word-break: break-all;">${escapeHtml(cmdLine)}</div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderMcpTools(serverName, tools) {
+    const box = $("orchMcpToolsBox");
+    const select = $("orchMcpToolSelect");
+    const srvLabel = $("orchMcpActiveServer");
+    if (srvLabel) srvLabel.textContent = serverName || "-";
+    if (!box || !select) return;
+    const arr = Array.isArray(tools) ? tools : [];
+    if (!arr.length) {
+      box.innerHTML = `<div class="drawer-empty">该 MCP 服务未返回任何工具。</div>`;
+      select.innerHTML = `<option value="">无可用工具</option>`;
+      return;
+    }
+    select.innerHTML = arr.map(t => `<option value="${escapeHtml(t.name)}">${escapeHtml(t.name)}</option>`).join("");
+    box.innerHTML = arr.map(t => `
+      <div style="border-bottom: 1px solid var(--border-subtle); padding: 6px 2px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+          <code class="font-mono" style="font-size: 12px; color: var(--accent);">${escapeHtml(t.name)}</code>
+          <button type="button" class="btn btn-xs btn-ghost" data-orch-pick-tool="${escapeHtml(t.name)}">填入调用</button>
+        </div>
+        ${t.description ? `<div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">${escapeHtml(t.description)}</div>` : ""}
+      </div>
+    `).join("");
+  }
+
+  function renderStatus(data) {
+    state.lastStatus = data;
+    renderSummary(data);
+    renderRepos(data);
+    renderPlan(data);
+    renderMcp(data);
+  }
+
+  async function refresh() {
+    if (state.busy) return null;
+    state.busy = true;
+    setStatusHint("正在刷新跨仓库状态与本地 MCP 服务...", false);
+    try {
+      const res = await invokeOrch("orch_status");
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : "获取跨仓库状态失败", true);
+        return res;
+      }
+      renderStatus(res);
+      setStatusHint("状态已同步", false);
+      return res;
+    } catch (err) {
+      setStatusHint("刷新失败: " + (err && err.message ? err.message : err), true);
+      return null;
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  async function inspectGit(repoId, mode) {
+    setStatusHint(`正在获取 ${repoId} 的 Git ${mode}...`, false);
+    try {
+      const res = await invokeOrch("orch_git", { mode, repoId, limit: 15 });
+      if (!res || !res.ok) {
+        setOutput(`Git ${mode} (${repoId})`, (res && res.error) ? res.error : JSON.stringify(res, null, 2));
+        setStatusHint("Git 查询返回错误", true);
+        return;
+      }
+      if (mode === "diff") {
+        const text = res.diff && res.diff.trim() ? res.diff : "(工作区无未暂存差异)";
+        setOutput(`Git Diff — ${repoId}`, text);
+      } else if (mode === "log") {
+        const commits = Array.isArray(res.commits) ? res.commits : [];
+        const lines = commits.length
+          ? commits.map(c => `${c.hash || ""}  ${c.date || ""}  ${c.author || ""}  ${c.subject || ""}`).join("\n")
+          : "(暂无提交记录)";
+        setOutput(`Git Log — ${repoId}`, lines);
+      } else {
+        setOutput(`Git ${mode} — ${repoId}`, JSON.stringify(res, null, 2));
+      }
+      setStatusHint("Git 查询完成", false);
+    } catch (err) {
+      setStatusHint("Git 查询异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function runTick() {
+    setStatusHint("正在预演跨仓调度波次 (orch_tick)...", false);
+    try {
+      const res = await invokeOrch("orch_tick");
+      setOutput("跨仓波次预演 (orch_tick)", JSON.stringify(res, null, 2));
+      setStatusHint(res && res.ok ? `预演完成：${Number(res.readyPlanNodeCount || 0)} 个 DAG 节点就绪` : "预演失败", !(res && res.ok));
+    } catch (err) {
+      setStatusHint("预演异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function runWave(runAll) {
+    const label = runAll ? "全部波次" : "下一波次";
+    setStatusHint(`正在执行跨仓 DAG ${label} (orch_run)...`, false);
+    try {
+      const res = await invokeOrch("orch_run", { all: !!runAll });
+      if (!res || !res.ok) {
+        setOutput(`执行${label}失败`, JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) ? res.error : "执行失败", true);
+        return;
+      }
+      const results = Array.isArray(res.results) ? res.results : [];
+      const lines = [
+        `执行波次: ${Number(res.wavesExecuted || 0)} · 节点: ${Number(res.executedCount || 0)} (成功 ${Number(res.succeededCount || 0)} / 失败 ${Number(res.failedCount || 0)})`,
+        ""
+      ];
+      results.forEach(r => {
+        lines.push(`[Wave ${r.wave}] ${r.id} (${r.repoId}) -> ${r.state} (exit=${r.exitCode}, ${r.durationMs}ms)`);
+        if (r.output) lines.push("  " + String(r.output).trim().replace(/\n/g, "\n  "));
+      });
+      setOutput(`跨仓 DAG 执行结果 (${label})`, lines.join("\n"));
+      toast(`跨仓波次执行完成：成功 ${Number(res.succeededCount || 0)}，失败 ${Number(res.failedCount || 0)}`, Number(res.failedCount || 0) > 0 ? "warning" : "success");
+      await refresh();
+    } catch (err) {
+      setStatusHint("波次执行异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function addNode() {
+    const idEl = $("orchNodeId");
+    const repoEl = $("orchNodeRepoId");
+    const titleEl = $("orchNodeTitle");
+    const depsEl = $("orchNodeDeps");
+    const probeEl = $("orchNodeProbe");
+    const id = idEl ? idEl.value.trim() : "";
+    const repoId = repoEl ? repoEl.value.trim() : "";
+    const title = titleEl ? titleEl.value.trim() : "";
+    const probeCommand = probeEl ? probeEl.value.trim() : "";
+    const depsRaw = depsEl ? depsEl.value.trim() : "";
+    const dependsOn = depsRaw
+      ? depsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+      : [];
+    if (!id || !repoId) {
+      setStatusHint("请填写节点 ID 并选择所属仓库", true);
+      if (!id && idEl) idEl.focus();
+      return;
+    }
+    setStatusHint("正在添加跨仓 DAG 节点...", false);
+    try {
+      const res = await invokeOrch("orch_plan_add", {
+        id,
+        repoId,
+        taskId: 0,
+        title: title || id,
+        dependsOn,
+        probeCommand
+      });
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : "添加节点失败", true);
+        return;
+      }
+      if (idEl) idEl.value = "";
+      if (titleEl) titleEl.value = "";
+      if (depsEl) depsEl.value = "";
+      if (probeEl) probeEl.value = "";
+      toast(`已添加跨仓节点 ${id}`, "success");
+      await refresh();
+    } catch (err) {
+      setStatusHint("添加节点异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function setNodeState(id, nextState) {
+    if (!id) return;
+    setStatusHint(`正在更新节点 ${id} 状态为 ${nextState}...`, false);
+    try {
+      const res = await invokeOrch("orch_plan_state", { id, state: nextState });
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : "更新状态失败", true);
+        return;
+      }
+      await refresh();
+    } catch (err) {
+      setStatusHint("更新状态异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function clearPlan() {
+    setStatusHint("正在清空跨仓 DAG 计划...", false);
+    try {
+      const res = await invokeOrch("orch_plan_clear");
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : "清空失败", true);
+        return;
+      }
+      toast("已清空跨仓编排计划", "success");
+      await refresh();
+    } catch (err) {
+      setStatusHint("清空计划异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function inspectMcpTools(serverName) {
+    if (!serverName) return;
+    state.selectedMcpServer = serverName;
+    if (state.lastStatus) renderMcp(state.lastStatus);
+    setStatusHint(`正在向 MCP 服务 ${serverName} 拉取 tools/list...`, false);
+    try {
+      const res = await invokeOrch("orch_mcp_tools", { server: serverName });
+      if (!res || !res.ok) {
+        setOutput(`MCP tools/list (${serverName})`, JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) ? res.error : "拉取 MCP 工具失败", true);
+        return;
+      }
+      const tools = (res.result && Array.isArray(res.result.tools)) ? res.result.tools : [];
+      state.mcpToolsCache.set(serverName, tools);
+      renderMcpTools(serverName, tools);
+      setStatusHint(`已从 ${serverName} 加载 ${tools.length} 个工具`, false);
+    } catch (err) {
+      setStatusHint("拉取 MCP 工具异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function callMcpTool() {
+    const server = state.selectedMcpServer;
+    const toolEl = $("orchMcpToolSelect");
+    const argsEl = $("orchMcpArgsInput");
+    const tool = toolEl ? toolEl.value.trim() : "";
+    if (!server || !tool) {
+      setStatusHint("请先选择一个 MCP 服务并拉取工具列表", true);
+      return;
+    }
+    let argsObj = {};
+    const rawArgs = argsEl ? argsEl.value.trim() : "";
+    if (rawArgs) {
+      try {
+        argsObj = JSON.parse(rawArgs);
+      } catch (err) {
+        setStatusHint("参数 JSON 格式无效: " + err.message, true);
+        return;
+      }
+    }
+    setStatusHint(`正在调用 ${server} -> ${tool}...`, false);
+    try {
+      const res = await invokeOrch("orch_mcp_call", { server, tool, arguments: argsObj });
+      setOutput(`MCP tools/call — ${server}.${tool}`, JSON.stringify(res, null, 2));
+      setStatusHint(res && res.ok ? `调用 ${tool} 完成` : "MCP 工具调用失败", !(res && res.ok));
+    } catch (err) {
+      setStatusHint("MCP 调用异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  function open(initialTab) {
+    const modal = $("modalOrchestrator");
+    if (!modal) return;
+    modal.style.display = "flex";
+    switchTab(initialTab || state.activeTab || "repos");
+    refresh();
+  }
+
+  function close() {
+    const modal = $("modalOrchestrator");
+    if (modal) modal.style.display = "none";
+  }
+
+  function bindEvents() {
+    const modal = $("modalOrchestrator");
+    if (!modal || modal.__orchBound) return;
+    modal.__orchBound = true;
+
+    const triggers = [$("btnOpenOrchModal"), $("btnDrawerOrchModal")].filter(Boolean);
+    triggers.forEach(btn => btn.addEventListener("click", () => open("repos")));
+
+    const closers = [$("btnCloseOrchModal"), $("btnOrchCloseFooter")].filter(Boolean);
+    closers.forEach(btn => btn.addEventListener("click", close));
+
+    modal.addEventListener("click", e => {
+      if (e.target === modal) close();
+    });
+
+    if (typeof document !== "undefined" && document.addEventListener) {
+      document.addEventListener("keydown", e => {
+        if (e.key === "Escape" && modal.style.display !== "none") close();
+      });
+    }
+
+    const tabs = document.querySelectorAll ? document.querySelectorAll("[data-orch-tab]") : [];
+    tabs.forEach(btn => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.orchTab));
+    });
+
+    $("btnOrchRefresh")?.addEventListener("click", refresh);
+    $("btnOrchTick")?.addEventListener("click", runTick);
+    $("btnOrchRunNext")?.addEventListener("click", () => runWave(false));
+    $("btnOrchRunAll")?.addEventListener("click", () => runWave(true));
+    $("btnOrchClearPlan")?.addEventListener("click", clearPlan);
+    $("btnOrchAddNode")?.addEventListener("click", addNode);
+    $("btnOrchMcpCall")?.addEventListener("click", callMcpTool);
+    $("btnOrchClearOutput")?.addEventListener("click", () => {
+      const box = $("orchOutputBox");
+      if (box) box.style.display = "none";
+    });
+
+    modal.addEventListener("click", e => {
+      const target = e.target && e.target.closest ? e.target.closest("button") : null;
+      if (!target || !target.dataset) return;
+      if (target.dataset.orchGit) {
+        inspectGit(target.dataset.repoId || "", target.dataset.orchGit);
+      } else if (target.dataset.orchNodeState) {
+        setNodeState(target.dataset.nodeId || "", target.dataset.orchNodeState);
+      } else if (target.dataset.orchMcpTools) {
+        inspectMcpTools(target.dataset.orchMcpTools);
+      } else if (target.dataset.orchPickTool) {
+        const sel = $("orchMcpToolSelect");
+        if (sel) sel.value = target.dataset.orchPickTool;
+      }
+    });
+  }
+
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", bindEvents);
+    } else {
+      bindEvents();
+    }
+  }
+
+  global.ZanOrchestrator = {
+    open,
+    close,
+    refresh,
+    switchTab,
+    inspectGit,
+    runTick,
+    runWave,
+    addNode,
+    setNodeState,
+    clearPlan,
+    inspectMcpTools,
+    callMcpTool,
+    renderStatus,
+    bindEvents
+  };
+})(typeof window !== "undefined" ? window : globalThis);

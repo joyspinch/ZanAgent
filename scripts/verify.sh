@@ -48,7 +48,10 @@ if [ -x "$JSC_BIN" ]; then
         load("web/zan-intellisense-docs.js");
         load("web/zan-intellisense-providers.js");
         load("web/zan-intellisense.js");
+        load("web/app-orchestrator.js");
         if (typeof window.ZanIntelliSense === "undefined" && typeof ZanIntelliSense === "undefined") throw new Error("ZanIntelliSense missing");
+        if (typeof window.ZanOrchestrator === "undefined" || typeof window.ZanOrchestrator.renderStatus !== "function") throw new Error("ZanOrchestrator missing");
+        window.ZanOrchestrator.renderStatus({ ok: true, repoCount: 1, dirtyGitRepos: 0, totalTasks: 1, readyTasks: 1, repos: [], mcpServers: [], plan: { totalNodes: 0, completedNodes: 0, readyCount: 0, waves: [], nodes: [] } });
         print("PASS: JSC frontend module load check passed");
     '
 else
