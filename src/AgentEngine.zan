@@ -3060,6 +3060,8 @@ public class AgentEngine {
         }
 
         if (action == "zan_pkg_list") return ZanPackageCatalog.ListJson(proj.rootPath);
+        if (action == "zan_pkg_search") return PackageCenter.Search(payload != null ? payload : "");
+        if (action == "zan_pkg_download") return PackageCenter.Download(proj.rootPath, payload != null ? payload.Trim() : "");
         if (action == "zan_pkg_install") {
             string pkgName = payload != null ? payload.Trim() : "";
             string data = ZanPackageCatalog.InstallJson(proj.rootPath, pkgName);

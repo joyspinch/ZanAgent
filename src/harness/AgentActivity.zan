@@ -112,7 +112,7 @@ public class AgentActivity {
     }
 
     internal static string ToolLabel(string name) {
-        string allowed = "|list_files|search_code|mem_read|mem_write|chunk_patch|batch_patch|zan_diff|zan_api|zan_graph|zan_pkg_list|zan_lsp_hover|zan_check|zan_build|zan_test|gate_probe|ask_user_confirm|zan_check_leaks|zan_emit_ir|zan_debug_bt|zan_ui_test|zan_web_test|safe_exec|zan_publish|zan_project_config|zan_templates_list|zan_project_create|zan_pkg_install|";
+        string allowed = "|list_files|search_code|mem_read|mem_write|chunk_patch|batch_patch|zan_diff|zan_api|zan_graph|zan_pkg_list|zan_pkg_search|zan_pkg_download|zan_lsp_hover|zan_check|zan_build|zan_test|gate_probe|ask_user_confirm|zan_check_leaks|zan_emit_ir|zan_debug_bt|zan_ui_test|zan_web_test|safe_exec|zan_publish|zan_project_config|zan_templates_list|zan_project_create|zan_pkg_install|";
         if (name == null || name.Contains("|") || !allowed.Contains("|" + name + "|")) name = "other";
         return name;
     }

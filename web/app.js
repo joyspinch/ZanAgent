@@ -4416,14 +4416,31 @@ document.addEventListener("DOMContentLoaded", function () {
 
   let currentPkgData = { installed: [], available: [], shared: [], projectRoot: "" };
 
+  const centerButton=document.getElementById('btnPackageCenter');
+  let releases=null, catalogRequest=0;
+  centerButton?.addEventListener('click',async()=>{
+    if(releases){releases=null; centerButton.textContent='包中心'; renderPkgLists(); return;}
+    const request=++catalogRequest;
+    centerButton.disabled=true; centerButton.textContent='连接中…';
+    try {
+      const result=await callNative('dispatchAction','zan_pkg_search');
+      if(request!==catalogRequest) return;
+      if(!result?.ok) throw new Error(result?.error||'包中心暂时不可用');
+      releases=result.packages;
+      renderPkgLists();
+    } catch(err){pkgInstallStatusBox.style.display='block';pkgInstallStatusBox.textContent=err.message;}
+    finally {centerButton.disabled=false; centerButton.textContent=releases?'本地包':'包中心';}
+  });
   function renderPkgLists() {
     const {installed,available,shared,projectRoot,packagesDir,sharedPackagesDir}=currentPkgData;
     const filter=pkgSearchInput.value.trim().toLowerCase();
+    const heading=document.getElementById('pkgListHeading');
+    if(heading) heading.textContent=releases?'包中心 · 官方包可直接下载':'可直接引用的包';
     pkgInstalledCountBadge.textContent=`工程内 ${installed.length}`;
     pkgCurrentProjBadge.textContent=projectRoot.split(/[\\/]/).pop();
     pkgCurrentProjBadge.title=projectRoot;
     document.getElementById('pkgRoots').textContent=`SDK　${packagesDir}\n共享　${sharedPackagesDir}`;
-    function row(list,name,label,install){
+    function row(list,name,label,install,remote=false){
       const item=document.createElement('div'), tag=document.createElement('span'), title=document.createElement('strong');
       item.className='pkg-row'; tag.className='meta-badge'; title.className='font-mono';
       tag.textContent=label; title.textContent=name;
@@ -4431,15 +4448,15 @@ document.addEventListener("DOMContentLoaded", function () {
       if(install){
         const button=document.createElement('button');
         button.className='btn btn-xs btn-outline btn-install-pkg';
-        button.textContent='复制到工程';
+        button.textContent=remote?'下载到工程':'复制到工程';
         button.onclick=async()=>{
           button.disabled=true;
           pkgInstallStatusBox.style.display='block';
-          pkgInstallStatusBox.textContent=`正在复制 ${name}…`;
+          pkgInstallStatusBox.textContent=`正在${remote?'下载并校验':'复制'} ${name}…`;
           try {
-            const result=await callNative('dispatchAction','zan_pkg_install:'+name);
+            const result=await callNative('dispatchAction',(remote?'zan_pkg_download:':'zan_pkg_install:')+name);
             if(!result?.ok) throw new Error(result?.error||result?.output||'无法复制到工程');
-            pkgInstallStatusBox.textContent=`已保存到 .zan-packages/${name}`;
+            pkgInstallStatusBox.textContent=`已保存到 .zan-packages/${name}${result.requiresLicense?.length?'。需向作者获取开发授权 '+result.requiresLicense.join('、'):''}`;
             window.ZanEditor?.refreshPackages?.();
             await loadPackages();
           } catch(err){pkgInstallStatusBox.textContent=err.message;}
@@ -4452,7 +4469,14 @@ document.addEventListener("DOMContentLoaded", function () {
     installedPkgList.replaceChildren(); availablePkgList.replaceChildren();
     for(const name of installed) row(installedPkgList,name,'工程',false);
     if(!installed.length) installedPkgList.textContent='工程内暂无依赖包副本';
-    for(const name of available){
+    if(releases){
+      for(const pkg of releases){
+        if(!`${pkg.name} ${pkg.summary}`.toLowerCase().includes(filter)) continue;
+        const label=`${pkg.version} · ${pkg.pricing==='free'?'免费':'付费'}${installed.includes(pkg.name)?' · 工程已有':!pkg.downloadable?' · 仅展示':''}`;
+        row(availablePkgList,pkg.name,label,pkg.downloadable&&!installed.includes(pkg.name),true);
+        availablePkgList.lastElementChild.title=pkg.summary;
+      }
+    } else for(const name of available){
       if(!name.toLowerCase().includes(filter)) continue;
       row(availablePkgList,name,shared.includes(name)?'共享':'SDK',!installed.includes(name));
     }
@@ -4470,6 +4494,8 @@ document.addEventListener("DOMContentLoaded", function () {
 
   if (btnZanPkgMgr) {
     btnZanPkgMgr.addEventListener("click", () => {
+      releases=null; catalogRequest++;
+      if(centerButton) centerButton.textContent='包中心';
       if (modalPkgMgr) modalPkgMgr.style.display = "flex";
       if (pkgInstallStatusBox) pkgInstallStatusBox.style.display = "none";
       loadPackages();
@@ -4478,7 +4504,10 @@ document.addEventListener("DOMContentLoaded", function () {
 
   if (btnClosePkgMgrModal) btnClosePkgMgrModal.addEventListener("click", () => { if (modalPkgMgr) modalPkgMgr.style.display = "none"; });
   if (btnClosePkgMgrModal2) btnClosePkgMgrModal2.addEventListener("click", () => { if (modalPkgMgr) modalPkgMgr.style.display = "none"; });
-  if (btnRefreshPackages) btnRefreshPackages.addEventListener("click", () => { loadPackages(); window.ZanEditor?.refreshPackages?.(); });
+  if (btnRefreshPackages) btnRefreshPackages.addEventListener("click", () => {
+    if(releases){releases=null; centerButton.click();}
+    loadPackages(); window.ZanEditor?.refreshPackages?.();
+  });
   if (pkgSearchInput) pkgSearchInput.addEventListener("input", () => { renderPkgLists(); });
 
   // 语法快检 (包含结构化编译器报错诊断与精准行号高亮)

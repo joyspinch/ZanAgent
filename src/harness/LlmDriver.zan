@@ -483,6 +483,9 @@ public class LlmDriver {
             !output.StartsWith("[BATCH ABORTED]") && !output.StartsWith("[GOVERNANCE_BLOCKED]") &&
             !output.StartsWith("[CLI_DETERMINISM_GUARD]") && !output.StartsWith("[CONFIRM_SUSPENDED]");
         if (toolName == "mem_read") ok = this.readSucceeded;
+        if (toolName == "zan_pkg_search" || toolName == "zan_pkg_download") {
+            ok = output != null && output.StartsWith("{") && JsonValue.Parse(output).Bool("ok", false);
+        }
         if (toolName == "batch_patch" || toolName == "multi_chunk_patch") ok = output != null && output.StartsWith("BATCH_PATCH SUCCESS:");
         if (toolName == "chunk_patch" || toolName == "mem_write") ok = ok && !output.Contains("Auto-Check Fail") && !output.Contains("\nFAIL:");
         if (toolName == "gate_probe") ok = this.lastProbePassed;
@@ -507,7 +510,7 @@ public class LlmDriver {
         }
         if (this.workerMode && !(toolName == "list_files" || toolName == "search_code" || toolName == "mem_read" ||
             toolName == "chunk_patch" || toolName == "batch_patch" || toolName == "mem_write" || toolName == "zan_diff" ||
-            toolName == "zan_api" || toolName == "zan_pkg_list" || toolName == "zan_lsp_hover" || toolName == "zan_check" ||
+            toolName == "zan_api" || toolName == "zan_pkg_list" || toolName == "zan_pkg_search" || toolName == "zan_pkg_download" || toolName == "zan_lsp_hover" || toolName == "zan_check" ||
             toolName == "zan_build" || toolName == "zan_test" || toolName == "gate_probe" || toolName == "ask_user_confirm" ||
             toolName == "zan_check_leaks" || toolName == "zan_emit_ir" || toolName == "zan_debug_bt" || toolName == "zan_ui_test" || toolName == "zan_web_test")) {
             return "ERROR: 托管任务只允许工作区工具和内存编辑，发布和配置请在工作台执行。";
@@ -937,6 +940,12 @@ public class LlmDriver {
         }
 
         if (toolName == "zan_pkg_list") return ZanPackageCatalog.ListJson(this.workspaceRoot);
+        if (toolName == "zan_pkg_search") return PackageCenter.Search(UnwrapPayloadField(payload, "query", "name"));
+        if (toolName == "zan_pkg_download") {
+            if (this.workerMode && !WatchdogEngine.AllowsPath(this.workerScope, ".zan-packages/*"))
+                return "ERROR: 当前任务范围不允许安装依赖";
+            return PackageCenter.Download(this.workspaceRoot, UnwrapPayloadField(payload, "name", "package").Trim());
+        }
         if (toolName == "zan_pkg_install") {
             string pkgName = UnwrapPayloadField(payload, "name", "package").Trim();
             return ZanPackageCatalog.InstallJson(this.workspaceRoot, pkgName);
@@ -1370,7 +1379,7 @@ public class LlmDriver {
                "2. 硬空安全: .Get(...) 等可空结果必须先判空或 ?. 安全调用，禁直接链式访问。\n" +
                "3. 无装箱: int/bool/double/struct 严禁强转或放进 object。\n" +
                "4. 常用语义: 字符串按 UTF-8 字节索引和截断，注意字符边界。List 的 .Count 为属性，数字转文本用 .ToString()。\n" +
-               "5. 零幻觉/复用: 不确定接口先查 zan_lsp_hover/zan_api; 优先用 zan_pkg_list 查找可复用的标准包。\n\n" +
+               "5. 零幻觉/复用: 不确定接口先查 zan_lsp_hover/zan_api; 先用 zan_pkg_list 查本地依赖，缺包用 zan_pkg_search(query) 搜包中心。在任务允许写 .zan-packages 时可用 zan_pkg_download(name) 自行下载所需官方包，仅此工具直接写入依赖目录。付费包由用户向作者获取开发或试用授权，禁止自动购买或代签条款。\n\n" +
                "[L2 工具与门禁纪律]\n" +
                "1. 精准定位与沙箱编辑: 先用 list_files/search_code 定位目标文件与符号，再用 mem_read 读、chunk_patch/batch_patch 局部置换(禁整文件覆写); Read-Once(已读勿反复读)。\n" +
                "2. 确定性工程指令: 编译和测试使用 zan_build/zan_test，严禁手拼 zanc 命令行参数！\n" +
@@ -1486,6 +1495,10 @@ public class LlmDriver {
             "{\"type\":\"function\",\"function\":{\"name\":\"zan_project_config\",\"description\":\"读写zan.proj白名单配置项\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"zan_templates_list\",\"description\":\"查询当前 SDK 和本地项目模板及其 key\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"zan_project_create\",\"description\":\"创建新 Zan 工程，template 使用 zan_templates_list 返回的 key\",\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"parentDir\":{\"type\":\"string\"},\"template\":{\"type\":\"string\"},\"initTests\":{\"type\":\"boolean\"}},\"required\":[\"name\"]}}}";
+        }
+        json += "," + PackageCenter.Tool("zan_pkg_search", "按名称或功能查包中心", "query");
+        if (!this.workerMode || WatchdogEngine.AllowsPath(this.workerScope, ".zan-packages/*")) {
+            json += "," + PackageCenter.Tool("zan_pkg_download", "校验并下载包中心官方包和依赖到当前工程，不购买授权", "name");
         }
         if (needUi) {
             json += ",{\"type\":\"function\",\"function\":{\"name\":\"zan_ui_test\",\"description\":\"GUI无头布局树校验\",\"parameters\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}}}}}";

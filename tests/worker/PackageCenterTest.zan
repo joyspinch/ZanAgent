@@ -1,0 +1,35 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// Run with a trusted v1 release snapshot and an empty, disposable project.
+class PackageCenterTest {
+    static void Require(bool condition, string label) {
+        if (!condition) { Console.ErrorWriteLine(label); Environment.Exit(1); }
+    }
+
+    static void Main(string[] args) {
+        string root = Path.GetFullPath(args[0]);
+        Require(!Directory.ExistsOnDisk(root + "/.zan-packages"), "requires clean project");
+        LlmDriver driver = new LlmDriver(new MemVfs(root), root);
+        JsonValue search = JsonValue.Parse(driver.DispatchTool("zan_pkg_search", "wechat"));
+        Require(search.Bool("ok", false) && search.ToJson().Contains("Zan.Sdk.Wechat"), search.ToJson());
+        string blocked = driver.DispatchTool("zan_pkg_download", "Zan.Xml/../outside");
+        Require(!JsonValue.Parse(blocked).Bool("ok", true), "invalid package name");
+        driver.workerMode = true;
+        driver.workerScope = "src/*";
+        Require(driver.DispatchTool("zan_pkg_download", "Zan.Xml").StartsWith("ERROR:"), "worker scope");
+        Require(!Directory.ExistsOnDisk(root + "/.zan-packages"), "unexpected write");
+        driver.workerScope = "*";
+        string installed = driver.DispatchTool("zan_pkg_download", "Zan.Xml");
+        Require(JsonValue.Parse(installed).Bool("ok", false), installed);
+        Require(File.Exists(root + "/.zan-packages/Zan.Xml/zan.pkg") && !File.Exists(root + "/zan.lock"), "installation");
+        Require(!File.Exists(root + "/zan.pkg"), "project manifest untouched");
+        string repeat = driver.DispatchTool("zan_pkg_download", "Zan.Xml");
+        Require(!JsonValue.Parse(repeat).Bool("ok", true), "must not replace installed package");
+        File.WriteAllText(root + "/zan.lock", "keep");
+        Require(!JsonValue.Parse(driver.DispatchTool("zan_pkg_download", "Zan.Cli")).Bool("ok", true), "lock protection");
+        Require(File.ReadAllText(root + "/zan.lock") == "keep", "lock unchanged");
+        Console.WriteLine(installed);
+    }
+}
