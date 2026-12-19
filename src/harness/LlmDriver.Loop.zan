@@ -1,0 +1,827 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
+using Zan.Net.External;
+
+public partial class LlmDriver {
+    // 解析 LLM 返回文本中的受控工具调用 (支持 Markdown tool 块与嵌套 JSON 格式)
+    public List<ToolCallRequest> ParseToolCalls(string responseText) {
+        List<ToolCallRequest> list = new List<ToolCallRequest>();
+        if (responseText == null || responseText.Length == 0) return list;
+
+        // 1. 查找 ```tool:tool_name ... ``` 语法块 (兼容空格如 ```tool: tool_name 或 ```tool : tool_name)
+        string marker = "```tool:";
+        int searchIdx = 0;
+        while (true) {
+            int start = responseText.IndexOf(marker, searchIdx);
+            if (start < 0) {
+                int altStart = responseText.IndexOf("```tool :", searchIdx);
+                if (altStart >= 0) {
+                    marker = "```tool :";
+                    start = altStart;
+                }
+            }
+            if (start < 0) break;
+            int nameStart = start + marker.Length;
+            int nl = responseText.IndexOf('\n', nameStart);
+            if (nl < 0) break;
+            string toolName = responseText.Substring(nameStart, nl - nameStart).Trim();
+            int endBlock = responseText.IndexOf("```", nl);
+            if (endBlock < 0) break;
+            string payload = responseText.Substring(nl + 1, endBlock - nl - 1).Trim();
+            list.Add(new ToolCallRequest("call_" + (list.Count + 1), toolName, payload));
+            searchIdx = endBlock + 3;
+            marker = "```tool:";
+        }
+
+        // 2. 查找 JSON 格式 {"tool": "...", ...} (支持多条与字符串转义/嵌套对象括号平衡)
+        if (list.Count == 0 && responseText.Contains("\"tool\":")) {
+            int scanFrom = 0;
+            while (scanFrom < responseText.Length) {
+                int tIdx = responseText.IndexOf("\"tool\":", scanFrom);
+                if (tIdx < 0) break;
+                int objStart = -1;
+                for (int k = tIdx; k >= scanFrom; k--) {
+                    if (responseText.Substring(k, 1) == "{") {
+                        objStart = k;
+                        break;
+                    }
+                }
+                if (objStart < 0) {
+                    scanFrom = tIdx + 7;
+                    continue;
+                }
+                int objEnd = -1;
+                int depth = 0;
+                bool inStr = false;
+                bool esc = false;
+                for (int k = objStart; k < responseText.Length; k++) {
+                    string ch = responseText.Substring(k, 1);
+                    if (esc) { esc = false; continue; }
+                    if (ch == "\\") { esc = true; continue; }
+                    if (ch == "\"") { inStr = !inStr; continue; }
+                    if (inStr) continue;
+                    if (ch == "{") depth++;
+                    else if (ch == "}") {
+                        depth--;
+                        if (depth == 0) {
+                            objEnd = k;
+                            break;
+                        }
+                    }
+                }
+                if (objEnd <= objStart) break;
+                string jsonSnippet = responseText.Substring(objStart, objEnd - objStart + 1);
+                string tName = ExtractJsonField(jsonSnippet, "tool");
+                if (tName.Length > 0) {
+                    string tPayload = ExtractJsonRawValue(jsonSnippet, "payload");
+                    if (tPayload.Length == 0) tPayload = ExtractJsonRawValue(jsonSnippet, "arguments");
+                    if (tPayload.Length == 0) tPayload = ExtractJsonRawValue(jsonSnippet, "args");
+                    if (tPayload.Length == 0) tPayload = jsonSnippet;
+                    list.Add(new ToolCallRequest("call_" + (list.Count + 1), tName, tPayload));
+                }
+                scanFrom = objEnd + 1;
+            }
+        }
+
+        return list;
+    }
+
+    private void MaybeCompactContext(TaskContext ctx, string userPrompt) {
+        if (ctx == null || ctx.GetEntryCount() <= 10) return;
+        string vfsSummary = this.vfs != null ? this.vfs.GetDirtySummary() : "工作区纯净无脏页";
+        string titleHint = "Task #" + ctx.taskId;
+        if (userPrompt != null && userPrompt.Length > 0) {
+            string firstLine = userPrompt.Split('\n')[0].Trim();
+            if (firstLine.Length > 60) firstLine = ContextEntry.Prefix(firstLine, 60);
+            if (firstLine.Length > 0) titleHint = firstLine;
+        }
+        ctx.CompactContext(6, titleHint, vfsSummary);
+    }
+
+    internal static bool VerifiedResult(string name, string output) {
+        if (output == null || !output.Trim().StartsWith("{")) return false;
+        try {
+            JsonValue result = JsonValue.Parse(output);
+            if (result == null || !result.IsObject() || !result.Bool("ok", false)) return false;
+            if (name == "zan_build") {
+                string mode = result.Str("mode", "");
+                return (mode == "debug" || mode == "release") && result.Int("exitCode", -1) == 0;
+            }
+            if (name == "zan_test") return WorkerImpact.SuitePassed(result);
+        } catch (Exception ex) { return false; }
+        return false;
+    }
+
+    private bool VerificationSucceeded(string toolName, string toolOutput) {
+        if (toolName == "gate_probe") return this.lastProbePassed;
+        return VerifiedResult(toolName, toolOutput);
+    }
+
+    private bool CombinedChangesTested() {
+        if (this.checklist != null) return this.checklist.combinedPassed;
+        return WorkerImpact.Evidence(this.vfs, this.verificationEvidence, null);
+    }
+
+    // Reuse the normal verification path after a sibling commit. Discard stale build evidence.
+    internal string VerifyMergedChanges(TaskContext ctx) {
+        bool requireTests = this.verificationEvidence.StartsWith("zan_test ");
+        this.verificationEvidence = "";
+        string name = "";
+        string error = VerifyWorkerChanges(ctx, requireTests, out name);
+        if (this.checklist != null) this.checklist.Refresh(this.vfs, error.Length == 0 ? this.verificationEvidence : "");
+        if (error.Length == 0 && this.combinedTask && !CombinedChangesTested()) return "合并后没有已修改且运行通过的测试链接本次变更的业务源码";
+        return error;
+    }
+
+    // 没有测试文件时只记录构建，零用例不能当作测试成功。
+    private string VerifyWorkerChanges(TaskContext ctx, bool requireTests, out string name) {
+        name = "zan_test";
+        string result = DispatchTool(name, "{}");
+        ctx.AddEntry("tool", CompactToolResult(name, result), name);
+        JsonValue suite = result != null && result.StartsWith("{") ? JsonValue.Parse(result) : null;
+        if (suite != null && suite.Int("total", -1) == 0) {
+            if (requireTests) return "之前失败的测试已消失，请恢复用例并重新运行。";
+            if (this.verificationEvidence.StartsWith("zan_build ")) {
+                this.verificationEvidence = "未发现测试，仅构建通过 " + this.verificationEvidence;
+                return "";
+            }
+            name = "zan_build";
+            result = DispatchTool(name, "{\"mode\":\"debug\"}");
+            ctx.AddEntry("tool", CompactToolResult(name, result), name);
+        }
+        if (result == null || result.Length == 0) return "验证工具无响应";
+        if (!VerifiedResult(name, result)) return result;
+        this.verificationEvidence = (name == "zan_build" ? "未发现测试，仅构建通过 " : "") + name + " " + result;
+        return "";
+    }
+
+    // 工业级 ReAct 自主执行循环：真实 Token 计量 + 上下文自动压缩 + 严格行为验收门禁 + 同错熔断
+    public string RunAutonomousLoop(TaskContext ctx, string sysPrompt, string userPrompt, int maxTurns) {
+        return RunAutonomousLoop(ctx, sysPrompt, userPrompt, maxTurns, null);
+    }
+
+    public string RunAutonomousLoop(TaskContext ctx, string sysPrompt, string userPrompt, int maxTurns, string probeCommand) {
+        return RunAutonomousLoop(ctx, sysPrompt, userPrompt, maxTurns, probeCommand, null);
+    }
+
+    public string RunAutonomousLoop(TaskContext ctx, string sysPrompt, string userPrompt, int maxTurns, string probeCommand, ArchitectureIndex architecture) {
+        return RunAutonomousLoop(ctx, sysPrompt, userPrompt, maxTurns, probeCommand, architecture, "");
+    }
+
+    public string RunAutonomousLoop(TaskContext ctx, string sysPrompt, string userPrompt, int maxTurns, string probeCommand, ArchitectureIndex architecture, string excerpt, SkillSelection selected = null) {
+        if (maxTurns <= 0) maxTurns = 8;
+        ResetReadState();
+        // The current request matters even in free chat, whose title has no domain.
+        string hint = this.routingHint + QualityGuide.ProjectHint(this.workspaceRoot);
+        if (!this.workerMode) hint += " " + userPrompt;
+        List<string> domains = SkillRouter.Domains(hint, "", "");
+        this.activeDomain = string.Join(",", domains);
+        sysPrompt += "\n" + SkillRouter.Checks(domains);
+        string channel = this.workerMode ? this.activityRole : (ctx.traceSession.Length > 0 ? "chat" : "step");
+        RequestContextTrace trace = new RequestContextTrace(channel, ctx.traceSession, this.workerMode ? this.activityTask : ctx.taskId);
+        string guide = QualityGuide.Reference(ZanSdkLocator.ResolveSdkRoot(), this.workspaceRoot, SkillRouter.Skills(domains), trace, this.workerMode ? null : selected);
+        if (excerpt != null) trace.Add("excerpt", excerpt.Length);
+        if (architecture != null) trace.Add("architecture", architecture.summary.Length);
+        string currentPrompt = userPrompt;
+        // Keep two previous tool observations only within this run, separate from
+        // chat history. A follow-up can compare definitions with callers.
+        string priorObservation = "";
+        string olderObservation = "";
+        string lastErrorSignature = "";
+        int repeatedErrorCount = 0;
+        bool hasEditedSinceVerify = false;
+        bool hasBehavioralPass = false;
+        int acceptanceNudgeCount = 0;
+        this.workerProbe = probeCommand != null ? probeCommand.Trim() : "";
+        bool suiteVerified = false;
+        int initialWrites = this.vfs != null ? this.vfs.interceptedWriteCount : 0;
+        bool patchFailed = false;
+        int failedSuiteWrites = -1;
+        bool impactShown = false;
+        string lastProgress = "";
+        List<string> failedChecks = new List<string>();
+        this.verificationEvidence = "";
+
+        for (int turn = 0; turn < maxTurns; turn++) {
+            if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
+
+            MaybeCompactContext(ctx, userPrompt);
+            List<ContextEntry> history = this.workerMode ? new List<ContextEntry>() : ctx.SnapshotEntries();
+            // Only the current loop owns its goal and fresh tool feedback. Keep the
+            // architecture and reviewed historical excerpt out of future requests.
+            string request = currentPrompt;
+            if (!this.workerMode) {
+                for (int i = history.Count - 1; i >= 0; i--) {
+                    ContextEntry e = history[i];
+                    if (e.role != "user" || e.archived) continue;
+                    if (userPrompt == e.content || userPrompt.EndsWith("\n" + e.content) || e.content.StartsWith("/code")) history.RemoveAt(i);
+                    break;
+                }
+            }
+            if (turn == 0) request = guide + request + (excerpt != null ? excerpt : "");
+            if (turn > 0) {
+                trace.NextTurn(turn + 1, currentPrompt.StartsWith("【工具反馈】"), ContextEntry.Prefix(currentPrompt, 1600).Length);
+                request = userPrompt + olderObservation + priorObservation + "\n\n" + currentPrompt;
+                if (currentPrompt.StartsWith("【工具反馈】")) {
+                    olderObservation = priorObservation;
+                    string shown = currentPrompt.Length <= 1600 ? currentPrompt : ContextEntry.Prefix(currentPrompt, 1600) + "…[已截断]";
+                    priorObservation = "\n\n[本次执行中稍早的工具输出，可能已过时，仅供比对]\n" + shown;
+                }
+            }
+            if (this.workerMode && turn > 0) {
+                if (!impactShown && architecture != null && this.vfs.interceptedWriteCount > initialWrites) {
+                    string impact = architecture.WorkerChecklist(this.vfs);
+                    trace.Add("impact", impact.Length);
+                    request += impact;
+                    impactShown = true;
+                }
+                if (this.readRanges.Count > 0) {
+                    List<string> labels = new List<string>();
+                    foreach (ReadWindow window in this.readRanges) labels.Add(window.Label());
+                    request += "\n[本轮读过的范围，内容可能已改动] " + ContextEntry.Prefix(string.Join("、", labels), 360);
+                }
+            }
+            if (this.workerMode && this.checklist != null) {
+                this.checklist.Refresh(this.vfs, suiteVerified ? this.verificationEvidence : "");
+                string note = "";
+                if (turn == 0) note = this.checklist.Plan();
+                if (this.vfs.HasPendingChanges()) {
+                    if (this.checklist.progress != lastProgress) note += this.checklist.progress;
+                    note += this.checklist.References(this.vfs);
+                }
+                lastProgress = this.checklist.progress;
+                request += note;
+                trace.Add("impact", note.Length);
+            }
+            if (turn == 0 && architecture != null && architecture.summary.Length > 0) request += architecture.summary;
+            string resp = RunLlmChat(sysPrompt, request, history, turn == 0 ? architecture : null, trace);
+            if (resp == null || resp.StartsWith("ERROR:") || resp.StartsWith("API ERROR:")) {
+                return resp;
+            }
+            ctx.AddTokenUsage(this.lastPromptTokens, this.lastCompletionTokens, this.lastTotalTokens, this.lastCachedTokens);
+            if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
+
+            List<ToolCallRequest> tools = ParseToolCalls(resp);
+            if (this.workerMode && tools.Count > 16) return "ERROR: 单轮工具调用超过 16 次，请拆分任务";
+            if (tools.Count == 0) {
+                if (this.workerMode) {
+                    string problem = "";
+                    bool retrySuite = failedChecks.Count == 1 && failedChecks[0] == "zan_test " && failedSuiteWrites >= 0 &&
+                        this.vfs.interceptedWriteCount > failedSuiteWrites;
+                    if (patchFailed || this.vfs.interceptedWriteCount <= initialWrites || !this.vfs.HasEffectiveChanges()) {
+                        problem = "未产生有效改动或补丁未成功。请读取定义及调用点后修复补丁。";
+                    } else if (this.vfs.MissingTargets(this.requiredFiles).Length > 0) {
+                        problem = "任务尚有文件没有实际改动，请补齐或报告阻塞：" + this.vfs.MissingTargets(this.requiredFiles);
+                    } else if (failedChecks.Count > 0 && !retrySuite) {
+                        problem = "仍有失败的验证项，请修复并重跑 " + string.Join(", ", failedChecks);
+                    } else if (!suiteVerified || retrySuite) {
+                        string verificationTool = "";
+                        problem = VerifyWorkerChanges(ctx, retrySuite, out verificationTool);
+                        suiteVerified = problem.Length == 0 && verificationTool == "zan_test";
+                        if (problem.Length > 0) {
+                            if (verificationTool == "zan_test") failedSuiteWrites = this.vfs.interceptedWriteCount;
+                            if (!retrySuite) failedChecks.Add(verificationTool == "zan_test" ? "zan_test " : verificationTool);
+                        }
+                    }
+                    if (this.checklist != null) this.checklist.Refresh(this.vfs, suiteVerified ? this.verificationEvidence : "");
+                    if (problem.Length == 0 && this.combinedTask && !CombinedChangesTested()) {
+                        problem = "联合任务需要修改测试入口，在文件开头用 // zan-test-source: src/文件名.zan 链接本次修改的业务源码，断言实际行为并运行通过。";
+                    }
+                    if (problem.Length == 0 && !SafeExec.abortRequested) {
+                        ctx.AddEntry("agent", resp, "");
+                        return resp;
+                    }
+                    if (problem.Length > 1800) problem = problem.Substring(0, 1800);
+                    if (++acceptanceNudgeCount >= 3) return "ERROR: " + problem;
+                    currentPrompt = "【尚未通过验收】" + problem;
+                    continue;
+                }
+                if (hasEditedSinceVerify && (probeCommand == null || probeCommand.Length == 0)) {
+                    string autoCheck = DispatchTool("zan_check", "");
+                    if (autoCheck != null && autoCheck.StartsWith("FAIL:")) {
+                        ctx.AddEntry("agent", resp, "");
+                        currentPrompt = "【语法门禁失败】:\n" + autoCheck + "\n请修复后重新验证。";
+                        continue;
+                    }
+                    hasEditedSinceVerify = false;
+                }
+
+                if (failedChecks.Count > 0 || patchFailed) {
+                    string pending = patchFailed ? "补丁未成功" : "仍有失败的验证项 " + string.Join(", ", failedChecks);
+                    if (++acceptanceNudgeCount >= 3) return "ERROR: " + pending;
+                    currentPrompt = "【尚未通过验收】" + pending;
+                    continue;
+                }
+                bool weakProbe = SafeExec.IsWeakProbeCommand(probeCommand);
+                bool hasVfsChanges = this.vfs != null && this.vfs.HasPendingChanges();
+                if (weakProbe && !hasBehavioralPass && hasVfsChanges && this.vfs.interceptedWriteCount > initialWrites && acceptanceNudgeCount < 1) {
+                    acceptanceNudgeCount++;
+                    ctx.AddEntry("agent", resp, "");
+                    currentPrompt = "【严格行为验收门禁提醒】: 默认探针 (`" + (probeCommand != null ? probeCommand : "无") + "`) 仅覆盖语法/静态检查。在交付前请调用 `zan_test` / `gate_probe` 运行单元测试或可执行程序，构建或布局检查不能证明行为。没有可运行用例时如实标明未验证。";
+                    continue;
+                }
+
+                if (weakProbe && !hasBehavioralPass && hasVfsChanges && this.vfs.interceptedWriteCount > initialWrites) {
+                    string pending = "【行为未验证】缺少最后一次编辑后的有效测试或运行探针。";
+                    ctx.AddEntry("agent", pending + "\n" + resp, "");
+                    return "ERROR: " + pending;
+                }
+                if (probeCommand != null && probeCommand.Length > 0) {
+                    ExecResult probeRes = SafeExec.RunGateProbeWithVfs(probeCommand, this.workspaceRoot, this.vfs);
+                    if (probeRes.IsSuccess()) {
+                        if (weakProbe && !hasBehavioralPass) {
+                            string note = resp + "\n\n仅静态检查通过，行为未验证。";
+                            ctx.AddEntry("agent", note, "");
+                            return note;
+                        }
+                        ctx.AddEntry("agent", resp + "\n\n✓ 客观门禁验证通过 (ExitCode 0)", "PASS");
+                        return resp + "\n\n(✓ 客观门禁验证通过 PASS)";
+                    }
+                    string probeSum = probeRes.Summarize();
+                    string errSig = "NO_TOOL:" + (probeSum.Length > 60 ? probeSum.Substring(0, 60) : probeSum);
+                    repeatedErrorCount = (errSig == lastErrorSignature) ? (repeatedErrorCount + 1) : 1;
+                    lastErrorSignature = errSig;
+                    ctx.AddEntry("agent", resp, "");
+                    if (repeatedErrorCount >= 4) {
+                        return "ERROR: CIRCUIT_BREAKER: 连续 4 轮未调用工具修复且门禁探针持续失败 (ExitCode " + probeRes.exitCode + ")，已触发保护性熔断。";
+                    }
+                    currentPrompt = "【客观门禁未通过 (ExitCode " + probeRes.exitCode + ")】:\n" + probeSum + "\n请调用 zan_lsp_hover 核验签名并用 chunk_patch 就地修复。";
+                    continue;
+                }
+
+                ctx.AddEntry("agent", resp, "");
+                return resp;
+            }
+
+            ctx.AddEntry("agent", ContextEntry.Prefix(resp, 1400), "tool_call");
+            string toolSummary = "";
+            bool hasCodePatch = false;
+            bool editedThisTurn = false;
+            bool hasBehaviorVerifyTool = false;
+
+            for (int i = 0; i < tools.Count; i++) {
+                if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
+                ToolCallRequest req = tools[i];
+                bool edit = req.toolName == "chunk_patch" || req.toolName == "batch_patch" || req.toolName == "multi_chunk_patch" ||
+                    req.toolName == "mem_write" || req.toolName == "write_file";
+                int before = this.vfs != null ? this.vfs.interceptedWriteCount : 0;
+                string toolOutput = DispatchTool(req.toolName, req.argumentPayload, trace);
+                if (toolOutput == null) toolOutput = "ERROR: 工具未返回结果";
+                // Context JSON drops CR. Preserve logical lines in model feedback
+                // without changing the VFS text, full read result or its fingerprint.
+                if (req.toolName == "mem_read" && toolOutput.Contains("\r")) {
+                    toolOutput = toolOutput.Replace("\r\n", "\n").Replace("\r", "\n");
+                }
+                if (edit) {
+                    if (!editedThisTurn) patchFailed = false;
+                    editedThisTurn = true;
+                    patchFailed = patchFailed || this.vfs.interceptedWriteCount == before || !this.lastToolOk;
+                    hasCodePatch = !patchFailed;
+                    hasEditedSinceVerify = true;
+                    hasBehavioralPass = false;
+                    suiteVerified = false;
+                    hasBehaviorVerifyTool = false;
+                    this.verificationEvidence = "";
+                }
+                bool passed = VerificationSucceeded(req.toolName, toolOutput);
+                if (passed) {
+                    hasEditedSinceVerify = false;
+                    if (req.toolName != "zan_build") {
+                        hasBehaviorVerifyTool = true;
+                        hasBehavioralPass = true;
+                    }
+                    bool fullSuite = req.toolName == "zan_test" && UnwrapPayloadField(req.argumentPayload, "filter", "name").Trim().Length == 0;
+                    if (!suiteVerified || fullSuite) this.verificationEvidence = req.toolName + " " + toolOutput;
+                    if (fullSuite) suiteVerified = true;
+                }
+                if (req.toolName == "zan_test" || req.toolName == "zan_build" || req.toolName == "gate_probe" || req.toolName == "zan_check" ||
+                    req.toolName == "zan_ui_test" || req.toolName == "zan_web_test") {
+                    bool ok = passed;
+                    if (req.toolName == "zan_check") ok = toolOutput.StartsWith("PASS:");
+                    if (req.toolName == "gate_probe") ok = toolOutput.StartsWith("ExitCode: 0 (");
+                    if ((req.toolName == "zan_ui_test" || req.toolName == "zan_web_test") && toolOutput.StartsWith("{")) {
+                        JsonValue data = JsonValue.Parse(toolOutput);
+                        ok = data != null && data.Bool("ok", false);
+                    }
+                    bool emptyTests = false;
+                    if ((req.toolName == "zan_build" || req.toolName == "zan_test") && toolOutput.StartsWith("{")) {
+                        JsonValue result = JsonValue.Parse(toolOutput);
+                        if (result != null) {
+                            if (req.toolName == "zan_build" && result.Str("mode", "") == "check") ok = result.Bool("ok", false);
+                            emptyTests = req.toolName == "zan_test" && result.Int("total", -1) == 0;
+                        }
+                    }
+                    string check = req.toolName;
+                    if (req.toolName == "zan_build" && UnwrapPayloadField(req.argumentPayload, "mode", "") == "check") check = "zan_check";
+                    if (req.toolName == "zan_test") check += " " + UnwrapPayloadField(req.argumentPayload, "filter", "name");
+                    if (req.toolName == "zan_test" && !ok) suiteVerified = false;
+                    if (check == "zan_test " && !ok) {
+                        failedSuiteWrites = this.vfs.interceptedWriteCount;
+                    }
+                    if (ok) {
+                        if (req.toolName == "zan_build" && passed) failedChecks.Remove("zan_check");
+                        failedChecks.Remove(check);
+                        if (req.toolName == "zan_test" && check == "zan_test ") {
+                            for (int k = failedChecks.Count - 1; k >= 0; k--) {
+                                if (failedChecks[k].StartsWith("zan_test ")) failedChecks.RemoveAt(k);
+                            }
+                        }
+                    } else if ((!emptyTests || check != "zan_test ") && !failedChecks.Contains(check)) {
+                        failedChecks.Add(check);
+                    }
+                }
+                if (this.checklist != null && (edit || req.toolName == "zan_test")) {
+                    this.checklist.Refresh(this.vfs, suiteVerified ? this.verificationEvidence : "");
+                }
+                if (toolOutput.StartsWith("[CONFIRM_SUSPENDED]: ")) {
+                    string cJson = toolOutput.Substring(21).Trim();
+                    ctx.AddEntry("tool", cJson, "ask_user_confirm");
+                    return "【挂起等待用户确认】：Agent 已发起高危动作审批申请，请在右侧交互卡片中点击确认或拒绝。";
+                }
+
+                string compactedOutput = CompactToolResult(req.toolName, toolOutput);
+                ctx.AddEntry("tool", "【工具 " + req.toolName + " 执行结果】:\n" + compactedOutput, req.toolName);
+
+                string feedOut = toolOutput != null ? toolOutput : "";
+                if (feedOut.Length > 3000) {
+                    feedOut = ContextEntry.Prefix(feedOut, 1800) + "\n... [TRUNCATED " + (feedOut.Length - 2700) + " CHARS] ...\n" + feedOut.Substring(ContextEntry.Prefix(feedOut, feedOut.Length - 900).Length);
+                }
+                string header = "Tool [" + req.toolName + "]:\n";
+                trace.Feedback(req.toolName, "【工具反馈】:\n".Length + toolSummary.Length + header.Length, feedOut.Length, toolOutput.Length > 3000);
+                toolSummary += header + feedOut + "\n\n";
+
+                if (!this.lastToolOk) {
+                    string errSig = toolOutput.Length > 60 ? toolOutput.Substring(0, 60) : toolOutput;
+                    repeatedErrorCount = (errSig == lastErrorSignature) ? (repeatedErrorCount + 1) : 1;
+                    lastErrorSignature = errSig;
+                } else {
+                    repeatedErrorCount = 0;
+                }
+            }
+
+            bool isCompileOnlyProbe = SafeExec.IsWeakProbeCommand(probeCommand);
+            if (!this.workerMode && (hasCodePatch || hasBehaviorVerifyTool) && probeCommand != null && probeCommand.Length > 0) {
+                ExecResult immediateProbe = SafeExec.RunGateProbeWithVfs(probeCommand, this.workspaceRoot, this.vfs);
+                if (immediateProbe.IsSuccess()) {
+                    if (!isCompileOnlyProbe && hasBehaviorVerifyTool && failedChecks.Count == 0 && !patchFailed) {
+                        ctx.AddEntry("system", "✓ 行为门禁探针通过 (第 " + (turn + 1) + " 轮收敛)", "PASS");
+                        return "【自主循环收敛】：在第 " + (turn + 1) + " 轮通过客观门禁验证 (PASS)。";
+                    }
+                    toolSummary += "Probe [" + probeCommand + "]: PASS (ExitCode 0)" + (isCompileOnlyProbe ? " (仅语法检查，请继续完善功能与行为实测)" : "") + "\n\n";
+                } else {
+                    string probeFailSum = immediateProbe.Summarize();
+                    if (probeFailSum.Length > 1400) probeFailSum = probeFailSum.Substring(0, 1400) + "...";
+                    toolSummary += "Probe [" + probeCommand + "] FAILED (ExitCode " + immediateProbe.exitCode + "):\n" + probeFailSum + "\n\n";
+                }
+            }
+
+            string circuitNotice = "";
+            if (repeatedErrorCount >= 2) {
+                circuitNotice = "\n[CIRCUIT_BREAKER_WARNING]: 连续 " + repeatedErrorCount + " 轮相同报错！禁止重复试探，请调用 zan_lsp_hover 查验签名或更换方案。\n";
+            }
+            if (repeatedErrorCount >= 4) {
+                return "ERROR: CIRCUIT_BREAKER: 连续 4 轮陷入相同编译或逻辑报错无法自愈，已触发保护性熔断回滚，防止算力死循环。";
+            }
+
+            currentPrompt = "【工具反馈】:\n" + toolSummary + circuitNotice + "请继续推进任务（文件改变后请重新核对代码）。";
+        }
+
+        if (probeCommand != null && probeCommand.Length > 0) {
+            if (this.workerMode) return "ERROR: MAX_TURNS_EXCEEDED: 已达最大轮次，任务未完成验收。";
+            if (patchFailed || failedChecks.Count > 0 || (SafeExec.IsWeakProbeCommand(probeCommand) && !hasBehavioralPass)) {
+                return "ERROR: MAX_TURNS_EXCEEDED: 行为未验证或检查失败。";
+            }
+            ExecResult finalProbe = SafeExec.RunGateProbeWithVfs(probeCommand, this.workspaceRoot, this.vfs);
+            if (finalProbe.IsSuccess()) {
+                ctx.AddEntry("system", "✓ 最终客观门禁验证通过 (ExitCode 0)", "PASS");
+                return "【自主循环收敛】：已完成 " + maxTurns + " 轮工具调用，最终客观门禁验证通过 (PASS)。";
+            }
+            return "ERROR: MAX_TURNS_EXCEEDED: 已达最大自主轮次 (" + maxTurns + ")，客观门禁仍未通过 (ExitCode " + finalProbe.exitCode + "):\n" + finalProbe.Summarize();
+        }
+
+        if (this.workerMode || patchFailed || failedChecks.Count > 0 || (this.vfs != null && this.vfs.HasPendingChanges() && !hasBehavioralPass)) return "ERROR: MAX_TURNS_EXCEEDED: 未完成验收";
+        return "【自主循环收敛】：已完成 " + maxTurns + " 轮自愈与工具调用。";
+    }
+
+    // 上下文滚动压缩与降噪 (Rolling Compaction - 保护上下文信噪比，消除大模型幻觉)
+    public static string CompactToolResult(string toolName, string rawOutput) {
+        if (rawOutput == null) return "";
+
+        // 针对 chunk_patch：提炼为修改结果与语法检查状态 (保留所有告警与失败信息)
+        if (toolName == "chunk_patch") {
+            if (rawOutput.Contains("[GOVERNANCE_BLOCKED]") || rawOutput.Contains("Auto-Check Fail") || rawOutput.Contains("PATCH FAILED")) {
+                return rawOutput;
+            }
+            if (rawOutput.StartsWith("PATCH SUCCESS") || rawOutput.StartsWith("CREATE SUCCESS")) {
+                return "[COMPACTED_PATCH]: " + rawOutput;
+            }
+        }
+
+        // 针对 batch_patch / multi_chunk_patch
+        if (toolName == "batch_patch" || toolName == "multi_chunk_patch") {
+            if (rawOutput.StartsWith("BATCH_PATCH SUCCESS")) {
+                return "[COMPACTED_BATCH]: " + rawOutput;
+            }
+            if (rawOutput.Contains("[BATCH ABORTED]") || rawOutput.Contains("TRANSACTION")) {
+                return rawOutput; // 门禁拦截与回滚原因完整保留
+            }
+        }
+
+        // 针对 mem_write / write_file
+        if (toolName == "mem_write" || toolName == "write_file") {
+            if (rawOutput.StartsWith("WRITE SUCCESS") || rawOutput.StartsWith("CREATE SUCCESS")) {
+                return "[COMPACTED_WRITE]: " + rawOutput;
+            }
+        }
+
+        // 针对 gate_probe 自动化测试：提炼为通过率结论 (直接给出测试结论)
+        if (toolName == "gate_probe") {
+            if (rawOutput.Contains("PASSED (100%)") || rawOutput.Contains("ALL TESTS PASSED")) {
+                return "[COMPACTED_TEST]: 自动化测试全绿通过 (100% Passed)。无需回传冗长调用明细。";
+            }
+        }
+
+        // 针对 ask_user_confirm：保留原始授权 JSON，供前端交互卡片解析渲染
+        if (toolName == "ask_user_confirm") {
+            return rawOutput;
+        }
+
+        // 针对 mem_read：提炼为精炼摘要，避免整文件代码污染后续每轮上下文
+        if (toolName == "mem_read" && rawOutput.Length > 200) {
+            int lineCount = ChunkPatch.CountLines(rawOutput, rawOutput.Length);
+            string head = rawOutput.Length > 100 ? rawOutput.Substring(0, 100) : rawOutput;
+            return "[COMPACTED_READ]: 成功读取 " + (lineCount + 1).ToString() + " 行源码。概要: " + head.Replace("\n", " ").Replace("\r", "") + "... [这里只显示开头，需要时请重新按行读取]";
+        }
+
+        if (rawOutput.Length <= 250) return rawOutput;
+
+        // 通用截断保留首尾关键帧
+        return rawOutput.Substring(0, 140) + "\n... [已执行上下文降噪滚动压缩: 省略 " + (rawOutput.Length - 240).ToString() + " 字节中间输出] ...\n" + rawOutput.Substring(rawOutput.Length - 100);
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n").Replace("\t", "\\t").Replace("\0", "");
+    }
+
+    private static string UnwrapPayloadField(string payload, string key1, string key2) {
+        if (payload == null) return "";
+        string t = payload.Trim();
+        if (t.StartsWith("{")) {
+            try {
+                JsonValue args = JsonValue.Parse(t);
+                if (args == null || !args.IsObject()) return "";
+                string value = args.Str(key1, "");
+                if (value.Length == 0 && key2 != null && key2.Length > 0) value = args.Str(key2, "");
+                return value;
+            } catch (Exception ex) { return ""; }
+        }
+        return t;
+    }
+
+    private static string ExtractJsonField(string json, string field) {
+        if (json == null) return "";
+        string search = "\"" + field + "\":";
+        int idx = json.IndexOf(search);
+        if (idx < 0) return "";
+        int start = idx + search.Length;
+        while (start < json.Length && (json[start] == ' ' || json[start] == '\t' || json[start] == '\n' || json[start] == '\r')) start++;
+        if (start >= json.Length) return "";
+
+        if (json[start] == '\"') {
+            start++;
+            int end = start;
+            bool esc = false;
+            while (end < json.Length) {
+                char ch = json[end];
+                if (esc) {
+                    esc = false;
+                } else if (ch == '\\') {
+                    esc = true;
+                } else if (ch == '\"') {
+                    break;
+                }
+                end++;
+            }
+            if (end >= json.Length) return "";
+            // Zan string offsets are UTF-8 byte offsets. Preserve unescaped spans
+            // intact and let Zan.Json handle escape sequences and surrogate pairs.
+            string raw = json.Substring(start, end - start);
+            if (!raw.Contains("\\")) return raw;
+            try {
+                JsonValue decoded = JsonValue.Parse(json.Substring(start - 1, end - start + 2));
+                return decoded != null ? decoded.AsString("") : "";
+            } catch (Exception ex) { return ""; }
+        }
+        return "";
+    }
+
+    private static void AccumulateNativeToolCalls(string sseJson, List<string> tcNames, List<string> tcArgs) {
+        try {
+            JsonValue doc = JsonValue.ParseLenient(sseJson);
+            if (doc == null || !doc.IsObject()) return;
+            JsonValue choices = doc.Get("choices");
+            if (choices == null || !choices.IsArray() || choices.Count() == 0) return;
+            JsonValue c0 = choices.At(0);
+            if (c0 == null || !c0.IsObject()) return;
+            JsonValue delta = c0.Get("delta");
+            if (delta == null || !delta.IsObject()) delta = c0.Get("message");
+            if (delta == null || !delta.IsObject()) return;
+            JsonValue tcs = delta.Get("tool_calls");
+            if (tcs == null || !tcs.IsArray()) return;
+            for (int i = 0; i < tcs.Count(); i++) {
+                JsonValue tc = tcs.At(i);
+                if (tc == null || !tc.IsObject()) continue;
+                int slot = tc.Int("index", i);
+                if (slot < 0) slot = i;
+                while (tcNames.Count <= slot) {
+                    tcNames.Add("");
+                    tcArgs.Add("");
+                }
+                JsonValue fn = tc.Get("function");
+                if (fn != null && fn.IsObject()) {
+                    string fnName = fn.Str("name", "");
+                    string fnArgs = fn.Str("arguments", "");
+                    if (fnName.Length > 0) tcNames[slot] = fnName;
+                    if (fnArgs.Length > 0) tcArgs[slot] = tcArgs[slot] + fnArgs;
+                }
+            }
+        } catch (Exception e) {}
+    }
+
+    private static string FormatAccumulatedToolCalls(List<string> tcNames, List<string> tcArgs) {
+        if (tcNames == null || tcNames.Count == 0) return "";
+        string outStr = "";
+        for (int i = 0; i < tcNames.Count; i++) {
+            string n = tcNames[i];
+            if (n == null || n.Trim().Length == 0) continue;
+            string a = i < tcArgs.Count && tcArgs[i] != null ? tcArgs[i].Trim() : "";
+            outStr += "```tool:" + n.Trim() + "\n" + a + "\n```\n";
+        }
+        return outStr;
+    }
+
+    public static string ValidateUiTreeJson(string treeJson) {
+        if (treeJson == null || treeJson.Trim().Length == 0) {
+            return "tree.json 为空，未能采集到控件布局树";
+        }
+        try {
+            JsonValue root = JsonValue.ParseLenient(treeJson);
+            if (root == null) return "tree.json 解析失败";
+            List<string> issues = new List<string>();
+            InspectUiNodeRecursive(root, issues, 0);
+            if (issues.Count == 0) return "";
+            return string.Join("; ", issues);
+        } catch (Exception ex) {
+            return "tree.json 校验异常: " + ex.Message;
+        }
+    }
+
+    private static void InspectUiNodeRecursive(JsonValue node, List<string> issues, int depth) {
+        if (node == null || depth > 24 || issues.Count >= 8) return;
+        if (node.IsArray()) {
+            List<string> sibLabels = new List<string>();
+            List<double> sibX = new List<double>();
+            List<double> sibY = new List<double>();
+            List<double> sibW = new List<double>();
+            List<double> sibH = new List<double>();
+
+            for (int i = 0; i < node.Count(); i++) {
+                JsonValue child = node.At(i);
+                if (child != null && child.IsObject()) {
+                    bool cVis = !child.Has("visible") || child.Bool("visible", true);
+                    if (cVis && (child.Has("width") || child.Has("w"))) {
+                        double cx = child.Has("x") ? child.Double("x", 0.0) : 0.0;
+                        double cy = child.Has("y") ? child.Double("y", 0.0) : 0.0;
+                        double cw = child.Has("width") ? child.Double("width", 0.0) : child.Double("w", 0.0);
+                        double ch = child.Has("height") ? child.Double("height", 0.0) : child.Double("h", 0.0);
+                        if (cw > 0.0 && ch > 0.0) {
+                            string clbl = child.Str("id", child.Str("type", "node_" + i));
+                            for (int p = 0; p < sibLabels.Count && issues.Count < 8; p++) {
+                                double ox = (cx + cw < sibX[p] + sibW[p] ? cx + cw : sibX[p] + sibW[p]) - (cx > sibX[p] ? cx : sibX[p]);
+                                double oy = (cy + ch < sibY[p] + sibH[p] ? cy + ch : sibY[p] + sibH[p]) - (cy > sibY[p] ? cy : sibY[p]);
+                                if (ox > 2.0 && oy > 2.0) {
+                                    issues.Add(sibLabels[p] + " 与 " + clbl + " 区域重叠 (" + ox + "x" + oy + ")");
+                                }
+                            }
+                            sibLabels.Add(clbl);
+                            sibX.Add(cx);
+                            sibY.Add(cy);
+                            sibW.Add(cw);
+                            sibH.Add(ch);
+                        }
+                    }
+                }
+                InspectUiNodeRecursive(child, issues, depth + 1);
+            }
+            return;
+        }
+        if (!node.IsObject()) return;
+
+        bool visible = true;
+        if (node.Has("visible")) visible = node.Bool("visible", true);
+        if (visible && (node.Has("width") || node.Has("w"))) {
+            double x = node.Has("x") ? node.Double("x", 0.0) : 0.0;
+            double y = node.Has("y") ? node.Double("y", 0.0) : 0.0;
+            double w = node.Has("width") ? node.Double("width", 1.0) : node.Double("w", 1.0);
+            double h = node.Has("height") ? node.Double("height", 1.0) : node.Double("h", 1.0);
+            string label = node.Str("id", node.Str("type", "node"));
+            if (x < -1.0 || y < -1.0) {
+                issues.Add(label + " 坐标负值 (" + x + "," + y + ")");
+            }
+            if (w <= 0.0 || h <= 0.0) {
+                issues.Add(label + " 尺寸塌陷 (" + w + "x" + h + ")");
+            }
+        }
+
+        if (node.Has("children")) {
+            InspectUiNodeRecursive(node.Get("children"), issues, depth + 1);
+        }
+        if (node.Has("nodes")) {
+            InspectUiNodeRecursive(node.Get("nodes"), issues, depth + 1);
+        }
+        if (node.Has("root")) {
+            InspectUiNodeRecursive(node.Get("root"), issues, depth + 1);
+        }
+    }
+
+    private static string ExtractJsonRawValue(string json, string field) {
+        if (json == null) return "";
+        string search = "\"" + field + "\":";
+        int idx = json.IndexOf(search);
+        if (idx < 0) return "";
+        int start = idx + search.Length;
+        while (start < json.Length && (json[start] == ' ' || json[start] == '\t' || json[start] == '\n' || json[start] == '\r')) start++;
+        if (start >= json.Length) return "";
+
+        if (json[start] == '\"') {
+            return ExtractJsonField(json, field);
+        }
+        if (json[start] == '{' || json[start] == '[') {
+            string openCh = json.Substring(start, 1);
+            string closeCh = openCh == "{" ? "}" : "]";
+            int depth = 0;
+            bool inStr = false;
+            bool esc = false;
+            for (int k = start; k < json.Length; k++) {
+                string ch = json.Substring(k, 1);
+                if (esc) { esc = false; continue; }
+                if (ch == "\\") { esc = true; continue; }
+                if (ch == "\"") { inStr = !inStr; continue; }
+                if (inStr) continue;
+                if (ch == openCh) depth++;
+                else if (ch == closeCh) {
+                    depth--;
+                    if (depth == 0) {
+                        return json.Substring(start, k - start + 1);
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    private static List<string> SplitByDelim(string text, string delim) {
+        List<string> list = new List<string>();
+        if (text == null) return list;
+        int start = 0;
+        while (true) {
+            int idx = text.IndexOf(delim, start);
+            if (idx < 0) {
+                list.Add(text.Substring(start));
+                break;
+            }
+            list.Add(text.Substring(start, idx - start));
+            start = idx + delim.Length;
+        }
+        return list;
+    }
+
+    private static int ParseIntField(string json, string field, int defVal) {
+        if (json == null) return defVal;
+        string key = "\"" + field + "\":";
+        int idx = json.IndexOf(key);
+        if (idx < 0) return defVal;
+        int start = idx + key.Length;
+        while (start < json.Length && (json[start] == ' ' || json[start] == '\t' || json[start] == '\r' || json[start] == '\n')) start++;
+        int end = start;
+        while (end < json.Length && json[end] >= '0' && json[end] <= '9') end++;
+        if (end > start) {
+            string numStr = json.Substring(start, end - start);
+            int v = 0;
+            for (int k = 0; k < numStr.Length; k++) {
+                char ch = numStr[k];
+                if (ch >= '0' && ch <= '9') v = v * 10 + (ch - '0');
+            }
+            return v;
+        }
+        return defVal;
+    }
+}

@@ -1,0 +1,875 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
+using Zan.Net.External;
+
+public partial class LlmDriver {
+    public string DispatchTool(string toolName, string payload, RequestContextTrace trace = null) {
+        long start = Environment.TickCount64;
+        this.readSucceeded = false;
+        string output = DispatchCore(toolName, payload, trace);
+        bool ok = output != null && !output.StartsWith("ERROR:") && !output.StartsWith("FAIL:") &&
+            !output.StartsWith("PATCH FAILED:") && !output.StartsWith("BATCH_PATCH TRANSACTION FAILED:") &&
+            !output.StartsWith("[BATCH ABORTED]") && !output.StartsWith("[GOVERNANCE_BLOCKED]") &&
+            !output.StartsWith("[CLI_DETERMINISM_GUARD]") && !output.StartsWith("[CONFIRM_SUSPENDED]");
+        if (toolName == "mem_read") ok = this.readSucceeded;
+        if (toolName == "zan_pkg_search" || toolName == "zan_pkg_download") {
+            ok = output != null && output.StartsWith("{") && JsonValue.Parse(output).Bool("ok", false);
+        }
+        if (toolName == "batch_patch" || toolName == "multi_chunk_patch") ok = output != null && output.StartsWith("BATCH_PATCH SUCCESS:");
+        if (toolName == "chunk_patch" || toolName == "mem_write") ok = ok && !output.Contains("Auto-Check Fail") && !output.Contains("\nFAIL:");
+        if (toolName == "gate_probe") ok = this.lastProbePassed;
+        if (toolName == "zan_test" || toolName == "zan_build") ok = VerifiedResult(toolName, output);
+        if (toolName == "zan_build" && !ok && output != null && output.StartsWith("{")) {
+            JsonValue build = JsonValue.Parse(output);
+            if (build != null && build.Str("mode", "") == "check") ok = build.Bool("ok", false);
+        }
+        this.lastToolOk = ok;
+        AgentActivity.Tool(this.workspaceRoot, toolName, this.activityRole, this.activityTask, ok, Environment.TickCount64 - start);
+        return output;
+    }
+
+    private string DispatchCore(string toolName, string payload, RequestContextTrace trace) {
+        this.lastProbePassed = false;
+        if (payload != null && payload.Trim().StartsWith("{") && toolName != "chunk_patch" && toolName != "batch_patch" &&
+            toolName != "multi_chunk_patch" && toolName != "mem_write" && toolName != "write_file") {
+            JsonValue args = null;
+            try { args = JsonValue.Parse(payload); } catch (Exception ex) {}
+            if (args == null || !args.IsObject()) return "ERROR: 工具参数必须是有效的 JSON 对象";
+            payload = args.ToJson();
+        }
+        if (this.workerMode && !(toolName == "list_files" || toolName == "search_code" || toolName == "mem_read" ||
+            toolName == "chunk_patch" || toolName == "batch_patch" || toolName == "mem_write" || toolName == "zan_diff" ||
+            toolName == "zan_api" || toolName == "zan_pkg_list" || toolName == "zan_pkg_search" || toolName == "zan_pkg_download" || toolName == "zan_lsp_hover" || toolName == "zan_check" ||
+            toolName == "zan_build" || toolName == "zan_test" || toolName == "gate_probe" || toolName == "ask_user_confirm" ||
+            toolName == "zan_check_leaks" || toolName == "zan_emit_ir" || toolName == "zan_debug_bt" || toolName == "zan_ui_test" || toolName == "zan_web_test")) {
+            return "ERROR: 托管任务只允许工作区工具和内存编辑，发布和配置请在工作台执行。";
+        }
+        if (toolName == "zan_diff") {
+            string path = UnwrapPayloadField(payload, "path", "file").Trim();
+            if (OutsideProject(path)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            string diff = path.Length > 0 ? this.vfs.GenerateFileDiff(path) : this.vfs.GenerateUnifiedDiff();
+            return diff.Length > 0 ? diff : "(无差异)";
+        }
+        // ⚠️ 人机协同授权确认网关 (Human-in-the-Loop Gateway)
+        if (toolName == "ask_user_confirm") {
+            string action = "";
+            string risk = "high";
+            string detail = "";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                action = ExtractJsonField(payload, "action");
+                risk = ExtractJsonField(payload, "riskLevel");
+                if (risk.Length == 0) risk = ExtractJsonField(payload, "risk");
+                detail = ExtractJsonField(payload, "detail");
+            } else if (payload != null) {
+                List<string> parts = SplitByDelim(payload, "|||");
+                if (parts.Count >= 2) {
+                    action = parts[0].Trim();
+                    risk = parts[1].Trim();
+                    if (parts.Count >= 3) detail = parts[2].Trim();
+                } else {
+                    action = payload.Trim();
+                }
+            }
+            if (action.Length == 0) action = "未知高危操作";
+            if (risk.Length == 0) risk = "high";
+
+            long now = DateTime.Now().epochMs;
+            string cId = "cnf_" + now;
+
+            string confirmJson = "{\"tool\":\"ask_user_confirm\",\"confirmId\":\"" + cId + "\",\"action\":\"" + EscapeJson(action) + "\",\"riskLevel\":\"" + EscapeJson(risk) + "\",\"detail\":\"" + EscapeJson(detail) + "\",\"status\":\"pending\"}";
+            return "[CONFIRM_SUSPENDED]: " + confirmJson;
+        }
+
+        if (toolName == "list_files") {
+            string dirSub = UnwrapPayloadField(payload, "dir", "path").Trim().Replace('\\', '/');
+            string extFilter = (payload != null && payload.Trim().StartsWith("{")) ? ExtractJsonField(payload, "ext").Trim() : "";
+            string baseDir = this.workspaceRoot != null ? this.workspaceRoot.Replace('\\', '/') : ".";
+            if (OutsideProject(dirSub)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            List<string> found = WorkspaceSources.Enumerate(this.vfs, baseDir, dirSub, extFilter).files;
+            if (found.Count == 0) return "(未找到匹配文件)";
+            StringBuilder sbFiles = new StringBuilder();
+            sbFiles.Append("工作区文件列表 (").Append(found.Count.ToString()).Append(" 项):\n");
+            for (int fi = 0; fi < found.Count; fi++) {
+                sbFiles.Append(found[fi]).Append("\n");
+            }
+            return sbFiles.ToString();
+        }
+
+        if (toolName == "search_code") {
+            string query = UnwrapPayloadField(payload, "query", "pattern").Trim();
+            if (query.Length == 0 && payload != null && payload.Trim().StartsWith("{")) query = ExtractJsonField(payload, "text").Trim();
+            if (query.Length == 0) return "ERROR: search_code requires a non-empty query.";
+            string dirSub = (payload != null && payload.Trim().StartsWith("{")) ? ExtractJsonField(payload, "dir").Trim().Replace('\\', '/') : "";
+            string extFilter = (payload != null && payload.Trim().StartsWith("{")) ? ExtractJsonField(payload, "ext").Trim() : "";
+            string baseDir = this.workspaceRoot != null ? this.workspaceRoot.Replace('\\', '/') : ".";
+            if (OutsideProject(dirSub)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            JsonValue args = payload.Trim().StartsWith("{") ? JsonValue.Parse(payload) : null;
+            bool impact = args != null && args.Bool("impact", false);
+            if (impact && (args.Bool("field", false) || args.Str("related", "").Length > 0)) {
+                return ChangeImpact.Report(ChangeImpact.Scan(this.vfs, query + "," + args.Str("related", ""), true, dirSub, extFilter, args.Bool("field", false)), this.checklist);
+            }
+            WorkspaceSources sources = WorkspaceSources.Enumerate(this.vfs, baseDir, dirSub, extFilter);
+            List<string> files = sources.files;
+            string qLower = query.ToLower();
+            StringBuilder sbHits = new StringBuilder();
+            int hitCount = 0;
+            int scanned = 0;
+            int bytes = 0;
+            int skipped = 0;
+            int affected = 0;
+            int maxHits = impact ? 24 : 50;
+            for (int fi = 0; fi < files.Count && hitCount < maxHits && bytes < 16777216; fi++) {
+                if (SafeExec.abortRequested) return "ERROR: 已取消检索";
+                string rel = files[fi];
+                scanned++;
+                string ext = Path.GetExtension(rel).ToLower();
+                if (ext.Length == 0 || !"|.zan|.proj|.js|.ts|.tsx|.jsx|.html|.css|.json|.sql|.xml|.toml|.yaml|.yml|.md|.txt|.c|.cpp|.h|.cs|.go|.py|.rs|.java|.vue|.proto|".Contains("|" + ext + "|") || rel.EndsWith(".min.js")) {
+                    skipped++;
+                    continue;
+                }
+                string content = this.vfs.SearchText(rel);
+                if (content == null || content.Length > 1048576) { skipped++; continue; }
+                bytes += content.Length;
+                if (!content.ToLower().Contains(qLower)) continue;
+                List<string> lines = ChunkPatch.SplitLines(content);
+                int inFile = 0;
+                for (int li = 0; li < lines.Count && hitCount < maxHits; li++) {
+                    string line = lines[li];
+                    if (!line.ToLower().Contains(qLower)) continue;
+                    if (impact && inFile >= 2) break;
+                    if (impact && inFile == 0) {
+                        affected++;
+                        if (this.checklist != null) this.checklist.Candidate(rel);
+                        string category = rel.StartsWith("tests/") ? "测试" : (ext == ".sql" ? "数据" : (rel.StartsWith("web/") ? "界面" : "实现或调用"));
+                        sbHits.Append("[").Append(category).Append("] ");
+                    }
+                    sbHits.Append(rel).Append(":").Append((li + 1).ToString()).Append(": ").Append(ContextEntry.Prefix(line.Trim(), 140)).Append("\n");
+                    hitCount++;
+                    inFile++;
+                }
+            }
+            string report = impact ? "影响与复用候选（文本匹配，每文件最多两处，需核对符号）" + affected + " 个文件" : "代码检索结果 (" + hitCount + " 处匹配)";
+            if (scanned < files.Count || hitCount >= maxHits || sources.limited) report += " [范围受限，请按 dir/ext 细查]";
+            if (skipped > 0) report += " [跳过非源码、超大或不可用文件 " + skipped + "]";
+            return report + "\n" + sbHits.ToString();
+        }
+
+        if (toolName == "mem_read") {
+            string rawTarget = UnwrapPayloadField(payload, "path", "file");
+            if (rawTarget.Length == 0 && payload != null && payload.Trim().StartsWith("{")) rawTarget = ExtractJsonField(payload, "target");
+            string targetPath = rawTarget.Trim().Replace('\\', '/');
+            if (targetPath.Length == 0) return "ERROR: mem_read requires a valid file path.";
+            if (OutsideProject(targetPath)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            int first = ParseIntField(payload, "fromLine", 0);
+            int limit = ParseIntField(payload, "maxLines", 0);
+            targetPath = this.vfs.NormalizePath(targetPath);
+            string content = this.vfs.ReadText(targetPath);
+            if (content == null) return "ERROR: File not found: " + targetPath;
+            string source = content;
+            int lastLine = 0;
+            if (first > 0 || limit > 0) {
+                if (first <= 0) first = 1;
+                if (limit <= 0 || limit > 200) limit = 100;
+                List<string> lines = ChunkPatch.SplitLines(content);
+                if (first > lines.Count) return "ERROR: 文件共 " + lines.Count + " 行";
+                StringBuilder excerpt = new StringBuilder();
+                for (int i = first - 1; i < lines.Count && i - first + 1 < limit; i++) {
+                    lastLine = i + 1;
+                    excerpt.Append((i + 1).ToString()).Append(": ").Append(lines[i]).Append("\n");
+                }
+                content = excerpt.ToString();
+            }
+            this.readSucceeded = true;
+            if (!this.workerMode) {
+                if (trace != null) trace.Read(targetPath, first, lastLine, limit, false, false);
+                return content;
+            }
+            // Hash small files once per read so overlapping line requests share a version.
+            // Large files compare only the requested excerpt. Never reuse truncated feedback.
+            bool wholeHash = source.Length <= 65536;
+            string fingerprint = content.Length <= 3000 ? Hex.Encode(Sha256.Hash(wholeHash ? source : content)) : "";
+            ReadWindow next = new ReadWindow(targetPath, first, lastLine, fingerprint, wholeHash);
+            bool refresh = payload.Trim().StartsWith("{") && JsonValue.Parse(payload).Bool("refresh", false);
+            for (int i = this.readRanges.Count - 1; i >= 0; i--) {
+                ReadWindow prior = this.readRanges[i];
+                if (prior.path != targetPath) continue;
+                bool same = prior.wholeHash == wholeHash && prior.fingerprint == fingerprint;
+                if (same && prior.Includes(next) && !refresh) {
+                    if (trace != null) trace.Read(targetPath, first, lastLine, limit, true, false);
+                    return "[未变化] " + next.Label() + " 已在 " + prior.Label() + " 返回。需要原文请用 refresh=true。";
+                }
+                if (prior.wholeHash != wholeHash || (wholeHash && !same) || fingerprint.Length == 0 ||
+                    (prior.first == first && prior.last == lastLine) || (!wholeHash && prior.first <= lastLine && first <= prior.last)) {
+                    this.readRanges.RemoveAt(i);
+                }
+            }
+            if (trace != null) trace.Read(targetPath, first, lastLine, limit, false, refresh);
+            if (fingerprint.Length > 0) {
+                if (this.readRanges.Count >= 12) this.readRanges.RemoveAt(0);
+                this.readRanges.Add(next);
+            }
+            return content;
+        }
+
+        if (toolName == "chunk_patch") {
+            string path = "";
+            string search = "";
+            string replace = "";
+            int startLine = 0;
+            int endLine = 0;
+            string anchorSignature = "";
+
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                FilePatchItem item = null;
+                try { item = ParsePatch(JsonValue.Parse(payload)); } catch (Exception ex) {}
+                if (item == null || item.isWholeFileWrite) return "ERROR: chunk_patch 需要 path 和 replace 字符串，定位方式仅选一种。";
+                path = item.path;
+                search = item.search;
+                replace = item.replace;
+                anchorSignature = item.anchorSignature;
+                startLine = item.startLine;
+                endLine = item.endLine;
+            } else {
+                List<string> parts = SplitByDelim(payload, "|||");
+                if (parts.Count >= 3) {
+                    path = parts[0].Trim();
+                    search = parts[1];
+                    replace = parts[2];
+                }
+            }
+
+            if (path.Length == 0) {
+                return "ERROR: chunk_patch requires valid path. Format: JSON {\"path\":..., \"replace\":...} or path|||search|||replace";
+            }
+
+            // 🛡️ 架构合规校验：拦截临时脚本与越权目录
+            string govErr = ValidateEditPath(path);
+            if (govErr != null) {
+                return govErr;
+            }
+
+            string source = this.vfs.ReadText(path);
+            if (source == null) {
+                // 若文件尚未存在且未指定 search 块，按新建文件语义直接写入
+                if (search.Length == 0 && anchorSignature.Length == 0 && startLine == 0) {
+                    this.vfs.WriteText(path, replace != null ? replace : "");
+                    string checkNotice = RunSyntaxCheck(path);
+                    string msg = "CREATE SUCCESS: 新建文件并写入内存 VFS (" + path + ")";
+                    if (checkNotice != null) msg = msg + "\n" + checkNotice;
+                    else msg = msg + " (编译门禁自动快检通过 PASS)";
+                    return msg;
+                }
+                return "ERROR: Target file does not exist: " + path;
+            }
+
+            PatchResult res = null;
+            if (anchorSignature != null && anchorSignature.Length > 0) {
+                res = ChunkPatch.ApplyBlockPatch(source, anchorSignature, replace);
+            } else if (startLine > 0 && endLine >= startLine) {
+                res = ChunkPatch.ApplyLineRangePatch(source, startLine, endLine, replace);
+            } else {
+                if (search == null || search.Length == 0) {
+                    return "ERROR: chunk_patch requires search block, line range (startLine/endLine), or anchor signature";
+                }
+                res = ChunkPatch.ApplyPatch(source, search, replace);
+            }
+
+            if (!res.success) {
+                string hint = "";
+                if (search != null && source != null) {
+                    List<string> sLines = ChunkPatch.SplitLines(search);
+                    string probeKey = "";
+                    for (int si = 0; si < sLines.Count; si++) {
+                        string tr = sLines[si].Trim();
+                        if (tr.Length >= 8) { probeKey = tr; break; }
+                    }
+                    if (probeKey.Length > 0) {
+                        List<string> srcLines = ChunkPatch.SplitLines(source);
+                        for (int li = 0; li < srcLines.Count; li++) {
+                            if (srcLines[li].Contains(probeKey)) {
+                                int from = li > 2 ? li - 2 : 0;
+                                int to = li + 3 < srcLines.Count ? li + 3 : srcLines.Count - 1;
+                                StringBuilder sbH = new StringBuilder();
+                                sbH.Append("\n[定位提示] 在第 ").Append((li + 1).ToString()).Append(" 行附近发现相近代码（请核对后用唯一内容作为 search）:\n");
+                                for (int k = from; k <= to; k++) {
+                                    sbH.Append((k + 1).ToString()).Append(": ").Append(srcLines[k]).Append("\n");
+                                }
+                                hint = sbH.ToString();
+                                break;
+                            }
+                        }
+                    }
+                }
+                return "PATCH FAILED: " + res.error + hint;
+            }
+
+            // 写入纯内存 VFS，绝对不碰磁盘
+            this.vfs.WriteText(path, res.patchedSource);
+
+            // 🧪 动刀后自动触发编译门禁快检
+            string checkNotice = RunSyntaxCheck(path);
+            string msg = "PATCH SUCCESS at line " + res.matchedLine + (res.wasFuzzyMatched ? " (Fuzzy whitespace-normalized alignment applied)" : "");
+            if (checkNotice != null) {
+                msg = msg + "\n" + checkNotice;
+            } else {
+                msg = msg + " (编译门禁自动快检通过 PASS)";
+            }
+            return msg;
+        }
+
+        // 📦 AI 多文件原子批量置换 (batch_patch / multi_chunk_patch) - 事务快照保护与联合门禁
+        if (toolName == "batch_patch" || toolName == "multi_chunk_patch") {
+            List<FilePatchItem> patches = new List<FilePatchItem>();
+            string problem = ParseBatchPatches(payload, patches);
+            if (problem.Length > 0) return "[BATCH ABORTED]: " + problem;
+            for (int i = 0; i < patches.Count; i++) {
+                string govErr = ValidateEditPath(patches[i].path);
+                if (govErr != null) {
+                    return "[BATCH ABORTED]: " + govErr;
+                }
+            }
+
+            // 2. 建立原子快照检查点 (依托 MemVfs COW 快照)
+            int snapIdx = this.vfs.CreateNamedSnapshot("Pre-BatchPatch");
+
+            // 3. 执行纯内存批量应用
+            BatchPatchResult bRes = ChunkPatch.ApplyBatchPatch(this.vfs, patches);
+            if (!bRes.success) {
+                // 瞬间回滚至干净状态，保证 0 脏页污染
+                this.vfs.RestoreSnapshotAt(snapIdx);
+                return "BATCH_PATCH TRANSACTION FAILED: " + bRes.error + "\n(工作区已原子回滚至干净状态)";
+            }
+
+            // 4. 多文件联合编译快检
+            string checkNotice = RunMultiFileSyntaxCheck(bRes.modifiedFiles);
+            if (checkNotice != null) {
+                this.vfs.RestoreSnapshotAt(snapIdx);
+                return checkNotice + "\n[TRANSACTION ROLLBACK]: 联合编译门禁未通过，已自动撤销本批次全部 " + bRes.appliedCount + " 个文件的修改！请调整后重试。";
+            }
+
+            return "BATCH_PATCH SUCCESS: 成功原子置换 " + bRes.appliedCount + " 个文件 (多文件联合编译门禁通过 PASS)";
+        }
+
+        // 📝 AI 自主整文件创建与写入 (mem_write / write_file) - 纯内存 VFS 沙箱写入
+        if (toolName == "mem_write" || toolName == "write_file") {
+            string path = "";
+            string content = "";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue obj = null;
+                try { obj = JsonValue.Parse(payload); } catch (Exception ex) {}
+                if (obj == null || !obj.IsObject()) return "ERROR: mem_write 参数无效";
+                path = obj.Str("path", "");
+                string field = obj.Has("content") ? "content" : "text";
+                JsonValue body = obj.Get(field);
+                if (body == null || !body.IsString()) return "ERROR: mem_write 缺少 content 字符串";
+                content = obj.Str(field, "");
+            } else {
+                List<string> parts = SplitByDelim(payload, "|||");
+                if (parts.Count >= 2) {
+                    path = parts[0].Trim();
+                    content = parts[1];
+                } else if (parts.Count == 1) {
+                    path = parts[0].Trim();
+                    content = "";
+                }
+            }
+
+            if (path.Length == 0) {
+                return "ERROR: write_file requires path and content. Format: JSON {\"path\":..., \"content\":...} or path|||content";
+            }
+
+            string govErr = ValidateEditPath(path);
+            if (govErr != null) return govErr;
+
+            if (this.workerMode && this.vfs.Exists(path)) return "ERROR: 文件已存在，请先 mem_read 再用 chunk_patch 局部修改。";
+            this.vfs.WriteText(path, content != null ? content : "");
+            string checkNotice = RunSyntaxCheck(path);
+            string msg = "WRITE SUCCESS: 已写入内存 VFS (" + path + ", " + (content != null ? content.Length : 0) + " 字节)";
+            if (checkNotice != null) msg = msg + "\n" + checkNotice;
+            else msg = msg + " (编译门禁自动快检通过 PASS)";
+            return msg;
+        }
+
+        if (toolName == "safe_exec") {
+            // 解析: prog|||arg1 arg2 arg3
+            List<string> parts = SplitByDelim(payload, "|||");
+            string prog = parts[0].Trim();
+
+            // 🛡️ 防绕行与外挂解释器物理拦截：严禁调用 python/bash/sh/powershell/cmd 绕过 Zan 规范
+            string progLower = prog.ToLower();
+            if (progLower == "python" || progLower == "python3" || progLower == "py" || 
+                progLower == "bash" || progLower == "sh" || progLower == "powershell" || 
+                progLower == "pwsh" || progLower == "cmd" || progLower == "cmd.exe" || 
+                progLower == "wscript" || progLower == "cscript" || progLower == "ruby" || progLower == "perl") {
+                return "[EXEC_GOVERNANCE_BLOCKED] 严禁使用外挂解释器 (" + prog + ") 绕过 Zan 原生工程规范进行非正规执行！所有编译、测试与运行必须通过官方原生工具链 (zan_build / zan_test / zan_publish / gate_probe)。";
+            }
+
+            // 🛡️ 工程指令确定性守卫：禁止 AI 手拼 zanc 编译/发布旗标，强制走统一结构化命令层
+            string progNameOnly = progLower.Replace("\\", "/");
+            int lastSlash = progNameOnly.LastIndexOf('/');
+            if (lastSlash >= 0) progNameOnly = progNameOnly.Substring(lastSlash + 1);
+            if (progNameOnly == "zanc" || progNameOnly == "zanc.exe") {
+                string rawArgStr = parts.Count > 1 ? parts[1].ToLower() : "";
+                if (rawArgStr.Contains("--publish") || rawArgStr.Contains("-o ") || rawArgStr.Contains("--target") ||
+                    rawArgStr.Contains("--subsystem") || rawArgStr.Contains("--embed") || rawArgStr.Contains("--gen-meta")) {
+                    return "[CLI_DETERMINISM_GUARD] 严禁通过 safe_exec 手拼 zanc 编译/发布指令（参数易产生随机性）！请改用确定性结构化工程工具: zan_check / zan_build(mode=debug|release|check) / zan_test / zan_publish / zan_project_config。";
+                }
+            }
+
+            List<string> args = new List<string>();
+            if (parts.Count > 1) {
+                List<string> rawArgs = parts[1].Split(' ');
+                for (int i = 0; i < rawArgs.Count; i++) {
+                    string a = rawArgs[i].Trim();
+                    if (a.Length > 0) {
+                        string aLower = a.ToLower();
+                        if (aLower.EndsWith(".py") || aLower.EndsWith(".sh") || aLower.EndsWith(".bat") || aLower.EndsWith(".ps1")) {
+                            return "[EXEC_GOVERNANCE_BLOCKED] 严禁在执行命令中包含外挂脚本参数 (" + a + ")！";
+                        }
+                        args.Add(a);
+                    }
+                }
+            }
+
+            ExecResult res = SafeExec.Run(prog, args, this.workspaceRoot, SafeExec.DEFAULT_TIMEOUT_MS);
+            return res.Summarize();
+        }
+
+        if (toolName == "gate_probe") {
+            string probePayload = UnwrapPayloadField(payload, "command", "cmd");
+            if (this.workerMode && (this.workerProbe.Length == 0 || probePayload.Trim() != this.workerProbe)) {
+                return "ERROR: 托管任务仅执行已配置的门禁命令，请使用 zan_build 或 zan_test。";
+            }
+            string cmdLower = probePayload.ToLower().Trim();
+            if (cmdLower.StartsWith("python ") || cmdLower.StartsWith("python3 ") || cmdLower.StartsWith("py ") ||
+                cmdLower.StartsWith("bash ") || cmdLower.StartsWith("sh ") || cmdLower.StartsWith("powershell ") ||
+                cmdLower.Contains(".py") || cmdLower.Contains(".sh") || cmdLower.Contains(".bat") || cmdLower.Contains(".ps1")) {
+                return "[EXEC_GOVERNANCE_BLOCKED] 门禁探针严禁挂载 Python/Shell 试探脚本！门禁必须为原生编译 (zanc) 或原生可执行文件 (bin/*.exe)。";
+            }
+            ExecResult res = SafeExec.RunGateProbeWithVfs(probePayload, this.workspaceRoot, this.vfs);
+            this.lastProbePassed = res.IsSuccess() && !SafeExec.IsWeakProbeCommand(probePayload);
+            return res.Summarize();
+        }
+
+        if (toolName == "zan_api") {
+            string symArg = UnwrapPayloadField(payload, "symbol", "query").Trim();
+            return LspDriver.QueryOfficialApi(symArg);
+        }
+
+        if (toolName == "zan_check") {
+            string unwrapped = UnwrapPayloadField(payload, "path", "file").Trim();
+            if (OutsideProject(unwrapped)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            string cmd = BuildWorkspaceCheckCommand(unwrapped);
+            if (cmd == null) return "FAIL: zan-test-source 只能指向工程 src/ 下的 .zan 源文件";
+            ExecResult res = SafeExec.RunGateProbeWithVfs(cmd, this.workspaceRoot, this.vfs);
+            if (res.IsSuccess()) {
+                return "PASS: 语法与类型快速检查通过 (0 错误, 0 磁盘写出)";
+            }
+            return "FAIL: 检查未通过 (ExitCode " + res.exitCode + "):\n" + (res.stdout != null ? res.stdout : "(无输出)");
+        }
+
+        if (toolName == "zan_pkg_list") return ZanPackageCatalog.ListJson(this.workspaceRoot);
+        if (toolName == "zan_pkg_search") return PackageCenter.Search(UnwrapPayloadField(payload, "query", "name"));
+        if (toolName == "zan_pkg_download") {
+            if (this.workerMode && !WatchdogEngine.AllowsPath(this.workerScope, ".zan-packages/*"))
+                return "ERROR: 当前任务范围不允许安装依赖";
+            return PackageCenter.Download(this.workspaceRoot, UnwrapPayloadField(payload, "name", "package").Trim());
+        }
+        if (toolName == "zan_pkg_install") {
+            string pkgName = UnwrapPayloadField(payload, "name", "package").Trim();
+            return ZanPackageCatalog.InstallJson(this.workspaceRoot, pkgName);
+        }
+
+        if (toolName == "zan_ui_test") {
+            return RunUiTest(UnwrapPayloadField(payload, "script", "commands").Trim());
+        }
+
+        if (toolName == "zan_web_test") {
+            string rawUrl = UnwrapPayloadField(payload, "url", "target").Trim();
+            string targetUrl = rawUrl.Length > 0 ? rawUrl : "http://127.0.0.1:8080";
+            // 1. 优先采用原生 HttpClient 进行毫秒级网络探测 (0 外部进程依赖)
+            string scheme = "http";
+            string host = "";
+            int port = 80;
+            string path = "/";
+            if (ParseEndpointUrl(targetUrl, out scheme, out host, out port, out path)) {
+                try {
+                    Socket.Initialize();
+                    using (HttpClient client = scheme == "https" ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port)) {
+                        client.SetTimeout(3000);
+                        string body = await client.GetAsync(path);
+                        return "{\"ok\":true,\"engine\":\"native_http\",\"target\":\"" + EscapeJson(targetUrl) + "\",\"output\":\"HTTP 200 OK (Body " + (body != null ? body.Length : 0) + " bytes)\"}";
+                    }
+                } catch (Exception e) {}
+            }
+
+            // 2. 备用探针
+            string probeCmd = "curl -s -i -m 3 " + SafeExec.EscapeArgument(targetUrl);
+            ExecResult res = SafeExec.RunGateProbe(probeCmd, this.workspaceRoot);
+            bool isHttpOk = res.stdout != null && (res.stdout.Contains("HTTP/1.1 200") || res.stdout.Contains("<html"));
+            return "{\"ok\":" + (isHttpOk ? "true" : "false") + ",\"engine\":\"curl_probe\",\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
+        }
+
+        // 🧠 AI 自主语言服务: 查阅官方语言服务符号真实声明、返回类型与文档 (杜绝猜接口，优先读 VFS)
+        if (toolName == "zan_lsp_hover") {
+            string sym = UnwrapPayloadField(payload, "symbol", "query").Trim();
+            string explicitFile = (payload != null && payload.Trim().StartsWith("{")) ? ExtractJsonField(payload, "file") : "";
+            string relFile = explicitFile.Length > 0 ? explicitFile : "src/App.zan";
+            if (OutsideProject(relFile)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            if (explicitFile.Length == 0 && this.vfs != null && this.vfs.Exists("src/main.zan")) relFile = "src/main.zan";
+            if (this.vfs != null) {
+                string vfsSrc = this.vfs.ReadText(relFile);
+                if (vfsSrc != null && sym.Length > 0) {
+                    List<string> lines = ChunkPatch.SplitLines(vfsSrc);
+                    for (int i = 0; i < lines.Count; i++) {
+                        string l = lines[i];
+                        string decl = " " + l.Trim() + " ";
+                        int at = decl.IndexOf(" " + sym + "(");
+                        bool method = at > 1 && !decl.Substring(0, at).Contains("=") && !decl.Substring(0, at).Contains("(") &&
+                            !decl.StartsWith(" return ") && !decl.StartsWith(" new ") && !decl.Contains("//") && !decl.Contains(" new ");
+                        if (decl.Contains(" class " + sym + " ") || decl.Contains(" interface " + sym + " ") || method) {
+                            return "{\"ok\":true,\"symbol\":\"" + EscapeJson(sym) + "\",\"file\":\"" + relFile + "\",\"line\":" + (i + 1) + ",\"source\":\"vfs_live\",\"hover\":\"" + EscapeJson(l.Trim()) + "\"}";
+                        }
+                    }
+                }
+            }
+            string srcFile = this.workspaceRoot + "/" + relFile;
+            return LspDriver.QueryHover(this.workspaceRoot, sym, srcFile, 1);
+        }
+
+        // 🐞 AI 自主调试溯源: 启动 GDB 抓取崩溃源级堆栈与行号，专治段错误与空指针
+        if (toolName == "zan_debug_bt") {
+            string unwrappedExe = UnwrapPayloadField(payload, "exe", "path").Trim();
+            if (OutsideProject(unwrappedExe)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            string btExt = ZanSdkLocator.ExeExt();
+            string projBin = PublishConfigService.ProjField(this.workspaceRoot, "name");
+            if (projBin.Length == 0) projBin = "App";
+            string exe = unwrappedExe.Length > 0 ? unwrappedExe : ("bin/" + projBin + btExt);
+            if (this.workerMode && !exe.Replace("\\", "/").StartsWith("bin/")) return "ERROR: 请选择工程 bin/ 下的构建产物";
+            string fullExe = this.workspaceRoot + "/" + exe;
+            if (!File.Exists(fullExe) && unwrappedExe.Length == 0 && File.Exists(this.workspaceRoot + "/bin/App" + btExt)) {
+                fullExe = this.workspaceRoot + "/bin/App" + btExt;
+            } else if (!File.Exists(fullExe)) {
+                if (this.workerMode) return "ERROR: 请先构建工程";
+                fullExe = exe;
+            }
+            return DapDriver.RunGdbBacktrace(this.workspaceRoot, fullExe, "");
+        }
+
+        // 🩺 AI 自主内存检漏: 自动编译并运行 ARC 内存探针 (VFS 感知)
+        if (toolName == "zan_check_leaks") {
+            string unwrappedEntry = UnwrapPayloadField(payload, "path", "file").Trim();
+            if (OutsideProject(unwrappedEntry)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            string entry = unwrappedEntry.Length > 0 ? unwrappedEntry : "src/App.zan";
+            if (this.vfs != null && !this.vfs.Exists(entry) && this.vfs.Exists("src/main.zan")) {
+                entry = "src/main.zan";
+            }
+            return LspDriver.CheckLeaksWithVfs(this.workspaceRoot, entry, this.vfs);
+        }
+
+        // 📑 AI 自主 IR 分析: 导出 LLVM IR 分析数据结构内存布局与帧对齐 (VFS 感知)
+        if (toolName == "zan_emit_ir") {
+            string unwrappedFile = UnwrapPayloadField(payload, "path", "file").Trim();
+            if (OutsideProject(unwrappedFile)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            string file = unwrappedFile.Length > 0 ? unwrappedFile : "src/App.zan";
+            if (this.vfs != null && !this.vfs.Exists(file) && this.vfs.Exists("src/main.zan")) {
+                file = "src/main.zan";
+            }
+            return LspDriver.EmitIrWithVfs(this.workspaceRoot, file, this.vfs);
+        }
+
+        // 🚀 确定性构建工具 (UI 与 AI 共享 RunPublishService.RunDeterministicBuildSync，VFS 感知)
+        if (toolName == "zan_build") {
+            string mode = "debug";
+            string entry = "";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                string m = ExtractJsonField(payload, "mode");
+                if (m.Length > 0) mode = m;
+                entry = ExtractJsonField(payload, "entry");
+            } else if (payload != null && payload.Trim().Length > 0) {
+                string p = payload.Trim().ToLower();
+                if (p == "check" || p == "debug" || p == "release") mode = p;
+                else entry = payload.Trim();
+            }
+            if (OutsideProject(entry)) return "ERROR: 请使用当前工程内相对路径，访问子项目请先切换活动项目";
+            return RunPublishService.RunDeterministicBuildSync(this.workspaceRoot, mode, entry, this.vfs);
+        }
+
+        // 🧪 确定性回归测试工具 (自动发现并编译运行 tests/*.zan，VFS 感知)
+        if (toolName == "zan_test") {
+            string filter = UnwrapPayloadField(payload, "filter", "name").Trim();
+            return RunPublishService.RunDeterministicTestSync(this.workspaceRoot, filter, this.vfs);
+        }
+
+        // 📦 确定性多平台发布工具 (与 Publish Studio 共用 zan.proj 规范化发布管线)
+        if (toolName == "zan_publish") {
+            string platforms = "";
+            bool sfOverride = true;
+            bool hasSf = false;
+            bool dbgOverride = false;
+            bool hasDbg = false;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                platforms = ExtractJsonField(payload, "platforms");
+                string sfStr = ExtractJsonField(payload, "singleFile").ToLower();
+                if (sfStr == "true" || sfStr == "false") { hasSf = true; sfOverride = (sfStr == "true"); }
+                string dbgStr = ExtractJsonField(payload, "debug").ToLower();
+                if (dbgStr == "true" || dbgStr == "false") { hasDbg = true; dbgOverride = (dbgStr == "true"); }
+            } else if (payload != null && payload.Trim().Length > 0) {
+                platforms = payload.Trim();
+            }
+            return RunPublishService.RunDeterministicPublishSync(this.workspaceRoot, platforms, sfOverride, hasSf, dbgOverride, hasDbg);
+        }
+
+        // 🏗️ 确定性项目脚手架创建工具 (复用官方 templates/ 与 ProjectScaffoldService)
+        if (toolName == "zan_templates_list") return ProjectScaffoldService.ListTemplatesJson();
+        if (toolName == "zan_project_create") {
+            string projName = "";
+            string parentDir = "";
+            string tpl = "console";
+            bool initTests = true;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.Parse(payload);
+                projName = req.Str("name", "");
+                parentDir = req.Str("parentDir", "");
+                tpl = req.Str("template", "console");
+                initTests = req.Bool("initTests", true);
+            } else if (payload != null) {
+                projName = payload.Trim();
+            }
+            return ProjectScaffoldService.CreateProjectJson(parentDir, projName, tpl, initTests);
+        }
+
+        // ⚙️ 确定性工程配置读写工具 (白名单读写 zan.proj 字段)
+        if (toolName == "zan_project_config") {
+            string act = "get";
+            string key = "";
+            string val = "";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                string a = ExtractJsonField(payload, "action");
+                if (a.Length > 0) act = a;
+                key = ExtractJsonField(payload, "key");
+                val = ExtractJsonField(payload, "value");
+            } else if (payload != null && payload.Contains("=")) {
+                int eq = payload.IndexOf('=');
+                act = "set";
+                key = payload.Substring(0, eq).Trim();
+                val = payload.Substring(eq + 1).Trim();
+            } else if (payload != null && payload.Trim().Length > 0) {
+                key = payload.Trim();
+            }
+            return RunPublishService.HandleProjectConfigJson(this.workspaceRoot, act, key, val);
+        }
+
+        // 🎨 AI 自主生图工具: 生成应用图标、游戏精灵与 UI 背景素材 (zan_image_gen)
+        if (toolName == "zan_image_gen") {
+            string prompt = "";
+            string outPath = "assets/image.png";
+            string size = "1024x1024";
+            if (payload != null && payload.StartsWith("{")) {
+                prompt = ExtractJsonField(payload, "prompt");
+                string p = ExtractJsonField(payload, "path");
+                if (p.Length > 0) outPath = p;
+                string s = ExtractJsonField(payload, "size");
+                if (s.Length > 0) size = s;
+            } else if (payload != null && payload.Contains("|")) {
+                List<string> parts = payload.Split('|');
+                if (parts.Count > 0) prompt = parts[0].Trim();
+                if (parts.Count > 1 && parts[1].Trim().Length > 0) outPath = parts[1].Trim();
+                if (parts.Count > 2 && parts[2].Trim().Length > 0) size = parts[2].Trim();
+            } else if (payload != null) {
+                prompt = payload.Trim();
+            }
+            return GenerateImage(this.imageModelName, prompt, size, outPath);
+        }
+
+        return "ERROR: Unknown tool: " + toolName;
+    }
+
+    // 🎨 调用生图模型生成图片资产 (支持 DALL-E 3 / GPT Image 2 / 本地 SD / 兼容生图端点)
+    private ExecResult PostWithCurl(string endpoint, string key, string body, OutputChunkHandler stream) {
+        string dir = SafeExec.CreateToolDirectory();
+        try {
+            string request = dir + "/request.json";
+            File.WriteAllText(request, body);
+            List<string> args = new List<string>();
+            args.Add("-s");
+            if (stream != null) args.Add("-N");
+            args.Add("-X");
+            args.Add("POST");
+            args.Add(endpoint);
+            args.Add("-H");
+            args.Add("Content-Type: application/json");
+            args.Add("-H");
+            args.Add("Authorization: Bearer " + key);
+            args.Add("-d");
+            args.Add("@" + request);
+            return SafeExec.Run("curl", args, this.workspaceRoot, 60000, stream);
+        } finally {
+            SafeExec.ReleaseToolDirectory(dir);
+        }
+    }
+
+    public string RunUiTest(string rawScript) {
+        string outDir = SafeExec.CreateToolDirectory();
+        try {
+            string scriptPath = outDir + "/driver.txt";
+            string scriptContent = rawScript.Length > 0
+                ? rawScript
+                : "wait 300\ndump hitregions regions.json\ndump tree tree.json\nquit\n";
+            File.WriteAllText(scriptPath, scriptContent);
+
+            string uiExt = ZanSdkLocator.ExeExt();
+            string projBinName = PublishConfigService.ProjField(this.workspaceRoot, "name");
+            if (projBinName.Length == 0) projBinName = "App";
+            string exeTarget = this.workspaceRoot + "/bin/" + projBinName + uiExt;
+            if (!File.Exists(exeTarget) && File.Exists(this.workspaceRoot + "/bin/App" + uiExt)) {
+                exeTarget = this.workspaceRoot + "/bin/App" + uiExt;
+            } else if (!File.Exists(exeTarget) && File.Exists(this.workspaceRoot + "/bin/ZanAgent" + uiExt)) {
+                exeTarget = this.workspaceRoot + "/bin/ZanAgent" + uiExt;
+            }
+
+            // 若目标二进制尚未编译或内存 VFS 有待提交改动，统一走确定性构建生成跨平台可执行文件
+            if (!File.Exists(exeTarget) || (this.vfs != null && this.vfs.HasPendingChanges())) {
+                string bJson = RunPublishService.RunDeterministicBuildSync(this.workspaceRoot, "debug", "", this.vfs, outDir);
+                JsonValue bDoc = JsonValue.ParseLenient(bJson);
+                if (bDoc == null || !bDoc.Bool("ok", false)) {
+                    string bOut = bDoc != null ? bDoc.Str("output", bJson) : bJson;
+                    return "{\"ok\":false,\"stage\":\"build\",\"error\":\"UI 构建失败\",\"output\":\"" + EscapeJson(bOut) + "\"}";
+                }
+                string builtExe = bDoc.Str("outputExe", "");
+                if (builtExe.Length > 0 && File.Exists(builtExe)) exeTarget = builtExe;
+            }
+
+            string absScript = Path.GetFullPath(scriptPath);
+            string absOut = Path.GetFullPath(outDir);
+            string absExe = Path.GetFullPath(exeTarget);
+            #if WINDOWS
+            string cmd = "set \"ZAN_UI_SCRIPT=" + absScript + "\"&& set \"ZAN_UI_OUT=" + absOut + "\"&& " + SafeExec.EscapeArgument(absExe);
+            #else
+            string cmd = "ZAN_UI_SCRIPT=" + SafeExec.EscapeArgument(absScript) +
+                         " ZAN_UI_OUT=" + SafeExec.EscapeArgument(absOut) +
+                         " " + SafeExec.EscapeArgument(absExe);
+            #endif
+            ExecResult res = SafeExec.RunGateProbeWithVfs(cmd, this.workspaceRoot, this.vfs);
+
+            bool treeGen = File.Exists(outDir + "/tree.json");
+            string treeRaw = treeGen ? File.ReadAllText(outDir + "/tree.json") : "";
+            string layoutAudit = ValidateUiTreeJson(treeRaw);
+            bool layoutValid = layoutAudit.Length == 0;
+            string treeSnip = treeRaw != null ? treeRaw : "";
+            if (treeSnip.Length > 400) treeSnip = treeSnip.Substring(0, 400) + "...";
+            bool ok = treeGen && layoutValid && res.IsSuccess();
+            return "{\"ok\":" + (ok ? "true" : "false") +
+                   ",\"exitCode\":" + res.exitCode +
+                   ",\"treeGenerated\":" + (treeGen ? "true" : "false") +
+                   ",\"regionsGenerated\":" + (File.Exists(outDir + "/regions.json") ? "true" : "false") +
+                   ",\"layoutValid\":" + (layoutValid ? "true" : "false") +
+                   ",\"layoutIssues\":\"" + EscapeJson(layoutAudit) + "\"" +
+                   ",\"treePreview\":\"" + EscapeJson(treeSnip) + "\"}";
+        } finally {
+            SafeExec.ReleaseToolDirectory(outDir);
+        }
+    }
+
+    public string GenerateImage(string modelId, string prompt, string size, string outputPath) {
+        if (prompt == null || prompt.Length == 0) return "{\"ok\":false,\"error\":\"Prompt is empty\"}";
+        if (size == null || size.Length == 0) size = "1024x1024";
+        if (outputPath == null || outputPath.Length == 0) outputPath = "assets/generated_image.png";
+
+        string targetModel = modelId != null && modelId.Length > 0 ? modelId : this.imageModelName;
+        LlmModelProfile prof = FindModelById(targetModel, "image_gen");
+        LlmAccount acc = null;
+        if (prof != null) acc = FindAccountById(prof.accountId);
+        if (acc == null && this.accounts.Count > 0) acc = this.accounts[0];
+
+        string key = (acc != null && acc.apiKey.Length > 0) ? acc.apiKey : this.apiKey;
+        string baseU = (acc != null && acc.baseUrl.Length > 0) ? acc.baseUrl : this.baseUrl;
+
+        // 规范化输出目录
+        string fullOut = this.workspaceRoot + "/" + outputPath;
+        string dir = Path.GetDirectoryName(fullOut);
+        if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+            Directory.CreateDirectory(dir);
+        }
+
+        // 若配置了有效 Key，发起真实端点调用
+        if (key != null && key.Trim().Length > 0) {
+            string endpoint = baseU;
+            if (!endpoint.EndsWith("/images/generations")) {
+                if (endpoint.EndsWith("/")) endpoint = endpoint + "images/generations";
+                else endpoint = endpoint + "/images/generations";
+            }
+
+            string reqBody = "{" +
+                "\"model\":\"" + EscapeJson(targetModel) + "\"," +
+                "\"prompt\":\"" + EscapeJson(prompt) + "\"," +
+                "\"n\":1," +
+                "\"size\":\"" + EscapeJson(size) + "\"" +
+                "}";
+
+            // 1. 优先采用原生 HttpClient 发起纯内存请求
+            string scheme = "https";
+            string host = "";
+            int port = 443;
+            string path = "/images/generations";
+            if (ParseEndpointUrl(endpoint, out scheme, out host, out port, out path)) {
+                try {
+                    Socket.Initialize();
+                    using (HttpClient client = scheme == "https" ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port)) {
+                        client.SetHeader("Content-Type", "application/json");
+                        client.SetHeader("Authorization", "Bearer " + key);
+                        client.SetTimeout(60000);
+                        string rawResp = await client.PostAsync(path, reqBody);
+                        if (rawResp != null && rawResp.Contains("\"url\":")) {
+                            string imgUrl = ExtractJsonField(rawResp, "url");
+                            if (imgUrl.Length > 0 && imgUrl.StartsWith("http")) {
+                                string imgScheme = "https";
+                                string imgHost = "";
+                                int imgPort = 443;
+                                string imgPath = "/";
+                                if (ParseEndpointUrl(imgUrl, out imgScheme, out imgHost, out imgPort, out imgPath)) {
+                                    HttpClient.DownloadFileAsync(imgHost, imgPort, imgPath, fullOut);
+                                    if (File.Exists(fullOut)) {
+                                        return "{\"ok\":true,\"engine\":\"native_http\",\"model\":\"" + EscapeJson(targetModel) + "\",\"path\":\"" + EscapeJson(outputPath) + "\",\"size\":\"" + size + "\",\"prompt\":\"" + EscapeJson(prompt) + "\"}";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception e) {}
+            }
+
+            // 2. 备用外部系统降级通道
+            ExecResult res = PostWithCurl(endpoint, key, reqBody, null);
+
+            if (res.exitCode == 0 && res.stdout != null && res.stdout.Contains("\"url\":")) {
+                string imgUrl = ExtractJsonField(res.stdout, "url");
+                if (imgUrl.Length > 0 && imgUrl.StartsWith("http")) {
+                    List<string> dlArgs = new List<string>();
+                    dlArgs.Add("-s");
+                    dlArgs.Add("-o");
+                    dlArgs.Add(fullOut);
+                    dlArgs.Add(imgUrl);
+                    SafeExec.Run("curl", dlArgs, this.workspaceRoot, 30000);
+                    if (File.Exists(fullOut)) {
+                        return "{\"ok\":true,\"engine\":\"curl_fallback\",\"model\":\"" + EscapeJson(targetModel) + "\",\"path\":\"" + EscapeJson(outputPath) + "\",\"size\":\"" + size + "\",\"prompt\":\"" + EscapeJson(prompt) + "\"}";
+                    }
+                }
+            }
+        }
+
+        // 失败时诚实熔断报错，严禁生成 1x1 假图冒充成功
+        string errReason = (key == null || key.Trim().Length == 0)
+            ? "未配置生图模型 API Key (请在模型配置中为 image_gen 类别模型分配有效账户密钥)"
+            : "生图接口请求失败或远程图像下载失败";
+
+        return "{\"ok\":false,\"error\":\"" + EscapeJson(errReason) + "\",\"model\":\"" + EscapeJson(targetModel) + "\",\"prompt\":\"" + EscapeJson(prompt) + "\"}";
+    }
+}
