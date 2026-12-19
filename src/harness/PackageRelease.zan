@@ -1,0 +1,126 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// Wire format shared with zan-site/assets/release.js. Only signed fields can
+// authorize an installation. The display author and search index are not IDs.
+public class PackageRelease {
+    private const string Letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    private const string Digits = "0123456789";
+
+    private static bool Matches(string value, string alphabet, int max) {
+        if (value.Length == 0 || value.Length > max) return false;
+        for (int i = 0; i < value.Length; i++) {
+            if (!alphabet.Contains(value.Substring(i, 1))) return false;
+        }
+        return true;
+    }
+
+    public static bool Name(string name) {
+        if (!Matches(name, Letters + Digits + "_.", 127) || !Letters.Contains(name.Substring(0, 1)) ||
+            name.Contains("..") || name.EndsWith(".") || !name.Contains(".")) return false;
+        string head = name.Split(".")[0].ToLower();
+        if (head == "con" || head == "nul" || head == "prn" || head == "aux") return false;
+        return !(head.Length == 4 && (head.StartsWith("com") || head.StartsWith("lpt")) && "123456789".Contains(head.Substring(3)));
+    }
+
+    private static bool Version(string text) {
+        List<string> parts = text.Split(".");
+        if (parts.Count != 3) return false;
+        for (int i = 0; i < parts.Count; i++) {
+            if (!Matches(parts[i], Digits, 9) || (parts[i].Length > 1 && parts[i].StartsWith("0"))) return false;
+        }
+        return true;
+    }
+
+    private static bool Source(string source) {
+        if (!source.StartsWith("github:") || !source.EndsWith("#main") || source.Length < 15 || source.Contains("..")) return false;
+        List<string> repo = source.Substring(7, source.Length - 12).Split("/");
+        return repo.Count == 2 && Matches(repo[0], Letters + Digits + "-", 39) && !repo[0].StartsWith("-") &&
+            Matches(repo[1], Letters + Digits + "_.-", 100) && !repo[1].StartsWith("-") && !repo[1].StartsWith(".") && !repo[1].EndsWith(".");
+    }
+
+    private static bool HexText(string text, int length) {
+        return text.Length == length && Matches(text, Digits + "abcdef", length);
+    }
+
+    public static bool Integrity(string text) {
+        return text.StartsWith("sha256:") && HexText(text.Substring(7), 64);
+    }
+
+    private static bool DisplayText(string text) {
+        for (int i = 0; i < text.Length;) {
+            long rune = Encoding.DecodeCodePointFast(text, i);
+            int width = (int)(rune >> 32);
+            int code = (int)(rune & 0xFFFFFFFFL);
+            if (width < 1 || code < 32 || code == 127 || (code >= 0x202A && code <= 0x202E) ||
+                (code >= 0x2066 && code <= 0x2069)) return false;
+            i += width;
+        }
+        return true;
+    }
+
+    public static string Hash(string value) {
+        return Hex.Encode(Sha256.Hash(value));
+    }
+
+    public static bool Candidate(JsonValue pkg) {
+        string name = pkg.Str("name", "");
+        return Name(name) && !name.ToLower().StartsWith("zan.") && Source(pkg.Str("source", "")) &&
+            Version(pkg.Str("version", "")) && HexText(pkg.Str("signature", ""), 128) &&
+            HexText(pkg.Str("publisher", ""), 130) && HexText(pkg.Str("publisherId", ""), 64);
+    }
+
+    public static bool Verify(JsonValue pkg) {
+        if (!Candidate(pkg)) return false;
+        string key = pkg.Str("publisher", "");
+        string sig = pkg.Str("signature", "");
+        string digest = pkg.Str("integrity", "");
+        string price = pkg.Str("pricing", "");
+        string sale = pkg.Str("purchase", "");
+        if (!key.StartsWith("04") || Hex.Encode(Sha256.Hash(Hex.Decode(key))) != pkg.Str("publisherId", "") ||
+            !HexText(pkg.Str("gitCommit", ""), 40) || !Integrity(digest) || pkg.Str("author", "").Utf16Length() > 96 ||
+            pkg.Str("license", "").Utf16Length() > 128 || pkg.Str("description", "").Utf16Length() > 512) return false;
+        if (price == "paid") {
+            if (!sale.StartsWith("https://") || sale.Length <= 8 || sale.Utf16Length() > 1032 ||
+                sale.Contains("@") || sale.Contains("\\") || sale.Contains(" ")) return false;
+        } else if (price != "free" || sale != "") return false;
+        JsonValue fields = JsonValue.NewArray();
+        string[] order = new string[] {"name","version","source","gitCommit","integrity","dependencies",
+            "author","license","description","pricing","purchase","publisher"};
+        for (int i = 0; i < order.Length; i++) {
+            JsonValue value = pkg.Get(order[i]);
+            if (value == null) return false;
+            if (order[i] == "dependencies") {
+                if (!value.IsArray() || value.Count() > 64) return false;
+                JsonValue deps = JsonValue.NewArray();
+                HashSet<string> seen = new HashSet<string>();
+                seen.Add(pkg.Str("name", "").ToLower());
+                for (int j = 0; j < value.Count(); j++) {
+                    if (!value.At(j).IsString()) return false;
+                    string dep = value.At(j).AsString("");
+                    List<string> pair = dep.Split("@");
+                    if (pair.Count != 2 || !Name(pair[0]) || !Version(pair[1]) || !seen.Add(pair[0].ToLower())) return false;
+                    deps.Append(JsonValue.NewStr(dep));
+                }
+                fields.Append(deps);
+            } else {
+                if (!value.IsString()) return false;
+                string text = value.AsString("");
+                if (text.Trim() != text || (order[i] != "purchase" && text == "") || !DisplayText(text)) return false;
+                fields.Append(JsonValue.NewStr(text));
+            }
+        }
+        string message = "zan-package-release-v1\n" + fields.ToJson();
+        if (message.Length > 16384) return false;
+        // The site stores IEEE P1363 signatures. Zan.Security accepts DER.
+        BigInt r = BigInt.FromBytesBE(Hex.Decode(sig.Substring(0, 64)), 32);
+        BigInt s = BigInt.FromBytesBE(Hex.Decode(sig.Substring(64)), 32);
+        List<int> size = new List<int> {0};
+        byte[] der = Ecdsa.EncodeSigDer(r, s, size);
+        return Ecdsa.VerifySha256(message, message.Length, der, size[0],
+            Hex.Decode(key.Substring(2, 64)), Hex.Decode(key.Substring(66, 64)));
+    }
+}

@@ -130,6 +130,9 @@ class ZanAgentApp {
 
         // 注册编码/LSP/DAP/运行发布工作台 RPC 路由
         WorkbenchRouter.Register(bridge);
+        bridge.Register("wb_package_review", (string payload) => {
+            return PackageCenter.Review(WorkbenchRouter.GetActiveProjectRoot(), payload);
+        });
         bridge.Register("wb_package_license_pick", (string payload) => {
             return bridge.RequestPicker("package_license", payload);
         });

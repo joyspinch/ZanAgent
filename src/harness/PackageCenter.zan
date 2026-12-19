@@ -150,6 +150,7 @@ public class PackageCenter {
                     row.PutStr("licenseHint", "请用户向作者获取凭证，在依赖包的授权管理中导入。不要索取凭证内容或代付。");
                 }
                 row.PutBool("downloadable", Trusted(pkg));
+                row.PutBool("reviewable", PackageRelease.Candidate(pkg));
                 matches.Append(row);
             }
             result.PutBool("ok", true);
@@ -158,90 +159,141 @@ public class PackageCenter {
         } catch (Exception ex) { return Error("无法读取包中心，仍可使用本地包。" + ex.Message); }
     }
 
-    // Reconstruct only the allowed lock fields, including transitive dependencies.
-    private void Include(string name, string version, HashSet<string> seen, JsonValue pins, int depth) {
+    // User approvals exist only in this process. The model has access to
+    // Search and Download, never to the desktop review RPC or its choices.
+    private static object gate = new object();
+    private static HashSet<string> permissions = new HashSet<string>();
+    private static HashSet<string> active = new HashSet<string>();
+    private HashSet<string> visiting = new HashSet<string>();
+    private HashSet<string> included = new HashSet<string>();
+    private JsonValue rows = JsonValue.NewArray();
+    private JsonValue pins = JsonValue.NewArray();
+    private string blocked = "";
+    private string untrusted = "";
+    private string root;
+
+    private string Permission(JsonValue row) {
+        return this.root + "\n" + row.Str("name", "") + "\n" + row.Str("publisherId", "") + "\n" +
+            row.Str("source", "") + "\n" + row.Str("pricing", "") + "\n" + row.Str("license", "") + "\n" + row.Str("purchase", "");
+    }
+
+    private void Include(string name, string version, int depth) {
         JsonValue pkg = null;
-        if (depth > 64 || !this.releases.TryGetValue(name, out pkg) || !Trusted(pkg) ||
-            (version != "" && version != pkg.Str("version", ""))) throw new IOException("包来源、版本或摘要不受支持");
-        if (!seen.Add(name)) return;
+        if (depth > 64 || !this.releases.TryGetValue(name, out pkg) || !PackageRelease.Name(name) ||
+            (version != "" && version != pkg.Str("version", ""))) throw new IOException("目录缺少指定版本或依赖版本冲突 " + name + "@" + version);
+        if (this.included.Contains(name)) return;
+        if (!this.visiting.Add(name)) throw new IOException("循环依赖 " + name);
+        bool official = Trusted(pkg);
+        if (!official && !PackageRelease.Verify(pkg)) throw new IOException("未通过作者签名、指纹或发行信息校验 " + name);
         JsonValue deps = pkg.Get("dependencies");
-        if (deps == null || !deps.IsArray()) throw new IOException("缺少依赖清单");
+        if (deps == null || !deps.IsArray() || deps.Count() > 64) throw new IOException("依赖清单异常");
         for (int i = 0; i < deps.Count(); i++) {
             List<string> pair = deps.At(i).AsString("").Split("@");
             if (pair.Count != 2 || pair[1].Length == 0) throw new IOException("依赖记录无效");
-            this.Include(pair[0], pair[1], seen, pins, depth + 1);
+            this.Include(pair[0], pair[1], depth + 1);
         }
+        this.visiting.Remove(name);
+        this.included.Add(name);
         JsonValue pin = JsonValue.NewObject();
-        string[] fields = new string[] {"name", "version", "gitCommit", "source", "integrity"};
-        for (int j = 0; j < fields.Length; j++) pin.PutStr(fields[j], pkg.Str(fields[j], ""));
+        JsonValue row = JsonValue.NewObject();
+        string[] fields = new string[] {"name", "version", "gitCommit", "integrity"};
+        for (int j = 0; j < fields.Length; j++) {
+            pin.PutStr(fields[j], pkg.Str(fields[j], ""));
+            row.PutStr(fields[j], pkg.Str(fields[j], ""));
+        }
+        string source = pkg.Str("source", "");
+        pin.PutStr("source", official ? source : source.Replace("#main", "#" + pkg.Str("gitCommit", "")));
         pin.Put("dependencies", deps);
-        pins.Append(pin);
+        this.pins.Append(pin);
+        row.PutStr("source", source);
+        row.PutStr("publisherId", official ? "official" : pkg.Str("publisherId", ""));
+        row.PutStr("author", pkg.Str("author", ""));
+        row.PutStr("pricing", pkg.Str("pricing", ""));
+        row.PutStr("purchase", pkg.Str("purchase", ""));
+        row.PutStr("license", pkg.Str("license", ""));
+        row.Put("dependencies", deps);
+        bool trusted = official;
+        lock (gate) { if (!official) trusted = permissions.Contains(this.Permission(row)); }
+        row.PutBool("trusted", trusted);
+        if (!trusted && this.untrusted == "") this.untrusted = name;
+        string conflict = PackageTransaction.Check(this.root, row);
+        if (this.blocked == "" && conflict != "") this.blocked = conflict;
+        this.rows.Append(row);
     }
 
-    private string Restore(string root, string name, string stage) {
-        JsonValue pins = JsonValue.NewArray();
-        this.Include(name, "", new HashSet<string>(), pins, 0);
-        string store = root + "/.zan-packages";
-        JsonValue paid = JsonValue.NewArray();
-        HashSet<string> present = new HashSet<string>();
-        for (int k = 0; k < pins.Count(); k++) {
-            string part = pins.At(k).Str("name", "");
-            string destination = store + "/" + part;
-            if (this.releases[part].Str("pricing", "") == "paid") paid.Append(JsonValue.NewStr(part));
-            if (Pal.FileSystem.IsReparsePoint(destination) || Directory.ExistsOnDisk(root + "/packages/" + part))
-                return Error("工程已有同名包或链接，请先核对 " + part);
-            if (!Directory.ExistsOnDisk(destination)) continue;
-            string marker = destination + "/.zan-integrity";
-            if (Pal.FileSystem.IsReparsePoint(marker) || !File.Exists(marker) ||
-                File.ReadAllText(marker).Trim() != pins.At(k).Str("integrity", ""))
-                return Error("工程已有其他版本或本地包，已保留 " + part);
-            present.Add(part);
+    private string Execute(string project, string name, string action, string revision, JsonValue remember) {
+        this.root = Path.GetFullPath(project).Replace("\\", "/");
+        PackageTransaction.RequireProject(this.root);
+        this.Include(name, "", 0);
+        JsonValue plan = JsonValue.NewObject();
+        plan.PutBool("ok", true);
+        plan.PutStr("root", this.root);
+        plan.PutStr("name", name);
+        plan.Put("items", this.rows);
+        plan.PutStr("blocked", this.blocked);
+        string receipt = PackageRelease.Hash(plan.ToJson());
+        plan.PutStr("revision", receipt);
+        if (action == "preview") return plan.ToJson();
+        if (action == "confirm") {
+            if (revision != receipt) return Error("工程、授权范围或发行版本已变化，请重新预览");
+        } else if (action != "download" || this.untrusted != "") {
+            return Error("请用户在依赖包 → 包中心预览并确认第三方包 " + this.untrusted + "。AI 不能授予信任或代购。");
         }
-        if (present.Contains(name)) return Error("工程已有此包，未覆盖 " + name);
-        string pm = ZanSdkLocator.ResolvePmPath();
-        if (!Path.IsPathRooted(pm) || !File.Exists(pm)) return Error("当前 SDK 缺少 zan-pm");
-        JsonValue locked = JsonValue.NewObject();
-        locked.PutInt("lockfileVersion", 1);
-        locked.PutStr("name", "Agent.Dependencies");
-        locked.PutStr("version", "1.0.0");
-        locked.Put("packages", pins);
-        File.WriteAllText(stage + "/zan.lock", locked.ToJson());
-        File.WriteAllText(stage + "/zan.pkg", "name = \"Agent.Dependencies\"\nversion = \"1.0.0\"\n");
-        ExecResult restore = SafeExec.Run(pm, new List<string> {"install", "--frozen"}, stage, 180000, null);
-        if (!restore.IsSuccess()) return Error("锁定版本下载失败，请检查 Git 和网络。" + restore.stdout);
-        ExecResult verify = SafeExec.Run(pm, new List<string> {"verify"}, stage, 60000, null);
-        if (!verify.IsSuccess()) return Error("下载的包未通过校验。" + verify.stdout);
-        JsonValue added = JsonValue.NewArray();
-        for (int i = 0; i < pins.Count(); i++) {
-            string part = pins.At(i).Str("name", "");
-            if (present.Contains(part)) continue;
-            if (Pal.FileSystem.IsReparsePoint(store) || Pal.FileSystem.IsReparsePoint(store + "/" + part)) return Error("拒绝写入链接目录");
-            List<string> args = new List<string> {"--package-install", stage + "/.zan-packages/" + part,
-                "--package-name", part, "--package-project", root};
-            ExecResult install = SafeExec.Run("zanc", args, root, 60000, null);
-            if (!install.IsSuccess()) return Error("安装 " + part + " 失败。已复制的依赖保留，可重试。" + install.stdout);
-            added.Append(JsonValue.NewStr(part));
+        if (this.blocked != "") return Error(this.blocked);
+        lock (gate) {
+            // A revoke can finish while the catalog or dependency tree is being checked.
+            for (int i = 0; i < this.rows.Count(); i++) {
+                JsonValue item = this.rows.At(i);
+                if (item.Str("publisherId", "") != "official" &&
+                    item.Bool("trusted", false) != permissions.Contains(this.Permission(item)))
+                    return Error("工程信任已变化，请重新预览");
+            }
+            if (!active.Add(this.root)) return Error("正在安装其他依赖，请稍后刷新");
         }
-        JsonValue result = JsonValue.NewObject();
-        result.PutBool("ok", true);
-        result.PutStr("package", name);
-        result.PutStr("pricing", this.releases[name].Str("pricing", ""));
-        result.Put("added", added);
-        result.Put("requiresLicense", paid);
-        if (paid.Count() > 0) result.PutStr("licenseHint", "请先用 zan_pkg_list 查看授权。缺少授权时提示用户联系作者并在依赖包中导入，禁止代付或索取凭证。");
-        return result.ToJson();
+        try {
+            JsonValue result = PackageTransaction.Install(this.root, name, this.pins, this.rows);
+            if (action == "confirm" && remember != null && remember.IsArray() && result.Bool("ok", false)) {
+                lock (gate) {
+                    for (int i = 0; i < this.rows.Count(); i++) {
+                        JsonValue item = this.rows.At(i);
+                        if (item.Bool("trusted", false)) continue;
+                        for (int j = 0; j < remember.Count(); j++) {
+                            if (remember.At(j).AsString("") == item.Str("name", "")) permissions.Add(this.Permission(item));
+                        }
+                    }
+                }
+            }
+            return result.ToJson();
+        } finally { lock (gate) { active.Remove(this.root); } }
+    }
+
+    public static string Review(string root, string payload) {
+        try {
+            JsonValue req = JsonValue.Parse(payload);
+            if (req == null || !req.IsObject() || !Path.IsPathRooted(root) || root.Replace("\\", "/") != req.Str("root", ""))
+                return Error("工程已切换，请重新打开依赖包");
+            string action = req.Str("action", "");
+            if (action == "forget") {
+                string prefix = Path.GetFullPath(root).Replace("\\", "/") + "\n";
+                lock (gate) {
+                    if (active.Contains(prefix.Substring(0, prefix.Length - 1))) return Error("请等待安装结束后重试");
+                    List<string> clear = new List<string>();
+                    foreach (string key in permissions) if (key.StartsWith(prefix)) clear.Add(key);
+                    foreach (string key in clear) permissions.Remove(key);
+                }
+                return "{\"ok\":true}";
+            }
+            if (action != "preview" && action != "confirm") return Error("未知安装操作");
+            PackageCenter center = new PackageCenter(ReadCatalog());
+            return center.Execute(root, req.Str("name", ""), action, req.Str("revision", ""), req.Get("remember"));
+        } catch (Exception ex) { return Error("无法安装。" + ex.Message); }
     }
 
     public static string Download(string root, string name) {
-        if (!ValidName(name)) return Error("请从包中心选择官方包名");
-        if (!Path.IsPathRooted(root) || !Directory.ExistsOnDisk(root) || Pal.FileSystem.IsReparsePoint(root) ||
-            Pal.FileSystem.IsReparsePoint(root + "/.zan-packages")) return Error("工程路径不可用");
-        if (File.Exists(root + "/zan.lock")) return Error("工程已有 zan.lock，请使用项目的 zan-pm 工作流管理依赖");
+        if (!PackageRelease.Name(name) || !Path.IsPathRooted(root)) return Error("工程路径或包名无效");
         try {
             PackageCenter center = new PackageCenter(ReadCatalog());
-            string stage = SafeExec.CreateToolDirectory();
-            try { return center.Restore(root, name, stage); }
-            finally { SafeExec.ReleaseToolDirectory(stage); }
+            return center.Execute(root, name, "download", "", null);
         } catch (Exception ex) { return Error("包中心下载失败。" + ex.Message); }
     }
 }

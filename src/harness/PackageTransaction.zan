@@ -1,0 +1,153 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Platform;
+using System.Text;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// Restore and verify outside the project. Publish new directories only, with
+// no overwrite and a rollback limited to the exact trees added by this call.
+public class PackageTransaction {
+    public static void RequireProject(string root) {
+        if (!Path.IsPathRooted(root) || !Directory.ExistsOnDisk(root) || Pal.FileSystem.IsReparsePoint(root) ||
+            Pal.FileSystem.IsReparsePoint(root + "/.zan-packages") || Pal.FileSystem.IsReparsePoint(root + "/packages"))
+            throw new IOException("请核对工程路径及包目录链接");
+        if (File.Exists(root + "/zan.lock")) throw new IOException("工程已有 zan.lock，请使用该工程的 zan-pm 工作流");
+    }
+
+    public static string Check(string root, JsonValue row) {
+        string name = row.Str("name", "");
+        string dir = root + "/.zan-packages/" + name;
+        if (Pal.FileSystem.IsReparsePoint(dir) || File.Exists(dir) || Directory.ExistsOnDisk(root + "/packages/" + name))
+            return "工程已有同名包或链接，请先核对 " + name;
+        if (row.Str("publisherId", "") != "official" && ZanPackageCatalog.FindAvailable(name, new List<string>()) != "")
+            return "共享包或 SDK 中存在同名包 " + name;
+        if (!Directory.ExistsOnDisk(dir)) return "";
+        string marker = dir + "/.zan-integrity";
+        if (Pal.FileSystem.IsReparsePoint(marker) || !File.Exists(marker) || File.GetSize(marker) > 128)
+            return "保留未受管理的本地包 " + name;
+        string actual = File.ReadAllText(marker).Trim();
+        if (PackageRelease.Integrity(actual)) row.PutStr("localIntegrity", actual);
+        if (actual != row.Str("integrity", "")) return "工程版本与目录内容冲突，未覆盖 " + name;
+        row.PutBool("present", true);
+        return "";
+    }
+
+    private static void Restore(string stage, JsonValue pins, bool isolated) {
+        string pm = ZanSdkLocator.ResolvePmPath();
+        if (!Path.IsPathRooted(pm) || !File.Exists(pm)) throw new IOException("当前 SDK 缺少 zan-pm");
+        JsonValue locked = JsonValue.NewObject();
+        locked.PutInt("lockfileVersion", 1);
+        locked.PutStr("name", "Agent.Dependencies");
+        locked.PutStr("version", "1.0.0");
+        locked.Put("packages", pins);
+        File.WriteAllText(stage + "/zan.lock", locked.ToJson());
+        File.WriteAllText(stage + "/zan.pkg", "name = \"Agent.Dependencies\"\nversion = \"1.0.0\"\n");
+        List<string> args = new List<string> {"install", "--frozen", "--project", stage};
+        List<string> verify = new List<string> {"verify", "--project", stage};
+        if (isolated) {
+            args.Add("--store"); args.Add(stage + "/store");
+            verify.Add("--store"); verify.Add(stage + "/store");
+        }
+        if (!Process.CaptureSafe(pm, args, 180000).Ok()) throw new IOException("固定提交下载或内容校验失败，请核对网络、仓库及依赖版本");
+        if (!Process.CaptureSafe(pm, verify, 60000).Ok()) throw new IOException("发行文件未通过 zan-pm 校验");
+    }
+
+    // The marker alone does not prove that a local dependency is unchanged.
+    private static string Snapshot(string dir, string copy, int depth) {
+        if (depth > 64 || Pal.FileSystem.IsReparsePoint(dir) || !Directory.ExistsOnDisk(dir)) throw new IOException("包目录异常");
+        if (copy != "") {
+            if (Pal.FileSystem.IsReparsePoint(copy) || Directory.ExistsOnDisk(copy)) throw new IOException("暂存路径冲突");
+            Directory.CreateDirectory(copy);
+        }
+        StringBuilder content = new StringBuilder();
+        List<string> files = Directory.GetFileNames(dir);
+        files.Sort();
+        for (int i = 0; i < files.Count; i++) {
+            string path = dir + "/" + files[i];
+            if (Pal.FileSystem.IsReparsePoint(path)) throw new IOException("包中含有链接");
+            if (copy != "") File.WriteNewBytes(copy + "/" + files[i], File.ReadAllBytes(path));
+            content.Append("F").Append(files[i].Length).Append(":").Append(files[i]).Append(Hex.Encode(Sha256.HashFile(path)));
+        }
+        List<string> dirs = Directory.GetDirectories(dir);
+        dirs.Sort();
+        for (int i = 0; i < dirs.Count; i++) {
+            string next = copy == "" ? "" : copy + "/" + dirs[i];
+            content.Append("D").Append(dirs[i].Length).Append(":").Append(dirs[i]).Append(Snapshot(dir + "/" + dirs[i], next, depth + 1));
+        }
+        return PackageRelease.Hash(content.ToString());
+    }
+
+    private static void Publish(string project, string stage, string pending, JsonValue rows, JsonValue added) {
+        string store = project + "/.zan-packages";
+        Dictionary<string, string> hashes = new Dictionary<string, string>();
+        for (int i = 0; i < rows.Count(); i++) {
+            JsonValue row = rows.At(i);
+            string name = row.Str("name", "");
+            bool present = row.Bool("present", false);
+            string dest = (present ? store : pending) + "/" + name;
+            string digest = Snapshot(stage + "/.zan-packages/" + name, present ? "" : dest, 0);
+            if (Snapshot(dest, "", 0) != digest) throw new IOException("文件已修改或复制不完整，已保留原文件 " + name);
+            hashes.Add(name, digest);
+        }
+        try {
+            for (int i = 0; i < rows.Count(); i++) {
+                JsonValue row = rows.At(i);
+                if (row.Bool("present", false)) continue;
+                string name = row.Str("name", "");
+                RequireProject(project);
+                if (Pal.FileSystem.IsReparsePoint(pending) || Pal.FileSystem.IsReparsePoint(store + "/" + name) ||
+                    Directory.ExistsOnDisk(project + "/packages/" + name)) throw new IOException("目标路径发生变化");
+                File.Move(pending + "/" + name, store + "/" + name, false);
+                added.Append(JsonValue.NewStr(name));
+            }
+        } catch (Exception) {
+            string retained = "";
+            for (int i = added.Count() - 1; i >= 0; i--) {
+                string name = added.At(i).AsString("");
+                try {
+                    if (Pal.FileSystem.IsReparsePoint(store) || Pal.FileSystem.IsReparsePoint(pending) ||
+                        Snapshot(store + "/" + name, "", 0) != hashes[name]) throw new IOException("包已更改");
+                    File.Move(store + "/" + name, pending + "/" + name, false);
+                } catch (Exception) { retained += " " + name; }
+            }
+            if (retained != "") throw new IOException("安装中断，以下目录已变化或被占用，已保留，请人工检查" + retained);
+            throw new IOException("安装中断，本次新增的包已撤回。请刷新工程后重试");
+        }
+    }
+
+    public static JsonValue Install(string project, string name, JsonValue pins, JsonValue rows) {
+        JsonValue main = rows.At(rows.Count() - 1);
+        if (main.Bool("present", false)) throw new IOException("工程已有此包，未覆盖 " + name);
+        JsonValue paid = JsonValue.NewArray();
+        bool isolated = false;
+        for (int i = 0; i < rows.Count(); i++) {
+            if (rows.At(i).Str("publisherId", "") != "official") isolated = true;
+            if (rows.At(i).Str("pricing", "") == "paid") paid.Append(JsonValue.NewStr(rows.At(i).Str("name", "")));
+        }
+        JsonValue added = JsonValue.NewArray();
+        string stage = SafeExec.CreateToolDirectory();
+        try {
+            Restore(stage, pins, isolated);
+            RequireProject(project);
+            string store = project + "/.zan-packages";
+            string pending = store + "/.pending-" + Guid.New();
+            if (Pal.FileSystem.IsReparsePoint(pending) || Directory.ExistsOnDisk(pending)) throw new IOException("暂存目录异常");
+            Directory.CreateDirectory(pending);
+            try { Publish(project, stage, pending, rows, added); }
+            finally {
+                if (!Pal.FileSystem.IsReparsePoint(store) && !Pal.FileSystem.IsReparsePoint(pending)) Directory.DeleteRecursive(pending);
+            }
+        } finally { SafeExec.ReleaseToolDirectory(stage); }
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", true);
+        result.PutStr("package", name);
+        result.PutStr("pricing", main.Str("pricing", ""));
+        result.Put("added", added);
+        result.Put("requiresLicense", paid);
+        if (paid.Count() > 0) result.PutStr("licenseHint", "请用 zan_pkg_list 查看授权。缺少授权时请用户联系作者并在依赖包中导入，禁止代付或索取凭证。");
+        return result;
+    }
+}

@@ -1379,7 +1379,7 @@ public class LlmDriver {
                "2. 硬空安全: .Get(...) 等可空结果必须先判空或 ?. 安全调用，禁直接链式访问。\n" +
                "3. 无装箱: int/bool/double/struct 严禁强转或放进 object。\n" +
                "4. 常用语义: 字符串按 UTF-8 字节索引和截断，注意字符边界。List 的 .Count 为属性，数字转文本用 .ToString()。\n" +
-               "5. 零幻觉/复用: 不确定接口先查 zan_lsp_hover/zan_api; 先用 zan_pkg_list 查本地依赖，缺包用 zan_pkg_search(query) 搜包中心。在任务允许写 .zan-packages 时可用 zan_pkg_download(name) 自行下载所需官方包，仅此工具直接写入依赖目录。付费包由用户向作者获取开发或试用授权，禁止自动购买或代签条款。\n\n" +
+               "5. 零幻觉/复用: 不确定接口先查 zan_lsp_hover/zan_api; 先用 zan_pkg_list 查本地依赖，缺包用 zan_pkg_search(query) 搜包中心。在任务允许写 .zan-packages 时可用 zan_pkg_download(name) 下载官方包和用户已信任的第三方包，仅此工具直接写入依赖目录。未信任时请用户在依赖包 → 包中心预览确认。禁止代为信任、购买、代签条款或索取凭证。\n\n" +
                "[L2 工具与门禁纪律]\n" +
                "1. 精准定位与沙箱编辑: 先用 list_files/search_code 定位目标文件与符号，再用 mem_read 读、chunk_patch/batch_patch 局部置换(禁整文件覆写); Read-Once(已读勿反复读)。\n" +
                "2. 确定性工程指令: 编译和测试使用 zan_build/zan_test，严禁手拼 zanc 命令行参数！\n" +
@@ -1498,7 +1498,7 @@ public class LlmDriver {
         }
         json += "," + PackageCenter.Tool("zan_pkg_search", "按名称或功能查包中心", "query");
         if (!this.workerMode || WatchdogEngine.AllowsPath(this.workerScope, ".zan-packages/*")) {
-            json += "," + PackageCenter.Tool("zan_pkg_download", "校验并下载包中心官方包和依赖到当前工程，不购买授权", "name");
+            json += "," + PackageCenter.Tool("zan_pkg_download", "校验并下载官方包或本工程已信任的第三方包及依赖，不授予信任或购买授权", "name");
         }
         if (needUi) {
             json += ",{\"type\":\"function\",\"function\":{\"name\":\"zan_ui_test\",\"description\":\"GUI无头布局树校验\",\"parameters\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}}}}}";

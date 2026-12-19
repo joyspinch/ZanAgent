@@ -59,7 +59,7 @@
     const tabs = [el('btnLocalPackages'),el('btnPackageCenter'),el('btnPackageGrants')];
     const query = el('pkgSearchInput'), pricing = el('pkgPricing'), list = el('availablePkgList');
     let mode=0, data, catalog, generation=0, owner, pending, previous, loading=false, busy=false;
-    let diagnosis, workspace, expiryTimer;
+    let diagnosis, workspace, expiryTimer, review, reviewScroll=0;
     const root=()=>global.ZanEditor?.workspaceRoot?.()||'';
     const normalize=path=>{
       const value=path.replaceAll('\\','/').replace(/\/+$/,'');
@@ -74,6 +74,10 @@
       filter.add(new Option(text,value));
     pricing.after(filter);
     filter.hidden=true;
+    const forget=button(el('pkgListHeading'),'清除此工程的信任',()=>reviewAction('forget'));
+    forget.id='pkgForget';
+    const controls=node('div','pkg-review-actions','');
+    el('pkgHelp').after(controls);
     function matchesStatus(grant) {
       const info=state(grant);
       switch(filter.value) {
@@ -222,6 +226,94 @@
       parent.append(item);
       return item;
     }
+    function showPlan() {
+      const panel=node('section','pkg-plan','');
+      const heading=node('h4','',review.name+' · 安装预览');
+      heading.tabIndex=-1;
+      panel.append(heading,node('p','','第三方发行签名已验证。请核对作者指纹、仓库和许可条款。签名无法保证代码安全，包内可能包含原生模块或生成器。'));
+      const choices=[];
+      for(const entry of review.items) {
+        const official=entry.publisherId==='official';
+        const item=node('div','pkg-pin','');
+        const info=node('div','pkg-links','');
+        info.append(node('strong','font-mono',entry.name+'@'+entry.version),
+          node('span','pkg-state '+(entry.trusted?'valid':'warn'),official?'官方':entry.trusted?'本工程已信任':'需确认'),
+          node('span','',entry.present?'复核已有文件':entry.localIntegrity?'保留已有版本':'待下载'));
+        item.append(info,node('div','',[entry.author,entry.pricing==='paid'?'付费':'免费',entry.license].join(' · ')),
+          node('div','font-mono',entry.source+' · '+entry.gitCommit));
+        if(!official) item.append(node('div','font-mono','作者指纹 '+entry.publisherId));
+        item.append(node('div','font-mono','内容摘要 '+entry.integrity));
+        if(entry.localIntegrity && !entry.present) item.append(node('div','font-mono','本地记录 '+entry.localIntegrity));
+        if(entry.dependencies?.length) item.append(node('div','','直接依赖 '+entry.dependencies.join('、')));
+        if(entry.pricing==='paid') link(item,entry);
+        if(!entry.trusted && !review.blocked && !review.items.at(-1).present) {
+          const label=node('label','','');
+          const checkbox=node('input','','');
+          checkbox.type='checkbox';checkbox.value=entry.name;checkbox.disabled=busy;
+          label.append(checkbox,document.createTextNode('允许 AI 在此工程自动下载该作者的此包'));
+          item.append(label);choices.push(checkbox);
+        }
+        panel.append(item);
+      }
+      if(choices.length) panel.append(node('p','','默认仅安装一次。勾选后，本次启动期间可自动下载同一作者、仓库和许可条件下的该包，包括后续版本。退出后失效。'));
+      el('pkgHelp').textContent=review.items.some(item=>item.pricing==='paid')?
+        '下载不产生订单。开发调试前请向作者取得授权。':'确认后仅向当前工程添加依赖。';
+      const conflict=review.blocked || (review.items.at(-1).present?'工程中已有相同摘要的包，不会重复安装。':'');
+      if(conflict) panel.append(node('p','pkg-warning',conflict));
+      button(controls,'返回列表',leavePlan);
+      if(!conflict) button(controls,'确认安装',()=>reviewAction('confirm',review.name,
+        choices.filter(c=>c.checked).map(c=>c.value))).classList.add('pkg-confirm');
+      list.append(panel);
+    }
+    function restoreList(name) {
+      modal.querySelector('.modal-body').scrollTop=reviewScroll;
+      const trigger=[...list.querySelectorAll('[data-review]')].find(n=>n.dataset.review===name);
+      (trigger||query).focus({preventScroll:true});
+    }
+    function leavePlan() {
+      if(busy || !review) return;
+      const name=review.name;
+      review=null;message('');render();restoreList(name);
+    }
+    async function reviewAction(action,name,remember=[]) {
+      const id=generation;
+      if(!data || busy) return;
+      if(!current(id)) {message('工程已切换，请重新打开依赖包。');return;}
+      if(action==='forget' && !global.confirm('清除此工程在本次启动期间允许 AI 下载的第三方包？已安装的文件和开发授权会保留。')) return;
+      const scroller=modal.querySelector('.modal-body');
+      if(action==='preview') reviewScroll=scroller.scrollTop;
+      const request={action,name,root:data.projectRoot.replaceAll('\\','/')};
+      if(action==='confirm') Object.assign(request,{revision:review.revision,remember});
+      busy=true;
+      message(action==='preview'?'正在验证发行签名和依赖…':action==='confirm'?'正在下载并核对锁定版本…':'正在清除信任…');
+      modal.querySelectorAll('.pkg-review-actions button,.pkg-plan input,[data-review],#pkgForget').forEach(n=>n.disabled=true);
+      try {
+        const result=await rpc('wb_package_review',JSON.stringify(request));
+        if(!current(id)) return;
+        if(!result?.ok) throw Error(result?.error||'未收到安装结果，请刷新后核对。');
+        if(action==='preview') {
+          if(!result.items?.length || result.name!==name || !result.revision || normalize(result.root)!==normalize(request.root))
+            throw Error(labels.changed);
+          review=result;message('');
+        } else if(action==='forget') {
+          message('已清除此工程的第三方包信任，已安装文件保持不变。');
+        } else {
+          review=null;
+          message(`已安装 ${result.added.join('、')}`+(result.requiresLicense?.length?'。请在授权管理中核对付费依赖。':''));
+          global.ZanEditor?.refreshPackages?.();
+          await local(id);
+        }
+      } catch(error) {
+        if(current(id)) {review=null;message(error.message);}
+      } finally {
+        if(current(id)) {
+          busy=false;render();
+          if(review) {scroller.scrollTop=0;list.querySelector('h4').focus({preventScroll:true});}
+          else if(action==='forget') forget.focus();
+          else restoreList(name);
+        }
+      }
+    }
     function render() {
       tabs.forEach((tab,i)=>tab.setAttribute('aria-pressed',String(i===mode)));
       pricing.hidden=mode!==1;
@@ -229,6 +321,13 @@
       el('pkgLocalSection').hidden=mode!==0;
       el('pkgRoots').hidden=mode!==0;
       el('pkgListHeading').textContent=['可直接引用的包','包中心 · 官方包可直接下载','本机开发授权'][mode];
+      el('pkgListHeading').hidden=!!review;
+      el('btnClosePkgMgrModal2').hidden=!!review;
+      controls.replaceChildren();
+      controls.hidden=!review;
+      if(mode===1 && !review) el('pkgListHeading').append(forget);
+      forget.disabled=busy || !data;
+      modal.querySelector('.pkg-tools').hidden=!!review;
       el('pkgHelp').textContent=['共享包可直接引用。复制到工程会保留本地副本。','购买和售后由作者负责。下载不会产生订单。','只选择作者签发的 .license 文件。请勿将凭证发给 AI 或提交到工程。'][mode];
       const installed=el('installedPkgList');
       list.replaceChildren(); installed.replaceChildren();
@@ -254,14 +353,17 @@
           if (!data.installed.includes(name)) button(item,'复制到工程',()=>install(name,false)).classList.add('btn-install-pkg');
         }
       } else if (mode===1) {
+        if(review) {showPlan();return;}
         if (!catalog) {list.textContent=loading?'正在连接包中心…':'包中心暂不可用，请刷新重试。';return;}
         for (const pkg of catalog) {
           if (!matches([pkg.name,pkg.summary,pkg.author,pkg.license].join(' ')) || (pricing.value && pricing.value!==pkg.pricing)) continue;
           const saved=data.installed.includes(pkg.name);
           const desc=[pkg.version,pkg.author,pkg.summary].filter(Boolean).join(' · ');
-          const item=row(list,pkg.name,desc,(pkg.pricing==='free'?'免费':'付费')+(saved?' · 工程已有':!pkg.downloadable?' · 仅展示':''));
+          const item=row(list,pkg.name,desc,(pkg.pricing==='free'?'免费':'付费')+(saved?' · 工程已有':pkg.reviewable?' · 第三方':!pkg.downloadable?' · 仅展示':''));
           link(item,pkg);
           if (pkg.downloadable && !saved) button(item,'下载到工程',()=>install(pkg.name,true)).classList.add('btn-install-pkg');
+          if (pkg.reviewable && !pkg.downloadable)
+            button(item,saved?'核对版本':'预览安装',()=>reviewAction('preview',pkg.name)).dataset.review=pkg.name;
           if (grants.some(g=>g.name===pkg.name)) button(item,'管理授权',()=>manage(pkg.name));
           packageDetails(item,pkg);
         }
@@ -308,6 +410,8 @@
       finally {if(current(id)){loading=false;render();}}
     }
     function select(i) {
+      if(busy) return;
+      if(review) {review=null;message('');}
       mode=i;render();
       if(i===1) remote(generation);
     }
@@ -361,7 +465,7 @@
     function show(issue) {
       generation++;owner=project();workspace=root();previous=document.activeElement;mode=issue?2:0;
       clearPending();clearTimeout(expiryTimer);data=catalog=null;busy=loading=false;
-      diagnosis=issue;
+      diagnosis=issue;review=null;
       query.value=issue?.name||'';pricing.value=filter.value='';
       message(issue?.hint||'');modal.style.display='flex';
       el('pkgCurrentProjBadge').textContent=el('pkgInstalledCountBadge').textContent=el('pkgRoots').textContent='';
@@ -416,7 +520,7 @@
     tabs.forEach((tab,i)=>tab.onclick=()=>select(i));
     el('btnClosePkgMgrModal').onclick=el('btnClosePkgMgrModal2').onclick=close;
     modal.addEventListener('keydown',e=>{
-      if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close();}
+      if(e.key==='Escape'){e.preventDefault();e.stopPropagation();if(review && !busy) leavePlan();else close();}
       if(e.key==='Tab') {
         const nodes=[...modal.querySelectorAll('button:not(:disabled),input,select,a')].filter(n=>n.getClientRects().length);
         if(document.activeElement===(e.shiftKey?nodes[0]:nodes.at(-1))){e.preventDefault();(e.shiftKey?nodes.at(-1):nodes[0]).focus();}
@@ -427,7 +531,7 @@
     el('btnRefreshPackages').onclick=()=>{
       if(busy || loading) return;
       if(!current(generation)){close();return;}
-      generation++;message('');local(generation);global.ZanEditor?.refreshPackages?.();
+      generation++;review=null;message('');local(generation);global.ZanEditor?.refreshPackages?.();
       catalog=null;if(mode===1)remote(generation);
     };
   }

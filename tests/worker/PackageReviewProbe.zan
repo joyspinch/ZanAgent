@@ -1,0 +1,46 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// Drive the desktop review and model tools in one process, with an isolated
+// project and an offline catalog supplied by package-review.cjs.
+public class PackageReviewProbe {
+    public static void Main(string[] args) {
+        ZanSdkLocator.Initialize();
+        string root = Path.GetFullPath(args[0]).Replace("\\", "/");
+        LlmDriver driver = new LlmDriver(new MemVfs(root), root);
+        JsonValue steps = JsonValue.Parse(File.ReadAllText(args[1]));
+        string revision = "";
+        for (int i = 0; i < steps.Count(); i++) {
+            JsonValue step = steps.At(i);
+            string name = step.Str("name", "");
+            string action = step.Str("action", "");
+            if (step.Has("catalog")) Environment.SetEnvironmentVariable("ZAN_PACKAGE_CENTER_FILE", step.Str("catalog", ""));
+            if (action == "download") {
+                driver.workerMode = true;
+                driver.workerScope = step.Str("scope", "*");
+                string output = driver.DispatchTool("zan_pkg_download", name);
+                if (output.StartsWith("ERROR:")) output = "{\"ok\":false,\"scope\":false}";
+                Console.WriteLine(output);
+            } else if (action == "reserve") {
+                File.Move(root + "/.zan-packages/Demo.Charts", root + "/previous", false);
+            } else if (action == "collision") {
+                // A second writer acquired the last destination after preflight.
+                string destination = root + "/.zan-packages/Demo.Charts";
+                Directory.CreateDirectory(destination);
+                File.WriteAllText(destination + "/keep", "other writer");
+                JsonValue failure = JsonValue.NewObject();
+                try {
+                    PackageTransaction.Install(root, name, step.Get("pins"), step.Get("items"));
+                } catch (Exception ex) { failure.PutStr("error", ex.Message); }
+                Console.WriteLine(failure.ToJson());
+            } else {
+                step.PutStr("root", step.Str("expectedRoot", root));
+                if (action == "confirm") step.PutStr("revision", revision);
+                string response = PackageCenter.Review(root, step.ToJson());
+                if (action == "preview") revision = JsonValue.Parse(response).Str("revision", "");
+                Console.WriteLine(response);
+            }
+        }
+    }
+}
