@@ -239,7 +239,7 @@ public partial class LlmDriver {
             string reqBody = BuildChatRequestBody(messagesJson, toolsJson);
 
             SseSink sink = SseSink.ToMemory();
-            RunSseProducer(client, path, reqBody, sink);
+            Task sseProducer = RunSseProducer(client, path, reqBody, sink);
 
             string streamReasoning = "";
             string streamContent = "";
@@ -294,6 +294,7 @@ public partial class LlmDriver {
             if (aborted) {
                 sink.Dispose();
                 client.Dispose();
+                try { await sseProducer; } catch (Exception ignored) {}
                 return "ERROR: Request aborted by user.";
             }
 
@@ -308,6 +309,7 @@ public partial class LlmDriver {
 
             sink.Dispose();
             client.Dispose();
+            try { await sseProducer; } catch (Exception ignored) {}
 
             if (statusCode >= 400 || (errBody != null && errBody.Length > 0)) {
                 return "API ERROR: " + (errBody != null && errBody.Length > 0 ? errBody : ("HTTP " + statusCode));

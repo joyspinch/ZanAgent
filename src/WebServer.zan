@@ -7,6 +7,7 @@ using Zan.Gui.WebView;
 
 public class WebServer {
     static HttpServer server;
+    static Task serverTask;
     static string currentToken = "";
     static int currentPort = 0;
 
@@ -34,7 +35,7 @@ public class WebServer {
 
         // 同步 Main() 进入 form.Run() 前必须先唤醒底层协程后台线程池与 kqueue/epoll 分片，
         // 否则 HttpServer.Start() 注册的 AcceptAsync 无人轮询，macOS/Linux 上页面将永久白屏。
-        WarmAsyncRuntime();
+        await WarmAsyncRuntime();
         Thread.Sleep(25);
 
         // 生成 16 字节强随机十六进制 Session Token，用于全内存服务路由隔离
@@ -57,7 +58,7 @@ public class WebServer {
             try {
                 server.SetMaxRequestBytes(33554432);
                 server.OnRequest(HandleRequest);
-                server.Start();
+                serverTask = server.Start();
                 if (server.IsRunning()) {
                     currentPort = port;
                     break;

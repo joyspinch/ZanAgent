@@ -20,34 +20,39 @@ class ZanAgentApp {
                 (isDevMode ? " development" : " publish"));
             return;
         }
-        ZanSdkLocator.Initialize();
-        // Finish disk-backed startup before creating an HWND that must pump messages.
-        // 0. 初始化 Agent 原生调度引擎与遥测状态机
-        AgentEngine.Initialize();
-
-        // 跨平台版本更新自检：启动时自动清理上一版本遗留的 .old 临时备份文件
-        WebUpdater.CleanupOldFiles();
-
-        // 2. 安全加固：清除危险环境变量，阻断通过外部注入调试参数
-        WebSecurity.SanitizeEnvironment(isDevMode);
-
-        // 3. 启动本地全随机端口微服务（带 128 位 Token 隔离，资产全内存解密无临时文件）
-        string startUrl = WebServer.StartAndVerify(isDevMode);
-
-        Form form = CreateHost();
-        form.GetApp().CenterWindow();
-        form.GetApp().SetChromeVisible(false);
-        MainWebBox = new WebViewBox();
-        MainWebBox.GrowFill = true;
-        MainWebBox.InlineStyle("width: 100%; height: 100%; flex: 1; min-width: 0; min-height: 0;");
-        form.Add(MainWebBox);
-        OnLoad(form, isDevMode, startUrl);
-        // Let Form handle close and stop the message loop before waiting for tools.
         try {
-            form.Run();
-        } finally {
-            WebServer.Stop();
-            WorkbenchRouter.Shutdown();
+            ZanSdkLocator.Initialize();
+            // Finish disk-backed startup before creating an HWND that must pump messages.
+            // 0. 初始化 Agent 原生调度引擎与遥测状态机
+            AgentEngine.Initialize();
+
+            // 跨平台版本更新自检：启动时自动清理上一版本遗留的 .old 临时备份文件
+            WebUpdater.CleanupOldFiles();
+
+            // 2. 安全加固：清除危险环境变量，阻断通过外部注入调试参数
+            WebSecurity.SanitizeEnvironment(isDevMode);
+
+            // 3. 启动本地全随机端口微服务（带 128 位 Token 隔离，资产全内存解密无临时文件）
+            string startUrl = WebServer.StartAndVerify(isDevMode);
+
+            Form form = CreateHost();
+            form.GetApp().CenterWindow();
+            form.GetApp().SetChromeVisible(false);
+            MainWebBox = new WebViewBox();
+            MainWebBox.GrowFill = true;
+            MainWebBox.InlineStyle("width: 100%; height: 100%; flex: 1; min-width: 0; min-height: 0;");
+            form.Add(MainWebBox);
+            OnLoad(form, isDevMode, startUrl);
+            // Let Form handle close and stop the message loop before waiting for tools.
+            try {
+                form.Run();
+            } finally {
+                WebServer.Stop();
+                WorkbenchRouter.Shutdown();
+            }
+        } catch (Exception ex) {
+            Console.WriteLine("[ZanAgent] Startup failed: " + ex.Message);
+            Environment.Exit(1);
         }
     }
 

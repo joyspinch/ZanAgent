@@ -835,7 +835,7 @@ public partial class LlmDriver {
                                 int imgPort = 443;
                                 string imgPath = "/";
                                 if (ParseEndpointUrl(imgUrl, out imgScheme, out imgHost, out imgPort, out imgPath)) {
-                                    HttpClient.DownloadFileAsync(imgHost, imgPort, imgPath, fullOut);
+                                    await HttpClient.DownloadFileAsync(imgHost, imgPort, imgPath, fullOut);
                                     if (File.Exists(fullOut)) {
                                         return "{\"ok\":true,\"engine\":\"native_http\",\"model\":\"" + EscapeJson(targetModel) + "\",\"path\":\"" + EscapeJson(outputPath) + "\",\"size\":\"" + size + "\",\"prompt\":\"" + EscapeJson(prompt) + "\"}";
                                     }
