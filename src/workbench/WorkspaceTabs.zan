@@ -84,7 +84,10 @@ internal class WorkspaceTabs {
             for (int j = 0; j < path.Length; j++) {
                 if ((path[j] & 255) < 32) return false;
             }
-            if (root != "") WorkbenchRouter.ValidateProjectItemPath(root, path, false);
+            if (root != "") {
+                try { WorkbenchRouter.ValidateProjectItemPath(root, path, false); }
+                catch (Exception ex) { return false; }
+            }
             else {
                 List<string> parts = path.Split('/');
                 if (parts.Count > 33) return false;

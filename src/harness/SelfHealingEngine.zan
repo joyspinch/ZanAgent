@@ -248,13 +248,15 @@ public class SelfHealingEngine {
                     }
                     if (missingNamespace.Length > 0) {
                         string targetPath = d.file;
-                        string existingCode = this.vfs.ReadText(targetPath);
-                        if (existingCode != null && !existingCode.Contains("using " + missingNamespace + ";")) {
-                            string newCode = "using " + missingNamespace + ";\n" + existingCode;
-                            this.vfs.WriteText(targetPath, newCode);
-                            result.actionLog = result.actionLog + "  + [AUTO-PATCH] 为 " + targetPath + " 注入 using " + missingNamespace + ";\n";
-                            patchedAny = true;
-                        }
+                        try {
+                            string existingCode = this.vfs.ReadText(targetPath);
+                            if (existingCode != null && !existingCode.Contains("using " + missingNamespace + ";")) {
+                                string newCode = "using " + missingNamespace + ";\n" + existingCode;
+                                this.vfs.WriteText(targetPath, newCode);
+                                result.actionLog = result.actionLog + "  + [AUTO-PATCH] 为 " + targetPath + " 注入 using " + missingNamespace + ";\n";
+                                patchedAny = true;
+                            }
+                        } catch (Exception ex) {}
                     }
                 }
 
@@ -278,7 +280,9 @@ public class SelfHealingEngine {
 
     private bool TryHealMemberError(CompilerDiagnostic d, string targetPath) {
         if (this.vfs == null || targetPath.Length == 0) return false;
-        string code = this.vfs.ReadText(targetPath);
+        string code = null;
+        try { code = this.vfs.ReadText(targetPath); }
+        catch (Exception ex) { return false; }
         if (code == null) return false;
 
         List<string> oldPats = new List<string>();
@@ -332,8 +336,10 @@ public class SelfHealingEngine {
         }
 
         if (modified) {
-            this.vfs.WriteText(targetPath, cur);
-            return true;
+            try {
+                this.vfs.WriteText(targetPath, cur);
+                return true;
+            } catch (Exception ex) { return false; }
         }
         return false;
     }

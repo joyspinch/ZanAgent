@@ -336,7 +336,9 @@ public partial class LlmDriver {
         }
         string inputs = "";
         if (target.StartsWith("tests/") && target.EndsWith(".zan") && this.vfs != null) {
-            inputs = RunPublishService.TestSources(this.vfs.ReadText(target));
+            try {
+                inputs = RunPublishService.TestSources(this.vfs.ReadText(target));
+            } catch (Exception ex) { return null; }
             if (inputs == null) return null;
         }
         return SafeExec.EscapeArgument(zanc) + " " + SafeExec.EscapeArgument(target) + inputs +

@@ -27,7 +27,8 @@ public class PackageGrantPicker {
             ticket = "";
             selection = "";
             context = payload;
-            session = WebSecurity.GenerateToken();
+            try { session = WebSecurity.GenerateToken(); }
+            catch (Exception ex) { session = ""; return; }
         }
         string action = request.Bool("replace", false) ? "替换已有授权" : "导入授权";
         bridge.OpenZanFilePicker(session, ProjectLocations.PickerParent(), ".license", action + " · " + name + "@" + version);
@@ -45,7 +46,8 @@ public class PackageGrantPicker {
             if (session == "" || purpose != session) return false;
             session = "";
             selection = path;
-            ticket = path != "" ? WebSecurity.GenerateToken() : "";
+            try { ticket = path != "" ? WebSecurity.GenerateToken() : ""; }
+            catch (Exception ex) { ticket = ""; return false; }
             deadline = Environment.TickCount64 + 60000L;
             Notify(JsonValue.Parse(context).Str("id", ""), ticket);
             return true;

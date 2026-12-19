@@ -134,7 +134,9 @@ public class RepoMap {
         int growth = 0;
         foreach (string path in paths) {
             if (!path.EndsWith(".zan") || added >= 80) continue;
-            string after = changes.ReadText(path);
+            string after = null;
+            try { after = changes.ReadText(path); }
+            catch (Exception ex) { continue; }
             if (after == null || after.Length > 1048576) continue;
             string before = changes.OriginalText(path);
             growth += after.Length - before.Length;

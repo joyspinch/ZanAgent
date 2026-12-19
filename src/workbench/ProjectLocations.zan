@@ -96,8 +96,9 @@ public class ProjectLocations {
     private static bool Save(string preferred, string last) {
         string file = SettingsFile();
         if (file == "") return false;
-        string tmp = file + "." + WebSecurity.GenerateToken();
+        string tmp = "";
         try {
+            tmp = file + "." + WebSecurity.GenerateToken();
             Directory.CreateDirectoryRecursive(Path.GetDirectoryName(file));
             JsonValue settings = JsonValue.NewObject();
             settings.PutStr("preferred", preferred);
@@ -106,7 +107,7 @@ public class ProjectLocations {
             File.Move(tmp, file, true);
             return true;
         } catch (Exception ex) {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) {}
+            try { if (tmp != "" && File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) {}
             return false;
         }
     }

@@ -13,7 +13,12 @@ public partial class LlmDriver {
     public string DispatchTool(string toolName, string payload, RequestContextTrace trace = null) {
         long start = Environment.TickCount64;
         this.readSucceeded = false;
-        string output = DispatchCore(toolName, payload, trace);
+        string output = "";
+        try {
+            output = DispatchCore(toolName, payload, trace);
+        } catch (Exception ex) {
+            output = "ERROR: " + ex.Message;
+        }
         bool ok = output != null && !output.StartsWith("ERROR:") && !output.StartsWith("FAIL:") &&
             !output.StartsWith("PATCH FAILED:") && !output.StartsWith("BATCH_PATCH TRANSACTION FAILED:") &&
             !output.StartsWith("[BATCH ABORTED]") && !output.StartsWith("[GOVERNANCE_BLOCKED]") &&
@@ -803,8 +808,9 @@ public partial class LlmDriver {
 
     // 🎨 调用生图模型生成图片资产 (支持 DALL-E 3 / GPT Image 2 / 本地 SD / 兼容生图端点)
     private ExecResult PostWithCurl(string endpoint, string key, string body, OutputChunkHandler stream) {
-        string dir = SafeExec.CreateToolDirectory();
+        string dir = null;
         try {
+            dir = SafeExec.CreateToolDirectory();
             string request = dir + "/request.json";
             File.WriteAllText(request, body);
             List<string> args = new List<string>();
@@ -820,14 +826,17 @@ public partial class LlmDriver {
             args.Add("-d");
             args.Add("@" + request);
             return SafeExec.Run("curl", args, this.workspaceRoot, 60000, stream);
+        } catch (Exception ex) {
+            return new ExecResult(-1, "", "创建临时请求目录失败: " + ex.Message, false, 0);
         } finally {
-            SafeExec.ReleaseToolDirectory(dir);
+            if (dir != null) SafeExec.ReleaseToolDirectory(dir);
         }
     }
 
     public string RunUiTest(string rawScript) {
-        string outDir = SafeExec.CreateToolDirectory();
+        string outDir = null;
         try {
+            outDir = SafeExec.CreateToolDirectory();
             string scriptPath = outDir + "/driver.txt";
             string scriptContent = rawScript.Length > 0
                 ? rawScript
@@ -882,8 +891,10 @@ public partial class LlmDriver {
                    ",\"layoutValid\":" + (layoutValid ? "true" : "false") +
                    ",\"layoutIssues\":\"" + EscapeJson(layoutAudit) + "\"" +
                    ",\"treePreview\":\"" + EscapeJson(treeSnip) + "\"}";
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
         } finally {
-            SafeExec.ReleaseToolDirectory(outDir);
+            if (outDir != null) SafeExec.ReleaseToolDirectory(outDir);
         }
     }
 

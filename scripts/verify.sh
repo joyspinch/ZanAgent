@@ -16,7 +16,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     bash scripts/build.sh 2>&1 | tee "$BUILD_LOG"
     ./bin/ZanAgent --version
 
-    echo "==> [2/5] Check compiler warning gate (zero S0203/W2210, <= 37 repo warnings)"
+    echo "==> [2/5] Check compiler warning gate (zero S0203/W2210/W2216, 0 repo warnings)"
     if grep -q "warning: \[S0203\]" "$BUILD_LOG"; then
         echo "FAIL: S0203 null-safety warning detected!" >&2
         grep "warning: \[S0203\]" "$BUILD_LOG" >&2
@@ -27,12 +27,18 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         grep "warning: \[W2210\]" "$BUILD_LOG" >&2
         exit 1
     fi
-    REPO_WARN_COUNT="$(grep -c "ZanAgent/.*warning: \[" "$BUILD_LOG" || true)"
-    if [ "${REPO_WARN_COUNT:-0}" -gt 37 ]; then
-        echo "FAIL: ZanAgent compiler warning count regressed ($REPO_WARN_COUNT > 37)" >&2
+    if grep -q "ZanAgent/.*warning: \[W2216\]" "$BUILD_LOG"; then
+        echo "FAIL: W2216 unguarded exception warning detected!" >&2
+        grep "ZanAgent/.*warning: \[W2216\]" "$BUILD_LOG" >&2
         exit 1
     fi
-    echo "PASS: ZanAgent repo warnings = ${REPO_WARN_COUNT:-0} (baseline <= 37, 0 S0203, 0 W2210)"
+    REPO_WARN_COUNT="$(grep -c "ZanAgent/.*warning: \[" "$BUILD_LOG" || true)"
+    if [ "${REPO_WARN_COUNT:-0}" -gt 0 ]; then
+        echo "FAIL: ZanAgent compiler warning count regressed ($REPO_WARN_COUNT > 0)" >&2
+        grep "ZanAgent/.*warning: \[" "$BUILD_LOG" >&2
+        exit 1
+    fi
+    echo "PASS: ZanAgent repo warnings = 0 (0 S0203, 0 W2210, 0 W2216)"
 else
     echo "==> [1-2/5] Skipping build (--skip-build); verifying existing binary"
     ./bin/ZanAgent --version

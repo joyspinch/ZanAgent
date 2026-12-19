@@ -489,8 +489,9 @@ public class LspDriver {
     public static string DumpAstWithVfs(string workspaceRoot, string filePath, MemVfs vfs) {
         string zanc = ResolveZancPath();
         string root = (workspaceRoot != null && workspaceRoot.Length > 0) ? workspaceRoot : ".";
-        string dir = SafeExec.CreateToolDirectory();
+        string dir = null;
         try {
+            dir = SafeExec.CreateToolDirectory();
             string metaOut = Path.Combine(dir, "ast_meta.json");
             string cmd = SafeExec.EscapeArgument(zanc) + " " + SafeExec.EscapeArgument(filePath) +
                          " --auto-stdlib" + ZanSdkLocator.PkgDirArg() +
@@ -515,8 +516,10 @@ public class LspDriver {
                 metaContent = metaContent.Substring(0, 12000) + "...(truncated)";
             }
             return "{\"ok\":" + (res.IsSuccess() ? "true" : "false") + ",\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ast\":\"" + LspSymbolInfo.EscapeJson(metaContent) + "\"}";
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ast\":\"\",\"error\":\"" + LspSymbolInfo.EscapeJson(ex.Message) + "\"}";
         } finally {
-            SafeExec.ReleaseToolDirectory(dir);
+            if (dir != null) SafeExec.ReleaseToolDirectory(dir);
         }
     }
 
@@ -546,11 +549,14 @@ public class LspDriver {
         if ((target == null || target.StartsWith("src/")) && Directory.Exists(root + "/src")) {
             target = "src";
         }
-        string dir = SafeExec.CreateToolDirectory();
+        string dir = null;
         try {
+            dir = SafeExec.CreateToolDirectory();
             return RunLeakCheck(root, zanc, target, vfs, dir + "/check" + ZanSdkLocator.ExeExt());
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"" + LspSymbolInfo.EscapeJson(ex.Message) + "\"}";
         } finally {
-            SafeExec.ReleaseToolDirectory(dir);
+            if (dir != null) SafeExec.ReleaseToolDirectory(dir);
         }
     }
 

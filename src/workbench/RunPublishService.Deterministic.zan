@@ -125,9 +125,15 @@ public partial class RunPublishService {
         lock (SafeExec.vfsProbeLock) {
             string blocked = SafeExec.WorkspaceBlock(root, true);
             if (blocked.Length > 0) return blocked;
-            VfsStagedBackup staged = SafeExec.StageProbe(vfs);
+            VfsStagedBackup staged = null;
             try {
+                staged = SafeExec.StageProbe(vfs);
                 return BuildStagedWorkspace(root, mode, entry, toolDir);
+            } catch (Exception ex) {
+                JsonValue err = JsonValue.NewObject();
+                err.PutBool("ok", false);
+                err.PutStr("error", ex.Message);
+                return err.ToJson();
             } finally {
                 SafeExec.RestoreProbe(vfs, staged);
             }
@@ -196,23 +202,28 @@ public partial class RunPublishService {
         lock (SafeExec.vfsProbeLock) {
             string blocked = SafeExec.WorkspaceBlock(normRoot);
             if (blocked.Length > 0) return blocked;
-            if (vfs != null && vfs.trackOriginals && filt.Length == 0) {
-                vfs.testInputs = null;
-                // A removed entry is invisible to directory enumeration after staging.
-                if (vfs.acceptance != null) {
-                    foreach (string entry in vfs.GetChangedPaths()) {
-                        if (!vfs.IsDeleted(entry) || !IsTestEntry(entry)) continue;
-                        if (vfs.acceptance.Scan("", entry, null, null, vfs.OriginalText(entry)) == 0) continue;
-                        res.PutBool("ok", false);
-                        res.PutStr("error", "不能删除本任务已标注的测试入口 " + entry + "。请保留并更新测试，迁移入口需人工核对。");
-                        return res.ToJson();
+            VfsStagedBackup staged = null;
+            try {
+                if (vfs != null && vfs.trackOriginals && filt.Length == 0) {
+                    vfs.testInputs = null;
+                    // A removed entry is invisible to directory enumeration after staging.
+                    if (vfs.acceptance != null) {
+                        foreach (string entry in vfs.GetChangedPaths()) {
+                            if (!vfs.IsDeleted(entry) || !IsTestEntry(entry)) continue;
+                            if (vfs.acceptance.Scan("", entry, null, null, vfs.OriginalText(entry)) == 0) continue;
+                            res.PutBool("ok", false);
+                            res.PutStr("error", "不能删除本任务已标注的测试入口 " + entry + "。请保留并更新测试，迁移入口需人工核对。");
+                            return res.ToJson();
+                        }
                     }
                 }
-            }
-            VfsStagedBackup staged = SafeExec.StageProbe(vfs);
-            try {
+                staged = SafeExec.StageProbe(vfs);
                 string tests = RunStagedTests(normRoot, testsDir, filt, zanc, vfs);
                 if (tests.Length > 0) return tests;
+            } catch (Exception ex) {
+                res.PutBool("ok", false);
+                res.PutStr("error", ex.Message);
+                return res.ToJson();
             } finally {
                 SafeExec.RestoreProbe(vfs, staged);
             }

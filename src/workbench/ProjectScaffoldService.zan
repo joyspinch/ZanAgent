@@ -212,9 +212,10 @@ public class ProjectScaffoldService {
         }
 
         List<string> createdFiles = new List<string>();
-        string targetRoot = Path.GetDirectoryName(destination) + "/.zan-create-" + WebSecurity.GenerateToken();
+        string targetRoot = "";
         bool staged = false;
         try {
+            targetRoot = Path.GetDirectoryName(destination) + "/.zan-create-" + WebSecurity.GenerateToken();
             if (!ValidEntry(tpl.entry)) throw new IOException("模板缺少有效的工程入口 " + tpl.entry);
             if (!Directory.ExistsOnDisk(tpl.sourceDir) || Pal.FileSystem.IsReparsePoint(tpl.sourceDir)) throw new IOException("请刷新模板列表");
             if ((destination.ToLower() + "/").StartsWith(tpl.sourceDir.ToLower() + "/")) throw new IOException("不能在模板内部创建项目");
@@ -272,7 +273,7 @@ public class ProjectScaffoldService {
             res.PutStr("error", "创建工程失败: " + ex.Message);
             return res.ToJson();
         } finally {
-            if (staged && Directory.ExistsOnDisk(targetRoot) && !Pal.FileSystem.IsReparsePoint(targetRoot)) Directory.DeleteRecursive(targetRoot);
+            if (staged && targetRoot != "" && Directory.ExistsOnDisk(targetRoot) && !Pal.FileSystem.IsReparsePoint(targetRoot)) Directory.DeleteRecursive(targetRoot);
         }
     }
 }

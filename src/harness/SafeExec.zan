@@ -129,7 +129,12 @@ public class SafeExec {
             if (blocked.Length > 0) return blocked;
             // Only project drafts may be previewed. Worker reads take vfsProbeLock.
             if (draft.trackOriginals) return ProbeBusy;
-            text = draft.ReadText(path);
+            try {
+                text = draft.ReadText(path);
+            } catch (Exception ex) {
+                text = null;
+                return "{\"ok\":false,\"error\":\"" + ex.Message.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"}";
+            }
             return "";
         }
     }
@@ -157,6 +162,7 @@ public class SafeExec {
     internal static void RestoreProbe(MemVfs vfs, VfsStagedBackup backup) {
         if (backup == null) return;
         try { vfs.RestoreAfterProbe(backup); }
+        catch (Exception ex) { Console.WriteLine("[ZanAgent] 临时验证恢复失败: " + ex.Message); }
         finally { lock (previewLock) { probeRoot = ""; } }
     }
 
@@ -375,9 +381,12 @@ public class SafeExec {
         lock (vfsProbeLock) {
             string blocked = WorkspaceBlock(workDir, true);
             if (blocked.Length > 0) return new ExecResult(-3, "", blocked, false, 0);
-            VfsStagedBackup backup = StageProbe(vfs);
+            VfsStagedBackup backup = null;
             try {
+                backup = StageProbe(vfs);
                 return RunGateProbe(commandLine, workDir);
+            } catch (Exception ex) {
+                return new ExecResult(-1, "", "探针暂存失败: " + ex.Message, false, 0);
             } finally {
                 RestoreProbe(vfs, backup);
             }
@@ -437,13 +446,16 @@ public class SafeExec {
                     }
                 }
                 if (test.Length > 0 && (executable == "bin/tests" + ZanSdkLocator.ExeExt() || executable == "bin/verify_phase_all" + ZanSdkLocator.ExeExt())) {
-                    string dir = CreateToolDirectory();
+                    string dir = null;
                     try {
+                        dir = CreateToolDirectory();
                         string output = EscapeArgument(Path.Combine(dir, Path.GetFileName(executable)));
                         string isolated = build.Substring(0, build.Length - executable.Length) + output + " 2>&1 && " + output;
                         return Capture(isolated, workDir, startMs, DEFAULT_TIMEOUT_MS, OnOutputChunk, true);
+                    } catch (Exception ex) {
+                        return new ExecResult(-1, "", "创建临时测试目录失败: " + ex.Message, false, Environment.TickCount64 - startMs);
                     } finally {
-                        ReleaseToolDirectory(dir);
+                        if (dir != null) ReleaseToolDirectory(dir);
                     }
                 }
                 #if WINDOWS

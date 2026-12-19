@@ -222,17 +222,21 @@ public class WebServer {
         }
 
         // 内存读取并解密静态资产（全内存流转，绝不落地磁盘）
-        WebAssetEntry entry = WebAssets.GetEntry(subPath);
-        if (entry == null) {
+        try {
+            WebAssetEntry entry = WebAssets.GetEntry(subPath);
+            if (entry == null) {
+                return HttpResponse.NotFound();
+            }
+
+            byte[] data = WebAssets.ReadAsset(subPath);
+            if (data == null) {
+                return HttpResponse.NotFound();
+            }
+
+            return HttpResponse.Bytes(data, data.Length, entry.mime);
+        } catch (Exception ex) {
             return HttpResponse.NotFound();
         }
-
-        byte[] data = WebAssets.ReadAsset(subPath);
-        if (data == null) {
-            return HttpResponse.NotFound();
-        }
-
-        return HttpResponse.Bytes(data, data.Length, entry.mime);
     }
 
     // 开发模式自动刷新：由 WebBridge 的 UI 轮询定时器调用。

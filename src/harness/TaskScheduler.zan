@@ -19,7 +19,9 @@ internal class WorkerHandoff {
             if (!path.EndsWith(".zan") || path.Length > 220 || path.Contains("\n") || path.Contains("\r")) continue;
             int line = changes.FirstChangedLine(path);
             if (line <= 0) continue;
-            string text = changes.ReadText(path);
+            string text = null;
+            try { text = changes.ReadText(path); }
+            catch (Exception ex) { continue; }
             if (text == null || text.Length > 1048576) continue;
             paths.Add(path);
             lines.Add(line);

@@ -36,8 +36,9 @@ public class SolutionPreferences {
     internal static void Save(string root, List<SolutionTarget> targets) {
         string file = Location();
         if (file.Length == 0) return;
-        string tmp = file + "." + WebSecurity.GenerateToken();
+        string tmp = "";
         try {
+            tmp = file + "." + WebSecurity.GenerateToken();
             JsonValue items = JsonValue.NewArray();
             foreach (SolutionTarget t in targets) items.Append(t.Settings());
             JsonValue plan = JsonValue.NewObject();
@@ -54,7 +55,7 @@ public class SolutionPreferences {
             File.WriteAllText(tmp, data.ToJson());
             File.Move(tmp, file, true);
         } catch (Exception ex) {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) {}
+            try { if (tmp != "" && File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) {}
             WorkbenchRouter.OnRunOutput("[联合启动] 未能记住启动配置，本次启动不受影响。\n");
         }
     }

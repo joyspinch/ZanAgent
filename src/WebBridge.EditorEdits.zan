@@ -100,7 +100,9 @@ public partial class WebBridge {
             editOfferedEpoch = editEpoch;
         }
         if (!same) {
-            string token = WebSecurity.GenerateToken();
+            string token = "";
+            try { token = WebSecurity.GenerateToken(); }
+            catch (Exception ex) { return; }
             editHandle = view.handle;
             editNav = nav;
             editGeneration++;

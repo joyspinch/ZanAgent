@@ -21,8 +21,13 @@ class ZanAgentApp {
             return;
         }
         if (CliOrchestrator.IsCliCommand(args)) {
-            int exitCode = CliOrchestrator.Run(args);
-            if (exitCode != 0) Environment.Exit(exitCode);
+            try {
+                int exitCode = CliOrchestrator.Run(args);
+                if (exitCode != 0) Environment.Exit(exitCode);
+            } catch (Exception ex) {
+                Console.WriteLine("{\"ok\":false,\"error\":\"" + ex.Message.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"}");
+                Environment.Exit(1);
+            }
             return;
         }
         try {
@@ -52,8 +57,8 @@ class ZanAgentApp {
             try {
                 form.Run();
             } finally {
-                WebServer.Stop();
-                WorkbenchRouter.Shutdown();
+                try { WebServer.Stop(); } catch (Exception ignored) {}
+                try { WorkbenchRouter.Shutdown(); } catch (Exception ignored) {}
             }
         } catch (Exception ex) {
             Console.WriteLine("[ZanAgent] Startup failed: " + ex.Message);

@@ -253,7 +253,9 @@ public class CodeReviewer {
         paths.Sort();
         foreach (string path in paths) {
             if (selected != null && !selected.Contains(path)) continue;
-            string after = vfs.ReadText(path);
+            string after = null;
+            try { after = vfs.ReadText(path); }
+            catch (Exception ex) { continue; }
             if (after == null) continue;
             string before = vfs.OriginalText(path);
             ReviewReport old = new ReviewReport();

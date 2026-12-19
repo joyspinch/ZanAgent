@@ -440,7 +440,9 @@ public partial class AgentEngine {
             if (Directory.Exists(proj.rootPath + "/src")) {
                 return zanc + " src --check-only --auto-stdlib --package-project ." + pkgArg;
             }
-            string projText = proj.vfs != null ? proj.vfs.ReadText("zan.proj") : null;
+            string projText = null;
+            try { projText = proj.vfs != null ? proj.vfs.ReadText("zan.proj") : null; }
+            catch (Exception ex) { projText = null; }
             if (projText == null && File.Exists(proj.rootPath + "/zan.proj")) {
                 projText = File.ReadAllText(proj.rootPath + "/zan.proj");
             }
