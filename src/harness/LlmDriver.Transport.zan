@@ -39,7 +39,7 @@ public partial class LlmDriver {
                 "- mem_write: {\"path\":\"...\",\"content\":\"...\"} | zan_build: {\"mode\":\"debug|release|check\"}\n" +
                 "- zan_test: {\"filter\":\"\"} | zan_publish: {\"platforms\":\"win-x64\",\"singleFile\":true} | zan_project_config: {\"action\":\"get|set\",\"key\":\"...\",\"value\":\"...\"}\n" +
                 "- zan_templates_list: {} 查询可用模板，使用返回的 key 调用 zan_project_create: {\"name\":\"MyApp\",\"template\":\"<key>\"}\n" +
-                "- git_status/git_diff/git_log/git_summary | mcp_list_servers/mcp_list_tools/mcp_call_tool/mcp_list_resources/mcp_read_resource/mcp_list_prompts/mcp_get_prompt | orch_status/orch_tick/orch_diff_report/orch_plan_add/orch_plan_state/orch_plan_remove/orch_plan_retry/orch_plan_clear/orch_run\n";
+                "- git_status/git_diff/git_log/git_summary | mcp_list_servers/mcp_list_tools/mcp_call_tool/mcp_list_resources/mcp_read_resource/mcp_list_prompts/mcp_get_prompt | orch_status/orch_tick/orch_diff_report/orch_plan_inspect/orch_plan_export/orch_plan_import/orch_plan_add/orch_plan_state/orch_plan_remove/orch_plan_retry/orch_plan_clear/orch_run\n";
         }
 
         if (this.workerMode && toolManual.Length > 0) {
@@ -170,7 +170,9 @@ public partial class LlmDriver {
             "{\"type\":\"function\",\"function\":{\"name\":\"mcp_list_servers\",\"description\":\"列出本地已发现的MCP服务器配置\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_status\",\"description\":\"查询跨仓库编排全局状态、DAG波次与MCP列表\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_tick\",\"description\":\"预演下一波可调度的跨仓就绪节点\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
-            "{\"type\":\"function\",\"function\":{\"name\":\"orch_diff_report\",\"description\":\"汇总所有已挂载仓库的Git变更状态与diff stat报告\",\"parameters\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}}}}";
+            "{\"type\":\"function\",\"function\":{\"name\":\"orch_diff_report\",\"description\":\"汇总所有已挂载仓库的Git变更状态与diff stat报告\",\"parameters\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_inspect\",\"description\":\"查看单个跨仓DAG节点的上下游依赖、完整执行输出与遥测详情\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_export\",\"description\":\"导出当前跨仓DAG计划为可移植JSON模板\",\"parameters\":{\"type\":\"object\",\"properties\":{\"includeState\":{\"type\":\"boolean\"}}}}}";
         if (!this.workerMode) {
             json += "," +
             "{\"type\":\"function\",\"function\":{\"name\":\"zan_publish\",\"description\":\"确定性多平台发布打包(复用PublishStudio管线)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platforms\":{\"type\":\"string\"},\"singleFile\":{\"type\":\"boolean\"},\"debug\":{\"type\":\"boolean\"}}}}}," +
@@ -188,6 +190,7 @@ public partial class LlmDriver {
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_remove\",\"description\":\"删除指定跨仓DAG节点并清理下游悬空依赖\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_retry\",\"description\":\"将所有FAILED或BLOCKED跨仓DAG节点重置为PENDING以便重新执行\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_clear\",\"description\":\"清空当前跨仓DAG编排计划\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_import\",\"description\":\"从JSON模板导入跨仓DAG节点(自动安全校验与环检测,支持merge/replace与状态重置)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"object\"},\"nodes\":{\"type\":\"array\"},\"replace\":{\"type\":\"boolean\"},\"resetState\":{\"type\":\"boolean\"}}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_run\",\"description\":\"按拓扑波次并行执行跨仓就绪节点并流式推送进度\",\"parameters\":{\"type\":\"object\",\"properties\":{\"all\":{\"type\":\"boolean\"}}}}}";
         }
         json += "," + PackageCenter.Tool("zan_pkg_search", "按名称或功能查包中心", "query");

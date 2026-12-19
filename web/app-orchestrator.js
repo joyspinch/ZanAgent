@@ -10,6 +10,7 @@
 
   const state = {
     activeTab: "repos",
+    planFilter: "ALL",
     lastStatus: null,
     selectedMcpServer: "",
     mcpToolsCache: new Map(),
@@ -219,8 +220,23 @@
     }).join("");
   }
 
+  function matchesPlanFilter(node, filterKey) {
+    const st = String((node && node.state) || "PENDING").toUpperCase();
+    if (filterKey === "PENDING") return st === "PENDING" || st === "READY";
+    if (filterKey === "RUNNING") return st === "RUNNING";
+    if (filterKey === "COMPLETED") return st === "COMPLETED";
+    if (filterKey === "FAILED") return st === "FAILED" || st === "BLOCKED";
+    return true;
+  }
+
+  function setPlanFilter(filterKey) {
+    state.planFilter = filterKey || "ALL";
+    if (state.lastStatus) renderPlan(state.lastStatus);
+  }
+
   function renderPlan(data) {
     const wavesBox = $("orchPlanWaves");
+    const filterBar = $("orchPlanFilterBar");
     const nodesBox = $("orchPlanNodes");
     if (!wavesBox || !nodesBox) return;
     const plan = (data && data.plan) ? data.plan : {};
@@ -236,12 +252,39 @@
       }).join(`<span style="color: var(--text-muted); font-size: 11px;">→</span>`);
     }
 
+    if (filterBar) {
+      const counts = {
+        ALL: nodes.length,
+        PENDING: nodes.filter(n => matchesPlanFilter(n, "PENDING")).length,
+        RUNNING: nodes.filter(n => matchesPlanFilter(n, "RUNNING")).length,
+        COMPLETED: nodes.filter(n => matchesPlanFilter(n, "COMPLETED")).length,
+        FAILED: nodes.filter(n => matchesPlanFilter(n, "FAILED")).length
+      };
+      const defs = [
+        ["ALL", "全部"],
+        ["PENDING", "待执行/就绪"],
+        ["RUNNING", "进行中"],
+        ["COMPLETED", "已完成"],
+        ["FAILED", "失败/阻塞"]
+      ];
+      filterBar.innerHTML = defs.map(([key, label]) => {
+        const active = state.planFilter === key;
+        return `<button type="button" class="btn btn-xs ${active ? "btn-primary" : "btn-ghost"}" data-orch-filter="${key}" aria-pressed="${active}">${label} (${counts[key]})</button>`;
+      }).join("");
+    }
+
     if (!nodes.length) {
       nodesBox.innerHTML = `<div class="drawer-empty">当前跨仓 DAG 计划为空。可在上方添加节点，指定所属仓库、依赖节点与验证命令（probeCommand），再点击「执行下一波」或「执行全部波次」。</div>`;
       return;
     }
 
-    nodesBox.innerHTML = nodes.map(node => {
+    const visibleNodes = nodes.filter(n => matchesPlanFilter(n, state.planFilter));
+    if (!visibleNodes.length) {
+      nodesBox.innerHTML = `<div class="drawer-empty">当前筛选条件下暂无匹配节点（总节点 ${nodes.length} 个）。</div>`;
+      return;
+    }
+
+    nodesBox.innerHTML = visibleNodes.map(node => {
       const deps = Array.isArray(node.dependsOn) && node.dependsOn.length ? node.dependsOn.join(", ") : "无";
       const probe = node.probeCommand ? `<div class="font-mono" style="font-size: 11px; color: var(--accent); margin-top: 4px; word-break: break-all;">$ ${escapeHtml(node.probeCommand)}</div>` : "";
       const hasRun = Number(node.lastRunAtMs || 0) > 0;
@@ -280,6 +323,7 @@
             ${outLine}
           </div>
           <div style="display: flex; gap: 4px; flex-shrink: 0;">
+            <button type="button" class="btn btn-xs btn-ghost" data-orch-node-inspect="${escapeHtml(node.id)}">详情</button>
             ${node.state !== "COMPLETED" ? `<button type="button" class="btn btn-xs btn-outline" data-orch-node-state="COMPLETED" data-node-id="${escapeHtml(node.id)}">标记完成</button>` : ""}
             ${node.state !== "READY" && node.state !== "PENDING" ? `<button type="button" class="btn btn-xs btn-ghost" data-orch-node-state="READY" data-node-id="${escapeHtml(node.id)}">重置就绪</button>` : ""}
             <button type="button" class="btn btn-xs btn-ghost" style="color: var(--red);" data-orch-node-remove="${escapeHtml(node.id)}">删除</button>
@@ -601,6 +645,96 @@
     }
   }
 
+  async function inspectNode(id) {
+    if (!id) return null;
+    setStatusHint(`正在获取节点 ${id} 详情...`, false);
+    try {
+      const res = await invokeOrch("orch_plan_inspect", { id });
+      if (!res || !res.ok) {
+        setOutput(`节点详情 — ${id}`, (res && res.error) ? res.error : JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) || "节点详情查询失败", true);
+        return res;
+      }
+      const n = res.node || {};
+      const up = Array.isArray(res.upstream) && res.upstream.length
+        ? res.upstream.map(u => `${u.id} [${u.state}]`).join(", ")
+        : "无";
+      const down = Array.isArray(res.downstream) && res.downstream.length
+        ? res.downstream.map(d => `${d.id} [${d.state}]`).join(", ")
+        : "无";
+      const lines = [
+        `节点: ${n.id || id} (${n.state || "PENDING"}) — ${n.title || ""}`,
+        `仓库: ${n.repoId || "-"} (${res.repoMounted ? (res.repoPath || res.repoName) : "未挂载"})`,
+        `策略: cwd=${n.workingSubdir || "."} | timeout=${Number(n.timeoutMs || 0)}ms | retries=${Number(n.maxRetries || 0)} | cleanGit=${!!n.requireCleanGit} | continueOnError=${!!n.continueOnError}`,
+        `上游依赖: ${up}`,
+        `下游节点: ${down}`,
+        n.probeCommand ? `执行命令: ${n.probeCommand}` : "执行命令: (里程碑自动放行)",
+        Number(n.lastRunAtMs || 0) > 0 ? `最近遥测: exit=${Number(n.lastExitCode)}, duration=${Number(n.lastDurationMs || 0)}ms, attempts=${Number(n.attemptCount || 0)}` : "最近遥测: 尚未执行"
+      ];
+      if (n.lastError) lines.push("\n[错误]\n" + n.lastError);
+      if (n.lastOutput) lines.push("\n[输出]\n" + n.lastOutput);
+      setOutput(`节点详情 — ${n.id || id}`, lines.join("\n"));
+      setStatusHint(`已加载节点 ${id} 详情`, false);
+      return res;
+    } catch (err) {
+      setStatusHint("节点详情查询异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
+  async function exportPlan(includeState) {
+    setStatusHint("正在导出跨仓 DAG 计划模板...", false);
+    try {
+      const res = await invokeOrch("orch_plan_export", { includeState: !!includeState });
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) || "导出模板失败", true);
+        return res;
+      }
+      const formatted = JSON.stringify(res, null, 2);
+      setOutput("跨仓 DAG 计划模板 JSON (可复制复用)", formatted);
+      const inp = $("orchPlanImportInput");
+      if (inp && !inp.value.trim()) inp.value = formatted;
+      setStatusHint(`已导出 ${Number(res.totalNodes || 0)} 个节点模板`, false);
+      return res;
+    } catch (err) {
+      setStatusHint("导出模板异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
+  async function importPlan() {
+    const inp = $("orchPlanImportInput");
+    const repEl = $("orchPlanImportReplace");
+    const rstEl = $("orchPlanImportReset");
+    const raw = inp ? inp.value.trim() : "";
+    if (!raw) {
+      setStatusHint("请先粘贴要导入的 DAG 模板 JSON", true);
+      if (inp) inp.focus();
+      return null;
+    }
+    setStatusHint("正在校验并导入跨仓 DAG 模板...", false);
+    try {
+      const res = await invokeOrch("orch_plan_import", {
+        planJson: raw,
+        replace: !!(repEl && repEl.checked),
+        resetState: rstEl ? !!rstEl.checked : true
+      });
+      if (!res || !res.ok) {
+        setOutput("导入 DAG 模板失败", (res && res.error) ? res.error : JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) || "导入模板失败", true);
+        return res;
+      }
+      const box = $("orchPlanImportBox");
+      if (box) box.style.display = "none";
+      toast(`模板导入成功：新增 ${Number(res.importedCount || 0)}，跳过 ${Number(res.skippedCount || 0)}`, "success");
+      await refresh();
+      return res;
+    } catch (err) {
+      setStatusHint("导入模板异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
   function renderMcpResources(serverName, resources) {
     const box = $("orchMcpToolsBox");
     const srvLabel = $("orchMcpActiveServer");
@@ -807,6 +941,16 @@
     $("btnOrchRunNext")?.addEventListener("click", () => runWave(false));
     $("btnOrchRunAll")?.addEventListener("click", () => runWave(true));
     $("btnOrchRetryFailed")?.addEventListener("click", retryFailed);
+    $("btnOrchExportPlan")?.addEventListener("click", () => exportPlan(false));
+    $("btnOrchToggleImport")?.addEventListener("click", () => {
+      const box = $("orchPlanImportBox");
+      if (box) box.style.display = box.style.display === "none" ? "flex" : "none";
+    });
+    $("btnOrchCancelImport")?.addEventListener("click", () => {
+      const box = $("orchPlanImportBox");
+      if (box) box.style.display = "none";
+    });
+    $("btnOrchDoImport")?.addEventListener("click", importPlan);
     $("btnOrchClearPlan")?.addEventListener("click", clearPlan);
     $("btnOrchAddNode")?.addEventListener("click", addNode);
     $("btnOrchMcpCall")?.addEventListener("click", callMcpTool);
@@ -820,6 +964,10 @@
       if (!target || !target.dataset) return;
       if (target.dataset.orchGit) {
         inspectGit(target.dataset.repoId || "", target.dataset.orchGit);
+      } else if (target.dataset.orchFilter) {
+        setPlanFilter(target.dataset.orchFilter);
+      } else if (target.dataset.orchNodeInspect) {
+        inspectNode(target.dataset.orchNodeInspect);
       } else if (target.dataset.orchNodeState) {
         setNodeState(target.dataset.nodeId || "", target.dataset.orchNodeState);
       } else if (target.dataset.orchNodeRemove) {
@@ -860,11 +1008,15 @@
     close,
     refresh,
     switchTab,
+    setPlanFilter,
     inspectGit,
     inspectDiffReport,
     runTick,
     runWave,
     addNode,
+    inspectNode,
+    exportPlan,
+    importPlan,
     setNodeState,
     removeNode,
     retryFailed,

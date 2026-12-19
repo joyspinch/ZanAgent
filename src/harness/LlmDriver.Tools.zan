@@ -30,7 +30,7 @@ public partial class LlmDriver {
             toolName == "mcp_list_resources" || toolName == "mcp_read_resource" || toolName == "mcp_list_prompts" || toolName == "mcp_get_prompt" ||
             toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_diff_report" || toolName == "orch_plan_add" ||
             toolName == "orch_plan_state" || toolName == "orch_plan_remove" || toolName == "orch_plan_retry" ||
-            toolName == "orch_plan_clear" || toolName == "orch_run") {
+            toolName == "orch_plan_clear" || toolName == "orch_plan_inspect" || toolName == "orch_plan_export" || toolName == "orch_plan_import" || toolName == "orch_run") {
             JsonValue parsedOut = (output != null && output.StartsWith("{")) ? JsonValue.ParseLenient(output) : null;
             ok = parsedOut != null && parsedOut.Bool("ok", false);
         }
@@ -61,7 +61,7 @@ public partial class LlmDriver {
             toolName == "zan_api" || toolName == "zan_pkg_list" || toolName == "zan_pkg_search" || toolName == "zan_pkg_download" || toolName == "zan_lsp_hover" || toolName == "zan_check" ||
             toolName == "zan_build" || toolName == "zan_test" || toolName == "gate_probe" || toolName == "ask_user_confirm" ||
             toolName == "zan_check_leaks" || toolName == "zan_emit_ir" || toolName == "zan_debug_bt" || toolName == "zan_ui_test" || toolName == "zan_web_test" ||
-            toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "git_summary" || toolName == "mcp_list_servers" || toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_diff_report")) {
+            toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "git_summary" || toolName == "mcp_list_servers" || toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_diff_report" || toolName == "orch_plan_inspect" || toolName == "orch_plan_export")) {
             return "ERROR: 托管任务只允许工作区工具和内存编辑，发布和配置请在工作台执行。";
         }
         if (toolName == "zan_diff") {
@@ -854,6 +854,45 @@ public partial class LlmDriver {
             plan.Clear();
             plan.SaveToFile(planPath);
             return "{\"ok\":true,\"cleared\":true}";
+        }
+        if (toolName == "orch_plan_inspect") {
+            string nodeId = UnwrapPayloadField(payload, "id", "nodeId").Trim();
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_inspect 缺少节点 id\"}";
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.SyncFromLedgers(AgentEngine.projectMgr);
+            return plan.InspectNodeJson(nodeId, AgentEngine.projectMgr).ToJson();
+        }
+        if (toolName == "orch_plan_export") {
+            bool includeState = payload != null && payload.Trim().StartsWith("{") && JsonValue.ParseLenient(payload).Bool("includeState", false);
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.SyncFromLedgers(AgentEngine.projectMgr);
+            return plan.ExportJson(includeState).ToJson();
+        }
+        if (toolName == "orch_plan_import") {
+            if (payload == null || payload.Trim().Length == 0) {
+                return "{\"ok\":false,\"error\":\"orch_plan_import 缺少 JSON 参数\"}";
+            }
+            bool replace = false;
+            bool resetState = true;
+            string rawPlan = payload;
+            if (payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    replace = req.Bool("replace", false);
+                    resetState = req.Bool("resetState", true);
+                    JsonValue planNode = req.Get("plan");
+                    if (planNode != null && planNode.IsString()) rawPlan = planNode.AsString("");
+                    else if (planNode != null && (planNode.IsObject() || planNode.IsArray())) rawPlan = planNode.ToJson();
+                    else if (req.Has("planJson")) rawPlan = req.Str("planJson", "");
+                }
+            }
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            JsonValue imp = plan.ImportJson(rawPlan, replace, resetState);
+            if (imp.Bool("ok", false)) plan.SaveToFile(planPath);
+            return imp.ToJson();
         }
         if (toolName == "orch_run") {
             bool runAll = false;

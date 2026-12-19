@@ -364,6 +364,28 @@ def main():
         soft_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b))
         assert soft_run["ok"] is True and soft_run["wavesExecuted"] == 2
         assert soft_run["softFailedCount"] == 1 and soft_run["failedCount"] == 1 and soft_run["succeededCount"] == 2
+
+        # 2f. plan inspect + plan export/import (file round-trip, merge skip, replace, cycle reject)
+        insp = run_orch("plan", "inspect", "hard:ok", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert insp["ok"] is True and insp["repoMounted"] is True
+        assert insp["node"]["id"] == "hard:ok" and "CORE_OK" in insp["node"]["lastOutput"]
+        assert len(insp["downstream"]) == 1 and insp["downstream"][0]["id"] == "wave2:after"
+
+        tpl_file = tmp_path / "plan_template.json"
+        exp = run_orch("plan", "export", str(tpl_file), "--repo", str(repo_a), "--repo", str(repo_b))
+        assert exp["ok"] is True and exp["totalNodes"] == 3 and tpl_file.is_file()
+        assert all(n["state"] == "PENDING" for n in exp["nodes"])
+
+        run_orch("plan", "clear", "--repo", str(repo_a))
+        imp1 = run_orch("plan", "import", str(tpl_file), "--repo", str(repo_a), "--repo", str(repo_b))
+        assert imp1["ok"] is True and imp1["importedCount"] == 3 and imp1["skippedCount"] == 0
+        imp_dup = run_orch("plan", "import", str(tpl_file), "--repo", str(repo_a), "--repo", str(repo_b))
+        assert imp_dup["ok"] is True and imp_dup["importedCount"] == 0 and imp_dup["skippedCount"] == 3
+        imp_rep = run_orch("plan", "import", str(tpl_file), "--replace", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert imp_rep["ok"] is True and imp_rep["mode"] == "replace" and imp_rep["importedCount"] == 3
+        cycle_json = json.dumps({"nodes": [{"id": "cyc1", "repoId": "repo_a", "dependsOn": ["cyc2"]}, {"id": "cyc2", "repoId": "repo_b", "dependsOn": ["cyc1"]}]})
+        imp_cyc = run_orch("plan", "import", cycle_json, "--replace", "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False)
+        assert imp_cyc["ok"] is False
         run_orch("plan", "clear", "--repo", str(repo_a))
 
         # 3. Live stdio MCP NDJSON + Content-Length framed handshake + env forwarding (no secret leak)
@@ -432,8 +454,8 @@ def main():
             "git_status", "git_diff", "git_log", "git_summary",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
             "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts", "mcp_get_prompt",
-            "orch_status", "orch_tick", "orch_plan_add", "orch_plan_state",
-            "orch_plan_remove", "orch_plan_retry", "orch_plan_clear", "orch_run", "orch_diff_report",
+            "orch_status", "orch_tick", "orch_plan_inspect", "orch_plan_export", "orch_plan_import",
+            "orch_plan_add", "orch_plan_state", "orch_plan_remove", "orch_plan_retry", "orch_plan_clear", "orch_run", "orch_diff_report",
         }
         missing = expected_tools - schema_names
         assert not missing, f"Missing LLM tool schemas: {missing}"
@@ -462,8 +484,14 @@ def main():
         assert llm_tick["ok"] is True and llm_tick["readyPlanNodeCount"] == 2
         llm_run = run_orch("tools", "call", "orch_run", '{"all":true}', "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_run["ok"] is True and llm_run["parallelWaves"] is True and llm_run["maxWaveConcurrency"] == 2
+        llm_insp = run_orch("tools", "call", "orch_plan_inspect", '{"id":"llm:a"}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_insp["ok"] is True and "LLM_A" in llm_insp["node"]["lastOutput"]
+        llm_exp = run_orch("tools", "call", "orch_plan_export", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_exp["ok"] is True and llm_exp["totalNodes"] == 2
         llm_rm = run_orch("tools", "call", "orch_plan_remove", '{"id":"llm:a"}', "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_rm["ok"] is True and llm_rm["removed"] == "llm:a"
+        llm_imp = run_orch("tools", "call", "orch_plan_import", json.dumps({"plan": llm_exp, "replace": False, "resetState": True}), "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_imp["ok"] is True and llm_imp["importedCount"] == 1 and llm_imp["skippedCount"] == 1
         llm_retry = run_orch("tools", "call", "orch_plan_retry", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_retry["ok"] is True and llm_retry["resetCount"] == 0
         run_orch("tools", "call", "orch_plan_clear", "{}", "--repo", str(repo_a), "--repo", str(repo_b))

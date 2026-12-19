@@ -989,6 +989,65 @@ public partial class AgentEngine {
             okObj.PutInt("resetCount", resetCount);
             return okObj.ToJson();
         }
+        if (action == "orch_plan_inspect") {
+            string nodeId = payload != null ? payload.Trim() : "";
+            if (nodeId.StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(nodeId);
+                    if (req != null && req.IsObject()) nodeId = req.Str("id", "").Trim();
+                } catch (Exception ex) {}
+            }
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_inspect 缺少节点 id\"}";
+            string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.SyncFromLedgers(projectMgr);
+            return plan.InspectNodeJson(nodeId, projectMgr).ToJson();
+        }
+        if (action == "orch_plan_export") {
+            bool includeState = false;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(payload);
+                    if (req != null && req.IsObject()) includeState = req.Bool("includeState", false);
+                } catch (Exception ex) {}
+            }
+            string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.SyncFromLedgers(projectMgr);
+            return plan.ExportJson(includeState).ToJson();
+        }
+        if (action == "orch_plan_import") {
+            if (payload == null || payload.Trim().Length == 0) {
+                return "{\"ok\":false,\"error\":\"orch_plan_import 缺少 JSON 参数\"}";
+            }
+            bool replace = false;
+            bool resetState = true;
+            string rawPlan = payload;
+            if (payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(payload);
+                    if (req != null && req.IsObject()) {
+                        replace = req.Bool("replace", false);
+                        resetState = req.Bool("resetState", true);
+                        JsonValue planNode = req.Get("plan");
+                        if (planNode != null && planNode.IsString()) {
+                            rawPlan = planNode.AsString("");
+                        } else if (planNode != null && (planNode.IsObject() || planNode.IsArray())) {
+                            rawPlan = planNode.ToJson();
+                        } else if (req.Has("planJson")) {
+                            rawPlan = req.Str("planJson", "");
+                        }
+                    }
+                } catch (Exception ex) {
+                    return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+                }
+            }
+            string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            JsonValue imp = plan.ImportJson(rawPlan, replace, resetState);
+            if (imp.Bool("ok", false)) plan.SaveToFile(planPath);
+            return imp.ToJson();
+        }
         return null;
     }
 

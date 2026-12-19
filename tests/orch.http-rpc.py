@@ -306,6 +306,24 @@ def main():
         soft_map = {r["id"]: r for r in run_soft.get("results", [])}
         assert soft_map["nSub"]["output"].strip().endswith("/svc") and "HTTP_W2" in soft_map["nW2"]["output"], soft_map
 
+        # 6e. orch_plan_inspect + orch_plan_export + orch_plan_import via HTTP RPC
+        insp_rpc = rpc_call(rpc_url, "orch_plan_inspect", {"id": "nSub"})
+        assert insp_rpc.get("ok") is True and insp_rpc.get("repoMounted") is True, insp_rpc
+        assert len(insp_rpc.get("downstream", [])) == 1 and insp_rpc["downstream"][0]["id"] == "nW2", insp_rpc
+        exp_rpc = rpc_call(rpc_url, "orch_plan_export", {"includeState": False})
+        assert exp_rpc.get("ok") is True and exp_rpc.get("totalNodes") == 3, exp_rpc
+        assert all(n.get("state") == "PENDING" for n in exp_rpc.get("nodes", [])), exp_rpc
+
+        rpc_call(rpc_url, "orch_plan_clear")
+        imp_rpc = rpc_call(rpc_url, "orch_plan_import", {"plan": exp_rpc, "replace": True, "resetState": True})
+        assert imp_rpc.get("ok") is True and imp_rpc.get("importedCount") == 3 and imp_rpc.get("totalNodes") == 3, imp_rpc
+        imp_cyc = rpc_call(
+            rpc_url,
+            "orch_plan_import",
+            {"nodes": [{"id": "c1", "repoId": "repoA", "dependsOn": ["c2"]}, {"id": "c2", "repoId": "repoB", "dependsOn": ["c1"]}], "replace": True},
+        )
+        assert imp_cyc.get("ok") is False, imp_cyc
+
         # 7. Clear plan
         clr = rpc_call(rpc_url, "orch_plan_clear")
         assert clr.get("ok") is True and clr.get("cleared") is True, clr

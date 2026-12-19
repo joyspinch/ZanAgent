@@ -35,6 +35,8 @@ public class CliOrchestrator {
         int nodeRetries = 0;
         bool requireCleanGit = false;
         bool continueOnError = false;
+        bool replacePlan = false;
+        bool keepState = false;
 
         for (int i = 1; i < args.Length; i++) {
             string a = args[i];
@@ -66,6 +68,10 @@ public class CliOrchestrator {
                 requireCleanGit = true;
             } else if (a == "--continue-on-error") {
                 continueOnError = true;
+            } else if (a == "--replace") {
+                replacePlan = true;
+            } else if (a == "--keep-state") {
+                keepState = true;
             } else {
                 pos.Add(a);
             }
@@ -294,6 +300,69 @@ public class CliOrchestrator {
                 Console.WriteLine(okObj.ToJson());
                 return 0;
             }
+            if (action == "inspect") {
+                if (pos.Count < 3) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"Usage: orch plan inspect <nodeId>\"}");
+                    return 2;
+                }
+                JsonValue info = plan.InspectNodeJson(pos[2], pm);
+                Console.WriteLine(info.ToJson());
+                return info.Bool("ok", false) ? 0 : 1;
+            }
+            if (action == "export") {
+                JsonValue exp = plan.ExportJson(keepState);
+                if (pos.Count >= 3 && pos[2].Trim().Length > 0) {
+                    try {
+                        string outFile = pos[2].Trim();
+                        string dir = Path.GetDirectoryName(outFile);
+                        if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                        File.WriteAllText(outFile, exp.ToJson());
+                        exp.PutStr("savedPath", outFile);
+                    } catch (Exception ex) {
+                        JsonValue errObj = JsonValue.NewObject();
+                        errObj.PutBool("ok", false);
+                        errObj.PutStr("error", "导出文件写入失败: " + ex.Message);
+                        Console.WriteLine(errObj.ToJson());
+                        return 1;
+                    }
+                }
+                Console.WriteLine(exp.ToJson());
+                return 0;
+            }
+            if (action == "import") {
+                if (pos.Count < 3) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"Usage: orch plan import <filePath|json> [--replace] [--keep-state]\"}");
+                    return 2;
+                }
+                string src = pos[2].Trim();
+                string rawJson = src;
+                if (!src.StartsWith("{") && !src.StartsWith("[")) {
+                    if (!File.Exists(src)) {
+                        JsonValue errObj = JsonValue.NewObject();
+                        errObj.PutBool("ok", false);
+                        errObj.PutStr("error", "导入文件不存在: " + src);
+                        Console.WriteLine(errObj.ToJson());
+                        return 1;
+                    }
+                    try {
+                        rawJson = File.ReadAllText(src);
+                    } catch (Exception ex) {
+                        JsonValue errObj = JsonValue.NewObject();
+                        errObj.PutBool("ok", false);
+                        errObj.PutStr("error", "读取导入文件失败: " + ex.Message);
+                        Console.WriteLine(errObj.ToJson());
+                        return 1;
+                    }
+                }
+                JsonValue imp = plan.ImportJson(rawJson, replacePlan, !keepState);
+                if (!imp.Bool("ok", false)) {
+                    Console.WriteLine(imp.ToJson());
+                    return 1;
+                }
+                plan.SaveToFile(planPath);
+                Console.WriteLine(imp.ToJson());
+                return 0;
+            }
             Console.WriteLine("{\"ok\":false,\"error\":\"Unknown plan subcommand: " + action + "\"}");
             return 2;
         }
@@ -413,6 +482,6 @@ public class CliOrchestrator {
         Console.WriteLine("  ZanAgent orch mcp read <server> <uri> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp prompts <server> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp prompt <server> <name> [jsonArgs] [--repo <path>]");
-        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry] [--cwd <subdir>] [--timeout-ms <ms>] [--retries <n>] [--require-clean-git] [--continue-on-error] [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry|inspect|export|import] [--cwd <subdir>] [--timeout-ms <ms>] [--retries <n>] [--require-clean-git] [--continue-on-error] [--replace] [--keep-state] [--repo <path>]");
     }
 }

@@ -1998,7 +1998,24 @@
               <button type="button" id="btnOrchRunNext" class="btn btn-xs btn-primary">执行下一波</button>
               <button type="button" id="btnOrchRunAll" class="btn btn-xs btn-primary">执行全部波次</button>
               <button type="button" id="btnOrchRetryFailed" class="btn btn-xs btn-outline">重试失败节点</button>
+              <button type="button" id="btnOrchExportPlan" class="btn btn-xs btn-outline">导出模板</button>
+              <button type="button" id="btnOrchToggleImport" class="btn btn-xs btn-outline">导入模板</button>
               <button type="button" id="btnOrchClearPlan" class="btn btn-xs btn-ghost" style="color: var(--red);">清空计划</button>
+            </div>
+          </div>
+
+          <div id="orchPlanImportBox" style="display: none; border: 1px solid var(--accent); border-radius: 6px; padding: 10px 12px; background: var(--bg-panel-tint); flex-direction: column; gap: 8px;">
+            <div style="font-size: 11.5px; font-weight: 600; color: var(--text-primary);">导入跨仓 DAG 计划模板 (JSON)</div>
+            <textarea id="orchPlanImportInput" rows="4" class="form-control font-mono" placeholder='{"version":1,"nodes":[{"id":"a:1","repoId":"repoA","title":"Build","probeCommand":"echo OK"}]}'></textarea>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+              <div style="display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--text-secondary);">
+                <label style="display: flex; align-items: center; gap: 4px;"><input id="orchPlanImportReplace" type="checkbox" /> 替换现有计划 (否则合并)</label>
+                <label style="display: flex; align-items: center; gap: 4px;"><input id="orchPlanImportReset" type="checkbox" checked /> 重置节点状态为待执行</label>
+              </div>
+              <div style="display: flex; gap: 6px;">
+                <button type="button" id="btnOrchCancelImport" class="btn btn-xs btn-ghost">取消</button>
+                <button type="button" id="btnOrchDoImport" class="btn btn-xs btn-primary">确认导入</button>
+              </div>
             </div>
           </div>
 
@@ -2020,6 +2037,8 @@
               <button type="button" id="btnOrchAddNode" class="btn btn-xs btn-primary">添加节点</button>
             </div>
           </div>
+
+          <div id="orchPlanFilterBar" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;"></div>
 
           <div id="orchPlanNodes" style="display: flex; flex-direction: column; gap: 8px;"></div>
         </section>

@@ -133,6 +133,27 @@ public class CrossRepoNode {
         return obj;
     }
 
+    public JsonValue ToTemplateJson() {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("id", this.id);
+        obj.PutStr("repoId", this.repoId);
+        obj.PutInt("taskId", this.taskId);
+        obj.PutStr("title", this.title);
+        obj.PutStr("state", "PENDING");
+        JsonValue deps = JsonValue.NewArray();
+        for (int i = 0; i < this.dependsOn.Count; i++) {
+            deps.Append(JsonValue.NewStr(this.dependsOn[i]));
+        }
+        obj.Put("dependsOn", deps);
+        if (this.probeCommand.Length > 0) obj.PutStr("probeCommand", this.probeCommand);
+        if (this.workingSubdir.Length > 0) obj.PutStr("workingSubdir", this.workingSubdir);
+        if (this.timeoutMs > 0) obj.PutInt("timeoutMs", this.timeoutMs);
+        if (this.maxRetries > 0) obj.PutInt("maxRetries", this.maxRetries);
+        if (this.requireCleanGit) obj.PutBool("requireCleanGit", true);
+        if (this.continueOnError) obj.PutBool("continueOnError", true);
+        return obj;
+    }
+
     public static CrossRepoNode FromJson(JsonValue obj) {
         if (obj == null || !obj.IsObject()) return null;
         string id = obj.Str("id", "").Trim();
@@ -420,6 +441,159 @@ public class CrossRepoPlan {
         }
     }
 
+    public JsonValue ExportJson(bool includeState) {
+        JsonValue root = JsonValue.NewObject();
+        root.PutBool("ok", true);
+        root.PutInt("version", 1);
+        root.PutInt("exportedAtMs", DateTime.UtcNow().epochMs);
+        root.PutBool("includeState", includeState);
+        root.PutInt("totalNodes", this.nodes.Count);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < this.nodes.Count; i++) {
+            arr.Append(includeState ? this.nodes[i].ToJson() : this.nodes[i].ToTemplateJson());
+        }
+        root.Put("nodes", arr);
+        return root;
+    }
+
+    public JsonValue ImportJson(string rawJson, bool replace, bool resetState) {
+        JsonValue res = JsonValue.NewObject();
+        if (rawJson == null || rawJson.Trim().Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "导入内容为空");
+            return res;
+        }
+        JsonValue parsed = null;
+        try {
+            parsed = JsonValue.ParseLenient(rawJson);
+        } catch (Exception ex) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "导入 JSON 解析失败: " + ex.Message);
+            return res;
+        }
+        JsonValue arr = null;
+        if (parsed != null && parsed.IsArray()) {
+            arr = parsed;
+        } else if (parsed != null && parsed.IsObject()) {
+            arr = parsed.Get("nodes");
+        }
+        if (arr == null || !arr.IsArray()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "导入 JSON 缺少 nodes 数组");
+            return res;
+        }
+
+        CrossRepoPlan trial = new CrossRepoPlan();
+        if (!replace) {
+            for (int i = 0; i < this.nodes.Count; i++) {
+                trial.nodes.Add(this.nodes[i]);
+            }
+        }
+
+        int imported = 0;
+        int skipped = 0;
+        for (int i = 0; i < arr.Count(); i++) {
+            CrossRepoNode n = CrossRepoNode.FromJson(arr.At(i));
+            if (n == null) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "第 " + (i + 1) + " 个节点缺少有效 id 或 repoId");
+                return res;
+            }
+            if (!CrossRepoNode.IsSafeSubdir(n.workingSubdir)) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "节点 " + n.id + " 的 workingSubdir 不安全: " + n.workingSubdir);
+                return res;
+            }
+            for (int d = 0; d < n.dependsOn.Count; d++) {
+                if (n.dependsOn[d] == n.id) {
+                    res.PutBool("ok", false);
+                    res.PutStr("error", "节点不能依赖自身: " + n.id);
+                    return res;
+                }
+            }
+            if (resetState) {
+                n.state = "PENDING";
+                n.attemptCount = 0;
+                n.lastExitCode = -1;
+                n.lastDurationMs = 0;
+                n.lastRunAtMs = 0;
+                n.lastError = "";
+                n.lastOutput = "";
+            }
+            if (trial.FindNode(n.id) != null) {
+                if (replace) {
+                    res.PutBool("ok", false);
+                    res.PutStr("error", "导入模板存在重复节点 id: " + n.id);
+                    return res;
+                }
+                skipped++;
+                continue;
+            }
+            trial.nodes.Add(n);
+            imported++;
+        }
+
+        if (trial.HasCycle()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "导入后的跨仓 DAG 存在依赖环，已拒绝导入");
+            return res;
+        }
+
+        this.nodes = trial.nodes;
+        res.PutBool("ok", true);
+        res.PutStr("mode", replace ? "replace" : "merge");
+        res.PutBool("resetState", resetState);
+        res.PutInt("importedCount", imported);
+        res.PutInt("skippedCount", skipped);
+        res.PutInt("totalNodes", this.nodes.Count);
+        return res;
+    }
+
+    public JsonValue InspectNodeJson(string nodeId, ProjectManager pm) {
+        JsonValue res = JsonValue.NewObject();
+        string key = nodeId != null ? nodeId.Trim() : "";
+        CrossRepoNode node = FindNode(key);
+        if (node == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "节点不存在: " + key);
+            return res;
+        }
+        ProjectInstance proj = CrossRepoOrchestrator.FindProject(pm, node.repoId);
+        JsonValue upArr = JsonValue.NewArray();
+        for (int i = 0; i < node.dependsOn.Count; i++) {
+            string depId = node.dependsOn[i];
+            CrossRepoNode dep = FindNode(depId);
+            JsonValue u = JsonValue.NewObject();
+            u.PutStr("id", depId);
+            u.PutStr("state", dep != null ? dep.state : "MISSING");
+            u.PutStr("title", dep != null ? dep.title : "");
+            upArr.Append(u);
+        }
+        JsonValue downArr = JsonValue.NewArray();
+        for (int i = 0; i < this.nodes.Count; i++) {
+            CrossRepoNode other = this.nodes[i];
+            if (other.id == node.id) continue;
+            for (int d = 0; d < other.dependsOn.Count; d++) {
+                if (other.dependsOn[d] == node.id) {
+                    JsonValue dn = JsonValue.NewObject();
+                    dn.PutStr("id", other.id);
+                    dn.PutStr("state", other.state);
+                    dn.PutStr("title", other.title);
+                    downArr.Append(dn);
+                    break;
+                }
+            }
+        }
+        res.PutBool("ok", true);
+        res.Put("node", node.ToJson());
+        res.PutBool("repoMounted", proj != null);
+        res.PutStr("repoName", proj != null ? proj.name : "");
+        res.PutStr("repoPath", proj != null ? proj.rootPath : "");
+        res.Put("upstream", upArr);
+        res.Put("downstream", downArr);
+        return res;
+    }
+
     public static CrossRepoPlan LoadFromFile(string filePath) {
         CrossRepoPlan plan = new CrossRepoPlan();
         if (filePath == null || filePath.Length == 0 || !File.Exists(filePath)) return plan;
@@ -693,7 +867,7 @@ public class CrossRepoOrchestrator {
         node.lastDurationMs = job.durationMs;
         node.lastRunAtMs = DateTime.UtcNow().epochMs;
         node.lastError = job.error;
-        node.lastOutput = job.output.Length > 400 ? (job.output.Substring(0, 400) + "...") : job.output;
+        node.lastOutput = job.output.Length > 1200 ? (job.output.Substring(0, 1200) + "...") : job.output;
 
         JsonValue doneEv = JsonValue.NewObject();
         doneEv.PutStr("type", "node_done");
