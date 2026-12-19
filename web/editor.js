@@ -157,7 +157,6 @@
     modelsByKey: {},
     decorations: [],
     suppressModelSync: false,
-    pendingOpenQueue: [],
     pubConfig: null,
     pubTargetSelections: {}
   };
@@ -185,6 +184,38 @@
 
   function pathKey(p) {
     return normPath(p).toLowerCase();
+  }
+
+  // A search hit is editable even when it belongs to another project. Only
+  // the active listing owns language services. Match directories, not names
+  // (apps/store is independent of apps/storefront), without scanning all roots.
+  let projectDirs=null;
+  function outsideProject(path, dirs=projectDirs) {
+    if (dirs?.size===0) return false;
+    let key=pathKey(path);
+    if (/^(?:[a-z]:)?\//.test(key)) key=pathKey(relPathFromAny(key));
+    // A direct child of this root cannot belong to a nested project. Until
+    // discovery succeeds keep only paths with unknown ancestors out of LSP.
+    if (!dirs) return !key || /[/:]/.test(key) || key==='..';
+    if (key.includes('//') || key.includes('/.') || key.startsWith('./') || key.startsWith('../')) {
+      const parts=key.split('/');
+      if (parts.includes('..')) return true;
+      key=parts.filter(part=>part && part!=='.').join('/');
+    }
+    for (let end=key.indexOf('/');end>=0;end=key.indexOf('/',end+1)) {
+      if (dirs.has(key.slice(0,end))) return true;
+    }
+    return false;
+  }
+
+  function outsideModel(model) {
+    return projectDirs?.size!==0 && outsideProject(findTabByModel(model)?.path || model.uri?.fsPath);
+  }
+
+  function requireProject(path) {
+    if (!outsideProject(path)) return true;
+    global.showToast?.(projectDirs ? '请先切换到该文件所属的子项目' : '请先刷新工程文件树');
+    return false;
   }
 
   function escapeHtml(s) {
@@ -228,10 +259,10 @@
     return map[ext] || "plaintext";
   }
 
-  async function rpcInvoke(method, params) {
+  async function rpcInvoke(method, params, options) {
     if (global.zan && typeof global.zan.invoke === "function") {
       try {
-        const res = await global.zan.invoke(method, params || {});
+        const res = await global.zan.invoke(method, params || {}, options);
         if (typeof res === "string") {
           try { return JSON.parse(res); } catch (e) { return { ok: true, data: res }; }
         }
@@ -246,6 +277,7 @@
       const rpcUrl = (basePrefix ? basePrefix : "") + "/api/rpc";
       const resp = await fetch(rpcUrl, {
         method: "POST",
+        signal: options?.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ method, params: params || {} })
       });
@@ -275,25 +307,216 @@
     return out;
   }
 
-  function persistWorkspaceState() {
-    if (!state.workspaceRoot || !global.localStorage) return;
+  let tabRestore;
+  function tabHistory(saved) {
+    const paths=Array.isArray(saved?.tabs)?saved.tabs.filter(p=>typeof p==='string' && p):[];
+    const pins=Array.isArray(saved?.pinned)?saved.pinned.filter(p=>typeof p==='string'):[];
+    const pending=new Map(paths.map(p=>[pathKey(p),p]));
+    return {pending,pins:new Set(pins.map(pathKey)),
+      positions:new Map([...pending.keys()].map((key,i)=>[key,i])),
+      activeKey:typeof saved?.activePath==='string' ? pathKey(saved.activePath) : ''};
+  }
+
+  function beginTabRestore(saved,revision) {
+    return tabRestore={revision,root:state.workspaceRoot,intent:openIntent,...tabHistory(saved),
+      local:saved ? JSON.stringify(saved) : null,hasLocalTabs:Array.isArray(saved?.tabs),
+      closed:new Set(),reads:new Map(),choice:0,running:true};
+  }
+
+  const currentHistory=s=>s===tabRestore && s.revision===workspaceRevision && s.root===state.workspaceRoot;
+  async function waitForTabs(job) {
+    let timer;
     try {
+      return await Promise.race([job,new Promise(resolve=>{timer=setTimeout(resolve,1500);})]);
+    } finally { clearTimeout(timer); }
+  }
+
+  // The host accepts only project-relative paths. Keep debug expressions,
+  // breakpoints and the full, unbounded tab list in this origin alone.
+  function portableTabs({tabs,pinned,activePath}) {
+    const paths=new Map();
+    for (const path of tabs) {
+      if (typeof path!=='string' || /[\\:\x00-\x1f<>"|?*]/.test(path) || path.includes('..') ||
+          path.split('/').some(p=>!p || p.trim()!==p || p.endsWith('.'))) continue;
+      const key=pathKey(path);
+      if (!paths.has(key)) paths.set(key,path);
+    }
+    const active=paths.get(pathKey(activePath)) || '';
+    const pins=new Set(pinned.filter(p=>typeof p==='string').map(pathKey));
+    // WorkspaceTabs stores a 64-byte root key. Reserve the JSON envelope
+    // and account for repeated paths in pinned and activePath as UTF-8.
+    const encoder=new TextEncoder(), keep=new Set();
+    let budget=131072-160;
+    function take(path) {
+      if (!path || keep.size>=256 || keep.has(path)) return;
+      const bytes=encoder.encode(path).length;
+      const cost=(bytes+3)*(1+Number(pins.has(pathKey(path)))+Number(path===active));
+      if (bytes>1024 || cost>budget) return;
+      budget-=cost;
+      keep.add(path);
+    }
+    take(active);
+    for (const [key,path] of paths) if (pins.has(key)) take(path);
+    for (const path of paths.values()) take(path);
+    const ordered=[...paths.values()].filter(p=>keep.has(p));
+    return {tabs:ordered,pinned:ordered.filter(p=>pins.has(pathKey(p))),activePath:keep.has(active)?active:''};
+  }
+
+  // One outstanding write per workspace generation. Never issue a queued
+  // snapshot after the user has switched roots, even on an A -> B -> A trip.
+  function flushWorkspaceTabs(session=tabRestore) {
+    if (!session || !currentHistory(session)) return;
+    if (session.loading && session.edited) return session.loading.then(()=>flushWorkspaceTabs(session));
+    if (session.storing) return session.storing.then(()=>flushWorkspaceTabs(session));
+    if (session.timer) { clearTimeout(session.timer); session.timer=null; }
+    if (session.writing || !session.next) return session.writing;
+    async function send() {
+      while (currentHistory(session) && session.next && !session.storing) {
+        const snapshot=session.next;
+        session.next=null;
+        const data=portableTabs(snapshot);
+        if (data.tabs.length<snapshot.tabs.length && !session.warned) {
+          session.warned=true;
+          global.showToast?.(`跨端口仅保留 ${data.tabs.length} 个符合路径和容量限制的标签，优先活动页和固定页。`,'warning');
+        }
+        if (!data.tabs.length && snapshot.tabs.length) continue;
+        const key=JSON.stringify(data);
+        if (session.sent===key) continue;
+        const request={expectedRoot:session.root,action:'save',...data};
+        if (session.version!==undefined) request.expectedVersion=session.version;
+        const result=await rpcInvoke('wb_workspace_tabs',request);
+        if (!currentHistory(session)) return;
+        if (result?.changed===true) {
+          // Do not let this page's optimistic local write mask the winning
+          // version on reload. Keep local debug settings and all live buffers.
+          stopTabWrites(session);
+          await storeWorkspaceState(session,null);
+          return;
+        }
+        if (result?.ok===true && (session.version===undefined ||
+            (typeof result.version==='string' && result.version))) {
+          session.sent=key;
+          if (session.version!==undefined) session.version=result.version;
+        } else if (!session.warned) {
+          session.warned=true;
+          global.showToast?.(result?.error || '未能保存跨端口标签设置','warning');
+        }
+      }
+    }
+    return session.writing=send().finally(()=>{
+      session.writing=null;
+      if (session.next) return flushWorkspaceTabs(session);
+    });
+  }
+
+  function queueWorkspaceTabs(session,snapshot) {
+    if (!session?.native || session.stale || !currentHistory(session)) return;
+    const key=JSON.stringify(snapshot);
+    if (session.latest===key) return;
+    session.latest=key;
+    // A restored local list can be older than another window's native list.
+    // Only a user action may supersede an existing row, never initialization.
+    if (!session.edited && (!state.tabs.length || (session.running && session.found))) return;
+    session.next=snapshot;
+    if (session.writing) return;
+    clearTimeout(session.timer);
+    session.timer=setTimeout(()=>flushWorkspaceTabs(session),200);
+  }
+
+  function stopTabWrites(session) {
+    if (session.stale) return;
+    session.stale=true;
+    session.next=null;
+    clearTimeout(session.timer);
+    global.showToast?.('其他页面的标签记录已变化，当前页面已停止更新记录。请先保存编辑，再重新加载。','warning');
+  }
+
+  // Serialize only the local compare-and-set, never an RPC. On older hosts
+  // without Web Locks still check the exact snapshot this page last observed.
+  function storeWorkspaceState(session,payload) {
+    const key=storageKeyForWorkspace(session.root);
+    // A burst of activations while waiting for the lock needs just its last
+    // snapshot. A conflict can supersede that snapshot with invalidation.
+    session.localNext=payload;
+    if (session.storing) return session.storing;
+    function store() {
+      let value=session.localNext;
+      if (value===undefined) return;
+      session.localNext=undefined;
+      if (!currentHistory(session) || (value && session.stale)) return;
+      try {
+        const storage=global.localStorage;
+        if (!storage) return;
+        const current=storage.getItem(key);
+        if (current!==session.local && current!==value) return stopTabWrites(session);
+        if (!value) {
+          if (!session.wroteLocal || !current) return;
+          const {breakpoints,bpOptions,watches}=JSON.parse(current);
+          value=JSON.stringify({breakpoints,bpOptions,watches});
+        }
+        if (current!==value) {
+          storage.setItem(key,value);
+          session.wroteLocal=true;
+        }
+        session.local=value;
+      } catch {} // A blocked origin store must not disable native history.
+    }
+    const locks=global.navigator?.locks;
+    if (!locks?.request) return store();
+    const job=locks.request(key,store).catch(store).finally(()=>{
+      session.storing=null;
+      if (session.localNext!==undefined && currentHistory(session))
+        return storeWorkspaceState(session,session.localNext);
+    });
+    return session.storing=job;
+  }
+
+  function persistWorkspaceState() {
+    if (!state.workspaceRoot) return;
+    try {
+      let tabs=state.tabs.map(t=>t.path), pinned=state.tabs.filter(t=>t.pinned).map(t=>t.path);
+      let activePath=state.activePath || '';
+      // A foreground open/close can persist before the remaining reads finish.
+      // Leave gaps in the saved order for deferred reads, including pinned tabs.
+      const session=tabRestore;
+      if (session?.revision===workspaceRevision && session.pending.size) {
+        for (const path of tabs) session.pending.delete(pathKey(path));
+        const open=tabs, pins=new Set(pinned);
+        tabs=[];
+        let i=0;
+        for (const [key,path] of session.pending) {
+          const position=session.positions.get(key);
+          while (i<open.length && session.positions.get(pathKey(open[i]))<position) tabs.push(open[i++]);
+          tabs.push(path);
+          if (session.pins.has(key)) pins.add(path);
+        }
+        tabs=tabs.concat(open.slice(i));
+        pinned=tabs.filter(path=>pins.has(path));
+        if (activePath && activePath!==session.fallback) session.activeKey='';
+        activePath=session.pending.get(session.activeKey) || activePath;
+      }
+      if (!session || !currentHistory(session) || session.stale) return;
       const payload = {
-        tabs: state.tabs.map(t => t.path),
-        pinned: state.tabs.filter(t=>t.pinned).map(t=>t.path),
-        activePath: state.activePath || "",
         breakpoints: collectBreakpointsMap(),
         bpOptions: state.bpOptions,
         watches: state.watches
       };
-      global.localStorage.setItem(storageKeyForWorkspace(state.workspaceRoot), JSON.stringify(payload));
+      // Unknown is not an empty native history. A temporary home page and
+      // unrelated watch/breakpoint changes must not become a local tab hit.
+      if (session.native || session.hasLocalTabs || session.edited || pinned.length) {
+        session.hasLocalTabs=true;
+        const snapshot={tabs,pinned,activePath};
+        Object.assign(payload,snapshot);
+        queueWorkspaceTabs(session,snapshot);
+      }
+      storeWorkspaceState(session,JSON.stringify(payload));
     } catch (e) {}
   }
 
   function loadPersistedWorkspaceState(root) {
-    if (!root || !global.localStorage) return null;
+    if (!root) return null;
     try {
-      const raw = global.localStorage.getItem(storageKeyForWorkspace(root));
+      const raw = global.localStorage?.getItem(storageKeyForWorkspace(root));
       return raw ? JSON.parse(raw) : null;
     } catch (e) {
       return null;
@@ -314,7 +537,7 @@
 
   function lspPosFromMonaco(model, position) {
     const tab = findTabByModel(model);
-    if (!tab) return null;
+    if (!tab || outsideProject(tab.path)) return null;
     return {
       path: tab.path,
       line: Math.max(0, position.lineNumber - 1),
@@ -358,13 +581,128 @@
     return fp.startsWith("zan-builtin:/") ? m.Uri.parse(fp) : m.Uri.file(fp);
   }
 
+  // Keep the buffer, index and language document alive independently of Monaco.
+  // Map order is last use. Never sacrifice edits or undo history to meet the budget.
+  const modelBudget=128, residentModels=new Map();
+  let trimQueued=false, peekTabs=new WeakSet();
+  function scheduleModelTrim() {
+    if (residentModels.size<=modelBudget || trimQueued) return;
+    trimQueued=true;
+    // A navigation capture isn't in the history stack until activation returns.
+    // Synchronous grouped edits must also finish before any model is detached.
+    queueMicrotask(()=>{
+      trimQueued=false;
+      const active=state.editor?.getModel();
+      for (const [model,tab] of residentModels) {
+        if (residentModels.size<=modelBudget) break;
+        const key=pathKey(tab.path);
+        if (model===active || tab.path===state.activePath || model===referenceQuery?.model ||
+            tab.modelHolds || peekTabs.has(tab) || protectsEdit(tab) || tab.recoveryPoint || tab.agentReadPending ||
+            tab.changeTimer!=null || tab.completion || agentWriting(tab.path) ||
+            state.modelsByKey[key]!==model || model.isDisposed() || model.isAttachedToEditor() ||
+            model.getVersionId()!==1 || model.canUndo() || model.canRedo()) continue;
+        disposeEditorModel(model);
+        delete state.modelsByKey[key];
+      }
+    });
+  }
+
+  function holdModels(tabs) {
+    for (const tab of tabs) tab.modelHolds=(tab.modelHolds || 0)+1;
+    return ()=>{
+      if (!tabs) return;
+      for (const tab of tabs) tab.modelHolds--;
+      tabs=null;
+      scheduleModelTrim();
+    };
+  }
+
+  async function withModelHolds(tabs,action) {
+    const release=holdModels(tabs);
+    try { return await action(); }
+    finally { release(); }
+  }
+
+  let editorInputIntentBound=false, inputIntent=null;
+  function releaseInputIntent(intent,notify=true) {
+    if (!intent || intent!==inputIntent) return;
+    clearTimeout(intent.timer);
+    inputIntent=intent.tab.editIntent=null;
+    if (notify) syncEditorEdits();
+  }
+
+  function expireInputIntent(intent) {
+    clearTimeout(intent.timer);
+    // A microtask can precede the default edit. A live IME can run for
+    // longer, so bound only its inactivity when the final event is lost.
+    intent.timer=setTimeout(()=>releaseInputIntent(intent),intent.composing?30000:0);
+  }
+
+  function armEditorInputIntent(event,composing,deleteKey) {
+    const {target,timeStamp}=event, editor=state.editor;
+    if (switchingWorkspace || document.hidden || event.defaultPrevented || target!==document.activeElement ||
+        !target?.matches?.('textarea.inputarea') || target.readOnly || target.disabled) return;
+    const model=editor?.getModel(), tab=residentModels.get(model);
+    if (!tab || pendingSave(tab) || tab.readOnly || tab.diskChanged || tab.saveUncertain || tab.recoveryBase ||
+        pathKey(tab.path)!==pathKey(state.activePath) || state.modelsByKey[pathKey(tab.path)]!==model || model.isDisposed() ||
+        !editor.hasTextFocus() || editor.getRawOptions().readOnly || document.hasFocus?.()===false ||
+        !target.closest('#monacoEditorContainer') || target.closest('.monaco-editor')!==editor.getDomNode() ||
+        target.closest('.find-widget,.replace-input,.rename-box,.peekview-widget,.suggest-widget')) return;
+    // Only compositionstart may open an IME session. A late update after a
+    // blur or switch must not acquire a lease for the next model.
+    if (!composing && (event.isComposing || /Composition/.test(event.inputType || ''))) return;
+    if (inputIntent && !composing) return;
+    if (deleteKey) {
+      // Monaco deletes on keydown without beforeinput. Check only cursor
+      // geometry, including a selection or a line break at any cursor.
+      if (!editor.getSelections()?.some(s=>!s.isEmpty() || (deleteKey==='Backspace'
+        ? s.positionLineNumber>1 || s.positionColumn>1
+        : s.positionLineNumber<model.getLineCount() || s.positionColumn<model.getLineMaxColumn(s.positionLineNumber)))) return;
+      if (target.classList?.contains('ime-input') || tabDialogOpen() ||
+          document.querySelector('[role="menu"]:not([hidden]), #openTabsMenu:not([hidden]), #editorMore:not([hidden]), '+
+            '#monacoEditorContainer .suggest-widget.visible, #monacoEditorContainer .find-widget.visible')) return;
+    }
+    releaseInputIntent(inputIntent,false);
+    const intent=inputIntent=tab.editIntent={tab,model,target,version:model.getVersionId(),composing,timeStamp};
+    tab.diskCheck=null;
+    syncEditorEdits();
+    expireInputIntent(intent);
+  }
+
+  function bindEditorInputIntent() {
+    if (editorInputIntentBound) return;
+    if (global!==global.top || global.location.hostname!=='127.0.0.1' ||
+        typeof global.chrome?.webview?.postMessage!=='function') return;
+    editorInputIntentBound=true;
+    document.addEventListener('keydown',e=>{
+      if ((e.key!=='Backspace' && e.key!=='Delete') || e.repeat || e.keyCode===229 ||
+          e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.getModifierState?.('AltGraph')) return;
+      armEditorInputIntent(e,false,e.key);
+    },true);
+    document.addEventListener('compositionstart',e=>armEditorInputIntent(e,true),true);
+    document.addEventListener('beforeinput',e=>armEditorInputIntent(e,false),true);
+    const current=e=>inputIntent?.composing && inputIntent.target===e.target && !(e.timeStamp<inputIntent.timeStamp);
+    document.addEventListener('compositionupdate',e=>{if (current(e)) expireInputIntent(inputIntent);},true);
+    document.addEventListener('compositionend',e=>{if (current(e)) releaseInputIntent(inputIntent);},true);
+    const cancel=()=>releaseInputIntent(inputIntent);
+    document.addEventListener('focusout',e=>{if (inputIntent?.target===e.target) cancel();},true);
+    document.addEventListener('visibilitychange',()=>{if (document.hidden) cancel();});
+    global.addEventListener('blur',cancel);
+    global.addEventListener('pagehide',cancel);
+  }
+
   function getOrCreateModel(tab) {
     const m = state.monaco;
     if (!m || !tab) return null;
     const key = pathKey(tab.path);
-    if (state.modelsByKey[key] && !state.modelsByKey[key].isDisposed()) {
-      return state.modelsByKey[key];
+    const existing=state.modelsByKey[key];
+    if (existing && !existing.isDisposed()) {
+      residentModels.delete(existing);
+      residentModels.set(existing,tab);
+      scheduleModelTrim();
+      return existing;
     }
+    if (existing) residentModels.delete(existing);
     const uri = modelUriForTab(tab);
     let model = m.editor.getModel(uri);
     const lang = langForFile(tab.path);
@@ -382,12 +720,27 @@
       if (state.suppressModelSync) return;
       const curTab = state.tabs.find(t => pathKey(t.path) === key);
       if (!curTab) return;
+      // Undo can restore the exact original text while a tree read is pending.
+      if (curTab.path===state.activePath) cancelPendingOpen();
+      const wasDirty=curTab.dirty;
       curTab.content = model.getValue();
-      if (curTab.recoveryBase && curTab.content===curTab.savedContent) {
-        curTab.recoveryBase=null;
-        curTab.diskChanged=false;
-      }
+      const intent=curTab.editIntent;
+      const intentChanged=intent?.model===model && model.getVersionId()!==intent.version;
+      if (intentChanged) releaseInputIntent(intent,false);
+      if (curTab.recoveryPoint) syncRecoveryBaseline(curTab,model,ev.isUndoing || ev.isRedoing);
       curTab.dirty = !!curTab.saveUncertain || curTab.diskChanged || curTab.content !== curTab.savedContent;
+      if (wasDirty!==curTab.dirty || intentChanged) {
+        if (!curTab.dirty) {
+          // Undo can retire a reader before admission or while queued behind
+          // another file. An earlier focus check can't verify that interval.
+          const reader=editReaders.get(pathKey(relPathFromAny(curTab.path)));
+          if (reader?.tab===curTab && (!reader.deadline || editQueue.has(reader))) {
+            curTab.diskCheck=null;
+            curTab.agentReadPending=true;
+          }
+        }
+        syncEditorEdits();
+      }
       recovery?.edited(curTab);
       changes?.edited(curTab.path);
       invalidateDiagnostics(curTab);
@@ -403,7 +756,19 @@
     model.updateOptions(tools.indent());
     global.ZanIntelliSense.bindModelPath(model,tab.path);
     state.modelsByKey[key] = model;
+    residentModels.set(model,tab);
+    // An Agent read can span the first activation of a restored tab. Capture
+    // its initial version now, before even an edit followed by undo is possible.
+    for (const plan of agentCommits.values()) {
+      const entry=plan.entries.get(key);
+      if (entry?.tab===tab && !entry.model) {
+        entry.model=model;
+        entry.version=model.getVersionId();
+      }
+    }
+    scheduleModelTrim();
     navigation.bind(tab.path,model);
+    tab.diagNotes=[];
     applyDiagnosticsToModel(tab.path);
     return model;
   }
@@ -439,10 +804,8 @@
     lspPackageTimer=setTimeout(async()=>{
       if (!state.lspStatus.warmed || state.indexing || watcher!==packageWatcher) return;
       const st=await rpcInvoke('wb_lsp_start',{rootPath,packages});
-      if (watcher!==packageWatcher || !st?.warming || pathKey(rootPath)!==pathKey(st.workspaceRoot)) return;
-      state.lspStatus=st;
-      renderLspStatus();
-      startLspStatusPoll();
+      if (watcher!==packageWatcher || pathKey(rootPath)!==pathKey(st?.workspaceRoot)) return;
+      if (acceptLspStatus(st) && st.warming) startLspStatusPoll();
     },400);
   }
   function stopPackages() {
@@ -509,16 +872,34 @@
     const m = state.monaco, root = state.workspaceRoot;
     const unavailable = new Set();
     const unique = new Map(paths.filter(Boolean).map(p=>[pathKey(relPathFromAny(p)),p]));
+    // Monaco looks up the returned URIs after the provider has resolved. Keep
+    // the last peek group until another request or a tab switch takes over.
+    if (token?.isCancellationRequested) return unavailable;
+    peekTabs=new WeakSet();
+    scheduleModelTrim();
+    let opened;
+    function openModel(key) {
+      const model=state.modelsByKey[key];
+      let tab=residentModels.get(model);
+      if (!model && residentModels.size<state.tabs.length) {
+        opened ||= new Map(state.tabs.map(t=>[pathKey(t.path),t]));
+        tab=opened.get(key);
+      }
+      if (tab) peekTabs.add(tab);
+      return model || getOrCreateModel(tab);
+    }
     for (const [key,p] of unique) {
       if (root !== state.workspaceRoot || token?.isCancellationRequested) return unavailable;
-      if (state.modelsByKey[key]) continue;
+      if (outsideProject(key)) { unavailable.add(key); continue; }
+      if (openModel(key)) continue;
       const rel = relPathFromAny(p), uri = modelUriForTab({path:p});
       let content = global.ZanIntelliSense.sdkFile(fullPathForRel(p))?.source ?? global.ZanRelations.sourceOf(rel);
       if (content == null && p.startsWith('zan-builtin:/')) continue;
       if (content == null) {
         const rd = await rpcInvoke('wb_read_file', {path:rel});
         if (root !== state.workspaceRoot || token?.isCancellationRequested) return unavailable;
-        if (state.modelsByKey[key]) continue;
+        opened=null;
+        if (openModel(key)) continue;
         if (!rd?.ok) { unavailable.add(key); continue; }
         content = rd.content || '';
       }
@@ -536,7 +917,8 @@
   }
 
   function debugBreakpointMap() {
-    return Object.fromEntries(Object.entries(collectBreakpointsMap()).map(([path,lines])=>[path,breakpointSpecs(path,lines)]));
+    return Object.fromEntries(Object.entries(collectBreakpointsMap()).filter(([path])=>!outsideProject(path))
+      .map(([path,lines])=>[path,breakpointSpecs(path,lines)]));
   }
 
   const editedDuringDebug = new Set();
@@ -567,7 +949,7 @@
     for (const n of Object.keys(options)) if (!lines.has(+n)) delete options[n];
     const st = state.dapStatus;
     if (confirmed) deferredBreakpoints.delete(key);
-    else if (st.running || st.compiling) {
+    else if (!outsideProject(path) && (st.running || st.compiling)) {
       if (!st.paused || st.compiling || editedDuringDebug.has(key)) {
         if (!deferredBreakpoints.has(key)) global.showToast?.('本文件的断点更改将在重新调试后生效');
         deferredBreakpoints.add(key);
@@ -590,7 +972,7 @@
 
   function toggleBreakpoint(line) {
     const tab = getActiveTab();
-    if (!tab || !/\.zan$/i.test(tab.path) || !line) return;
+    if (!tab || !/\.zan$/i.test(tab.path) || !line || !requireProject(tab.path)) return;
     const lines = new Set(state.breakpointsByPath[pathKey(tab.path)]);
     if (!lines.delete(line)) lines.add(line);
     updateBreakpoints(tab.path,lines);
@@ -667,6 +1049,7 @@
   }
 
   function shiftBreakpointsOnModelChanges(tab, changes) {
+    if (outsideProject(tab.path)) return;
     const key = pathKey(tab.path);
     if (compileEdits && /\.zan$/i.test(tab.path)) compileEdits.add(key);
     if ((state.dapStatus.running || state.dapStatus.compiling) && /\.zan$/i.test(tab.path) && !editedDuringDebug.has(key)) {
@@ -761,10 +1144,10 @@
     return tab ? (tab.content || "") : "";
   }
 
-  function getDiagsForPath(p) {
+  function getDiagsForPath(p,openTab) {
     const raw = state.diagnosticsByPath[pathKey(p)] || [];
     if(!state.lspStatus.warmed && !state.indexing && !raw.length){
-      const tab=state.tabs.find(t=>pathKey(t.path)===pathKey(p));
+      const tab=openTab || state.tabs.find(t=>pathKey(t.path)===pathKey(p));
       if(tab?.localNotes && tab.localNotes.source===tab.content && !projectResult?.groups.has(pathKey(p))) return tab.localNotes.items;
     }
     if (raw.length === 0) return raw;
@@ -941,6 +1324,8 @@
   }
 
   function disposeEditorModel(model) {
+    if (model && inputIntent?.model===model) releaseInputIntent(inputIntent,false);
+    residentModels.delete(model);
     if (!model || model.isDisposed()) return;
     navigation.detach(model);
     if (state.editor?.getModel()===model) observeHighlightCancellation();
@@ -981,10 +1366,623 @@
     updateStatusBar();
   }
 
-  let tabActions, recovery;
-  function revealActiveTab() {
-    el('editorTabsBar')?.querySelector('.editor-tab.active')?.scrollIntoView({inline:'nearest',block:'nearest'});
-    global.ZanFileTree?.track(state.activePath);
+  let tabActions, openTabs, refreshOpenFiles, focusOpenFile, recovery;
+  const openTabsShortcut='Ctrl+Alt+T';
+  let followActiveTab=true, lastTabMarkup='';
+  function tabInView(bar,active) {
+    const tab=active.getBoundingClientRect(), box=bar.getBoundingClientRect();
+    const left=box.left+bar.clientLeft, top=box.top+bar.clientTop;
+    return tab.left>=left-1 && tab.right<=left+bar.clientWidth+1 &&
+      tab.top>=top-1 && tab.bottom<=top+bar.clientHeight+1;
+  }
+
+  function revealActiveTab(layoutOnly=false) {
+    const bar=el('editorTabsBar');
+    const active=bar?.querySelector('.editor-tab.active');
+    if (layoutOnly) {
+      if (!active || !followActiveTab || el('tabMenu')?.hidden===false) return;
+      if (bar.contains(document.activeElement) && !active.contains(document.activeElement)) return;
+      // Avoid snapping an already visible second row to the top on diagnostics.
+      if (tabInView(bar,active)) return;
+    } else {
+      followActiveTab=true;
+    }
+    active?.scrollIntoView({inline:'nearest',block:'nearest',container:'nearest'});
+    if (!layoutOnly) global.ZanFileTree?.track(state.activePath);
+  }
+
+  function watchTabLayout(bar) {
+    // A user can scroll away to inspect or right-click a background tab.
+    // Only keep following on reflow if the active title was still in view.
+    let width, height;
+    bar.addEventListener('scroll',()=>{
+      const active=bar.querySelector('.editor-tab.active');
+      // A layout change can clamp the old scroll offset before ResizeObserver.
+      if (!active || !width || width!==bar.clientWidth || height!==bar.clientHeight) return;
+      followActiveTab=tabInView(bar,active);
+    },{passive:true});
+    new ResizeObserver(()=>{
+      width=bar.clientWidth;
+      height=bar.clientHeight;
+      if (width) {
+        revealActiveTab(true);
+        openTabs?.position();
+      } else openTabs?.hide();
+    }).observe(bar);
+  }
+
+  // Compare whole directory segments within each set of equal file names.
+  // Use the complete open set even when a search hides one of the duplicates.
+  function tabDirectoryHints() {
+    const groups=new Map(), hints=new Map(), sidebarDirs=new Map(), splits=new Map();
+    for (const tab of state.tabs) {
+      const name=tab.name.toLowerCase();
+      if (!groups.has(name)) groups.set(name,[]);
+      groups.get(name).push(tab);
+    }
+    for (const group of groups.values()) {
+      if (group.length<2) continue;
+      const counts=new Map(), paths=new Map();
+      for (const tab of group) {
+        const dirs=normPath(tab.path).split('/').slice(0,-1);
+        paths.set(tab,dirs);
+        for (let i=dirs.length-1;i>=0;i--) {
+          const suffix=dirs.slice(i).join('/').toLowerCase();
+          counts.set(suffix,(counts.get(suffix)||0)+1);
+        }
+      }
+      for (const [tab,dirs] of paths) {
+        let i=dirs.length-1;
+        while (i>0 && counts.get(dirs.slice(i).join('/').toLowerCase())>1) i--;
+        hints.set(tab,dirs.slice(i).join('/') || '.');
+        // The sidebar can wrap whole segments. Only compact the strip and popup.
+        sidebarDirs.set(tab,hints.get(tab));
+      }
+      shortenTabHints(group,hints);
+    }
+    // Only split names with a long shared prefix. Short titles and isolated
+    // long names keep their original layout. No font or DOM reads on edits.
+    const long=text=>text.replace(/[^\x00-\x7f]/gu,'xx').length>=16;
+    const names=[];
+    for (const [key,tabs] of groups) if (long(key)) names.push({key,tabs});
+    for (const {tabs,diff} of tabDifferences(names)) {
+      const chars=Array.from(tabs[0].name);
+      if (!long(chars.slice(0,diff).join(''))) continue;
+      const start=Math.min(diff,chars.length-1);
+      const cut=start-Number(/[._-]/.test(chars[start-1]));
+      for (const tab of tabs) splits.set(tab,chars.slice(0,cut).join('').length);
+    }
+    return {dirs:hints,sidebarDirs,splits};
+  }
+
+  function tabNameMarkup(tab,hints,cls) {
+    const cut=hints.splits.get(tab), name=escapeHtml(tab.name);
+    if (!cut) return `<span class="${cls}">${name}</span>`;
+    // Flex children otherwise insert a space in the accessible file name.
+    return `<span class="${cls}" role="group" aria-label="${name}"><span class="tab-name-start" aria-hidden="true">${escapeHtml(tab.name.slice(0,cut))}</span><span class="tab-name-end" aria-hidden="true">${escapeHtml(tab.name.slice(cut))}</span></span>`;
+  }
+
+  // Only the two sorted neighbors can share the longest prefix with a label.
+  function tabDifferences(items) {
+    items.sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
+    let previous=[];
+    for (const [i,item] of items.entries()) {
+      const chars=Array.from(item.key);
+      let n=0;
+      while (n<chars.length && chars[n]===previous[n]) n++;
+      if (i) items[i-1].diff=Math.max(items[i-1].diff,n);
+      item.diff=n;
+      previous=chars;
+    }
+    return items;
+  }
+
+  function shortenTabHints(group,hints) {
+    const long=text=>text.replace(/[^\x00-\x7f]/gu,'xx').length>12;
+    if (!group.some(t=>long(hints.get(t)))) return;
+    const sorted=tabDifferences(group.map(tab=>({tab,text:hints.get(tab),key:hints.get(tab).toLowerCase()})));
+    const used=new Set(sorted.map(item=>item.key)), candidates=new Map();
+    for (const item of sorted) {
+      const {text,diff}=item;
+      if (!long(text)) continue;
+      const chars=Array.from(text);
+      const size=/[^\x00-\x7f]/u.test(text)?5:10;
+      const start=Math.max(0,Math.min(diff,chars.length-size));
+      const slash=chars.indexOf('/',diff+1);
+      const end=slash<0?start+size:Math.min(start+size,slash+1);
+      const short=(start?'…':'')+chars.slice(start,end).join('')+(end<chars.length?'…':'');
+      item.short=short;
+      const key=short.toLowerCase();
+      if (!candidates.has(key)) candidates.set(key,[]);
+      candidates.get(key).push(item);
+    }
+    // Several branches can all abbreviate to “…east/…”. Keep the branch
+    // difference as well, instead of letting CSS hide the shared suffix.
+    for (const [key,items] of candidates) {
+      const collision=items.length>1 || used.has(key);
+      if (collision) tabDifferences(items);
+      for (const {tab,text,short,diff} of items) {
+        const prefix=collision?Array.from(text).slice(diff,diff+2).join(''):'';
+        const label=prefix+short;
+        if (used.has(label.toLowerCase())) continue;
+        used.add(label.toLowerCase());
+        hints.set(tab,label);
+      }
+    }
+  }
+
+  function tabDiagnostics(tab) {
+    const diags=getDiagsForPath(tab.path,tab);
+    const errors=diags.filter(d=>(d.severity || 1)===1).length;
+    if (errors) return `<span class="tab-diag-err" aria-label="${errors} 个错误">${errors}</span>`;
+    return diags.length ? `<span class="tab-diag-warn" aria-label="${diags.length} 个警告">${diags.length}</span>` : '';
+  }
+
+  function tabDialogOpen() {
+    return document.querySelector('dialog[open]') || el('quickOpenModal')?.getClientRects().length ||
+      [...document.querySelectorAll('.modal-backdrop')].some(node=>node.getClientRects().length);
+  }
+
+  function focusedTitlePath() {
+    const node=document.activeElement;
+    return node?.matches('#editorTabsBar > .editor-tab') ? node.dataset.path : null;
+  }
+
+  function activateFromTabBar(path) {
+    const titlePath=focusedTitlePath();
+    const tab=getActiveTab(), model=state.modelsByKey[pathKey(path)];
+    if (tab?.path===path && model && residentModels.get(model)===tab && !model.isDisposed() && state.editor?.getModel()===model &&
+        !switchingWorkspace && !tabRestore?.running) {
+      // A title click on the displayed buffer is a focus request. It still
+      // supersedes a delayed open and can confirm a restored fallback.
+      const remember=tabRestore && (!tabRestore.edited || tabRestore.activeKey);
+      markTabChoice();
+      revealActiveTab();
+      markdown.focus();
+      if (remember) persistWorkspaceState();
+
+      const reader=editReaders.get(pathKey(relPathFromAny(path)));
+      const pending=reader?.tab===tab && (!reader.deadline || editQueue.has(reader) || reader.timer!=null);
+      if (!tab.diskCheck?.reading && !(reader?.tab===tab && reader.checking) && (pending || tab.agentReadPending ||
+          tab.diskCheck?.retry || tab.diskChanged || tab.saveUncertain || tab.recoveryBase))
+        checkTabExternalChange(tab,true).catch(error=>showDiskWarning(error));
+      if (/\.zan$/i.test(path) && canSync(tab) && (!tab.sync || tab.sync.closed || tab.diagUnavailable))
+        syncLspOpen(tab,true);
+    } else {
+      const previous=navigation.capture();
+      activateTab(path);
+      navigation.commit(previous);
+    }
+
+    // In a hidden WebView Monaco's first focus() can just clear stale text
+    // focus. Only correct a stranded title, even if renderTabs rebuilt it.
+    if (!titlePath || focusedTitlePath()!==titlePath) return;
+    const editor=state.editor, view=el('editorPanes')?.dataset.view;
+    if (!editor || getActiveTab()?.path!==path || view==='preview' || view==='note' ||
+        el('tabMenu')?.hidden===false || el('openTabsMenu')?.hidden===false || tabDialogOpen()) return;
+    const current=state.modelsByKey[pathKey(path)], root=editor.getDomNode();
+    if (current && !current.isDisposed() && editor.getModel()===current &&
+        root && !root.contains(document.activeElement) && root.getClientRects().length) editor.focus();
+  }
+
+  function bindOpenTabs() {
+    // Keep the search field outside the rebuilt strip. A searchable listbox
+    // keeps focus in the input, unlike the tab's context menu.
+    const toggle=el('btnOpenTabs'), count=el('openTabsCount'), menu=el('openTabsMenu');
+    if (!toggle || !count || !menu) return;
+    toggle.setAttribute('aria-keyshortcuts','Control+Alt+T');
+    menu.innerHTML=`
+      <div class="quick-open-input-wrap">
+        <input id="openTabsSearch" class="quick-open-input" placeholder="搜索文件名或路径" aria-label="搜索打开的文件"
+          role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="openTabsList" autocomplete="off" spellcheck="false">
+        <button type="button" id="openTabsSidebar" aria-controls="openFilesList" title="显示已打开文件，保留侧栏自己的筛选">在侧栏显示</button>
+      </div>
+      <div id="openTabsList" class="quick-open-list" role="listbox" aria-label="打开的文件"></div>
+      <div id="openTabsPath" class="editor-tabs-path" role="status"></div>`;
+    const input=el('openTabsSearch'), list=el('openTabsList'), detail=el('openTabsPath'), sidebar=el('openTabsSidebar');
+    let matches=[], selected=null, origin, commandOrigin;
+    const native=global===global.top && global.location.hostname==='127.0.0.1' &&
+      typeof global.chrome?.webview?.postMessage==='function';
+    let recent=[], recentRoot, recentRevision, cycle=null, composing=false;
+    // The command hub focuses Monaco between closing its dialog and running
+    // a command. Capture the previous control before showModal moves focus.
+    const hub=el('ideHub'), bar=el('editorTabsBar');
+    function captureOrigin(control) {
+      const row=control?.closest('.editor-tab');
+      return row?{tab:state.tabs.find(t=>t.path===row.dataset.path)}:{control};
+    }
+    hub?.addEventListener('beforetoggle',e=>{
+      if (e.newState==='open') commandOrigin=captureOrigin(document.activeElement);
+    });
+    hub?.addEventListener('close',()=>{commandOrigin=null;});
+    function hide(restore=false) {
+      if (cycle) {
+        cycle=null;
+        delete menu.dataset.mode;
+        input.parentElement.style.display='';
+      }
+      if (menu.hidden) return;
+      menu.hidden=true;
+      toggle.setAttribute('aria-expanded','false');
+      input.removeAttribute('aria-activedescendant');
+      input.value=detail.textContent='';
+      list.replaceChildren();
+      matches=[];
+      selected=null;
+      const target=origin?.tab && state.tabs.includes(origin.tab)
+        ? [...bar.children].find(row=>row.dataset.path===origin.tab.path) : origin?.control;
+      origin=null;
+      if (!restore) return;
+      if (target!==document.body && target?.isConnected && target.getClientRects().length && !target.disabled) {
+        if (target.parentElement?.id==='openFilesList') focusOpenFile?.(target,true);
+        else target.focus({preventScroll:true});
+      } else markdown.focus();
+    }
+    function highlight(tab,reveal=true) {
+      const prior=list.querySelector('[aria-selected="true"]');
+      prior?.classList.remove('active');
+      prior?.setAttribute('aria-selected','false');
+      selected=tab;
+      const path=tab ? tab.fullPath || tab.path : '没有匹配的文件';
+      if (detail.textContent!==path) {
+        detail.textContent=path;
+        detail.scrollTop=0;
+      }
+      if (!tab) return input.removeAttribute('aria-activedescendant');
+      const row=list.children[matches.indexOf(tab)];
+      row.classList.add('active');
+      row.setAttribute('aria-selected','true');
+      input.setAttribute('aria-activedescendant',row.id);
+      if (reveal) row.scrollIntoView({block:'nearest',inline:'nearest',container:'nearest'});
+    }
+    function filter(hints=tabDirectoryHints(),refresh=false) {
+      const query=pathKey(input.value.trim()), active=getActiveTab();
+      const scroll=refresh ? list.scrollTop : 0;
+      matches=cycle?.order ?? state.tabs.filter(t=>matchesTabPath(t,query));
+      list.innerHTML=matches.map((t,i)=>{
+        const dir=hints.dirs.get(t);
+        const status=tabSaveStatus(t);
+        return `<div class="quick-open-item editor-tabs-option" id="openTabOption${i}" role="option" aria-selected="false"
+            aria-current="${t===active?'page':'false'}" data-path="${escapeHtml(t.path)}" title="${escapeHtml(t.fullPath || t.path)}">
+          ${t===active?'<span aria-label="当前文件">✓</span>':''}
+          ${t.pinned?'<span class="tab-pin" data-wb-icon="pinned" aria-label="已固定" title="已固定"></span>':''}
+          ${tabNameMarkup(t,hints,'quick-open-name')}
+          ${dir?`<small class="editor-tab-dir">${escapeHtml(dir)}</small>`:''}
+          ${status?`<span class="editor-tabs-status">${status}</span>`:''}${tabDiagnostics(t)}
+        </div>`;
+      }).join('');
+      const keep=matches.includes(selected);
+      highlight(keep?selected:matches.includes(active)?active:matches[0],!refresh || !keep);
+      if (refresh && keep) list.scrollTop=scroll;
+    }
+    // Only a real activation promotes a tab. Pinning and background restores
+    // can reorder the strip, and a reopened path is a different tab object.
+    function rememberActive() {
+      if (recentRevision!==workspaceRevision || recentRoot!==state.workspaceRoot) {
+        recentRevision=workspaceRevision;
+        recentRoot=state.workspaceRoot;
+        recent=[];
+        if (cycle) hide();
+      }
+      const active=getActiveTab(), live=new Set(state.tabs);
+      recent=recent.filter(tab=>tab!==active && live.has(tab));
+      if (active) recent.unshift(active);
+      if (cycle) {
+        if (cycle.source!==active || !live.has(selected) || switchingWorkspace) hide();
+        else cycle.order=cycle.order.filter(tab=>live.has(tab));
+      }
+      return active;
+    }
+    function update(hints) {
+      if (native) rememberActive();
+      const size=state.tabs.length;
+      toggle.disabled=!size;
+      if (count.textContent!==String(size)) {
+        count.textContent=String(size);
+        toggle.title=`所有打开的文件 (${size}) · ${openTabsShortcut}`;
+        toggle.setAttribute('aria-description',`共 ${size} 个文件`);
+      }
+      if (!size) hide();
+      else if (!menu.hidden) filter(hints,true);
+    }
+    function position() {
+      if (menu.hidden) return;
+      const rect=toggle.getBoundingClientRect();
+      const width=menu.offsetWidth;
+      menu.style.left=Math.max(6,Math.min(rect.right-width,innerWidth-width-6))+'px';
+      menu.style.top=(rect.bottom+4)+'px';
+      menu.style.maxHeight=Math.min(440,Math.max(60,innerHeight-rect.bottom-10))+'px';
+    }
+    function revealMenu() {
+      toggle.setAttribute('aria-expanded','true');
+      menu.hidden=false;
+      position();
+      filter();
+    }
+    function show(from={control:toggle}) {
+      if (toggle.disabled || !menu.hidden || !toggle.getClientRects().length || tabDialogOpen()) return false;
+      origin=from;
+      revealMenu();
+      input.focus({preventScroll:true});
+      return true;
+    }
+    function sameFocus(target) {
+      // A strip redraw can replace the focused title with its new node.
+      return cycle.focus.control===target || (cycle.focus.tab && cycle.focus.tab===captureOrigin(target).tab);
+    }
+    function canCycle(e) {
+      if (composing || e.isComposing || e.keyCode===229 || e.defaultPrevented || e.altKey || e.metaKey ||
+          e.getModifierState?.('AltGraph') || switchingWorkspace || !state.workspaceRoot ||
+          !toggle.getClientRects().length || tabDialogOpen() ||
+          document.querySelector('[role="menu"]:not([hidden]), #editorMore:not([hidden]), '+
+            '#monacoEditorContainer .suggest-widget.visible, #monacoEditorContainer .find-widget.visible')) return false;
+      const target=document.activeElement;
+      // Keyup can follow a blur without focusin, or an object replacement
+      // whose strip markup was identical, so check again before committing.
+      if (cycle && (!sameFocus(target) || recentRevision!==workspaceRevision || recentRoot!==state.workspaceRoot ||
+          cycle.source!==getActiveTab() || !state.tabs.includes(selected))) return false;
+      if (target===document.body) return true;
+      if (!target?.closest('#editorWorkbenchStage, #projectFilesList, #openFilesList')) return false;
+      if (target.matches('textarea.inputarea') && target.closest('#monacoEditorContainer')) return true;
+      return !target.isContentEditable && !target.closest('input, textarea, select, [role="textbox"]');
+    }
+    function cycleKey(e) {
+      if (!cycle && (e.key!=='Tab' || !e.ctrlKey || e.repeat || !menu.hidden)) return;
+      if (cycle && (e.key==='Shift' || (e.key==='Control' && e.repeat))) return;
+      if (!canCycle(e)) {
+        if (cycle) hide();
+        return;
+      }
+      if (cycle && e.key==='Escape') hide();
+      else if (e.key==='Tab' && e.ctrlKey) {
+        if (!cycle) {
+          const source=rememberActive();
+          if (!source || state.tabs.length<2) return;
+          // Keep focus and selections in the editor. Unvisited tabs follow
+          // the visited ones in strip order until the next gesture.
+          const order=[...new Set([...recent,...state.tabs])];
+          cycle={source,order,focus:captureOrigin(document.activeElement)};
+          selected=e.shiftKey?order.at(-1):order[1];
+          menu.dataset.mode='recent';
+          input.parentElement.style.display='none';
+          revealMenu();
+        } else {
+          const n=matches.length;
+          highlight(matches[(matches.indexOf(selected)+(e.shiftKey?-1:1)+n)%n]);
+        }
+      } else {
+        hide();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (native) {
+      const cancel=()=>{if (cycle) hide();};
+      document.addEventListener('keydown',cycleKey,true);
+      document.addEventListener('keyup',e=>{
+        if (!cycle || e.key!=='Control' || e.ctrlKey) return;
+        if (canCycle(e) && selected!==cycle.source) choose(selected);
+        else hide();
+      },true);
+      document.addEventListener('compositionstart',()=>{composing=true;cancel();},true);
+      document.addEventListener('compositionend',()=>{composing=false;},true);
+      document.addEventListener('beforeinput',cancel,true);
+      document.addEventListener('visibilitychange',()=>{if (document.hidden) cancel();});
+      global.addEventListener('pagehide',cancel);
+    }
+    document.addEventListener('keydown',e=>{
+      // Ctrl+Alt+Down belongs to Monaco. A physical KeyT can also produce
+      // another character on AltGr layouts or be handled by an IME.
+      if (!e.ctrlKey || !e.altKey || e.metaKey || e.shiftKey || e.repeat || e.defaultPrevented ||
+          e.isComposing || e.keyCode===229 || e.getModifierState?.('AltGraph') ||
+          (e.key!=='t' && e.key!=='T') || (e.code && e.code!=='KeyT')) return;
+      const target=e.target;
+      if (target!==document.body && !target.closest?.('#editorWorkbenchStage, #projectFilesList, #openFilesList')) return;
+      if ((target.isContentEditable || target.closest('input, textarea, select, [role="textbox"]')) &&
+          !(target.closest('#monacoEditorContainer') && state.editor?.hasTextFocus())) return;
+      if (!show(captureOrigin(target))) return;
+      e.preventDefault();
+      e.stopPropagation();
+    },true);
+    function choose(tab) {
+      if (!tab || !state.tabs.includes(tab)) return;
+      hide();
+      activateFromTabBar(tab.path);
+    }
+    toggle.onclick=()=>menu.hidden?show():hide();
+    toggle.onkeydown=e=>{
+      if (e.key==='ArrowDown' && !e.isComposing && e.keyCode!==229 && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        e.preventDefault();show();
+      }
+    };
+    // The search header is already hidden during Ctrl+Tab. Showing the
+    // sidebar must not activate the highlighted search result.
+    sidebar?.addEventListener('click',()=>{
+      if (menu.hidden || cycle || switchingWorkspace || tabDialogOpen() || !global.ZanFileTree?.showOpenFiles) return;
+      const query=input.value, focused=document.activeElement, tab=getActiveTab();
+      const stillHere=()=>document.activeElement===focused && getActiveTab()===tab &&
+        !switchingWorkspace && !tabDialogOpen();
+      if (document.body.classList.contains('zan-focus')) commandHub?.focusMode();
+      global.ZanFileTree.showOpenFiles(query);
+      // A panel switch may already have moved focus. Never undo that choice.
+      if (menu.hidden || !menu.contains(focused) || !stillHere()) return hide();
+      if (origin?.control===toggle) origin=null; // Same fallback as a now-hidden tree.
+      hide(true);
+      // A hidden WebView's first focus() can just clear Monaco's stale text focus.
+      if (stillHere()) markdown.focus();
+    });
+    sidebar?.addEventListener('keydown',e=>{
+      if (e.isComposing || e.keyCode===229 || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key==='Escape') hide(true);
+      else if (e.key==='Tab' && !e.shiftKey) {hide();toggle.focus({preventScroll:true});return;}
+      else return;
+      e.preventDefault();e.stopPropagation();
+    });
+    input.oninput=()=>filter();
+    input.onkeydown=e=>{
+      if (e.isComposing || e.keyCode===229 || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key==='Tab') {
+        if (!e.shiftKey && sidebar) return;
+        hide();toggle.focus({preventScroll:true});return;
+      }
+      if (e.shiftKey) return;
+      if (e.key==='Escape') hide(true);
+      else if (e.key==='Enter') choose(selected);
+      else if (!input.value && (e.key==='Home' || e.key==='End')) highlight(e.key==='Home'?matches[0]:matches.at(-1));
+      else if (e.key==='ArrowDown' || e.key==='ArrowUp') {
+        const n=matches.length;
+        if (n) highlight(matches[(matches.indexOf(selected)+(e.key==='ArrowDown'?1:-1)+n)%n]);
+      } else return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    list.onmousedown=e=>{if (e.target.closest('[role="option"]')) e.preventDefault();};
+    list.onclick=e=>{
+      if (cycle) return;
+      const row=e.target.closest('[role="option"]');
+      if (row) choose(matches.find(t=>t.path===row.dataset.path));
+    };
+    for (const event of ['pointerdown','focusin']) document.addEventListener(event,e=>{
+      if (cycle) {
+        if (event==='focusin' && sameFocus(e.target)) return;
+        return hide();
+      }
+      if (!menu.hidden && !menu.contains(e.target) && !toggle.contains(e.target)) hide();
+    },true);
+    global.addEventListener('blur',()=>{composing=false;hide();});
+    global.addEventListener('resize',position);
+    update();
+    return {update,hide,position,fromCommand:()=>show(commandOrigin || captureOrigin(document.activeElement))};
+  }
+
+  function matchesTabPath(tab,query) {
+    return !query || pathKey(tab.path).includes(query) || pathKey(tab.fullPath).includes(query);
+  }
+
+  function tabSaveStatus(tab) {
+    return tab.saving?'正在保存':tab.saveUncertain?'保存待确认':tab.dirty?'未保存':'';
+  }
+
+  // The sidebar owns its query. Keep rows keyed by the actual tabs, including
+  // filtered ones, only while the open-files view is mounted.
+  function mountOpenFiles(list,initialQuery) {
+    const rows=new Map(), empty=document.createElement('div');
+    empty.className='drawer-empty';
+    empty.setAttribute('role','status');
+    list.append(empty);
+    const visible=[];
+    let query=pathKey(initialQuery.trim()), current, stop;
+    function setStop(row) {
+      if (stop===row) return;
+      if (stop) stop.tabIndex=-1;
+      stop=row;
+      if (stop) stop.tabIndex=0;
+    }
+    function focusRow(row,preventScroll=false) {
+      if (switchingWorkspace || list.hidden || row.hidden || row.parentElement!==list) return false;
+      if (document.activeElement!==row) row.focus({preventScroll});
+      // A background WebView2 can change activeElement without firing focus.
+      // Dialog close can also have restored this row already.
+      if (document.activeElement!==row) return false;
+      setStop(row);
+      return true;
+    }
+    function filter() {
+      visible.length=0;
+      for (const tab of state.tabs) {
+        const row=rows.get(tab)?.row;
+        if (!row) continue; // Background restore publishes its tabs together.
+        const match=matchesTabPath(tab,query);
+        if (row.hidden===match) row.hidden=!match;
+        if (match) visible.push(row);
+      }
+      setStop(visible.includes(document.activeElement) ? document.activeElement :
+        current && !current.hidden ? current : visible[0]);
+      if (empty.hidden!==!!visible.length) empty.hidden=!!visible.length;
+      if (!visible.length) empty.textContent=rows.size?'没有匹配的文件':'暂无已打开的文件';
+    }
+    // Roving focus only. Native button activation handles Enter and Space.
+    list.onkeydown=e=>{
+      if (e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+          !['ArrowUp','ArrowDown','Home','End'].includes(e.key)) return;
+      const i=visible.indexOf(e.target);
+      if (i<0) return;
+      e.preventDefault();e.stopPropagation();
+      const next=e.key==='Home'?0:e.key==='End'?visible.length-1:i+(e.key==='ArrowDown'?1:-1);
+      focusRow(visible[Math.max(0,Math.min(next,visible.length-1))]);
+    };
+    function update(hints=tabDirectoryHints()) {
+      const active=getActiveTab(), live=new Set(state.tabs);
+      const focused=document.activeElement;
+      let fallback=-1;
+      for (const [tab,{row,revision}] of rows) if (!live.has(tab)) {
+        if (row===focused && revision===workspaceRevision && !switchingWorkspace)
+          fallback=visible.indexOf(row);
+        row.remove();
+        rows.delete(tab);
+      }
+      let next=list.firstElementChild;
+      for (const tab of state.tabs) {
+        let entry=rows.get(tab);
+        if (!entry) {
+          const row=document.createElement('button');
+          row.type='button';
+          row.tabIndex=-1;
+          row.setAttribute('aria-haspopup','menu');
+          const revision=workspaceRevision;
+          const valid=()=>revision===workspaceRevision && !switchingWorkspace && !list.hidden &&
+            row.parentElement===list && !row.hidden && row.dataset.path===tab.path && state.tabs.includes(tab);
+          row.onfocus=()=>setStop(row);
+          row.onclick=()=>{if (valid()) activateFromTabBar(tab.path);};
+          tabActions.bindOpenFile(list,row,tab,valid,focusRow);
+          entry={row,revision};
+          rows.set(tab,entry);
+        }
+        const {row}=entry;
+        if (row!==next) list.insertBefore(row,next);
+        next=row.nextElementSibling;
+        const dir=hints.sidebarDirs.get(tab), cut=hints.splits.get(tab), status=tabSaveStatus(tab);
+        if (entry.path!==tab.path || entry.fullPath!==tab.fullPath) {
+          row.dataset.path=entry.path=tab.path;
+          entry.fullPath=tab.fullPath;
+          row.title=tab.fullPath || tab.path;
+        }
+        if (entry.name===tab.name && entry.dir===dir && entry.cut===cut &&
+            entry.pinned===tab.pinned && entry.status===status) continue;
+        Object.assign(entry,{name:tab.name,dir,cut,pinned:tab.pinned,status});
+        row.innerHTML=`<span class="open-file-label">${tabNameMarkup(tab,hints,'editor-tab-name')}${dir?`<small class="editor-tab-dir">${escapeHtml(dir)}</small>`:''}</span>
+          ${tab.pinned?'<span class="tab-pin" data-wb-icon="pinned" aria-label="已固定" title="已固定"></span>':''}
+          ${status?`<span class="editor-tab-dirty" title="${status}" aria-label="${status}">${tab.saving?'…':'●'}</span>`:''}`;
+      }
+      const previous=current;
+      current=rows.get(active)?.row;
+      if (previous!==current) {
+        previous?.removeAttribute('aria-current');
+        current?.setAttribute('aria-current','page');
+      }
+      filter();
+      if (fallback>=0 && document.activeElement===document.body && !list.hidden) {
+        const next=visible[Math.min(fallback,visible.length-1)];
+        if (next) focusRow(next);
+        else el('fileTreeSearch').focus({preventScroll:true});
+      } else if (current && previous!==current && !current.hidden && !list.contains(document.activeElement))
+        current.scrollIntoView({block:'nearest',container:'nearest'});
+    }
+    update();
+    refreshOpenFiles=update;
+    focusOpenFile=focusRow;
+    list.onscroll=()=>tabActions.dismissOpenFiles(list,true);
+    return {
+      filter(value) {
+        tabActions.dismissOpenFiles(list);
+        query=pathKey(value.trim()); filter(); list.scrollTop=0;
+      },
+      dispose() {
+        tabActions.dismissOpenFiles(list);
+        refreshOpenFiles=focusOpenFile=null; list.onkeydown=list.onscroll=null; list.replaceChildren();
+      }
+    };
   }
 
   function renderTabs() {
@@ -993,6 +1991,9 @@
     const btnComp = el("btnSwitchCompanion");
     if (!bar) return;
     if (state.tabs.length === 0) {
+      lastTabMarkup='';
+      openTabs?.update();
+      refreshOpenFiles?.();
       bar.innerHTML = '<div class="editor-tabs-placeholder">从左侧文件树选择文件开始编码</div>';
       if (btnComp) btnComp.style.display = "none";
       tabActions?.rendered();
@@ -1012,26 +2013,41 @@
         btnComp.style.display = "none";
       }
     }
-    bar.innerHTML = state.tabs.map(t => {
-      const active = pathKey(t.path) === pathKey(state.activePath);
-      const diags = getDiagsForPath(t.path);
-      const errCount = diags.filter(d => (d.severity || 1) === 1).length;
-      const warnCount = diags.length - errCount;
-      let diagTag = "";
-      if (errCount > 0) diagTag = `<span class="tab-diag-err">${errCount}</span>`;
-      else if (warnCount > 0) diagTag = `<span class="tab-diag-warn">${warnCount}</span>`;
+    const hints=tabDirectoryHints();
+    const activeKey=pathKey(state.activePath);
+    const markup=state.tabs.map(t => {
+      const active = pathKey(t.path) === activeKey;
+      const dir=hints.dirs.get(t);
+      const dirtyHint=t.saveUncertain?'未能确认保存结果，请单独保存核对':
+        t.diskChanged?'磁盘文件已变化，请核对后单独保存':
+        t.agentReadPending?'未确认磁盘版本，请核对后保存':'未保存修改';
       return `
-        <div class="editor-tab${active ? " active" : ""}${t.pinned?' pinned':''}" data-path="${escapeHtml(t.path)}" title="${escapeHtml(t.path)}" tabindex="${active?0:-1}" aria-haspopup="menu" aria-current="${active?'page':'false'}">
+        <div class="editor-tab${active ? " active" : ""}${t.pinned?' pinned':''}" data-path="${escapeHtml(t.path)}" title="${escapeHtml(t.fullPath || t.path)}" tabindex="${active?0:-1}" aria-haspopup="menu" aria-current="${active?'page':'false'}">
           ${t.pinned?'<span class="tab-pin" data-wb-icon="pinned" aria-label="已固定" title="已固定"></span>':''}
-          <span class="editor-tab-name">${escapeHtml(t.name)}</span>
+          ${tabNameMarkup(t,hints,'editor-tab-name')}
+          ${dir?`<small class="editor-tab-dir">${escapeHtml(dir)}</small>`:''}
           ${t.saving ? '<span class="editor-tab-dirty editor-tab-saving" title="正在保存" aria-label="正在保存">…</span>' :
-            t.dirty ? `<span class="editor-tab-dirty" title="${t.saveUncertain?'未能确认保存结果，请单独保存核对':'未保存修改'}">●</span>` : ""}
-          ${diagTag}
-          <button class="editor-tab-close" data-close="${escapeHtml(t.path)}" title="关闭标签">&times;</button>
+            t.dirty ? `<span class="editor-tab-dirty" title="${dirtyHint}">●</span>` : ""}
+          ${tabDiagnostics(t)}
+          <button class="editor-tab-close" tabindex="-1" data-close="${escapeHtml(t.path)}" aria-label="关闭 ${escapeHtml(t.path)}" title="关闭标签">&times;</button>
         </div>
       `;
     }).join("");
+    // Model changes also call renderTabs. Leave live buttons, keyboard focus
+    // and the user's scroll position alone when no visible metadata changed.
+    if (lastTabMarkup===markup) return;
+    lastTabMarkup=markup;
+    const focused=bar.contains(document.activeElement) && document.activeElement;
+    const focusPath=focused && focused.closest('.editor-tab')?.dataset.path;
+    bar.innerHTML=markup;
+    openTabs?.update(hints);
+    refreshOpenFiles?.(hints);
     tabActions?.rendered();
+    if (focusPath) {
+      const row=[...bar.children].find(node=>node.dataset.path===focusPath);
+      (focused.matches('.editor-tab-close')?row?.querySelector('.editor-tab-close'):row)?.focus({preventScroll:true});
+    }
+    revealActiveTab(true);
   }
 
   function getCursorLineCol() {
@@ -1065,7 +2081,9 @@
     const diags = getDiagsForPath(tab.path);
     const errs = diags.filter(d => (d.severity || 1) === 1).length;
     const warns = diags.filter(d => d.severity === 2).length;
-    if (diagEl) diagEl.textContent = tab.diagPending ? '正在检查…' : tab.diagUnavailable ? '等待诊断' : `错误 ${errs} · 警告 ${warns}`;
+    if (diagEl) diagEl.textContent = ext==='ZAN' && outsideProject(tab.path) ?
+      (projectDirs ? '切换到子项目后可用代码导航' : '等待工程文件树') :
+      tab.diagPending ? '正在检查…' : tab.diagUnavailable ? '等待诊断' : `错误 ${errs} · 警告 ${warns}`;
 
     let bpTotal = 0;
     Object.values(state.breakpointsByPath).forEach(s => { bpTotal += s.size; });
@@ -1133,6 +2151,7 @@
           return;
         }
         projectResult = global.ZanDiagnostics.projectSnapshot(root, packet, path => {
+          if (outsideProject(path)) return;
           const open = state.tabs.find(t => pathKey(t.path) === pathKey(path));
           return open ? open.savedContent : global.ZanRelations.sourceOf(path);
         });
@@ -1484,44 +2503,73 @@
     return {
       path: res.path || path, fullPath: res.fullPath || fullPathForRel(path),
       name: path.split('/').pop() || path, content: res.content || '', savedContent: res.content || '',
-      digest: res.digest, mtime: res.mtime || 0, diskChanged: false, dirty: false, viewState: null
+      digest: res.digest, rawDigest: res.rawDigest, bom: res.bom,
+      mtime: res.mtime || 0, diskChanged: false, dirty: false, viewState: null
     };
+  }
+
+  async function readFileTab(norm,root,revision,wanted) {
+    const current=()=>revision===workspaceRevision && root===state.workspaceRoot && (!wanted || wanted());
+    const read=()=>rpcInvoke('wb_read_file',{path:norm,withDigest:true,expectedRoot:root});
+    let res=await read();
+    // Retry only a dropped read, never a reported file error or a stale workspace.
+    if (res==null && current()) res=await read();
+    if (!current()) return null;
+    if (!validFileRead(res,norm)) {
+      appendRunOutput(`[打开失败] ${norm}: ${res && res.error ? res.error : "无法读取"}`);
+      if (diskBlocked(res)) showDiskWarning(res);
+      return null;
+    }
+    return tabFromRead(norm,res);
+  }
+
+  // Only ordinary foreground reads compete for focus. History and pickers have
+  // their own guards, and restoreListedTabs reads background buffers directly.
+  let openIntent=0;
+  function cancelPendingOpen(event) {
+    if (event?.type==='keydown' && /^(Control|Shift|Alt|Meta)$/.test(event.key)) return;
+    openIntent++;
+  }
+  for (const type of ['pointerdown','focusin','input','keydown']) {
+    document.addEventListener(type,cancelPendingOpen,true);
   }
 
   async function openFile(filePath, targetLine, targetCol, fromHistory = false, canNavigate = null, onActivated = null) {
     const norm = relPathFromAny(filePath);
     if (!norm) return;
 
-    if (!state.monaco || !state.editor) {
-      state.pendingOpenQueue.push({ filePath: norm, targetLine, targetCol });
-      if (typeof global.switchMainMode === "function") global.switchMainMode("editor");
-      return;
-    }
-
+    const intent=++openIntent, revision=workspaceRevision;
     if (typeof global.switchMainMode === "function") {
       global.switchMainMode("editor");
     }
+    if (!state.monaco || !state.editor) {
+      // Keep the original intent and callbacks instead of replaying an old
+      // request as a fresh user choice after Monaco starts.
+      await editorReady;
+      if (intent!==openIntent || revision!==workspaceRevision) return false;
+    }
 
+    const wanted=()=>fromHistory || !!canNavigate || intent===openIntent;
     const sdk=global.ZanIntelliSense.sdkFile(fullPathForRel(norm));
     if (sdk) {
       await ensureModelsForPaths([sdk.path]);
+      if (revision!==workspaceRevision || !wanted()) return false;
       return showSdkFile(sdk,targetLine || 1,targetCol || 1);
     }
     if (norm.startsWith('zan-builtin:/')) return false;
     let existing = state.tabs.find(t => pathKey(t.path) === pathKey(norm));
     if (!existing) {
-      const root = state.workspaceRoot, revision=workspaceRevision;
-      let res = await rpcInvoke("wb_read_file", { path: norm, withDigest:true, expectedRoot:root });
-      // The HTTP fallback returns null on a dropped response. Retry a read only,
-      // never a reported file error, and never across workspaces.
-      if (res==null && root===state.workspaceRoot) res=await rpcInvoke('wb_read_file',{path:norm,withDigest:true,expectedRoot:root});
-      if (root !== state.workspaceRoot || revision!==workspaceRevision) return false;
-      if (!validFileRead(res,norm)) {
-        appendRunOutput(`[打开失败] ${norm}: ${res && res.error ? res.error : "无法读取"}`);
-        if (diskBlocked(res)) showDiskWarning(res);
-        return false;
-      }
-      existing = state.tabs.find(t => pathKey(t.path) === pathKey(norm)) || tabFromRead(norm, res);
+      const root = state.workspaceRoot;
+      const restore=tabRestore?.running && tabRestore.revision===revision ? tabRestore : null;
+      const choice=restore && ++restore.choice;
+      const read=readFileTab(norm,root,revision,wanted);
+      restore?.reads.set(read,pathKey(norm));
+      let tab;
+      try { tab=await read; } finally { restore?.reads.delete(read); }
+      if (!tab || !wanted() || root!==state.workspaceRoot || revision!==workspaceRevision) return false;
+      if (restore && choice!==restore.choice) return false;
+      if (tabRestore?.pending.has(pathKey(norm))) tab.pinned=tabRestore.pins.has(pathKey(norm));
+      existing = state.tabs.find(t => pathKey(t.path) === pathKey(norm)) || tab;
       indexTab(existing);
     }
     if (canNavigate) {
@@ -1559,104 +2607,254 @@
     global.showToast?.(message,'warning');
   }
 
+  const isSha=value=>typeof value==='string' && /^[a-f0-9]{64}$/i.test(value);
+  const sameSha=(a,b)=>isSha(a) && isSha(b) && a.toLowerCase()===b.toLowerCase();
+
+  // Legacy hosts return just the text digest. Never downgrade a known byte
+  // baseline when reconciling a save or refreshing a tab.
+  function validByteVersion(reply,required=false) {
+    if (reply.rawDigest===undefined && reply.bom===undefined) return !required;
+    return isSha(reply.digest) && isSha(reply.rawDigest) && reply.bom===(!sameSha(reply.digest,reply.rawDigest));
+  }
+
+  function sameDisk(tab,reply) {
+    return tab.savedContent===reply.content && (!tab.rawDigest || sameSha(tab.rawDigest,reply.rawDigest));
+  }
+
+  function rememberDisk(tab,reply) {
+    tab.agentReadPending=false;
+    tab.digest=reply.digest;
+    tab.rawDigest=reply.rawDigest;
+    tab.bom=reply.bom;
+  }
+
+  function syncRecoveryBaseline(tab,model,history) {
+    const point=tab.recoveryPoint;
+    // Only a new edit from before the restore cuts off its redo branch.
+    // Typing the disk text also looks clean, but can still undo to the draft.
+    if (point.modelId!==model.id || (!history && point.before)) {
+      tab.recoveryPoint=null;
+      return;
+    }
+    // Monaco restores the alternative version before notifying undo/redo.
+    const version=model.getAlternativeVersionId();
+    point.before=version<point.version;
+    // A BOM-only conflict can have identical text at the restore point.
+    if (tab.savedContent===null || version===point.version ||
+        (version>point.version && tab.content!==tab.savedContent)) {
+      tab.recoveryBase=point.base;
+      tab.recoveryRawBase=point.rawBase;
+      tab.diskChanged=true;
+    } else if (tab.recoveryBase) {
+      tab.recoveryBase=tab.recoveryRawBase=null;
+      tab.diskChanged=false;
+    }
+  }
+
+  function saveBaseline(tab) {
+    const expectedDigest=tab.recoveryBase || tab.digest;
+    const expectedRaw=tab.recoveryBase ? tab.recoveryRawBase : tab.rawDigest;
+    return expectedRaw ? {expectedDigest,expectedRaw} : {expectedDigest};
+  }
+
   function validFileRead(reply,path,requireDigest=false) {
     return reply?.ok===true && !diskBlocked(reply) && fileReplyMatches(reply,path) && typeof reply.content==='string' &&
+      (!reply.digest && reply.rawDigest===undefined || validByteVersion(reply)) &&
       (!requireDigest || (!!reply.path && typeof reply.digest==='string' && !!reply.digest));
   }
 
-  async function restoreDraft(doc,valid) {
+  async function restoreDraft(doc,valid,claimRestore) {
+    if (!valid() || switchingWorkspace || doc.root!==state.workspaceRoot) throw Error('文件或工程已变化，请重新检查。');
+    const prior=state.tabs.find(t=>pathKey(t.path)===pathKey(doc.path));
+    return withModelHolds(prior?[prior]:[],()=>applyDraft(doc,valid,claimRestore,prior));
+  }
+
+  async function applyDraft(doc,valid,claimRestore,prior) {
     const path=doc.path, key=pathKey(path);
     const find=()=>state.tabs.find(t=>pathKey(t.path)===key);
-    const prior=find();
     if (isFileUnsettled(path)) throw Error('该文件已有修改，请先保存或处理当前编辑。');
+    const priorModel=prior && getOrCreateModel(prior);
+    const priorModelVersion=priorModel?.getVersionId();
     const disk=await rpcInvoke('wb_read_file',{path,expectedRoot:doc.root,withDigest:true});
     if (!valid() || switchingWorkspace || doc.root!==state.workspaceRoot || prior!==find() || isFileUnsettled(path))
       throw Error('文件或工程已变化，请重新检查。');
     if (diskBlocked(disk)) throw Error(disk.error);
     const missing=disk?.ok===false && disk.missing===true;
     if (!missing && !validFileRead(disk,path,true)) throw Error('无法确认原文件，请稍后再试。');
-    if (prior && (missing || disk.content!==prior.savedContent)) {
+    if (prior && (missing || !sameDisk(prior,disk))) {
       await checkTabExternalChange(prior,true);
       throw Error('磁盘文件已变化，请核对后再次恢复。');
     }
-    if (!missing && doc.content===disk.content) throw Error('草稿已与磁盘一致，可删除此副本。');
-    const conflict=missing || disk.digest!==doc.base;
+    if (!missing && doc.rawBase && !disk.rawDigest) throw Error('当前版本无法核对草稿的原始文件，请保留草稿并升级后重试。');
+    const changedBom=doc.rawBase && disk.bom!==(!sameSha(doc.base,doc.rawBase));
+    if (!missing && doc.content===disk.content && !changedBom)
+      throw Error('草稿已与磁盘一致，可删除此副本。');
+    const conflict=missing || !sameSha(disk.digest,doc.base) || (doc.rawBase && !sameSha(doc.rawBase,disk.rawDigest));
     if (conflict && !global.confirm(missing?'源文件已删除。仅恢复到编辑器，保存时再确认是否重建？':
       '磁盘上的源码已经变化。仅恢复到编辑器，保存时再确认是否覆盖？')) throw Error('已取消，草稿仍保留。');
-    const tab=prior || tabFromRead(path,missing?{content:'',digest:doc.base}:disk);
-    if (!prior) state.tabs.push(tab);
-    activateTab(tab.path);
-    tab.diskCheck=null;
-    const model=getOrCreateModel(tab);
-    if (missing) tab.savedContent=null;
-    if (conflict) {
-      tab.recoveryBase=doc.base;
-      tab.diskChanged=true;
+    let lease=null, tab, adopted=false, modelTouched=false;
+    try {
+      lease=claimRestore ? await claimRestore() : null;
+      if (!valid() || switchingWorkspace || doc.root!==state.workspaceRoot || prior!==find() ||
+          isFileUnsettled(path) ||
+          (prior && (state.modelsByKey[key]!==priorModel ||
+            state.modelsByKey[key]?.getVersionId()!==priorModelVersion)))
+        throw Error('文件或工程已变化，请重新检查。');
+      // The claim is deliberately acquired after all disk/conflict prompts and
+      // immediately before the buffer is allowed to change.
+      tab=prior || tabFromRead(path,missing?{content:'',digest:doc.base}:disk);
+      if (!prior) state.tabs.push(tab);
+      activateTab(tab.path);
+      tab.diskCheck=null;
+      const model=getOrCreateModel(tab);
+      if (missing) tab.savedContent=null;
+      else rememberDisk(tab,disk);
+      recovery.adopt(tab,doc,lease);
+      adopted=true;
+      if (model.getValue()!==doc.content) {
+        model.pushStackElement();
+        model.pushEditOperations(null,[{range:model.getFullModelRange(),text:doc.content}],()=>null);
+        model.pushStackElement();
+        modelTouched=true;
+      }
+      tab.content=model.getValue();
+      tab.recoveryPoint=null;
+      if (conflict) {
+        tab.recoveryPoint={modelId:model.id,version:model.getAlternativeVersionId(),before:false,
+          base:doc.base.toLowerCase(),rawBase:doc.rawBase?.toLowerCase()};
+        syncRecoveryBaseline(tab,model,true);
+      }
+      tab.dirty=!!conflict || tab.content!==tab.savedContent;
+      syncEditorEdits();
+      recovery.edited(tab);
+      indexTab(tab);
+      renderTabs();
+      changes?.notify();
+      global.showToast?.(conflict?'草稿已恢复，磁盘版本不同，请核对后单独保存':'已恢复到编辑器，可撤销，尚未保存');
+    } catch (error) {
+      if (lease) {
+        if (modelTouched && tab) recovery.edited(tab);
+        else if (adopted && tab) recovery.cancelAdopt(tab);
+        else await recovery.release(lease);
+      }
+      throw error;
     }
-    recovery.adopt(tab,doc);
-    model.pushStackElement();
-    model.pushEditOperations(null,[{range:model.getFullModelRange(),text:doc.content}],()=>null);
-    model.pushStackElement();
-    tab.content=model.getValue();
-    tab.dirty=conflict || tab.content!==tab.savedContent;
-    recovery.edited(tab);
-    indexTab(tab);
-    renderTabs();
-    changes?.notify();
-    global.showToast?.(conflict?'草稿已恢复，磁盘版本不同，请核对后单独保存':'已恢复到编辑器，可撤销，尚未保存');
   }
 
   async function checkTabExternalChange(tab,checkText=false) {
-    if (!tab || tab.saving || switchingWorkspace || resolvingDisk()) return;
-    const path=tab.path, root=state.workspaceRoot, ticket=tab.diskCheck={};
+    if (!tab || tab.editIntent || tab.saving || switchingWorkspace || resolvingDisk() || agentWriting(tab.path)) return;
+    const key=pathKey(relPathFromAny(tab.path)), reader=editReaders.get(key);
+    if (reader?.tab!==tab || !reader.deadline) return readTabExternalChange(tab,checkText);
+    // An explicit check must observe the disk after the request. Join any
+    // older transport first, but never wait for backoff or an unrelated file.
+    if (reader.checking) {
+      await reader.checking;
+      if (!liveEditReader(reader) || switchingWorkspace || tab.saving || resolvingDisk() || agentWriting(tab.path)) return;
+    }
+    if (reader.external) return reader.external;
+    const scheduled=editQueue.delete(reader) || reader.timer!=null;
+    if (scheduled) {
+      clearTimeout(reader.timer);
+      reader.timer=null;
+      pendingEditReads.set(key,reader);
+      tab.agentReadPending=true;
+    }
+    reader.external=readTabExternalChange(tab,true,reader);
+    try { await reader.external; }
+    finally {
+      reader.external=null;
+      // If the foreground check also failed, resume only the remaining
+      // admission budget. A successful comparison has retired the entry.
+      if (scheduled && liveEditReader(reader) && pendingEditReads.get(key)===reader)
+        scheduleEditRetry(reader);
+    }
+  }
+
+  async function readTabExternalChange(tab,checkText,reader) {
+    checkText ||= !!tab.diskCheck?.retry;
+    const path=tab.path, root=state.workspaceRoot, revision=workspaceRevision, ticket=tab.diskCheck={};
+    const key=pathKey(relPathFromAny(path));
     const current=()=>tab.diskCheck===ticket && !tab.saving && !switchingWorkspace && !resolvingDisk() && state.tabs.includes(tab) &&
-      root===state.workspaceRoot && tab.path===path;
-    const st = await rpcInvoke("wb_stat_file", {path,expectedRoot:root});
+      revision===workspaceRevision && root===state.workspaceRoot && tab.path===path && (!reader || liveEditReader(reader));
+    async function read(method,params) {
+      ticket.reading=true;
+      try { return await rpcInvoke(method,params); }
+      catch (error) {
+        if (!current()) return;
+        ticket.retry=true;
+        throw error;
+      } finally { ticket.reading=false; }
+    }
+    const st = await read("wb_stat_file", {path,expectedRoot:root});
     if (!current()) return;
-    if (diskBlocked(st)) return showDiskWarning(st);
-    if (!st?.ok || !fileReplyMatches(st,path) || typeof st.exists!=='boolean') return;
+    if (diskBlocked(st) || !st?.ok || !fileReplyMatches(st,path) || typeof st.exists!=='boolean') {
+      ticket.retry=true;
+      if (diskBlocked(st)) showDiskWarning(st);
+      return;
+    }
     if (!st.exists) {
+      if (reader?.design) global.ZanDesigner.checkPendingDisk(root,path,null);
       if (!tab.dirty) {
-        closeTab(path,true);
+        disposeTabs([tab],true,{deleted:true});
         rememberRemovedSource(pathKey(path));
         global.ZanIntelliSense.removeWorkspaceFile(path);
       } else {
+        tab.agentReadPending=false;
         tab.diskChanged=true;
+        pendingEditReads.delete(key);
+        renderTabs();
         changes?.notify();
       }
       return;
     }
-    if (!checkText && !tab.diskChanged && !tab.saveUncertain && (!st.mtime || !tab.mtime || String(st.mtime)===String(tab.mtime))) {
+    if (!checkText && !tab.agentReadPending && !(tab.dirty && tab.rawDigest) && !tab.diskChanged && !tab.saveUncertain && (!st.mtime || !tab.mtime || String(st.mtime)===String(tab.mtime))) {
       if (!tab.mtime && st.mtime) tab.mtime=st.mtime;
       return;
     }
-    const rd = await rpcInvoke('wb_read_file',{path,withDigest:true,expectedRoot:root});
+    const rd = await read('wb_read_file',{path,withDigest:true,expectedRoot:root});
     if (!current()) return;
-    if (diskBlocked(rd)) return showDiskWarning(rd);
-    if (!validFileRead(rd,path,!!tab.digest)) return;
-    if (rd.content===tab.savedContent) {
-      if (tab.recoveryBase) return;
+    if (diskBlocked(rd) || !validFileRead(rd,path,!!tab.digest) || (tab.rawDigest && !rd.rawDigest)) {
+      ticket.retry=true;
+      if (diskBlocked(rd)) showDiskWarning(rd);
+      return;
+    }
+    if (tab.recoveryBase) return;
+    if (reader?.design) global.ZanDesigner.checkPendingDisk(root,path,rd);
+    if (sameDisk(tab,rd)) {
+      const pending=tab.agentReadPending;
       tab.mtime=rd.mtime||st.mtime;
-      tab.digest=rd.digest;
+      rememberDisk(tab,rd);
       if (tab.diskChanged || tab.saveUncertain) {
         tab.diskChanged=tab.saveUncertain=false;
         tab.dirty=tab.content!==tab.savedContent;
+        syncEditorEdits();
         recovery?.edited(tab);
         changes?.notify();
         renderTabs();
-      }
+      } else if (pending) renderTabs();
+      pendingEditReads.delete(key);
       return;
     }
     if (tab.dirty) {
       if (!tab.diskChanged) global.showToast?.(`磁盘上的 ${tab.name} 已被外部修改，保存时将提示确认`);
+      tab.agentReadPending=false;
       tab.diskChanged=true;
+      renderTabs();
       changes?.notify();
+      pendingEditReads.delete(key);
       return;
     }
+    applyDiskRead(tab,rd,st.mtime);
+    pendingEditReads.delete(key);
+    global.showToast?.('↻ 已自动同步磁盘外部变更: '+tab.name);
+  }
+
+  function applyDiskRead(tab,rd,mtime) {
+    const path=tab.path;
     changes?.edited(path);
     tab.content=tab.savedContent=rd.content;
-    tab.digest=rd.digest;
-    tab.mtime=rd.mtime||st.mtime;
+    rememberDisk(tab,rd);
+    tab.mtime=rd.mtime||mtime||0;
     queueProjectCheck();
     invalidateDiagnostics(tab);
     indexTab(tab);
@@ -1666,13 +2864,13 @@
       try {
         navigation.detach(model);
         model.setValue(tab.content);
+        tab.recoveryPoint=null;
         navigation.bind(path,model);
       } finally { state.suppressModelSync=false; }
     }
     renderTabs();
     updateStatusBar();
     if (/\.zan$/i.test(path)) syncLspOpen(tab);
-    global.showToast?.('↻ 已自动同步磁盘外部变更: '+tab.name);
   }
 
   function jumpToCursor(line1Based, col1Based) {
@@ -1685,12 +2883,28 @@
     updateStatusBar();
   }
 
-  function activateTab(filePath, targetLine, targetCol) {
+  function markTabChoice() {
+    peekTabs=new WeakSet();
+    cancelPendingOpen();
+    if (tabRestore?.running) {
+      tabRestore.choice++;
+      if (!tabRestore.fallback) tabRestore.edited=true;
+    }
+    else if (tabRestore) {
+      tabRestore.edited=true;
+      tabRestore.activeKey=''; // Explicitly selecting even the fallback wins.
+    }
+  }
+
+  function activateTab(filePath, targetLine, targetCol, focus=true) {
+    markTabChoice();
     const prev = getActiveTab();
     if (prev && state.editor) {
       if (prev.path !== filePath) prev.completion = null;
+      if (prev.path !== filePath) releaseInputIntent(prev.editIntent);
       prev.viewState=saveTabViewState();
     }
+    if (prev?.sync?.target?.targetSeq && pathKey(prev.path)!==pathKey(filePath)) releaseDocument(prev);
 
     state.activePath = filePath;
     const cur = getActiveTab();
@@ -1701,15 +2915,15 @@
     revealActiveTab();
     if (cur && targetLine && targetLine >= 1) {
       jumpToCursor(targetLine, targetCol || 1);
-    } else if (state.editor) {
+    } else if (state.editor && focus) {
       markdown.focus();
     }
     persistWorkspaceState();
 
     if (cur) {
-      checkTabExternalChange(cur);
+      Promise.resolve(checkTabExternalChange(cur)).catch(error=>showDiskWarning(error));
       if (cur.path.toLowerCase().endsWith(".zan")) {
-        syncLspOpen(cur);
+        syncLspOpen(cur,true);
       }
     }
     if (!classMode) renderSymbolsPanel();
@@ -1723,16 +2937,22 @@
     disposeTabs([tab]);
   }
 
-  function disposeTabs(group) {
+  function disposeTabs(group,focus=true,{deleted=false}={}) {
     const closing=new Set(group), current=getActiveTab();
+    const focusedPath=document.activeElement?.closest('#editorTabsBar .editor-tab')?.dataset.path;
+    const losesFocus=focusedPath && group.some(t=>t.path===focusedPath);
+    if (tabRestore?.running && closing.has(current)) tabRestore.choice++;
     const remaining=state.tabs.filter(t=>!closing.has(t));
+    if (inputIntent && closing.has(inputIntent.tab)) releaseInputIntent(inputIntent,false);
     if (closing.has(current)) {
+      cancelPendingOpen();
       const next=state.tabs.slice(state.tabs.indexOf(current)+1).find(t=>!closing.has(t)) || remaining.at(-1);
       state.activePath=next?.path || '';
     }
     for (const tab of group) {
       recovery?.clear(tab);
-      detachDocument(tab);
+      const pendingIndex=tab.changeTimer!=null;
+      detachDocument(tab,true);
       if (tab.dirty) {
         navigation.removeIf(p=>pathKey(p.path)===pathKey(tab.path));
         if (tab.diskChanged || tab.saveUncertain) {
@@ -1740,18 +2960,36 @@
           global.ZanIntelliSense.removeWorkspaceFile(tab.path);
           indexTransferredFile(tab.path);
         } else indexTab(tab,tab.savedContent);
+      } else if (pendingIndex && !deleted && /\.zan$/i.test(tab.path) &&
+          tab.content===tab.savedContent && global.ZanRelations.sourceOf(tab.path)!==tab.savedContent) {
+        // Undo can clear dirty before the debounced index catches up with the saved text.
+        indexTab(tab,tab.savedContent);
       }
-      if (/\.zan$/i.test(tab.path)) rpcInvoke('wb_lsp_close',{path:tab.path});
       const key=pathKey(tab.path), model=state.modelsByKey[key];
+      tabRestore?.pending.delete(key);
+      if (tabRestore?.running) tabRestore.closed.add(key);
+      if (tabRestore) tabRestore.edited=true;
       disposeEditorModel(model);
       delete state.modelsByKey[key];
     }
     state.tabs=remaining;
+    syncEditorEdits();
     changes?.notify();
-    renderTabs();renderEditorSurface();renderProblemsPanel();
+    renderTabs();
+    if (focus || closing.has(current)) renderEditorSurface();
+    renderProblemsPanel();
     if (closing.has(current)) {
+      const next=getActiveTab();
+      if (next && standaloneTarget(next.path)) syncLspOpen(next,true);
       revealActiveTab();
-      if (remaining.length) markdown.focus();
+      if (focus) {
+        if (remaining.length) markdown.focus();
+        else el('ideLauncher')?.focus({preventScroll:true});
+      }
+    } else if (losesFocus && document.activeElement===document.body) {
+      const row=el('editorTabsBar').querySelector('.editor-tab.active');
+      row?.focus({preventScroll:true});
+      revealActiveTab();
     }
     if (!classMode) renderSymbolsPanel();
     persistWorkspaceState();
@@ -1792,8 +3030,410 @@
   const resolvingDisk=()=>resolution?.revision===workspaceRevision && resolution.writing;
   const hasPendingEdits=()=>state.tabs.some(pendingSave) || !!global.ZanDesigner?.isSaving?.() || resolvingDisk();
 
+  // A tree dialog may wait for a known save, never for an unsaved sibling.
+  function treeFileState(path,directory=false) {
+    const revision=workspaceRevision, key=pathKey(path), saving=[];
+    if (switchingWorkspace || resolvingDisk()) return {revision,blocked:'busy'};
+    if (agentWriting(path,directory)) return {revision,blocked:'agent'};
+    for (const tab of state.tabs) {
+      if (!protectsEdit(tab)) continue;
+      const file=pathKey(tab.path);
+      if (directory ? !file.startsWith(key+'/') : file!==key) continue;
+      if (!tab.saving) return {revision,blocked:'dirty'};
+      saving.push(file);
+    }
+    return {revision,saving};
+  }
+
+  function notifySaveFinished(revision,paths,ok) {
+    if (revision!==workspaceRevision) return;
+    global.dispatchEvent?.(new global.CustomEvent('zan-editor-save-finished',{
+      detail:{revision,paths:paths.map(pathKey),ok}
+    }));
+  }
+
+  // The native window owns one complete set, across root changes. Never send a
+  // trailing clear for a previous root, or use the Agent's own tickets as edits.
+  let wantedEdits=null, registeredEdits=null, sendingEdits=null, editsUnsupported=false, editRetry;
+  const protectsEdit=tab=>pendingSave(tab) || !!tab.editIntent ||
+    tab.saveUncertain || tab.diskChanged || tab.recoveryBase;
+  // A lease belongs to a path. A disk comparison belongs to the particular
+  // buffer and canvas currently editing it, even if the lease never changed.
+  let editReaders=new Map();
+  const pendingEditReads=new Map();
+  function liveEditReader(reader) {
+    const {key,root,revision,tab}=reader;
+    return root===state.workspaceRoot && revision===workspaceRevision && editReaders.get(key)===reader &&
+      (!tab || (state.tabs.includes(tab) && pathKey(relPathFromAny(tab.path))===key && protectsEdit(tab)));
+  }
+  function pendingEditReadKeys() {
+    const keys=new Set();
+    for (const [key,reader] of pendingEditReads) {
+      if (liveEditReader(reader)) keys.add(key);
+      else pendingEditReads.delete(key);
+    }
+    return keys;
+  }
+
+  function retryPendingEditReads(active) {
+    const force=pendingEditReadKeys();
+    if (active) {
+      const key=pathKey(relPathFromAny(active.path));
+      if (pendingEditReads.get(key)?.tab===active) force.delete(key);
+    }
+    if (force.size) checkRegisteredEdits(force);
+  }
+
+  function sameEdits(a,b) {
+    return a?.revision===b.revision && a.root===b.root && a.paths.size===b.paths.size &&
+      [...b.paths.keys()].every(key=>a.paths.has(key));
+  }
+
+  function editStatus(text='') {
+    let status=el('editorStatusEdits');
+    if (!status) {
+      const cursor=el('editorStatusCursor');
+      if (!text || !cursor?.before) return;
+      status=document.createElement('span');
+      status.id='editorStatusEdits';
+      status.role='status';
+      cursor.before(status);
+    }
+    if (status.textContent!==text) status.textContent=text;
+    status.hidden=!text;
+  }
+
+  function syncEditorEdits() {
+    const root=state.workspaceRoot;
+    // Same boundary as the native bridge. In particular a browser using the
+    // loopback HTTP server, a child frame or a WKWebView owns no edit lease.
+    if (!root || global!==global.top || global.location.hostname!=='127.0.0.1' ||
+        typeof global.chrome?.webview?.postMessage!=='function') return;
+    const paths=new Map(), readers=new Map();
+    const add=(name,tab,design)=>{
+      const path=relPathFromAny(name);
+      const key=pathKey(path);
+      if (!paths.has(key)) paths.set(key,path);
+      if (tab || design) readers.set(key,{key,root,revision:workspaceRevision,path:paths.get(key),
+        tab:tab || readers.get(key)?.tab,design});
+    };
+    // Reserve before input, but only compare disk bytes when the editor has
+    // an actual buffer to protect. A cancelled IME must not make it dirty.
+    for (const tab of state.tabs) if (protectsEdit(tab)) add(tab.path,tab.editIntent ? null : tab);
+    const designs=global.ZanDesigner?.getPendingPaths?.(root,(path,doc)=>add(path,null,doc));
+    for (const path of designs || []) add(path);
+    let added=readers.size;
+    for (const [key,prior] of editReaders) {
+      const now=readers.get(key);
+      if (now && prior.revision===workspaceRevision && prior.root===root &&
+          prior.tab===now.tab && prior.design===now.design && prior.path===now.path) {
+        readers.set(key,prior);
+        added--;
+      } else {
+        clearTimeout(prior.timer);
+        editQueue.delete(prior);
+        pendingEditReads.delete(key);
+      }
+    }
+    editReaders=readers;
+    const next={root,revision:workspaceRevision,paths};
+    if (sameEdits(wantedEdits,next)) {
+      if (added && sameEdits(registeredEdits,next)) checkRegisteredEdits();
+      return;
+    }
+    if (!paths.size && !sendingEdits && (!wantedEdits || registeredEdits?.paths.size===0)) {
+      wantedEdits=registeredEdits=null;
+      editStatus();
+      return;
+    }
+    wantedEdits=next;
+    editStatus(paths.size?'跨窗口编辑保护待确认':'正在释放编辑保护');
+    if (!sendingEdits) sendEditorEdits();
+  }
+
+  function sendEditorEdits(retry=false) {
+    clearTimeout(editRetry);
+    const sent=wantedEdits;
+    sendingEdits=registerEditorEdits(sent,retry).finally(()=>{
+      sendingEdits=null;
+      if (!sameEdits(sent,wantedEdits)) return sendEditorEdits();
+    });
+    return sendingEdits;
+  }
+
+  async function registerEditorEdits(sent,retry) {
+    const {root,revision,paths}=sent;
+    let reply;
+    try {
+      reply=await global.zan?.updateEditorEdits?.(root,[...paths.values()]);
+    } catch (error) {
+      reply={error:error?.message || String(error)};
+    }
+    if (revision!==workspaceRevision || root!==state.workspaceRoot) return;
+    if (reply?.unsupported===true || !global.zan?.updateEditorEdits) {
+      if (!editsUnsupported) showDiskWarning({error:'当前窗口未连接原生编辑保护，请在提交前核对未保存的文件'});
+      registeredEdits=null;
+      editsUnsupported=true;
+      if (sameEdits(sent,wantedEdits)) editStatus(paths.size?'跨窗口编辑保护不可用':'');
+      return;
+    }
+    editsUnsupported=false;
+    const conflicts=reply?.conflicts;
+    const registered=reply?.registered===true && Array.isArray(conflicts) &&
+      conflicts.every(p=>typeof p==='string' && paths.has(pathKey(p))) &&
+      (reply.ok===true || conflicts.length>0);
+    const previous=registeredEdits;
+    registeredEdits=registered ? sent : null;
+    if (sameEdits(sent,wantedEdits))
+      editStatus(registered?'':paths.size?'跨窗口编辑保护未确认':'编辑保护释放未确认');
+    if (!registered) {
+      showDiskWarning({error:'无法确认未保存文件的跨窗口保护，请核对后再提交。'+(reply?.error || '请检查原生宿主版本')});
+      // One bounded retry, including a lost final clear. Later focus or a
+      // changed set can repair a longer outage without retrying on each key.
+      if (sameEdits(sent,wantedEdits) && !retry) editRetry=setTimeout(()=>sendEditorEdits(true),1000);
+    } else {
+      if (conflicts.length) showDiskWarning({error:reply.error || 'Agent 正在提交文件，请保留编辑并核对磁盘版本'});
+      // A writer may already have finished between first input and admission.
+      // Recheck additions only, plus overlaps reported for previously held paths.
+      const check=new Set(conflicts.map(pathKey));
+      for (const key of paths.keys()) if (previous?.revision!==revision || !previous.paths.has(key)) check.add(key);
+      for (const key of pendingEditReadKeys()) check.add(key);
+      checkRegisteredEdits(check);
+    }
+  }
+
+  // Serialize reads, not the backoff. A busy file must not hold up its
+  // companion. The original deadline includes file-lane queueing and retries.
+  const editQueue=new Set(), editBackoff=[200,600,1600,4000];
+  let readingEdits=false;
+  function checkRegisteredEdits(force) {
+    if (registeredEdits?.revision!==workspaceRevision || registeredEdits.root!==state.workspaceRoot) return;
+    const deadline=performance.now()+12000;
+    for (const [key,reader] of editReaders) {
+      if (!registeredEdits.paths.has(key) || (reader.deadline && !force?.has(key)) ||
+          reader.checking || reader.external || reader.timer || editQueue.has(reader)) continue;
+      // Only the initial comparison owns the backoff budget. Later user or
+      // task events get one attempt, never another chain of timed retries.
+      reader.attempt=pendingEditReads.get(key)===reader ? editBackoff.length : 0;
+      reader.deadline=deadline;
+      editQueue.add(reader);
+    }
+    if (editQueue.size) drainEditChecks();
+  }
+
+  async function drainEditChecks() {
+    if (readingEdits) return;
+    readingEdits=true;
+    try {
+      for (const reader of editQueue) {
+        editQueue.delete(reader);
+        reader.checking=recheckEditorEdit(reader).catch(()=>{
+          if (liveEditReader(reader)) {
+            pendingEditReads.set(reader.key,reader);
+            if (reader.tab) reader.tab.agentReadPending=true;
+            showDiskWarning({error:`无法核对 ${reader.path}，请保留编辑并检查磁盘版本`});
+          }
+        });
+        try { await reader.checking; }
+        finally { reader.checking=null; }
+      }
+    } finally { readingEdits=false; }
+  }
+
+  function scheduleEditRetry(reader) {
+    const delay=editBackoff[reader.attempt++];
+    if (delay===undefined || performance.now()+delay>=reader.deadline) return false;
+    reader.timer=setTimeout(()=>{
+      reader.timer=null;
+      if (!liveEditReader(reader) || pendingEditReads.get(reader.key)!==reader) return;
+      editQueue.add(reader);
+      drainEditChecks();
+    },delay);
+    return true;
+  }
+
+  async function recheckEditorEdit(reader) {
+    const {key,path,root,tab,design,deadline}=reader;
+    if (!liveEditReader(reader)) return;
+    const busy=()=>tab?.saving || agentWriting(path) || resolvingDisk();
+    const ticket={};
+    let disk;
+    if (!busy()) {
+      if (tab) {
+        // Even an undo before the reply must leave the next activation able
+        // to detect a same-time disk change without keeping the edit lease.
+        tab.agentReadPending=true;
+        tab.diskCheck=ticket;
+      }
+      disk=await readAfterAgentCommit(root,path,deadline);
+      if (!liveEditReader(reader)) return;
+      if (busy() || (tab && tab.diskCheck!==ticket)) disk=null;
+    }
+    const missing=disk?.ok===false && disk.missing===true && fileReplyMatches(disk,path) && !diskBlocked(disk);
+    if (!missing && (!validFileRead(disk,path,true) || (tab?.rawDigest && !disk.rawDigest))) {
+      pendingEditReads.set(key,reader);
+      if (tab) tab.agentReadPending=true;
+      if (disk?.pendingSave || !scheduleEditRetry(reader)) {
+        showDiskWarning({error:disk?.pendingSave ? disk.error : `无法核对 ${path}，请保留编辑，在保存前检查磁盘版本`});
+        if (tab) renderTabs();
+        if (design) global.ZanDesigner.checkPendingDisk(root,path,undefined);
+      }
+      return;
+    }
+    pendingEditReads.delete(key);
+    if (tab) {
+      tab.agentReadPending=false;
+      if (missing || !sameDisk(tab,disk)) {
+        tab.diskChanged=tab.dirty=true;
+        recovery?.edited(tab);
+        changes?.notify();
+        showDiskWarning({error:`磁盘上的 ${path} 已变化，已保留编辑，请在保存前核对`});
+      }
+      renderTabs();
+    }
+    if (design) global.ZanDesigner.checkPendingDisk(root,path,missing ? null : disk);
+  }
+
+  // Agent writes own paths, not editor buffers. Leave typing and undo enabled.
+  const agentCommits=new Map();
+  const pendingDesigns=()=>new Set((global.ZanDesigner?.getPendingPaths?.(state.workspaceRoot) || []).map(p=>pathKey(relPathFromAny(p))));
+  function agentWriting(path,directory=false) {
+    if (!agentCommits.size) return false;
+    const key=pathKey(relPathFromAny(path)).replace(/\/+$/,'');
+    for (const {entries} of agentCommits.values()) {
+      if (entries.has(key)) return true;
+      if (directory) for (const name of entries.keys()) if (name.startsWith(key+'/')) return true;
+    }
+    return false;
+  }
+
+  function prepareAgentCommit(root,paths) {
+    const conflicts=[], fail=error=>({ok:false,conflicts,ticket:null,error});
+    if (switchingWorkspace || !state.workspaceRoot || typeof root!=='string' ||
+        pathKey(root).replace(/\/+$/,'')!==pathKey(state.workspaceRoot).replace(/\/+$/,''))
+      return fail('工程已切换，请刷新后重新选择');
+    if (!Array.isArray(paths)) return fail('无法确认所选文件');
+    const ticket={};
+    if (!paths.length) return {ok:true,conflicts,ticket};
+    const entries=new Map(), tabs=new Map(state.tabs.map(t=>[pathKey(t.path),t])), designs=pendingDesigns();
+    for (const name of paths) {
+      const path=typeof name==='string' && relPathFromAny(name);
+      if (!path || path.trim()!==path || /[:|\0]/.test(path) || path.split('/').some(s=>!s || s==='.' || s==='..'))
+        return fail('请选择当前工程内的有效文件路径');
+      const key=pathKey(path);
+      if (entries.has(key)) continue;
+      const tab=tabs.get(key), model=state.modelsByKey[key];
+      const reason=agentWriting(path) ? 'Agent 正在提交该文件' :
+        resolvingDisk() ? '正在处理未完成的保存' :
+        tab?.saving ? '编辑器正在保存' :
+        tab?.saveUncertain ? '上次保存结果待确认' :
+        tab?.diskChanged || tab?.recoveryBase ? '磁盘冲突待处理' :
+        tab?.dirty || tab?.editIntent ? '编辑器有未保存的修改' :
+        designs.has(key) ? '设计器有未写入或正在保存的修改' : '';
+      if (reason) conflicts.push({path,reason});
+      entries.set(key,{path,tab,model,version:model?.getVersionId()});
+    }
+    if (conflicts.length) return fail(`${conflicts[0].path} ${conflicts[0].reason}，请先处理或取消勾选`);
+    for (const {tab} of entries.values()) if (tab) tab.diskCheck=null;
+    agentCommits.set(ticket,{root:state.workspaceRoot,revision:workspaceRevision,entries});
+    return {ok:true,conflicts,ticket};
+  }
+
+  // Include queue time. Older bridges may ignore cancellation, so never apply
+  // a response from a read that outlived its own deadline or the batch.
+  async function readAfterAgentCommit(root,path,deadline) {
+    const now=performance.now(), end=Math.min(now+5000,deadline);
+    if (end<=now) return null;
+    const controller=new AbortController();
+    let timer;
+    try {
+      const expired=new Promise(resolve=>{
+        timer=setTimeout(()=>{controller.abort();resolve(null);},end-now);
+      });
+      const disk=await Promise.race([expired,
+        rpcInvoke('wb_read_file',{path,withDigest:true,expectedRoot:root},{signal:controller.signal})]);
+      return performance.now()<end ? disk : null;
+    } finally { clearTimeout(timer); }
+  }
+
+  async function finishAgentCommit(ticket,outcome) {
+    const result={updated:[],conflicts:[],deleted:[],skipped:[]};
+    const plan=agentCommits.get(ticket);
+    if (!plan || plan.finishing) return result;
+    plan.finishing=true;
+    const current=()=>plan.revision===workspaceRevision && plan.root===state.workspaceRoot &&
+      !switchingWorkspace && !resolvingDisk();
+    try {
+      const deadline=performance.now()+12000;
+      for (const [key,entry] of plan.entries) {
+        const {path,tab}=entry;
+        // A lost receipt permits a read, never a second write. A reopened or
+        // renamed tab belongs to a different operation even at the same path.
+        const matches=()=>current() && state.tabs.find(t=>pathKey(t.path)===key)===tab &&
+          !tab?.saving && (!tab || (state.modelsByKey[key]===entry.model && !entry.model?.isDisposed()));
+        if ((outcome!=='committed' && outcome!=='unknown') || !matches()) {
+          result.skipped.push(path);
+          continue;
+        }
+        // Closed non-source files have neither a buffer nor a local index to refresh.
+        if (!tab && (outsideProject(path) || !/\.(zan|html?)$/i.test(path))) continue;
+        const disk=await readAfterAgentCommit(plan.root,path,deadline);
+        const missing=disk?.ok===false && disk.missing===true && fileReplyMatches(disk,path) && !diskBlocked(disk);
+        if (!matches()) {
+          result.skipped.push(path);
+          continue;
+        }
+        const edited=tab && (tab.dirty || tab.diskChanged || tab.saveUncertain || entry.model?.getVersionId()!==entry.version);
+        if (!missing && (!validFileRead(disk,path,true) || (tab?.rawDigest && !disk.rawDigest))) {
+          if (tab) tab.agentReadPending=true;
+          if (edited) result.conflicts.push({path,reason:'未能核对磁盘版本，已保留提交期间的编辑'});
+          result.skipped.push(path);
+          continue;
+        }
+        if (tab) tab.agentReadPending=false;
+        if (state.indexing) invalidIndexPaths.add(key);
+        const changed=tab && (missing || !sameDisk(tab,disk));
+        if (edited) {
+          if (missing) {
+            tab.dirty=true;
+            onFileDeleted(path,true);
+          } else if (changed) {
+            tab.diskChanged=tab.dirty=true;
+            syncEditorEdits();
+            recovery?.edited(tab);
+            changes?.notify();
+            renderTabs();
+          }
+          result.conflicts.push({path,reason:missing?'文件已删除，已保留新编辑':'已保留提交期间的编辑，请核对磁盘版本'});
+        } else if (missing) {
+          onFileDeleted(path,true);
+          result.deleted.push(path);
+        } else if (!tab || changed) {
+          if (!tab) indexTab({path,content:disk.content});
+          else applyDiskRead(tab,disk);
+          result.updated.push(path);
+        }
+      }
+      if (current() && (outcome==='committed' || outcome==='unknown')) {
+        for (const key of pendingDesigns()) {
+          const entry=plan.entries.get(key);
+          if (entry && !result.conflicts.some(c=>pathKey(c.path)===key))
+            result.conflicts.push({path:entry.path,reason:'提交期间设计器有新编辑，已保留画布，请核对磁盘版本'});
+        }
+      }
+      return result;
+    } finally {
+      agentCommits.delete(ticket);
+      scheduleModelTrim();
+    }
+  }
+
   async function saveTab(tab, batch) {
     if (!tab) return;
+    if (agentWriting(tab.path)) {
+      global.showToast?.('Agent 正在提交该文件，请稍后再保存');
+      return false;
+    }
     if (resolvingDisk()) {
       global.showToast?.('正在处理保存记录，请稍后再保存');
       return false;
@@ -1807,28 +3447,89 @@
       if (!await tab.saving || !state.tabs.includes(tab) || tab.path!==path || tab.content!==requested) return false;
       if (!tab.dirty) return true;
     }
+    const revision=workspaceRevision;
+    let saved=false;
     tab.diskCheck=null;
     tab.saving=writeTab(tab,false,batch);
+    syncEditorEdits();
     renderTabs();
     changes?.notify();
-    try { return !!await tab.saving && !tab.dirty; }
+    try {
+      saved=!!await tab.saving;
+      return saved && !tab.dirty;
+    }
     finally {
       tab.saving=null;
       if (state.tabs.includes(tab)) {
+        syncEditorEdits();
         recovery?.edited(tab);
         renderTabs();
         changes?.notify();
+        notifySaveFinished(revision,[path],saved && tab.path===path);
       }
     }
   }
 
-  async function writeTab(tab, force, batch, expectedDigest=tab.recoveryBase || tab.digest) {
+  // A BOM is the only difference between the two hashes of a disk snapshot.
+  // A recreated file is new and must not inherit a deleted file's BOM.
+  function savedVersion(reply,{expectedDigest,expectedRaw}) {
+    if (!validByteVersion(reply,!!expectedRaw)) return false;
+    if (!expectedRaw) return true;
+    const bom=expectedRaw!=='missing' && !sameSha(expectedDigest,expectedRaw);
+    return reply.bom===bom;
+  }
+
+  async function utf8Digest(text) {
+    const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+  }
+
+  // Only on a lost receipt. The requested text and inherited encoding must
+  // identify exactly the file we read back, even if the user has typed since.
+  async function matchesSavedFile(disk,content,baseline) {
+    if (disk.content!==content || !savedVersion(disk,baseline)) return false;
+    if (!disk.rawDigest || !global.crypto?.subtle) return true;
+    try {
+      return sameSha(await utf8Digest(content),disk.digest) &&
+        (!disk.bom || sameSha(await utf8Digest('\uFEFF'+content),disk.rawDigest));
+    } catch { return false; }
+  }
+
+  function confirmedConflict(res,disk,readable,{expectedDigest,expectedRaw},path) {
+    if (res?.conflict!==true || !fileReplyMatches(res,path) || diskBlocked(disk)) return false;
+    if (res.missing) {
+      return disk?.ok===false && fileReplyMatches(disk,path) &&
+        (disk.missing===true || (disk.missing===undefined && !disk.error && res.diskDigest==='missing')) &&
+        (!expectedDigest || res.diskDigest==='missing') &&
+        ((!expectedRaw && res.diskRawDigest===undefined) || (res.diskRawDigest==='missing' && res.diskBom===false));
+    }
+    if (!readable || (expectedDigest && disk.digest!==res.diskDigest && !sameSha(disk.digest,res.diskDigest))) return false;
+    if (!expectedRaw && !disk.rawDigest && res.diskRawDigest===undefined) return true;
+    return sameSha(disk.rawDigest,res.diskRawDigest) && disk.bom===res.diskBom;
+  }
+
+  // Both grouped saves and detached single files use wb_lsp_save_batch.
+  // An ordinary error (including an incomplete rollback) proves nothing
+  // about disk state unless the host explicitly confirms rejection.
+  function batchRefusal(reply,files) {
+    const blocked=diskBlocked(reply);
+    if (!blocked && !reply?.conflict && !reply?.saveRejected) return;
+    const conflictPath=reply.conflict===true && files.find(f=>f.path===reply.path)?.path;
+    if (reply.ok!==false || reply.items!==undefined || reply.pending===true ||
+        (reply.conflict && !conflictPath) || (!blocked && !conflictPath && reply.saveRejected!==true))
+      return Object.assign(Error('保存回执不一致，请核对磁盘内容'),{saveUncertain:true});
+    return Object.assign(Error(reply.error || (conflictPath ? `${conflictPath} 已在磁盘上变化` : '暂时无法保存，请核对后重试')),
+      {saveRejected:true,conflictPath});
+  }
+
+  async function writeTab(tab, force, batch, baseline=saveBaseline(tab), recovered=tab.recoveryBase && tab.recoveryPoint) {
+    const {expectedDigest}=baseline;
     const path = tab.path;
     const root=state.workspaceRoot;
     const content = tab.content;
     const deletion=tab.deletion;
     const current=()=>root===state.workspaceRoot && state.tabs.includes(tab) && path===tab.path && deletion===tab.deletion;
-    if (state.lspStatus.warmed && /\.zan$/i.test(path)) await ensureDocument(tab);
+    if (shouldSyncBeforeSave(tab)) await ensureDocument(tab);
     if (!current()) return false;
     // Older hosts have no digest. Keep their batch and task-document preflight.
     if (!expectedDigest && (batch || (!force && /^tasks\.md$/i.test(path)))) {
@@ -1846,12 +3547,42 @@
       }
     }
     if ((batch || force) && tab.content!==content) return false;
-    let res = await rpcInvoke("wb_lsp_save", {
-      path, content, expectedRoot:root, expectedDigest,
-      baseVersion: tab.sync?.text === content ? tab.sync.version : 0,
-      expectedMtime: tab.mtime || 0,
-      force: !!force
-    });
+    // wb_lsp_save implicitly opens an unknown Zan document via DidChange.
+    // The journaled one-file transaction has the same raw conflict contract
+    // and, with editor=false, never notifies the parent language server.
+    const detached=/\.zan$/i.test(path) && outsideProject(path);
+    let res;
+    if (detached) {
+      // A failed listing cannot establish batch capability. A single explicit
+      // save can still request the guarded transaction with a pinned root and
+      // both hashes. Never fall back to an implicit LSP open on failure.
+      const cold=!projectDirs && saveMode==='unknown' && root && !batch &&
+        ((isSha(expectedDigest) && isSha(baseline.expectedRaw)) ||
+         (force && expectedDigest==='missing' && baseline.expectedRaw==='missing'));
+      if ((!cold && saveMode!=='batch') || !expectedDigest) {
+        global.showToast?.('无法确认文件保存基线，请刷新工程文件树后重试','warning');
+        return false;
+      }
+      const files=[{path,content,...baseline}];
+      const reply=await rpcInvoke('wb_lsp_save_batch',{op:'save',editor:false,expectedRoot:root,files});
+      if (!current()) return false;
+      const refusal=batchRefusal(reply,files);
+      if (refusal && !refusal.conflictPath) {
+        if (refusal.saveUncertain) tab.saveUncertain=tab.dirty=true;
+        appendRunOutput(`[保存暂停] ${path}　${refusal.message}`);
+        global.showToast?.(refusal.message,'warning');
+        return false;
+      }
+      res=reply?.ok && !reply.conflict && !diskBlocked(reply) && reply.items?.length===1
+        ? {...reply.items[0],ok:true} : reply;
+    } else {
+      res = await rpcInvoke("wb_lsp_save", {
+        path, content, expectedRoot:root, ...baseline,
+        ...saveDocumentVersion(tab,content,0),
+        expectedMtime: tab.mtime || 0,
+        force: !!force
+      });
+    }
     if (!current()) return false;
     // A rejected write is definitive. Even identical text may be the probe's
     // temporary copy. Never reconcile it as a lost acknowledgement.
@@ -1862,24 +3593,33 @@
     }
     // A dropped reply can mean either side of the atomic replacement. Never
     // replay a write. Reconcile against the requested snapshot, not live text.
-    if (res?.ok!==true || !fileReplyMatches(res,path) || res.data!==undefined ||
+    if (res?.ok!==true || res.conflict || !fileReplyMatches(res,path) || res.data!==undefined ||
+        !savedVersion(res,baseline) ||
         (expectedDigest && (!res.path || typeof res.digest!=='string' || !res.digest))) {
       const disk=await rpcInvoke('wb_read_file',{path,expectedRoot:root,withDigest:true});
       if (!current()) return false;
-      const readable=validFileRead(disk,path,!!expectedDigest);
-      if (readable && disk.content===content) {
+      const readable=validFileRead(disk,path,!!expectedDigest) && (!baseline.expectedRaw || !!disk.rawDigest);
+      const matched=readable && !(res?.conflict && (force || baseline.expectedRaw)) &&
+        await matchesSavedFile(disk,content,baseline);
+      if (!current()) return false;
+      if (matched) {
+        if (detached) {
+          const check=await rpcInvoke('wb_lsp_save_batch',{op:'inspect',expectedRoot:root});
+          if (!current()) return false;
+          if (!check?.ok || diskBlocked(check) || check.pending!==false) {
+            tab.saveUncertain=tab.dirty=true;
+            global.showToast?.(check?.error || '请按 Ctrl+Q 处理未完成的保存','warning');
+            return false;
+          }
+        }
         res=disk;
       } else {
         if (!readable) {
           tab.saveUncertain=tab.dirty=true;
-        } else if (disk.content!==tab.savedContent) {
+        } else if (!sameDisk(tab,disk)) {
           tab.diskChanged=tab.dirty=true;
         }
-        const confirmedDisk=res?.missing ? disk?.ok===false && fileReplyMatches(disk,path) &&
-          (disk.missing===true || (disk.missing===undefined && !disk.error && res.diskDigest==='missing')) :
-          readable && (!expectedDigest || disk.digest===res?.diskDigest);
-        if (diskBlocked(disk) || !confirmedDisk || res?.conflict!==true || !fileReplyMatches(res,path) ||
-            (expectedDigest && (typeof res.diskDigest!=='string' || !res.diskDigest || res.missing && res.diskDigest!=='missing'))) {
+        if (!confirmedConflict(res,disk,readable,baseline,path)) {
           const reason=diskBlocked(disk) ? disk.error : res?.conflict ? '磁盘文件再次变化或无法核对，请重新检查' :
             !readable ? '未能确认磁盘内容，请检查文件后重新保存' : res?.error || '磁盘内容与保存请求不一致';
           appendRunOutput(`[保存失败] ${path}: ${reason}`);
@@ -1899,18 +3639,28 @@
       if (getActiveTab()!==tab || tab.content!==content) return false;
       const question=res.missing ? `「${tab.name}」已被删除，确定用编辑器内容重新创建吗？` :
         `磁盘上的「${tab.name}」已被外部修改，确定用当前编辑器内容覆盖磁盘文件吗？`;
-      if (global.confirm?.(question) && current() && getActiveTab()===tab && tab.content===content) return writeTab(tab,true,false,res.diskDigest);
+      if (global.confirm?.(question) && current() && getActiveTab()===tab && tab.content===content) {
+        const confirmed={expectedDigest:res.diskDigest};
+        if (res.diskRawDigest) confirmed.expectedRaw=res.diskRawDigest;
+        return writeTab(tab,true,false,confirmed,recovered);
+      }
       return;
     }
-    return acceptSave(tab,path,content,res,batch);
+    return acceptSave(tab,path,content,res,batch,recovered,force);
   }
 
-  function acceptSave(tab,path,content,res,batch) {
+  function acceptSave(tab,path,content,res,batch,recovered,force=false) {
+    // Saving a version before the restore does not approve the redo branch.
+    // Redo can also reactivate that branch while the receipt is in flight.
+    const unchanged=tab.recoveryPoint && !force && content===tab.savedContent &&
+      sameSha(tab.digest,res.digest) && (!tab.rawDigest || sameSha(tab.rawDigest,res.rawDigest));
     tab.savedContent = content;
-    tab.recoveryBase=null;
-    tab.digest = res.digest;
-    tab.saveUncertain = tab.diskChanged = false;
-    tab.dirty = tab.content !== content;
+    if (!tab.recoveryPoint || (tab.recoveryPoint===recovered && !unchanged))
+      tab.recoveryPoint=tab.recoveryBase=tab.recoveryRawBase=null;
+    rememberDisk(tab,res);
+    tab.saveUncertain=false;
+    tab.diskChanged=!!tab.recoveryBase;
+    tab.dirty=tab.diskChanged || tab.content!==content;
     if (res.mtime) tab.mtime = res.mtime;
     if (/^tasks\.md$/i.test(path)) global.dispatchEvent(new Event('zan-tasks-saved'));
     else if (/^(src|tests|web)\//i.test(path)) global.dispatchEvent(new CustomEvent('zan-delivery-saved',{detail:path}));
@@ -1920,75 +3670,107 @@
     }
     if (!batch) global.showToast?.(tab.dirty ? `${tab.name} 仍有新修改未保存` : "✓ 已保存 " + tab.name);
     indexTab(tab);
-    if (tab === getActiveTab()) refreshSymbols(tab);
+    if (tab === getActiveTab() && !outsideProject(tab.path)) refreshSymbols(tab);
     return true;
   }
 
-  let savingAll = false, batchSupported = false;
+  // Unknown until this workspace supplies a listing. Only a successful
+  // unscoped, standalone editor listing uses the old per-file save path.
+  let savingAll = false, saveMode = 'unknown';
+  const needsSaveGroup=entries=>entries.length>1 && saveMode!=='standalone';
   async function commitFiles(root,files,editor=false) {
     if (resolvingDisk()) throw Error('正在处理保存记录，请稍后再保存');
-    if (!batchSupported || root!==state.workspaceRoot) throw Error('工程已切换或当前版本不支持关联保存');
+    if (files.some(f=>agentWriting(f.path))) throw Error('Agent 正在提交关联文件，请稍后再保存');
+    if (saveMode!=='batch' || root!==state.workspaceRoot) throw Error('工程已切换或当前版本不支持关联保存');
     const revision=workspaceRevision;
     const reply=await rpcInvoke('wb_lsp_save_batch',{op:'save',expectedRoot:root,files,editor});
     if (root!==state.workspaceRoot || revision!==workspaceRevision) throw Error('工程已切换，请核对原工程');
-    if (diskBlocked(reply)) throw Error(reply.error);
+    const refusal=batchRefusal(reply,files);
+    if (refusal) throw refusal;
     if (reply?.ok===true && Array.isArray(reply.items) && reply.items.length===files.length &&
-        files.every(({path},i)=>reply.items[i]?.path===path && /^[a-f0-9]{64}$/i.test(reply.items[i].digest))) return reply.items;
+        files.every((file,i)=>reply.items[i]?.path===file.path && isSha(reply.items[i].digest) &&
+          savedVersion(reply.items[i],file))) return reply.items;
     // A transport failure is not evidence that the write failed. Do not retry.
+    const uncertain=message=>Object.assign(Error(message),{saveUncertain:true});
     const rows=[];
-    for (const {path,content} of files) {
+    for (const file of files) {
+      const {path,content}=file;
       const disk=await rpcInvoke('wb_read_file',{path,expectedRoot:root,withDigest:true});
-      if (diskBlocked(disk)) throw Error(disk.error);
-      if (root!==state.workspaceRoot || revision!==workspaceRevision || !validFileRead(disk,path,true) || disk.content!==content)
-        throw Error(reply?.error || `无法确认 ${path} 的保存结果，请核对磁盘内容`);
+      if (diskBlocked(disk)) throw uncertain(disk.error);
+      if (!validFileRead(disk,path,true) || !await matchesSavedFile(disk,content,file) ||
+          root!==state.workspaceRoot || revision!==workspaceRevision)
+        throw uncertain(reply?.error || `无法确认 ${path} 的保存结果，请核对磁盘内容`);
       rows.push(disk);
     }
     const check=await rpcInvoke('wb_lsp_save_batch',{op:'inspect',expectedRoot:root});
     if (root!==state.workspaceRoot || revision!==workspaceRevision) throw Error('工程已切换，请核对原工程');
-    if (!check?.ok || diskBlocked(check) || check.pending!==false) throw Error(check?.error || '请按 Ctrl+Q 处理未完成的保存');
+    if (!check?.ok || diskBlocked(check) || check.pending!==false) throw uncertain(check?.error || '请按 Ctrl+Q 处理未完成的保存');
     return rows;
   }
 
-  async function saveGroup(entries) {
-    const root=state.workspaceRoot;
-    const valid=()=>root===state.workspaceRoot && !switchingWorkspace && !resolvingDisk() && !global.ZanDesigner?.isSaving?.() &&
-      entries.every(({tab,path,content})=>state.tabs.includes(tab) && tab.path===path && tab.content===content);
-    if (!valid() || entries.some(({tab})=>tab.saving)) {
+  async function saveGroup(entries,report) {
+    if (saveMode!=='batch') {
+      const message='尚未确认工程的关联保存能力，未写入任何文件。请刷新文件树后再试。';
+      appendRunOutput(message);
+      global.showToast?.(message,'warning');
+      return false;
+    }
+    const root=state.workspaceRoot, revision=workspaceRevision;
+    const current=()=>root===state.workspaceRoot && revision===workspaceRevision;
+    const snapshots=entries.map(({tab})=>({deletion:tab.deletion,recovered:tab.recoveryBase && tab.recoveryPoint}));
+    const valid=()=>current() && !switchingWorkspace && !resolvingDisk() && !global.ZanDesigner?.isSaving?.() &&
+      entries.every(({tab,path,content},i)=>state.tabs.includes(tab) && tab.path===path && tab.content===content &&
+        tab.deletion===snapshots[i].deletion);
+    if (!valid() || entries.some(({tab})=>tab.saving || agentWriting(tab.path))) {
       global.showToast?.('有文件正在保存或已变化，请核对后再保存');
       return false;
     }
     const run=async()=>{
+      let submitted=false;
       try {
-        if (state.lspStatus.warmed) for (const {tab,path} of entries) {
-          if (/\.zan$/i.test(path)) await ensureDocument(tab);
+        for (const {tab} of entries) {
+          if (shouldSyncBeforeSave(tab)) await ensureDocument(tab);
         }
-        if (!valid()) throw Error('保存前编辑内容已变化，请重新保存');
-        const files=entries.map(({tab,path,content})=>({path,content,expectedDigest:tab.recoveryBase||tab.digest,
-          baseVersion:tab.sync?.text===content ? tab.sync.version : -1}));
+        if (!valid() || entries.some(({tab},i)=>(tab.recoveryBase && tab.recoveryPoint)!==snapshots[i].recovered))
+          throw Error('保存前编辑内容已变化，请重新保存');
+        const files=entries.map(({tab,path,content})=>({path,content,...saveBaseline(tab),
+          ...saveDocumentVersion(tab,content,-1)}));
+        submitted=true;
         const rows=await commitFiles(root,files,true);
-        if (root!==state.workspaceRoot) return false;
+        if (!current()) return false;
         for (const [i,{tab,path,content}] of entries.entries()) {
-          if (state.tabs.includes(tab) && tab.path===path) acceptSave(tab,path,content,rows[i],true);
+          if (state.tabs.includes(tab) && tab.path===path && tab.deletion===snapshots[i].deletion)
+            acceptSave(tab,path,content,rows[i],true,snapshots[i].recovered);
         }
         return true;
       } catch (error) {
+        if (!current()) return false;
         appendRunOutput(`[关联保存失败] ${error.message}`);
         global.showToast?.(error.message,'error');
-        if (root===state.workspaceRoot) for (const {tab,path} of entries) {
-          if (state.tabs.includes(tab) && tab.path===path) tab.saveUncertain=tab.dirty=true;
+        // A native conflict rejects the whole transaction. Only an unknown
+        // outcome requires keeping every path protected, even after undo.
+        for (const {tab,path} of entries) {
+          if (!state.tabs.includes(tab) || tab.path!==path) continue;
+          if (path===error.conflictPath) tab.diskChanged=tab.dirty=true;
+          else if (submitted && !error.saveRejected) tab.saveUncertain=tab.dirty=true;
         }
+        report?.(error.conflictPath ? `${error.conflictPath} 已在磁盘上变化，本组未保存。请取消后核对并单独保存。` : error.message);
         return false;
       }
     };
     const job=Promise.resolve().then(run);
+    let saved=false;
     for (const {tab} of entries) {tab.diskCheck=null;tab.saving=job;}
+    syncEditorEdits();
     renderTabs();changes?.notify();
     try {
-      if (!await job) return false;
+      saved=await job;
+      if (!saved) return false;
       if (valid() && entries.every(({tab})=>!tab.dirty)) return true;
       const changed=entries.filter(({tab})=>tab.dirty).map(({path})=>path);
       appendRunOutput(`[仍有新编辑] ${changed.join('、')}`);
       global.showToast?.('已保存提交时的内容，后续编辑仍未保存','warning');
+      report?.('已保存提交时的内容，仍有新编辑或文件状态已变化。请取消后核对。');
       return false;
     }
     finally {
@@ -1996,7 +3778,9 @@
         if (tab.saving===job) tab.saving=null;
         if (state.tabs.includes(tab)) recovery?.edited(tab);
       }
+      syncEditorEdits();
       renderTabs();changes?.notify();queueProjectCheck();
+      notifySaveFinished(revision,entries.map(e=>e.path),saved);
     }
   }
 
@@ -2045,20 +3829,25 @@
       const keep=op==='keep';
       const paths=new Set(plan.items.map(f=>pathKey(f.path)));
       const related=()=>state.tabs.filter(t=>paths.has(pathKey(t.path)));
-      const busy=()=>savingAll || global.ZanDesigner?.isSaving?.() || related().some(t=>t.saving);
+      const relatedDesigns=()=>[...pendingDesigns()].filter(key=>paths.has(key));
+      const busy=()=>savingAll || global.ZanDesigner?.isSaving?.() || related().some(t=>t.saving) ||
+        plan.items.some(f=>agentWriting(f.path));
       const unsettled=()=>related().some(t=>t.dirty || t.diskChanged || t.saveUncertain);
       if (op==='inspect' || (!keep && conflict)) {
         switchBottomTab('output');
         return global.showToast?.(conflict?'有外部修改，请核对输出和磁盘文件后再决定是否保留':'完整清单见输出。按 Ctrl+Q 选择还原或保留。',conflict?'warning':'info');
       }
       if (busy()) return warn('文件正在保存，请稍后重新核对');
+      if (!keep && relatedDesigns().length) return warn('设计器有相关文件尚未写入，请先核对并处理画布，再还原');
       if (!keep && unsettled()) return warn('相关文件有未保存的编辑或冲突，请先备份并处理编辑，再还原');
       const question=keep?'保留当前磁盘版本并永久清除这组备份？此后无法用此记录还原。':
         '将整组文件还原至操作前？已写入的内容将被撤销，成功后将清除备份。';
       const message=[heading,root,risk,question,keep && unsettled() && '未保存的编辑将留在编辑器中，不会写入磁盘。',
+        keep && relatedDesigns().length>0 && '设计器画布将保留，未保存的修改不会写入磁盘，请先核对关联文件。',
         '请先关闭其他正在编辑本工程的窗口。',...lines.slice(0,12),
         lines.length>12 && '其余文件见输出。可取消后先核对完整清单。'].filter(Boolean).join('\n');
       if (!global.confirm?.(message) || !current()) return;
+      if (!keep && relatedDesigns().length) return warn('确认期间设计器有新编辑，未还原，请先核对画布');
       if (busy() || (!keep && unsettled())) return warn('文件状态已变化，请重新核对');
       ticket.writing=true;
       for (const tab of related()) tab.diskCheck=null;
@@ -2070,7 +3859,10 @@
       // keeps its old digest, so saving still requires a fresh conflict check.
       el('btnRefreshFiles')?.click();
       await checkExternalChanges(related().map(t=>t.path));
-      if (current()) global.showToast?.(keep?'已保留磁盘版本并清除保存记录':'已还原这组文件');
+      if (!current()) return;
+      const designs=relatedDesigns();
+      if (designs.length) checkRegisteredEdits(new Set(designs));
+      global.showToast?.(keep?'已保留磁盘版本并清除保存记录':'已还原这组文件');
     } finally {
       if (ticket===resolution) resolution=null;
     }
@@ -2086,7 +3878,7 @@
     savingAll = true;
     const root = state.workspaceRoot;
     try {
-      if (batchSupported && pending.length>1) {
+      if (needsSaveGroup(pending)) {
         if (!await saveGroup(pending)) return false;
         if (hasPendingEdits()) {
           global.showToast?.('保存期间出现新编辑，请再次保存','warning');
@@ -2155,31 +3947,194 @@
   }
 
   // --- LSP Sync & Intelligence ---
-  function detachDocument(tab) {
-    clearTimeout(tab.changeTimer);
-    tab.changeTimer = null;
-    if (tab.sync) tab.sync.closed = true;
+  // A caller's model version does not change when another tab edits its return type.
+  const completionEdits = new Set();
+  let completionRevision = 0;
+
+  // The host owns the target layout. A workspace without a usable src/ has
+  // just one foreground slot, even when the preferred file is under src/.
+  function standaloneTarget(path) {
+    const st=state.lspStatus;
+    return st.targetIsolation===true && (!st.mainTarget || !pathKey(path).startsWith(st.mainTarget));
+  }
+
+  function sameTarget(path,other) {
+    return !state.lspStatus.targetIsolation || pathKey(path)===pathKey(other) ||
+      (!standaloneTarget(path) && !standaloneTarget(other));
+  }
+
+  function readableLocation(origin,path) {
+    return !!path && (!origin || sameTarget(origin,path) || /\.html?$/i.test(path) ||
+      !!global.ZanIntelliSense.sdkFile(fullPathForRel(path)));
+  }
+
+  // Without a main src/ the server sees one file, but the project index
+  // still binds ordinary types across files. Only use this for edges already
+  // resolved by ZanRelations, which checks partial membership at binding time.
+  // RPC locations, name-only fallbacks and edits must keep their own fences.
+  function localNavigation(origin,path) {
+    return state.lspStatus.mainTarget==='' && !!projectDirs &&
+      !outsideProject(origin) && !outsideProject(path) &&
+      global.ZanRelations.sourceOf(origin)!==undefined && global.ZanRelations.sourceOf(path)!==undefined;
+  }
+
+  // A library edge is safe to show across standalone files only when the
+  // relation graph resolved that exact site to the selected library symbol.
+  // This keeps sibling projects and name-only RPC locations outside the view.
+  function libraryNavigation(origin,path,data) {
+    if (!data?.library || !localNavigation(origin,path)) return false;
+    return [...(data.incoming || []), ...(data.memberRefs || []),
+      ...(data.callbackRefs || [])].some(edge =>
+        pathKey(edge.site?.path) === pathKey(path));
+  }
+
+  function canSync(tab) {
+    return state.lspStatus.warmed && !outsideProject(tab.path) &&
+      (!standaloneTarget(tab.path) || getActiveTab()===tab);
+  }
+
+  // Polls and native pushes can cross a restart, or arrive in reverse order.
+  // The counter survives closing the last standalone tab and reloading the page.
+  function acceptLspStatus(st) {
+    const old=state.lspStatus;
+    if (!st || typeof st.warmed!=='boolean' || (state.workspaceRoot && st.workspaceRoot &&
+        pathKey(st.workspaceRoot)!==pathKey(state.workspaceRoot))) return false;
+    if (old.targetIsolation && !st.targetIsolation) return false;
+    if (st.targetIsolation) {
+      if (!st.workspaceRoot || !Number.isInteger(st.lspSession) || st.lspSession<=0 ||
+          !Number.isInteger(st.targetSeq) || st.targetSeq<0 || !['src/',''].includes(st.mainTarget) ||
+          st.lspSession<old.lspSession) return false;
+      if (st.lspSession===old.lspSession) {
+        if (old.warmed && st.warming) return false;
+        st={...st,targetSeq:Math.max(st.targetSeq,old.targetSeq)};
+      }
+    }
+    const restart=st.lspSession!==old.lspSession || st.mainTarget!==old.mainTarget;
+    state.lspStatus={...st};
+    renderLspStatus();
+    if (restart || old.warmed!==st.warmed) {
+      for (const tab of state.tabs) {
+        if (!/\.zan$/i.test(tab.path)) continue;
+        resetDocument(tab);
+        if (canSync(tab)) syncLspOpen(tab,true);
+      }
+    } else if (st.targetSeq>old.targetSeq) {
+      const tab=getActiveTab();
+      if (tab?.sync?.target?.targetSeq && tab.sync.target.targetSeq<st.targetSeq) resetDocument(tab);
+    }
+    return true;
+  }
+
+  // Retiring a transport must not discard the pending local index update,
+  // Monaco model, undo stack or unsaved text.
+  function resetDocument(tab,expired=false) {
+    completionRevision++;
+    tab.sync?.close();
     invalidateDiagnostics(tab);
     tab.diagPending = false;
-    tab.sync = null;
+    // Retain a rejected lease as a fence until explicit reactivation.
+    if (!expired) tab.sync = null;
     tab.completion = null;
+    tab.symbols=tab.symbolText=null;
+  }
+
+  function releaseDocument(tab) {
+    const sync=tab.sync;
+    if (sync?.target) {
+      sync.close(true);
+    } else if (!state.lspStatus.targetIsolation && (sync || !outsideProject(tab.path)) && /\.zan$/i.test(tab.path)) {
+      rpcInvoke('wb_lsp_close',{path:tab.path});
+    }
+    resetDocument(tab);
+  }
+
+  function detachDocument(tab,notify=false) {
+    completionEdits.delete(tab);
+    clearTimeout(tab.changeTimer);
+    tab.changeTimer=null;
+    if (notify) releaseDocument(tab);
+    else resetDocument(tab);
+  }
+
+  function shouldSyncBeforeSave(tab) {
+    // A cold standalone service may take several retries. Save the pinned
+    // disk snapshot without waiting for a language-service slot.
+    return state.lspStatus.warmed && /\.zan$/i.test(tab.path) &&
+      (!state.lspStatus.targetIsolation || (tab.sync?.openVersion && !tab.sync.closed));
+  }
+
+  function saveDocumentVersion(tab,content,missing) {
+    const sync=tab.sync, st=state.lspStatus;
+    const baseVersion=sync && !sync.closed && sync.text===content ? sync.version : missing;
+    if (!st.targetIsolation || !/\.zan$/i.test(tab.path)) return {baseVersion};
+    // An evicted document may still be saved. No matching version means the
+    // host writes disk only, without opening or updating a language server.
+    return {baseVersion,lspSession:st.lspSession,targetSeq:sync?.target?.targetSeq ?? 0,
+      ...(baseVersion>0 && {openVersion:sync.openVersion})};
   }
 
   function indexTab(tab, content = tab.content) {
+    if (outsideProject(tab.path)) return;
     if (/\.(zan|html?)$/i.test(tab.path)) global.ZanIntelliSense?.indexWorkspaceFile(tab.path, content);
     if (!state.indexing) packageWatcher?.changed();
     if (tab === getActiveTab() && content === tab.content) syncNavigation();
   }
 
-  function documentSync(tab) {
-    if (!state.tabs.includes(tab) || !state.lspStatus.warmed) return null;
-    return tab.sync ||= new global.ZanDocumentSync(tab.path, rpcInvoke);
+  function documentSync(tab,activate=false) {
+    if (!state.tabs.includes(tab) || !canSync(tab)) return null;
+    if (tab.sync && !tab.sync.closed) return tab.sync;
+    const st=state.lspStatus, single=standaloneTarget(tab.path);
+    if ((single || tab.sync?.closed) && !activate) return null;
+    const target=st.targetIsolation ? {expectedRoot:state.workspaceRoot,lspSession:st.lspSession,
+      targetSeq:single ? ++st.targetSeq : 0} : null;
+    const sync=tab.sync=new global.ZanDocumentSync(tab.path,rpcInvoke,target);
+    sync.onExpired=()=>{ if (tab.sync===sync) resetDocument(tab,true); };
+    if (target && !single && tab.dirty) completionEdits.add(tab);
+    return sync;
   }
 
   async function ensureDocument(tab) {
     const sync = documentSync(tab);
-    return !!sync && await sync.ensure(tab.content, state.lspStatus.incrementalSync) &&
+    const ready = !!sync && await sync.ensure(tab.content, state.lspStatus.incrementalSync) &&
       tab.sync === sync && tab.content === sync.text;
+    if (ready && completionEdits.has(tab) && global.ZanRelations.sourceOf(tab.path) === tab.content) {
+      completionEdits.delete(tab);
+    }
+    return ready;
+  }
+
+  // Readers share pending didChange writes with the normal debounce. A
+  // timeout abandons only this reader, never a write or its diagnostics.
+  async function queryWithDependencies(method, tab, params, current) {
+    let timer, expired = false;
+    const sync=tab.sync;
+    const reader = { get isCancellationRequested() {
+      return expired || !current() || (sync && sync!==tab.sync);
+    } };
+    async function read() {
+      for (const other of completionEdits) {
+        if (other===tab || !sameTarget(tab.path,other.path)) continue;
+        if (reader.isCancellationRequested || !await ensureDocument(other)) return null;
+      }
+      return queryDocument(method, params, reader);
+    }
+    try {
+      return await Promise.race([read(), new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), 1500);
+      })]);
+    } finally {
+      expired = true;
+      clearTimeout(timer);
+    }
+  }
+
+  function querySymbol(method,params,token) {
+    const tab=state.tabs.find(t=>t.path===params.path);
+    if (!tab || !state.lspStatus.targetIsolation) return queryDocument(method,params,token);
+    const revision=completionRevision, model=state.modelsByKey[pathKey(tab.path)], version=model?.getVersionId();
+    return queryWithDependencies(method,tab,params,()=>!token?.isCancellationRequested &&
+      state.tabs.includes(tab) && revision===completionRevision &&
+      state.modelsByKey[pathKey(tab.path)]===model && model?.getVersionId()===version);
   }
 
   // The text alone cannot distinguish an edit followed by undo. Guard the
@@ -2190,9 +4145,9 @@
     const sync = documentSync(tab);
     if (!sync) return null;
     const content = tab.content, model = state.modelsByKey[pathKey(tab.path)], version = model?.getVersionId();
-    const current = () => tab.sync === sync && !sync.closed && state.lspStatus.warmed &&
+    const current = () => tab.sync === sync && !sync.closed && canSync(tab) &&
       tab.content === content && !token?.isCancellationRequested &&
-      (!model || (!model.isDisposed() && model.getVersionId() === version));
+      state.modelsByKey[pathKey(tab.path)]===model && (!model || (!model.isDisposed() && model.getVersionId() === version));
     const revision = sync.revision;
     const result = await sync.query(method, params, content, state.lspStatus.incrementalSync, current);
     if (current() && sync.revision !== revision && tab.diagPending && tab.diagRequest?.version !== sync.version && !tab.changeTimer) {
@@ -2201,14 +4156,17 @@
     return current() ? result : null;
   }
 
-  async function syncLspOpen(tab) {
-    if (!tab || !tab.path.toLowerCase().endsWith(".zan")) return;
-    if (!tab.sync && state.lspStatus.warmed) invalidateDiagnostics(tab);
+  async function syncLspOpen(tab,activate=false) {
+    if (!tab || !tab.path.toLowerCase().endsWith(".zan") || !canSync(tab)) return;
+    const previous=tab.sync;
+    const sync=documentSync(tab,activate);
+    if (!sync) return;
+    if (sync!==previous) invalidateDiagnostics(tab);
     const content = tab.content;
     if (await ensureDocument(tab)) {
       refreshSymbols(tab);
       fetchAndApplyDiags(tab);
-    } else if (tab.content === content) diagnosticsUnavailable(tab);
+    } else if (tab.sync===sync && tab.content === content) diagnosticsUnavailable(tab);
   }
 
   function diagnosticsUnavailable(tab) {
@@ -2238,7 +4196,7 @@
     tab.diagUnavailable = false;
     if (!/\.zan$/i.test(tab.path)) return;
     const key = pathKey(tab.path), hadResults = !!state.diagnosticsByPath[key];
-    const pending = state.lspStatus.warmed && !tab.sync?.closed;
+    const pending = canSync(tab) && !tab.sync?.closed;
     const hadNotes=!!tab.localNotes;
     if (hadResults || hadNotes) {
       tab.localNotes=null;
@@ -2253,7 +4211,8 @@
   }
 
   function receiveDiagnostics(tab, packet) {
-    if (!tab || !state.tabs.includes(tab) || !global.ZanDiagnostics.accepts(tab.sync, tab.content, packet, tab.diagSequence)) return false;
+    if (!tab || !state.tabs.includes(tab) || !canSync(tab) || !tab.sync?.matches(packet) ||
+        !global.ZanDiagnostics.accepts(tab.sync, tab.content, packet, tab.diagSequence)) return false;
     clearTimeout(tab.diagTimer);
     tab.diagRequest = null;
     tab.diagPending = false;
@@ -2280,8 +4239,9 @@
     const waits = [100, 200, 400, 800, 1500, 3000, 5000];
     async function read(attempt) {
       if (tab.diagRequest !== request) return;
-      const packet = await rpcInvoke('wb_lsp_diagnostics', { path: tab.path });
+      const packet = await rpcInvoke('wb_lsp_diagnostics', { path: tab.path, ...sync.target,documentVersion:version });
       if (tab.diagRequest !== request || sync !== tab.sync || version !== sync.version || tab.content !== sync.text) return;
+      if (sync.expired(packet)) return diagnosticsUnavailable(tab);
       if (packet?.ok && receiveDiagnostics(tab, packet)) return;
       if (packet?.pending && attempt < waits.length) {
         tab.diagTimer = setTimeout(() => read(attempt + 1), waits[attempt]);
@@ -2291,17 +4251,47 @@
   }
 
 
+  function refreshCompletion(tab, request) {
+    const editor = state.editor;
+    if (tab.completion !== request || request.token.isCancellationRequested || switchingWorkspace ||
+        editor?.getModel() !== request.model || request.model.isDisposed() ||
+        request.model.getVersionId() !== request.version || !editor.getPosition()?.equals(request.position) ||
+        !editor.hasTextFocus()) return;
+    const widget = el("monacoEditorContainer")?.querySelector(".suggest-widget");
+    if (widget?.offsetHeight && getComputedStyle(widget).visibility !== "hidden") {
+      // The public action is disabled while the suggest widget is already open.
+      editor.getContribution("editor.contrib.suggestController")?.triggerSuggest?.(undefined, true);
+    }
+  }
+
   function scheduleLspChange(tab) {
     clearTimeout(tab.changeTimer);
     tab.completion = null;
+    if (outsideProject(tab.path)) return;
+    if (/\.zan$/i.test(tab.path)) {
+      if (tab.sync?.target?.targetSeq && !tab.sync.openVersion && !tab.sync.closed) tab.sync.latest=tab.content;
+      completionEdits.add(tab);
+      const revision = ++completionRevision;
+      if (pathKey(tab.path) !== pathKey(state.activePath)) {
+        const caller = getActiveTab(), request = caller?.completion;
+        if (request) queueMicrotask(() => {
+          if (revision === completionRevision) refreshCompletion(caller, request);
+        });
+      }
+    }
     tab.changeTimer = setTimeout(async () => {
       tab.changeTimer = null;
       if (!state.tabs.includes(tab)) return;
       indexTab(tab);
       if (!/\.zan$/i.test(tab.path)) return;
+      if (standaloneTarget(tab.path) && getActiveTab()!==tab) {
+        completionEdits.delete(tab);
+        return;
+      }
       const content = tab.content;
+      const sync=documentSync(tab);
       if (!await ensureDocument(tab)) {
-        if (tab.content === content) diagnosticsUnavailable(tab);
+        if (tab.sync===sync && tab.content === content) diagnosticsUnavailable(tab);
         return;
       }
       if (tab === getActiveTab()) refreshSymbols(tab);
@@ -2352,7 +4342,8 @@
     flushPendingIndexEdits();
     for (const tab of state.tabs.slice()) {
       if (!valid()) return;
-      if (/\.zan$/i.test(tab.path) && !await ensureDocument(tab)) throw new Error(`无法同步 ${tab.path}`);
+      if (/\.zan$/i.test(tab.path) && !outsideProject(tab.path) && sameTarget(params.path,tab.path) &&
+          !await ensureDocument(tab)) throw new Error(`无法同步 ${tab.path}`);
     }
     if (!valid()) return;
     const ready = await queryDocument('wb_lsp_prepare_rename', params);
@@ -2369,7 +4360,8 @@
     const files = [], seen = new Set();
     for (const entry of result.files) {
       const path = relPathFromAny(entry.path || entry.fullPath), key = pathKey(path);
-      if (!/\.zan$/i.test(path) || path.includes(':') || path.split('/').some(s => !s || s === '..' || s === '.') ||
+      if (!sameTarget(params.path,path)) throw new Error('重命名结果涉及其他编译目标，已停止修改');
+      if (outsideProject(path) || !/\.zan$/i.test(path) || path.includes(':') || path.split('/').some(s => !s || s === '..' || s === '.') ||
           seen.has(key) || (entry.fullPath && pathKey(relPathFromAny(entry.fullPath)) !== key)) {
         throw new Error('重命名结果含有重复或工程外的文件');
       }
@@ -2389,7 +4381,7 @@
     const files=[];
     for(const plan of plans){
       const {path,source}=plan;
-      if(!/\.zan$/i.test(path) || path.includes(':') || normPath(path).split('/').some(s=>!s || s==='..' || s==='.')) throw Error('仅可修改工程内的 Zan 文件');
+      if(outsideProject(path) || !/\.zan$/i.test(path) || path.includes(':') || normPath(path).split('/').some(s=>!s || s==='..' || s==='.')) throw Error('仅可修改工程内的 Zan 文件');
       const tab=state.tabs.find(t=>pathKey(t.path)===pathKey(path));
       if((tab?.content ?? global.ZanRelations.sourceOf(path))!==source) throw Error(`${path} 已变化，请重新预览`);
       const disk=await readRenameFile(path,tab?.savedContent ?? source);
@@ -2401,6 +4393,7 @@
 
   function commitRename(files) {
     if (switchingWorkspace) throw Error('正在切换工程，已停止修改');
+    if (files.some(file=>outsideProject(file.path))) throw Error('工程范围已变化，请重新预览');
     // The bundled standalone Monaco uses one undo stack per resource. Its
     // UndoRedoGroup joins the versioned edits across these stacks.
     const Group = global.require('vs/platform/undoRedo/common/undoRedo').UndoRedoGroup;
@@ -2436,7 +4429,7 @@
     const editor = state.editor, model = editor.getModel(), tab = getActiveTab();
     const dialog = el('extractDialog'), form = el('extractForm'), input = el('extractName');
     const preview = el('extractPreview'), apply = el('extractApply'), message = el('extractMessage');
-    if (!model || !tab || dialog.open) return;
+    if (!model || !tab || dialog.open || !requireProject(tab.path)) return;
     // A native close event is queued. Finish the previous session before
     // installing new handlers if the dialog is reopened in the same frame.
     dialog.onclose?.();
@@ -2448,11 +4441,15 @@
     const params = lspPosFromMonaco(model, {lineNumber: at.lineNumber, column: word.startColumn});
     if (!params) return;
     const root = state.workspaceRoot, indexRevision = global.ZanRelations.revision;
-    const opened = state.tabs.map(t => ({tab:t, path:t.path, content:t.content, saved:t.savedContent}));
-    const current = () => root === state.workspaceRoot && indexRevision === global.ZanRelations.revision &&
+    const session=state.lspStatus.lspSession, sync=tab.sync;
+    const opened = state.tabs.map(t => ({tab:t, path:t.path, content:t.content, saved:t.savedContent,
+      version:state.modelsByKey[pathKey(t.path)]?.getVersionId()}));
+    const current = () => root === state.workspaceRoot && !outsideProject(tab.path) && indexRevision === global.ZanRelations.revision &&
+      state.lspStatus.lspSession===session && (!sync || (tab.sync===sync && !sync.closed)) &&
       getActiveTab() === tab && editor.getModel() === model &&
       opened.length === state.tabs.length && opened.every(o => state.tabs.includes(o.tab) && o.tab.path === o.path &&
-        o.tab.content === o.content && o.tab.savedContent === o.saved) && !state.indexing;
+        o.tab.content === o.content && o.tab.savedContent === o.saved &&
+        state.modelsByKey[pathKey(o.path)]?.getVersionId()===o.version) && !state.indexing;
     el('extractTitle').textContent = (offline?'本地索引 · ':'')+`重命名 ${word.word}`;
     el('extractLabel').textContent = '新名称';
     el('extractFile').textContent = el('extractFile').title = tab.path;
@@ -2503,6 +4500,7 @@
           const plan = offline ? await prepareWorkspaceEdits(tools.localRename({path:params.path,
             line:params.line+1,column:params.character+1},word.word,name),valid) : await planRename(params, word.word, name, valid);
           if (!valid()) return;
+          if (plan.some(file=>!sameTarget(params.path,file.path))) throw Error('重命名涉及其他编译目标，已停止修改');
           files = plan;
           renderRenamePreview(preview, files);
           apply.textContent = '应用重命名';
@@ -2548,7 +4546,7 @@
     const editor = state.editor, model = editor.getModel(), tab = getActiveTab();
     const dialog = el('extractDialog'), form = el('extractForm'), input = el('extractName');
     const preview = el('extractPreview'), apply = el('extractApply'), message = el('extractMessage');
-    if (!model || !tab || dialog.open) return;
+    if (!model || !tab || dialog.open || !requireProject(tab.path)) return;
     // A native close event is queued. Finish the previous session before
     // installing new handlers if the dialog is reopened in the same frame.
     dialog.onclose?.();
@@ -2572,7 +4570,7 @@
     el('extractFile').title = tab.path;
     input.value = plan.name;
     preview.style.tabSize = model.getOptions().tabSize;
-    const valid = () => state.workspaceRoot === root && getActiveTab() === tab && editor.getModel() === model &&
+    const valid = () => state.workspaceRoot === root && !outsideProject(tab.path) && getActiveTab() === tab && editor.getModel() === model &&
       !model.isDisposed() && model.getVersionId() === version;
     function update() {
       const { edits, error } = valid() ? plan.build(input.value) : { error: '代码已变化，请取消后重新选择' };
@@ -2796,19 +4794,31 @@
       navigation.commit(previous);
     });
 
+    function indexPendingDependencies(tab) {
+      for (const other of completionEdits) {
+        if (other !== tab && sameTarget(tab?.path,other.path) && global.ZanRelations.sourceOf(other.path) !== other.content) indexTab(other);
+      }
+    }
+
     // Serve the local list synchronously. Refresh only a still-visible list for this exact edit.
     monaco.languages.registerCompletionItemProvider("zan", {
       triggerCharacters: [".", ":", " ", "=", "(", ","],
       provideCompletionItems(model, position, context, token) {
         const tab = findTabByModel(model);
-        const key = `${model.getVersionId()}:${position.lineNumber}:${position.column}`;
-        const cached = tab?.completion?.key === key ? tab.completion : null;
+        if (outsideProject(tab?.path || model.uri?.fsPath)) return {suggestions:[]};
+        indexPendingDependencies(tab);
+        const revision = completionRevision, workspace = workspaceRevision, index = global.ZanRelations.revision;
+        const key = `${workspace}:${revision}:${index}:${model.getVersionId()}:${position.lineNumber}:${position.column}`;
+        const cached = state.lspStatus.warmed && tab?.completion?.key === key ? tab.completion : null;
         const merge = items => global.ZanIntelliSense.provideCompletions(monaco, model, position, items, ['=', '(', ','].includes(context?.triggerCharacter));
         const local = merge(cached?.items || []);
-        if (local.suppressed || !tab || !state.lspStatus.warmed || cached?.items) return local;
-        if (cached && !cached.token.isCancellationRequested) return local.suggestions.length ? local : cached.promise;
-        const request = tab.completion = { key, token, version: model.getVersionId() };
+        if (cached?.items) cached.token = token;
+        if (local.suppressed || !tab || cached?.items) return local;
+        if (cached?.promise && !cached.token.isCancellationRequested) return local.suggestions.length ? local : cached.promise;
+        const request = tab.completion = { key, token, model, position, version: model.getVersionId() };
+        if (!state.lspStatus.warmed) return local;
         const current = () => tab.completion === request && !token.isCancellationRequested &&
+          !switchingWorkspace && workspace === workspaceRevision && revision === completionRevision && index === global.ZanRelations.revision &&
           !model.isDisposed() && model.getVersionId() === request.version && state.editor.getModel() === model && state.editor.getPosition()?.equals(position);
         request.promise = (async () => {
           await new Promise(resolve => setTimeout(resolve, 110));
@@ -2817,22 +4827,17 @@
             return { suggestions: [] };
           }
           const params = lspPosFromMonaco(model, position);
-          const res = params && await queryDocument("wb_lsp_complete", params, token);
+          const res = params && await queryWithDependencies("wb_lsp_complete", tab, params, current);
           if (!current()) {
             if (tab.completion === request) tab.completion = null;
             return { suggestions: [] };
           }
-          if (!res?.ok || !Array.isArray(res.items)) {
-            tab.completion = null;
-            return local;
-          }
+          // Keep the visible location on failure, but let a reopen retry the query.
+          request.promise = null;
+          if (!res?.ok || !Array.isArray(res.items)) return local;
           request.items = completionItems(model, position, res.items);
           if (!local.suggestions.length) return merge(request.items);
-          const widget = el("monacoEditorContainer")?.querySelector(".suggest-widget");
-          if (request.items.length && state.editor.hasTextFocus() && widget?.offsetHeight && getComputedStyle(widget).visibility !== "hidden") {
-            // The public action is disabled while the suggest widget is already open.
-            state.editor.getContribution("editor.contrib.suggestController")?.triggerSuggest?.(undefined, true);
-          }
+          if (request.items.length) refreshCompletion(tab, request);
           return local;
         })();
         return local.suggestions.length ? local : request.promise;
@@ -2842,7 +4847,7 @@
     // Hover (paused debugger variable inspection -> LSP -> local ZanIntelliSense)
     monaco.languages.registerHoverProvider("zan", {
       provideHover: async function (model, position, token) {
-        if (token.isCancellationRequested || !global.ZanIntelliSense.isCodeWord(model,position)) return null;
+        if (token.isCancellationRequested || outsideModel(model) || !global.ZanIntelliSense.isCodeWord(model,position)) return null;
         const binding = global.ZanIntelliSense.localAt(model,position);
         const st = state.dapStatus, frame = st.paused && st.frames?.find(f=>f.id===st.frameId);
         const inspector=debugInspector;
@@ -2882,7 +4887,7 @@
         if (state.lspStatus.warmed) {
           const p = lspPosFromMonaco(model, position);
           if (p) {
-            const res = await queryDocument("wb_lsp_hover", p, token);
+            const res = await querySymbol("wb_lsp_hover", p, token);
             if (token.isCancellationRequested) return null;
             const r = res && res.ok ? res.result : null;
             if (r && r.contents) {
@@ -2907,41 +4912,80 @@
       }
     });
 
+    // The server can lose a parameter type while retaining the method, return
+    // type and parameter names. Match the surviving parts, never the row number.
+    function brokenSignatureMatches(remote,local) {
+      if (!remote.label?.includes('<error>') || !Array.isArray(remote.parameters) ||
+          remote.parameters.length!==local.parameters.length) return false;
+      const head=sig=>sig.label.match(/^(\S+)\s+([\w.]+)\s*\(/);
+      const server=head(remote), source=head(local);
+      if (!server || !source || (server[1]!==source[1] && !server[1].endsWith('.'+source[1])) ||
+          (server[2]!==source[2] && !source[2].endsWith('.'+server[2]))) return false;
+      if (!remote.label.endsWith('('+remote.parameters.map(p=>p?.label).join(', ')+')')) return false;
+      return remote.parameters.every((param,i)=>{
+        const label=local.parameters[i].label;
+        if (typeof param?.label!=='string' || label.includes('<error>')) return false;
+        const error=param.label.match(/^<error>\s+(\w+)$/);
+        return error ? label.endsWith(' '+error[1]) : param.label===label;
+      });
+    }
+
     // Show known parameters immediately while the edited document is still syncing.
     monaco.languages.registerSignatureHelpProvider("zan", {
       signatureHelpTriggerCharacters: ["(", ","],
       provideSignatureHelp: async function (model, position, token) {
-        const local = global.ZanIntelliSense.provideSignatureHelp(monaco, model, position);
-        if (local && (findTabByModel(model)?.sync?.text !== model.getValue() ||
+        if (token.isCancellationRequested || outsideModel(model)) return null;
+        const tab = findTabByModel(model);
+        const localHint = () => {
+          indexPendingDependencies(tab);
+          return global.ZanIntelliSense.provideSignatureHelp(monaco, model, position);
+        };
+        const local = localHint();
+        if (local && (tab?.sync?.text !== model.getValue() ||
             local.hasSourceDocs || local.specialized)) return local;
         if (state.lspStatus.warmed) {
           const p = lspPosFromMonaco(model, position);
           if (p) {
-            const res = await queryDocument("wb_lsp_signature", p, token);
-            if (token.isCancellationRequested) return null;
+            const workspace = workspaceRevision, version = model.getVersionId();
+            const revision = completionRevision, index = global.ZanRelations.revision;
+            const sameCall = () => !token.isCancellationRequested && !switchingWorkspace && workspace === workspaceRevision &&
+              !model.isDisposed() && model.getVersionId() === version && state.editor?.getModel() === model &&
+              state.editor.getPosition()?.equals(position);
+            const sameDependencies = () => revision === completionRevision && index === global.ZanRelations.revision;
+            const res = await queryWithDependencies("wb_lsp_signature", tab, p, () => sameCall() && sameDependencies());
+            if (!sameCall() || outsideProject(tab.path)) return null;
+            if (!sameDependencies()) return localHint();
             const r = res && res.ok ? res.result : null;
             if (r && Array.isArray(r.signatures) && r.signatures.length > 0) {
               // Keep server documentation and the server's signature order. Use
               // a resolved local overload only when its parameter list is unique.
+              const signatures = r.signatures.map(sig => ({
+                label: sig.label || "",
+                parameters: sig.parameters || [],
+                documentation: typeof sig.documentation === "string"
+                  ? sig.documentation
+                  : (sig.documentation && sig.documentation.value ? { value: sig.documentation.value } : undefined)
+              }));
               let activeSignature = r.activeSignature || 0;
               if (local?.exactOverload) {
                 const params = sig => sig.label?.match(/\(.*\)/)?.[0].replace(/\s+/g,'');
-                const expected = params(local.value.signatures[local.value.activeSignature]);
-                const matches = r.signatures.filter(sig=>expected && params(sig) === expected);
-                if (matches.length === 1) activeSignature = r.signatures.indexOf(matches[0]);
+                const selected = local.value.signatures[local.value.activeSignature];
+                const expected = params(selected);
+                const matches = signatures.filter(sig=>expected && params(sig) === expected);
+                if (matches.length === 1) activeSignature = signatures.indexOf(matches[0]);
+                else if (!matches.length) {
+                  const broken = signatures.filter(sig=>brokenSignatureMatches(sig,selected));
+                  // Require a unique pairing in both directions.
+                  if (broken.length===1 && !local.value.signatures.some(sig=>sig!==selected && brokenSignatureMatches(broken[0],sig))) {
+                    const slot = broken[0];
+                    activeSignature = signatures.indexOf(slot);
+                    slot.label = selected.label;
+                    slot.parameters = slot.parameters.map((p,i)=>({...p,label:selected.parameters[i].label}));
+                  }
+                }
               }
               return {
-                value: {
-                  activeSignature,
-                  activeParameter: r.activeParameter || 0,
-                  signatures: r.signatures.map(sig => ({
-                    label: sig.label || "",
-                    parameters: sig.parameters || [],
-                    documentation: typeof sig.documentation === "string"
-                      ? sig.documentation
-                      : (sig.documentation && sig.documentation.value ? { value: sig.documentation.value } : undefined)
-                  }))
-                },
+                value: {activeSignature, activeParameter: r.activeParameter || 0, signatures},
                 dispose: function () {}
               };
             }
@@ -2956,7 +5000,7 @@
     // Only declarations confirmed by the current index may override a server target.
     monaco.languages.registerDefinitionProvider("zan", {
       provideDefinition: async function definition(model, position, token, localOnly=false) {
-        if (token.isCancellationRequested || !global.ZanIntelliSense.isCodeWord(model,position)) return null;
+        if (token.isCancellationRequested || outsideModel(model) || !global.ZanIntelliSense.isCodeWord(model,position)) return null;
         const binding = global.ZanIntelliSense.localAt(model,position)?.binding;
         if (binding) return [{uri:model.uri,range:siteRange(binding.declaration)}];
         const version=model.getVersionId(), name=model.getWordAtPosition(position)?.word;
@@ -2977,12 +5021,14 @@
           return tie.candidates.map(s=>({uri:modelUriForTab(s),range:siteRange(s)}));
         }
         const exact=relationAtPosition(model,position)?.symbol;
-        const targets = exact ? [exact] : global.ZanIntelliSense.definitionAt(model,position);
+        const origin=findTabByModel(model)?.path;
+        const targets = exact ? [exact] : global.ZanIntelliSense.definitionAt(model,position)
+          .filter(t=>readableLocation(origin,t.path));
         const external=targets.length && targets.every(t=>/\.html?$/i.test(t.path) || global.ZanIntelliSense.sdkFile(t.path));
         if (!localOnly && !external && state.lspStatus.warmed) {
           const p = lspPosFromMonaco(model, position);
           if (p) {
-            const res = await queryDocument("wb_lsp_definition", p, token);
+            const res = await querySymbol("wb_lsp_definition", p, token);
             if (expired()) return null;
             if (changed()) return refresh();
             const sources = new Map();
@@ -2990,7 +5036,7 @@
             // definition. Preserve additional targets outside the project index.
             const locations = res?.ok && Array.isArray(res.locations) ? res.locations.filter(loc=>{
               const path=relPathFromAny(loc?.fullPath || loc?.path);
-              return (!exact || global.ZanRelations.sourceOf(path)===undefined) &&
+              return readableLocation(origin,path) && (!exact || global.ZanRelations.sourceOf(path)===undefined) &&
                 matchesSymbolSource(path,loc?.range?.start,name,sources);
             }) : [];
             if (exact) {
@@ -3091,7 +5137,7 @@
       onDidChange:watchPresentation,
       async provideDocumentSemanticTokens(model,previous,token){
         const tab=findTabByModel(model), version=model.getVersionId();
-        if(!tab || !tools.settings.colors) return {data:new Uint32Array()};
+        if(!tab || !tools.settings.colors || outsideProject(tab.path)) return {data:new Uint32Array()};
         let remote;
         if(state.lspStatus.warmed && slowGate('semanticTokens',240)) {
           try {
@@ -3113,7 +5159,7 @@
       onDidChangeInlayHints:watchPresentation,
       async provideInlayHints(model,range,token){
         const tab=findTabByModel(model), version=model.getVersionId(), empty={hints:[],dispose(){}};
-        if(!tab) return empty;
+        if(!tab || outsideProject(tab.path)) return empty;
         const facts=!state.indexing && global.ZanRelations.facts(tab.path,presentationSource(model,tab));
         const local=tools.hints(facts,model,range,tools.settings);
         let remote=[];
@@ -3160,32 +5206,58 @@
       const { root, path, modelId, version, line, column, fix } = request;
       const origin = state.modelsByKey[pathKey(path)];
       const validOrigin = () => root === state.workspaceRoot && origin?.id === modelId &&
+        !outsideProject(path) && !outsideProject(fix.path) &&
         !origin.isDisposed() && origin.getVersionId() === version && !state.indexing;
       const stale = () => global.showToast?.('代码已变化，请在调用处重新按 Ctrl+.');
-      if (!validOrigin() || state.editor.getModel() !== origin) return stale();
+      const source=getActiveTab();
+      if (!source || !validOrigin() || state.editor.getModel() !== origin) return stale();
       const same = pathKey(fix.path) === pathKey(path);
-      if (!same && !(await openFile(fix.path))) return;
+      return withModelHolds([source],async()=>{
+        if (!same && !(await openFile(fix.path))) return;
+        const model = state.editor.getModel(), tab = getActiveTab();
+        if (!validOrigin() || !tab || pathKey(tab.path) !== pathKey(fix.path) || model !== state.modelsByKey[pathKey(tab.path)]) return stale();
+        flushPendingIndexEdits();
+        const options = model.getOptions();
+        const indent = options.insertSpaces ? ' '.repeat(options.tabSize) : '\t';
+        // Recompute after opening, since the file or its declarations may have changed on disk.
+        const edit = global.ZanActions.generateMethod(path, origin.getValue(), line, column, indent);
+        if (!edit || edit.path !== fix.path || edit.signature !== fix.signature ||
+            global.ZanRelations.sourceOf(tab.path) !== model.getValue()) return stale();
+        const previous=same ? navigation.capture() : null;
+        const at = model.getPositionAt(edit.start);
+        state.editor.pushUndoStop();
+        if (!state.editor.executeEdits('zan.generateMethod', [{ range: monaco.Range.fromPositions(at), text: edit.text }])) return navigation.release(previous);
+        state.editor.pushUndoStop();
+        indexTab(tab);
+        const offset = edit.start + edit.text.indexOf(edit.placeholder);
+        const range = monaco.Range.fromPositions(model.getPositionAt(offset), model.getPositionAt(offset + edit.placeholder.length));
+        state.editor.setSelection(range);
+        navigation.commit(previous);
+        state.editor.revealRangeInCenter(range);
+        state.editor.focus();
+      });
+    });
+
+    // A sibling or a base can change while the menu is open without advancing this model's version.
+    const memberGenerators = ['implement', 'generateConstructor', 'generateProperties'];
+    monaco.editor.registerCommand('zan.generateMembers', (_accessor, request) => {
+      const { root, workspace, path, modelId, version, line, column, selection, kind, fix } = request;
       const model = state.editor.getModel(), tab = getActiveTab();
-      if (!validOrigin() || !tab || pathKey(tab.path) !== pathKey(fix.path) || model !== state.modelsByKey[pathKey(tab.path)]) return stale();
+      const stale = () => global.showToast?.('代码已变化，请重新按 Ctrl+.');
+      if (switchingWorkspace || workspace !== workspaceRevision || root !== state.workspaceRoot || state.indexing ||
+          !model || model.isDisposed() || model.id !== modelId || model.getVersionId() !== version ||
+          !tab || tab.readOnly || tab.path !== path || outsideProject(path) || state.modelsByKey[pathKey(path)] !== model ||
+          !memberGenerators.includes(kind)) return stale();
       flushPendingIndexEdits();
       const options = model.getOptions();
       const indent = options.insertSpaces ? ' '.repeat(options.tabSize) : '\t';
-      // Recompute after opening, since the file or its declarations may have changed on disk.
-      const edit = global.ZanActions.generateMethod(path, origin.getValue(), line, column, indent);
-      if (!edit || edit.path !== fix.path || edit.signature !== fix.signature ||
-          global.ZanRelations.sourceOf(tab.path) !== model.getValue()) return stale();
-      const previous=same ? navigation.capture() : null;
-      const at = model.getPositionAt(edit.start);
+      const edit = global.ZanActions[kind](path, model.getValue(), line, column, indent, selection);
+      if (!edit || edit.start !== fix.start || edit.text !== fix.text) return stale();
+      const range = monaco.Range.fromPositions(model.getPositionAt(edit.start));
       state.editor.pushUndoStop();
-      if (!state.editor.executeEdits('zan.generateMethod', [{ range: monaco.Range.fromPositions(at), text: edit.text }])) return navigation.release(previous);
+      if (!state.editor.executeEdits('zan.generateMembers', [{ range, text: edit.text }])) return stale();
       state.editor.pushUndoStop();
       indexTab(tab);
-      const offset = edit.start + edit.text.indexOf(edit.placeholder);
-      const range = monaco.Range.fromPositions(model.getPositionAt(offset), model.getPositionAt(offset + edit.placeholder.length));
-      state.editor.setSelection(range);
-      navigation.commit(previous);
-      state.editor.revealRangeInCenter(range);
-      state.editor.focus();
     });
 
     monaco.editor.registerCommand('zan.previewExtraction', (_accessor, request) => previewExtraction(request.kind, request));
@@ -3232,16 +5304,15 @@
               path: tab.path, modelId: model.id, version: model.getVersionId(), line: range.startLineNumber,
               column: range.startColumn, fix: { path: method.path, signature: method.signature } }] } });
         }
-        const implement = global.ZanActions.implement(...args);
-        const constructor = global.ZanActions.generateConstructor(...args, selection);
-        const properties = global.ZanActions.generateProperties(...args, selection);
-        for (const fix of [implement, constructor, properties]) {
+        for (const kind of memberGenerators) {
+          const fix = global.ZanActions[kind](...args, selection);
           if (!fix) continue;
-          const at = model.getPositionAt(fix.start);
           actions.push({
-            title: fix.title, kind: "quickfix", isPreferred: fix === implement,
-            edit: { edits: [{ resource: model.uri, versionId: model.getVersionId(),
-              textEdit: { range: monaco.Range.fromPositions(at), text: fix.text } }] }
+            title: fix.title, kind: 'quickfix', isPreferred: kind === 'implement',
+            command: { id: 'zan.generateMembers', title: fix.title, arguments: [{
+              root: state.workspaceRoot, workspace: workspaceRevision, path: tab.path, modelId: model.id,
+              version: model.getVersionId(), line: range.startLineNumber, column: range.startColumn, selection, kind, fix
+            }] }
           });
         }
       }
@@ -3294,6 +5365,7 @@
     monaco.languages.registerCodeActionProvider("zan", {
       provideCodeActions: async function (model, range, context, token) {
         const tab = findTabByModel(model);
+        if (outsideProject(tab?.path || model.uri?.fsPath)) return { actions:[], dispose() {} };
         const version = model.getVersionId();
         const manual = context.trigger === monaco.languages.CodeActionTriggerType.Invoke;
         const localActions = buildLocalQuickFixes(model, range, tab, manual);
@@ -3321,10 +5393,15 @@
           const res = localActions.length ? await Promise.race([query, new Promise(resolve => {
             timeout = setTimeout(() => resolve(null), 180);
           })]) : await query;
-          if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version) {
+          if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version || outsideProject(tab.path)) {
             return { actions: [], dispose() {} };
           }
+          // Standalone bulk edits require an existing model for each URI.
+          // Keep open targets available until Monaco releases this action list.
+          const targets=new Set();
           const lspActions = (res && res.ok && Array.isArray(res.actions)) ? res.actions.filter(a => {
+            if (a.files?.some(f=>outsideProject(f.path) || outsideProject(f.fullPath) ||
+                !sameTarget(tab.path,relPathFromAny(f.path || f.fullPath)))) return false;
             const addImport = /^Add 'using ([\w.]+);'$/.exec(a.title);
             if (addImport) {
               const meta = global.ZanIntelliSense.syntaxForModel(model, tab.path).meta;
@@ -3344,12 +5421,15 @@
           }).map(a => {
             const edits = [];
             (a.files || []).forEach(f => {
-              const rel = f.path || relPathFromAny(f.fullPath);
-              const resource = monaco.Uri.file(fullPathForRel(rel));
+              const rel=relPathFromAny(f.path || f.fullPath), key=pathKey(rel);
+              const owner=key===pathKey(tab.path) ? tab : state.tabs.find(t=>pathKey(t.path)===key);
+              const target=owner===tab ? model : owner && getOrCreateModel(owner);
+              if (target) targets.add(owner);
+              const resource=target?.uri || monaco.Uri.file(fullPathForRel(rel));
+              const versionId=target===model ? version : target?.getVersionId();
               (f.edits || []).forEach(te => {
                 edits.push({
-                  resource,
-                  versionId: resource.toString() === model.uri.toString() ? version : undefined,
+                  resource,versionId,
                   textEdit: { range: toMonacoRange(te.range), text: te.newText || "" }
                 });
               });
@@ -3363,7 +5443,7 @@
           }) : [];
           return {
             actions: localActions.concat(lspActions),
-            dispose: function () {}
+            dispose: holdModels(targets)
           };
         } finally {
           clearTimeout(timeout);
@@ -3374,7 +5454,7 @@
     // DocumentHighlight
     monaco.languages.registerDocumentHighlightProvider("zan", {
       provideDocumentHighlights: async function (model, position, token) {
-        if (!global.ZanIntelliSense.isCodeWord(model,position)) return [];
+        if (outsideModel(model) || !global.ZanIntelliSense.isCodeWord(model,position)) return [];
         const binding = global.ZanIntelliSense.localAt(model,position)?.binding;
         if (binding) {
           const kind = monaco.languages.DocumentHighlightKind;
@@ -3387,6 +5467,18 @@
           const path=pathKey(findTabByModel(model).path), kind=monaco.languages.DocumentHighlightKind;
           return [data.symbol,...data.memberRefs.map(e=>e.site)].filter(site=>pathKey(site.path)===path)
             .map(site=>({range:siteRange(site),kind:site.access==='read'?kind.Read:kind.Write}));
+        }
+        // Method calls and delegate references are separate from field reads.
+        // Use the same resolved declaration as Shift+F12, never just its spelling.
+        if (data?.symbol.kind==='method' && !data.symbol.ctor && !state.indexing && !ambiguityAtPosition(model,position)) {
+          const tab=findTabByModel(model), path=pathKey(tab.path);
+          const word=model.getWordAtPosition(position);
+          if (word?.word===data.symbol.name && global.ZanRelations.sourceOf(tab.path)===presentationSource(model,tab)) {
+            const sites=[data.symbol,...data.incoming.map(e=>e.site),...data.callbackRefs.map(e=>e.site)]
+              .filter(site=>pathKey(site.path)===path && site.name===word.word);
+            if (sites.some(site=>site.line===position.lineNumber && site.column===word.startColumn))
+              return sites.map(site=>({range:siteRange(site),kind:monaco.languages.DocumentHighlightKind.Text}));
+          }
         }
         if (!state.lspStatus.warmed) return [];
         const p = lspPosFromMonaco(model, position);
@@ -3483,6 +5575,7 @@
     const commands=[
       ['导航','转到工程符号','Ctrl+T',()=>openQuickOpen(true),'symbol'],
       ['导航','打开文件或跳转行号','Ctrl+P',()=>openQuickOpen(),'file'],
+      ['导航','所有打开的文件',openTabsShortcut,()=>openTabs?.fromCommand(),'tabs 打开的标签页'],
       ['导航','转到定义','F12',triggerDefinition,'definition'],
       ['导航','原地预览定义','Alt+F12',action('editor.action.peekDefinition')],
       ['导航','转到实现','Ctrl+F12',action('editor.action.goToImplementation')],
@@ -3506,7 +5599,7 @@
       ['编辑','格式化当前文件','Ctrl+K Ctrl+D',formatActiveFile],
       ['编辑','工程全文搜索','Ctrl+Shift+F',()=>openProjectSearch()],
       ['编辑','全部保存','Ctrl+Shift+S',saveAllFiles],
-      ['编辑','本地代码草稿与恢复','',()=>recovery ? recovery.show() : global.showToast?.('当前工程暂不支持草稿恢复')],
+      ['编辑','本地代码草稿与恢复','',()=>recovery ? recovery.show() : global.showToast?.('草稿恢复尚未启用，请刷新文件树后再试')],
       ['编辑','处理未完成的保存 · 还原整组文件','',()=>resolveSave('restore'),'Agent 验证暂存 正式提交'],
       ['编辑','预览未完成的保存 · 查看文件清单','',()=>resolveSave('inspect'),'处理未完成的保存 Agent 验证暂存 正式提交'],
       ['编辑','保留磁盘版本并清除保存记录','',()=>resolveSave('keep'),'处理未完成的保存 Agent 验证暂存 正式提交'],
@@ -3738,14 +5831,7 @@
       contextMenuGroupId:'navigation', contextMenuOrder:1.2, run:()=>peekSymbol(true)});
 
     markEditorReady();
-    // Flush queued file opens
-    const queue = state.pendingOpenQueue.splice(0, state.pendingOpenQueue.length);
-    (async () => {
-      for (let i = 0; i < queue.length; i++) {
-        await openFile(queue[i].filePath, queue[i].targetLine, queue[i].targetCol);
-      }
-      renderEditorSurface();
-    })();
+    renderEditorSurface();
   }
 
   function triggerDefinition() {
@@ -3792,7 +5878,7 @@
     if (removedSourcePaths.size > 2048) removedSourcePaths.delete(removedSourcePaths.values().next().value);
   }
   function matchesSymbolSource(path,start,name,sources,requireLoaded=false){
-    if(!path || !start || !Number.isInteger(start.line) || !Number.isInteger(start.character) || start.line<0 || start.character<0) return false;
+    if(!path || outsideProject(path) || !start || !Number.isInteger(start.line) || !Number.isInteger(start.character) || start.line<0 || start.character<0) return false;
     const key=pathKey(path);
     if(!sources.has(key)) {
       const model=state.modelsByKey[key];
@@ -3834,7 +5920,7 @@
     }
     if (ambiguityAtPosition(model,position)) return [];
     const version = model.getVersionId(),revision=global.ZanRelations.revision;
-    const res = state.lspStatus.warmed && await queryDocument('wb_lsp_references',{...p,includeDeclaration},token);
+    const res = state.lspStatus.warmed && await querySymbol('wb_lsp_references',{...p,includeDeclaration},token);
     if (model.isDisposed() || model.getVersionId() !== version || token?.isCancellationRequested ||
         revision!==global.ZanRelations.revision) return [];
     const data = relationAtPosition(model,position) || libraryAtPosition(model,position);
@@ -3843,7 +5929,7 @@
     if (res?.ok && Array.isArray(res.locations)) for (const loc of res.locations) {
       if (!loc?.range?.start || !(loc.path || loc.fullPath)) continue;
       const path = relPathFromAny(loc.fullPath || loc.path), start=loc.range.start;
-      if (!matchesSymbolSource(path,start,name,sources)) continue;
+      if (!readableLocation(p.path,path) || !matchesSymbolSource(path,start,name,sources)) continue;
       const point={path,line:start.line+1,column:start.character+1,name};
       const rel=global.ZanRelations, target=data && rel.at(point)?.symbol;
       if (rel.localAtPoint(point) || rel.ambiguityAt(point)) continue;
@@ -3871,8 +5957,11 @@
       hits.push(hit(ref.site,`本地事件与委托 · ${ref.kind}`,usage));
     }
     if (includeDeclaration && data) hits.unshift(hit(data.symbol,'本地声明'));
+    const localHits=hits.filter(h=>readableLocation(p.path,h.path) ||
+      (!data.library && localNavigation(p.path,h.path)) ||
+      libraryNavigation(p.path,h.path,data));
     const unique = new Map();
-    for (const h of [...hits,...remote]) {
+    for (const h of [...localHits,...remote]) {
       const key = `${pathKey(h.path)}:${h.range.startLineNumber}:${h.range.startColumn}`;
       unverified?.delete(key);
       const previous = unique.get(key);
@@ -3891,6 +5980,7 @@
     const q = referenceQuery;
     if (q && !q.model.isDisposed()) q.model.deltaDecorations([q.anchor],[]);
     referenceQuery = null;
+    scheduleModelTrim();
     referenceMark?.clear();
     referenceNavigation++;
   }
@@ -3900,6 +5990,11 @@
     if (model?.getLanguageId() !== 'zan' || !position) return;
     clearReferences();
     switchBottomTab('references');
+    if (outsideModel(model)) {
+      referenceView.start();
+      referenceView.show([],null,projectDirs ? '请先切换到该文件所属的子项目，再查找引用' : '请先刷新工程文件树，再查找引用');
+      return;
+    }
     if (!global.ZanIntelliSense.isCodeWord(model,position)) {
       referenceView.start();
       referenceView.show([],null,'未找到引用，请将光标移到代码中的符号上');
@@ -3973,7 +6068,7 @@
 
   async function jumpToReference(point) {
     const q = referenceQuery, sequence = ++referenceNavigation;
-    if (!q) return;
+    if (!q || outsideProject(point.path)) return;
     flushPendingIndexEdits();
     // A refresh keeps the previous rows visible. Honor a click only if the same
     // site is still present after the latest request, and a newer click did not win.
@@ -4098,7 +6193,7 @@
         presentationChanged();
         let changed=false;
         for(const tab of state.tabs){
-          if(!/\.zan$/i.test(tab.path)) continue;
+          if(!/\.zan$/i.test(tab.path) || outsideProject(tab.path)) continue;
           const items=state.lspStatus.warmed ? [] : global.ZanDiagnostics.localSuggestions(tab.path,tab.content);
           if(items.length || tab.localNotes){
             tab.localNotes=items.length ? {source:tab.content,items} : null;
@@ -4486,9 +6581,10 @@
 
   function relationAtPosition(model, position) {
     const tab = findTabByModel(model);
-    if (!tab) return null;
+    if (!tab || outsideProject(tab.path)) return null;
     flushPendingIndexEdits();
-    return global.ZanRelations.at({ path: tab.path, line: position.lineNumber, column: position.column });
+    const data=global.ZanRelations.at({ path: tab.path, line: position.lineNumber, column: position.column });
+    return data && (sameTarget(tab.path,data.symbol.path) || localNavigation(tab.path,data.symbol.path)) ? data : null;
   }
 
   function registerRelations(monaco) {
@@ -4514,7 +6610,7 @@
       provideCodeLenses(model) {
         const tab = findTabByModel(model);
         const lenses = [];
-        const entries = tab && !state.indexing ? relations.list(tab.path) : [];
+        const entries = tab && !state.indexing && !outsideProject(tab.path) ? relations.list(tab.path) : [];
         const lines = new Set(), shared = new Set();
         for (const {symbol} of entries) {
           if (lines.has(symbol.line)) shared.add(symbol.line);
@@ -4556,9 +6652,10 @@
         const data = relationAtPosition(model, position);
         if (!data?.implementations.length) return [];
         const matches = data.implementations;
-        await ensureModelsForPaths(matches.map(s => s.path), token);
-        if (token.isCancellationRequested || !state.tabs.includes(tab)) return [];
-        return matches.map(s => ({ uri: modelUriForTab(s), range: range(s) }));
+        const missing=await ensureModelsForPaths(matches.map(s => s.path), token);
+        if (token.isCancellationRequested || !state.tabs.includes(tab) || outsideProject(tab.path)) return [];
+        return matches.filter(s=>!missing.has(pathKey(s.path)) && !outsideProject(s.path))
+          .map(s => ({ uri: modelUriForTab(s), range: range(s) }));
       }
     });
   }
@@ -4790,7 +6887,7 @@
     inspectionFrame=sameFrame;currentValues=new Map();
     const api=await (debugMetadata ||= rpcInvoke('wb_dap_types',{}));
     if (context!==debugContext || version!==evalEpoch) return;
-    if (frame.path && /\.zan$/i.test(frame.path) && !/^(?:[A-Za-z]:|\/)/.test(frame.path) && !editedDuringDebug.size) {
+    if (frame.path && /\.zan$/i.test(frame.path) && !/^(?:[A-Za-z]:|\/)/.test(frame.path) && !outsideProject(frame.path) && !editedDuringDebug.size) {
       const indexed=global.ZanRelations.sourceOf(frame.path);
       let source=getModelTextForPath(frame.path) || indexed;
       if (source==null) {
@@ -4798,7 +6895,7 @@
         if (context!==debugContext || version!==evalEpoch) return;
         if (rd?.ok) source=getModelTextForPath(frame.path) || rd.content;
       }
-      if (source && source!==indexed) global.ZanIntelliSense.indexWorkspaceFile(frame.path,source);
+      if (source && source!==indexed && !outsideProject(frame.path)) global.ZanIntelliSense.indexWorkspaceFile(frame.path,source);
     }
     let inspector;
     inspector=global.ZanDebug.create(st,api,rpcInvoke,()=>debugInspector===inspector,editedDuringDebug);
@@ -5412,14 +7509,14 @@
     el('referenceCollect').onclick=collectReferences;
     referenceView = global.ZanReferences.create({el,escapeHtml,jump:jumpToReference,refresh:refreshReferences,
       focusEditor:()=>state.editor?.focus()});
+    watchTabLayout(el('editorTabsBar'));
+    openTabs=bindOpenTabs();
+    bindEditorInputIntent();
     tabActions=global.ZanTabs.create({
-      saveGroup:entries=>batchSupported && entries.length>1 ? saveGroup(entries) : null,
-      bar:el('editorTabsBar'),tabs:()=>state.tabs,active:getActiveTab,
-      activate:path=>{
-        const previous=navigation.capture();
-        activateTab(path);
-        navigation.commit(previous);
-      },
+      dialogOpen:tabDialogOpen,
+      saveGroup:(entries,report)=>needsSaveGroup(entries) ? saveGroup(entries,report) : null,
+      bar:el('editorTabsBar'),tabs:()=>state.tabs,active:getActiveTab,inView:tabInView,
+      activate:activateFromTabBar,
       save:async tab=>{
         try {return await saveTab(tab,true);}
         finally {if (state.tabs.includes(tab)) queueProjectCheck();}
@@ -5510,9 +7607,11 @@
     const lspBadge = el("lspStatusBadge");
     if (lspBadge) {
       lspBadge.addEventListener("click", () => {
-        const tab = getActiveTab();
-        rpcInvoke("wb_lsp_start", { warmFile: tab ? tab.path : "" }).then(st => {
-          if (st) { state.lspStatus = st; renderLspStatus(); }
+        const tab = getActiveTab(), revision=workspaceRevision;
+        rpcInvoke("wb_lsp_start", { rootPath:state.workspaceRoot,warmFile: tab && !outsideProject(tab.path) ? tab.path : "" }).then(st => {
+          if (revision!==workspaceRevision || !acceptLspStatus(st)) return;
+          if (st.warming) startLspStatusPoll();
+          else if (tab && getActiveTab()===tab && !tab.sync?.version) syncLspOpen(tab,true);
         });
       });
     }
@@ -5835,16 +7934,16 @@
     }
 
     el("btnWorkspaceSymbols")?.addEventListener("click", () => openQuickOpen(true));
-    el("btnRefreshFiles")?.addEventListener("click", () => {
-      if (packageWatcher) refreshPackages();
-      // The file tree passes its fresh listing to refreshWorkspaceSymbolIndex.
-    });
     // Quick Open (Ctrl+P / Ctrl+T)
     quickOpen=global.ZanQuickOpen.create({el,escapeHtml,editor:()=>state.editor,
       files:()=>state.quickOpenFiles,indexing:()=>state.indexing,flush:flushPendingIndexEdits,
       loadFiles:async current=>{
         const root=state.workspaceRoot, res=await rpcInvoke('wb_list_files',{});
-        if (root===state.workspaceRoot && current() && res?.ok && Array.isArray(res.files)) state.quickOpenFiles=res.files;
+        if (root===state.workspaceRoot && current() && res?.ok && Array.isArray(res.files) &&
+            (!res.rootPath || res.rootPath===root)) {
+          state.quickOpenFiles=res.files;
+          if (updateProjectDirs(res) && !res.pendingSave && !res.agentActive) refreshWorkspaceSymbolIndex(res.files);
+        }
       },
       open:async(item,symbols,current)=>{
         const opened=state.tabs.find(t=>pathKey(t.path)===pathKey(item.path));
@@ -5853,6 +7952,7 @@
         return openFile(item.path,item.line,item.column,false,tab=>{
           if (!current() || pathKey(item.path)!==pathKey(tab.path)) return false;
           if (symbols) {
+            if (outsideProject(tab.path)) return false;
             if (global.ZanRelations.sourceOf(tab.path)!==tab.content) indexTab(tab);
             return global.ZanIntelliSense.resolveSearchSymbol(item);
           }
@@ -5899,7 +7999,15 @@
       }
     }, true);
 
-    global.addEventListener("focus", () => checkExternalChanges());
+    global.addEventListener('pagehide',()=>flushWorkspaceTabs());
+    bindEditorWindowFocus();
+  }
+
+  function bindEditorWindowFocus() {
+    global.addEventListener("focus", () => {
+      if (wantedEdits && !registeredEdits && !sendingEdits && (!editsUnsupported || wantedEdits.paths.size)) sendEditorEdits(true);
+      checkExternalChanges();
+    });
   }
 
   let quickOpen;
@@ -5909,9 +8017,9 @@
 
   async function checkExternalChanges(paths) {
     if (Array.isArray(paths)) {
-      const root = state.workspaceRoot;
+      const root = state.workspaceRoot, revision=workspaceRevision;
       for (const path of paths) {
-        if (root !== state.workspaceRoot) return;
+        if (root !== state.workspaceRoot || revision!==workspaceRevision) return;
         const tab = state.tabs.find(t => pathKey(t.path) === pathKey(path));
         if (tab) await checkTabExternalChange(tab, true);
         else await indexTransferredFile(path);
@@ -5919,11 +8027,15 @@
       return;
     }
     const cur = getActiveTab();
-    if (cur) await checkTabExternalChange(cur);
+    retryPendingEditReads(cur);
+    if (cur) {
+      try { await checkTabExternalChange(cur); }
+      catch (error) { showDiskWarning(error); }
+    }
   }
 
   async function indexTransferredFile(path) {
-    if (!/\.(zan|html?)$/i.test(path)) return;
+    if (!/\.(zan|html?)$/i.test(path) || outsideProject(path)) return;
     const seq = _wsIndexSeq, root=state.workspaceRoot, revision=global.ZanRelations.revisionOf(path);
     const rd = await rpcInvoke('wb_read_file',{path,expectedRoot:root});
     if (seq !== _wsIndexSeq || root!==state.workspaceRoot || revision!==global.ZanRelations.revisionOf(path) ||
@@ -5945,6 +8057,9 @@
     const matches=path=>directory ? pathKey(path).startsWith(oldKey+'/') : pathKey(path)===oldKey;
     const moved=path=>newNorm+normPath(path).slice(oldNorm.length);
     if (directory) {
+      // The tree sends just the changed directory and file list on a move.
+      if (projectDirs?.size) projectDirs=new Set([...projectDirs].map(dir=>
+        dir===oldKey || matches(dir) ? pathKey(moved(dir)) : dir));
       for (const entry of state.quickOpenFiles) {
         const path=entry.path || entry;
         if (matches(path)) rememberRemovedSource(pathKey(path));
@@ -5969,8 +8084,7 @@
       const query=model && referenceQuery?.model===model ? referenceQuery : null;
       const anchor=query && !model.isDisposed() && model.getDecorationRange(query.anchor);
       if (model && state.editor?.getModel()===model) tab.viewState=saveTabViewState();
-      detachDocument(tab);
-      if (/\.zan$/i.test(tab.path)) rpcInvoke('wb_lsp_close',{path:tab.path});
+      detachDocument(tab,true);
       disposeEditorModel(model);
       delete state.modelsByKey[key];
       tab.path=moved(tab.path);
@@ -5990,10 +8104,11 @@
       if (!tabs.length) await indexTransferredFile(newNorm);
     }
     if (tabs.length) {
+      syncEditorEdits();
       renderTabs();renderEditorSurface();revealActiveTab();
       for (const tab of tabs) {
         indexTab(tab);
-        if (/\.zan$/i.test(tab.path)) syncLspOpen(tab);
+        if (/\.zan$/i.test(tab.path)) syncLspOpen(tab,true);
       }
     }
     if (state.bottomTab==='breakpoints') renderBreakpoints();
@@ -6003,7 +8118,7 @@
     }
   }
 
-  function onFileDeleted(filePath) {
+  function onFileDeleted(filePath,background=false) {
     state.quickOpenFiles=state.quickOpenFiles.filter(f=>pathKey(f.path)!==pathKey(filePath));
     queueProjectCheck();
     const norm = normPath(filePath);
@@ -6015,6 +8130,7 @@
       tab.deletion={};
       tab.diskCheck=null;
       tab.diskChanged=tab.dirty=true;
+      syncEditorEdits();
       recovery?.edited(tab);
       indexTab(tab);
       renderTabs();
@@ -6028,7 +8144,7 @@
     delete state.breakpointRawPaths[k];
     delete state.bpOptions[k];
     persistWorkspaceState();
-    closeTab(norm, true);
+    if (tab) disposeTabs([tab],!background,{deleted:true});
     if (state.bottomTab==='breakpoints') renderBreakpoints();
     updateStatusBar();
     persistWorkspaceState();
@@ -6041,8 +8157,168 @@
     renderProblemsPanel();
   }
 
-  async function openInitialOrPersistedFiles(root,revision=workspaceRevision) {
-    const saved = loadPersistedWorkspaceState(root);
+  // A manifest can appear/disappear with dirty tabs still open. Retire the
+  // old semantic state without replacing those models or their undo stacks.
+  function updateProjectDirs(listing) {
+    const {projects,agentActive,pendingSave}=listing;
+    // Quick Open or a symbol refresh can supply the first valid listing too.
+    const root=state.workspaceRoot;
+    if (root && listing.rootPath===root) {
+      saveMode=listing.saveBatch===true ? 'batch' : 'unknown';
+      if (!recovery && listing.editorRecovery===true) {
+        recovery=global.ZanRecovery.create({el,root,rpc:rpcInvoke,tabs:()=>state.tabs,restore:restoreDraft,focus:()=>state.editor?.focus()});
+      }
+    }
+    const prior=projectDirs;
+    // A probe may temporarily remove a manifest. Don't admit its buffers
+    // into the parent until a clean listing confirms the new boundary.
+    const blocked=agentActive || pendingSave;
+    if ((!prior && blocked) || ((prior || global.ZanFileTree) && !Array.isArray(projects))) return false;
+    const next=new Set(blocked ? prior : []);
+    if (Array.isArray(projects)) for (const project of projects) {
+      const dir=pathKey(project?.path).replace(/\/+$/,'');
+      if (dir) next.add(dir);
+    }
+    if (prior && next.size===prior.size && [...next].every(p=>prior.has(p))) return false;
+    projectDirs=next;
+    if (prior) {
+      ++_wsIndexSeq;
+      state.indexing=false;
+      global.ZanIntelliSense.retainWorkspaceFiles([...state.quickOpenFiles.map(f=>f.path || f),
+        ...state.tabs.map(t=>t.path)].filter(path=>!outsideProject(path)));
+      if (referenceQuery && outsideModel(referenceQuery.model)) {
+        clearReferences();
+        referenceView.start();
+      }
+    }
+    for (const tab of state.tabs) {
+      tab.completion=null;
+      if (outsideProject(tab.path)===outsideProject(tab.path,prior)) continue;
+      detachDocument(tab,true);
+      if (!outsideProject(tab.path)) syncLspOpen(tab,true);
+    }
+    if (state.tabs.length) {
+      syncNavigation();
+      updateStatusBar();
+    }
+    return true;
+  }
+
+  // A refresh can be the first successful listing. Enable services for the
+  // live buffers without replaying persisted tabs, navigation or focus.
+  function applyWorkspaceListing(listRes) {
+    const root=state.workspaceRoot;
+    if (!root || listRes?.ok!==true || !Array.isArray(listRes.files)) return false;
+    if (listRes.rootPath===root) {
+      if (listRes.pendingSave && !listRes.agentActive) {
+        const message='检测到未完成的保存。按 Ctrl+Q 搜索“处理未完成的保存”，可预览清单、还原或保留磁盘版本。';
+        appendRunOutput(message);showDiskWarning({error:message});
+      }
+    } else if (!global.ZanFileTree && listRes.rootPath===undefined && listRes.saveBatch===undefined) {
+      saveMode='standalone';
+    } else return false;
+    state.quickOpenFiles=listRes.files;
+    updateProjectDirs(listRes);
+    batchIndex=!!listRes.indexSources;
+    if (listRes.sdkSources) sdkLoading ||= loadSdkSources();
+    if (listRes.packageSources) refreshPackages();
+    if (listRes.agentActive) {
+      showDiskWarning({error:'工程文件暂时被占用，请稍后刷新文件树'});
+      return false;
+    }
+    if (!listRes.pendingSave) global.ZanEditor.refreshWorkspaceSymbolIndex(listRes.files);
+    return true;
+  }
+
+  // Keep positions in this window only. A different revision of the file must
+  // start with a fresh view, even when its path and timestamp are unchanged.
+  const workspaceViews=new Map();
+  function rememberWorkspaceViews() {
+    const root=pathKey(state.workspaceRoot);
+    if (!root) return;
+    markdown.activate(null); // capture the visible block before removing the preview
+    const current=getActiveTab(), views=new Map();
+    for (const tab of state.tabs) {
+      if (!tab.digest || tab.dirty) continue;
+      const view=tab===current && state.editor ? saveTabViewState() : tab.viewState;
+      if (view || tab.mdScroll) views.set(pathKey(tab.path),{
+        digest:tab.digest,mdScroll:tab.mdScroll,mdAnchor:tab.mdAnchor,
+        viewState:view && {cursorState:view.cursorState,viewState:view.viewState,contributionsState:{}}
+      });
+    }
+    // The bounded switch wait can expire before Web Locks grants the local
+    // write. Never let that callback write from a retired workspace. Keep the
+    // explicit choice here instead, subject to both stores' original baselines.
+    const session=tabRestore;
+    let unwritten;
+    if (session?.root===state.workspaceRoot && session.edited && !session.stale &&
+        !session.running && !session.writing && session.storing && session.localNext) {
+      const {tabs,pinned,activePath}=JSON.parse(session.localNext);
+      unwritten={tabs,pinned,activePath,local:session.local,native:session.native,
+        version:session.version,sent:session.sent};
+    }
+    workspaceViews.delete(root);
+    if (views.size || unwritten) workspaceViews.set(root,{views,unwritten});
+    if (workspaceViews.size>8) workspaceViews.delete(workspaceViews.keys().next().value);
+  }
+
+  async function openInitialOrPersistedFiles(root,revision=workspaceRevision,snapshot) {
+    // A failed LSP startup can omit the root. Establish the workspace before
+    // reading its persisted tabs or deciding whether recovery is supported.
+    if (!root) {
+      const info=await rpcInvoke('wb_workspace_info',{});
+      if (revision!==workspaceRevision || state.workspaceRoot) return;
+      if (!info?.ok || !info.rootPath) return showDiskWarning({error:'无法确认工程目录，请重新打开工作区'});
+      root=state.workspaceRoot=normPath(info.rootPath);
+      global.ZanDesigner?.onWorkspaceChanged?.();
+    }
+    const saved = snapshot===undefined ? loadPersistedWorkspaceState(root) : snapshot;
+    const restore=tabRestore?.revision===revision ? tabRestore : beginTabRestore(saved,revision);
+    try {
+      await restoreListedTabs(root,revision,saved,restore);
+    } finally {
+      restore.running=false;
+      restore.closed.clear();
+      if (!restore.pending.size) restore.positions.clear();
+    }
+  }
+
+  // History may contain arbitrary strings. Match a literal directory from this
+  // listing before asking the host to verify the actual file and its ancestors.
+  function restoreChildProject(path,dirs) {
+    if (/[\\:\x00-\x1f<>"|?*]/.test(path) || path.includes('..')) return;
+    const parts=path.split('/');
+    if (parts.length<2 || parts.length>9 ||
+        parts.some(p=>!p || p.trim()!==p || p.startsWith('.') || p.endsWith('.'))) return;
+    // The native restore endpoint owns the editable file types and size checks.
+    if (/^webassets\.zan$/i.test(parts.pop())) return;
+    let dir='', child;
+    for (const part of parts) {
+      if (/^(bin|build|dist|node_modules|_scratch|target|obj)$/i.test(part)) return;
+      dir=dir ? dir+'/'+part : part;
+      if (dirs.has(dir)) child=dir;
+    }
+    return child;
+  }
+
+  function planChildTabs(listRes,root,remaining,session) {
+    if (diskBlocked(listRes) || (listRes.restoreChildTabs===true && !Array.isArray(listRes.projects))) return [];
+    const dirs=new Set(Array.isArray(listRes.projects) ? listRes.projects.map(p=>p?.path) : []);
+    const enabled=listRes.restoreChildTabs===true && listRes.rootPath===root;
+    const priority=[], others=[];
+    for (const [key,path] of session.pending) {
+      if (remaining.has(key)) continue;
+      const child=restoreChildProject(path,dirs);
+      if (!child) { session.pending.delete(key); continue; }
+      if (!enabled) continue;
+      if (key===session.activeKey) priority.unshift([key,child]);
+      else if (session.pins.has(key)) priority.push([key,child]);
+      else others.push([key,child]);
+    }
+    return priority.concat(others);
+  }
+
+  async function restoreListedTabs(root,revision,saved,session) {
     if (Array.isArray(saved?.watches)) state.watches = saved.watches.filter(validWatch);
     renderWatches();
     if (saved && saved.breakpoints && typeof saved.breakpoints === "object") {
@@ -6057,50 +8333,163 @@
       });
     }
 
-    const listRes = await rpcInvoke("wb_list_files", {});
-    if (revision!==workspaceRevision || root !== state.workspaceRoot) return;
-    const files = (listRes && listRes.ok && Array.isArray(listRes.files)) ? listRes.files : [];
-    batchSupported=!!listRes?.saveBatch && listRes.rootPath===root;
-    if (batchSupported && listRes.pendingSave && !listRes.agentActive) {
-      const message='检测到未完成的保存。按 Ctrl+Q 搜索“处理未完成的保存”，可预览清单、还原或保留磁盘版本。';
-      appendRunOutput(message);showDiskWarning({error:message});
+    // Share this restore's RPC, not a cached list. The tree builds independently
+    // so opening the first editor buffer never waits for sorting or painting.
+    // Even a local hit needs a load to establish the host's write baseline.
+    // Start both requests together and keep the foreground session intact.
+    const load=waitForTabs(rpcInvoke('wb_workspace_tabs',{expectedRoot:root,action:'load'}));
+    const listing = rpcInvoke("wb_list_files", {});
+    global.ZanFileTree?.opening?.(root,listing);
+    session.loading=Promise.all([listing,load]);
+    const [listRes,row]=await session.loading;
+    session.loading=null;
+    if (!currentHistory(session)) return;
+    if (row?.ok===true && typeof row.found==='boolean' &&
+        (row.version===undefined || (typeof row.version==='string' && !!row.version===row.found)) && (!row.found ||
+        (Array.isArray(row.tabs) && Array.isArray(row.pinned) && typeof row.activePath==='string'))) {
+      session.native=true;
+      session.version=row.version;
+      session.found=row.found;
+      if (row.found) {
+        const native=portableTabs(row);
+        session.sent=JSON.stringify(native);
+        if (!Array.isArray(saved?.tabs)) {
+          saved=native;
+          Object.assign(session,tabHistory(saved));
+          for (const key of session.closed) session.pending.delete(key);
+        }
+      }
     }
-    if (listRes?.editorRecovery && listRes.rootPath===root) {
-      recovery=global.ZanRecovery.create({el,root,rpc:rpcInvoke,tabs:()=>state.tabs,restore:restoreDraft,focus:()=>state.editor?.focus()});
+    if (!applyWorkspaceListing(listRes)) return;
+    const {views,unwritten}=workspaceViews.get(pathKey(root)) || {};
+    if (unwritten && !session.edited && !session.choice && !diskBlocked(listRes) &&
+        unwritten.local===session.local && unwritten.native===session.native &&
+        unwritten.version===session.version && unwritten.sent===session.sent) {
+      saved=unwritten;
+      Object.assign(session,tabHistory(saved));
     }
-    state.quickOpenFiles = files;
-    batchIndex = !!listRes?.indexSources;
-    if (listRes?.sdkSources) sdkLoading ||= loadSdkSources();
-    if (listRes?.packageSources) refreshPackages();
-    if (listRes?.agentActive) {
-      showDiskWarning({error:'Agent 正在临时验证工程文件，请稍后刷新文件树'});
-      return;
-    }
-    if (!listRes?.pendingSave) refreshWorkspaceSymbolIndex(files);
-    const existingKeys = new Set(files.map(f => pathKey(f.path)));
-    // Do not enqueue restore calls as ordinary opens. Pin order and the active tab
-    // can only be restored after all corresponding editor models have been created.
+    const files = listRes.files;
+    const remaining = new Map(files.map(f => [pathKey(f.path),f.path]));
+    const children=planChildTabs(listRes,root,remaining,session);
+    // A switch or exit can be waiting for a choice made before load returned.
+    // Merge it with still-pending paths before yielding to the first file read.
+    if (session.edited && !diskBlocked(listRes)) persistWorkspaceState();
+    // Restore the full buffer order before selecting the active editor. Large
+    // workspaces keep the remaining background buffers without a Monaco model.
     await editorReady;
     if (revision!==workspaceRevision || root!==state.workspaceRoot) return;
 
-    if (saved && Array.isArray(saved.tabs) && saved.tabs.length > 0) {
-      const pins=new Set((Array.isArray(saved.pinned)?saved.pinned:[]).filter(p=>typeof p==='string').map(pathKey));
-      for (const p of saved.tabs) {
-        if (typeof p==='string' && existingKeys.has(pathKey(p))) await openFile(p);
-        if (revision!==workspaceRevision || root!==state.workspaceRoot) return;
+    // Build background buffers without attaching them to the visible editor.
+    // A foreground open can finish (and be edited) during any disk read.
+    const current=()=>revision===workspaceRevision && root===state.workspaceRoot;
+    const restored=[];
+    // Only extra reads count. Measure UTF-16 code units and keep the last file whole.
+    const childLimit=256, textLimit=8*1024*1024;
+    let childReads=0, childText=0;
+    async function restore(path,child) {
+      const key=pathKey(path);
+      const listed=child ? session.pending.get(key) : remaining.get(key);
+      if (!listed) return;
+      remaining.delete(key);
+      const taken=()=>session.closed.has(key) || state.tabs.some(t=>pathKey(t.path)===key);
+      if (taken()) return;
+      let tab;
+      const stillChild=()=>session.pending.get(key)===listed && projectDirs?.has(pathKey(child));
+      if (child) {
+        if (!stillChild()) return;
+        childReads++;
+        const reply=await rpcInvoke('wb_read_file',{path:listed,withDigest:true,expectedRoot:root,restoreChild:child});
+        if (!current() || taken() || !stillChild() || diskBlocked(reply)) return;
+        if (reply?.path!==undefined && reply.path!==listed) return;
+        if (reply?.ok===false && (reply.restoreExcluded===true || reply.missing===true)) {
+          // A newer foreground open may still need the saved pin.
+          if (![...session.reads.values()].includes(key)) session.pending.delete(key);
+          return;
+        }
+        if (reply?.restoredChild!==true || !validFileRead(reply,listed,true) ||
+            (reply.fullPath!==undefined && reply.fullPath!==fullPathForRel(listed))) return;
+        childText+=reply.content.length;
+        tab=tabFromRead(listed,reply);
+      } else tab=await readFileTab(listed,root,revision);
+      if (!tab || !current() || taken()) return;
+      // The foreground request may have read a newer disk version. Never
+      // install the older buffer while the explicit open is still in flight.
+      for (const [read,path] of session.reads) {
+        if (path!==key) continue;
+        await read;
+        if (!current() || taken()) return;
       }
-      for (const tab of state.tabs) tab.pinned=pins.has(pathKey(tab.path));
-      state.tabs.sort((a,b)=>Number(b.pinned)-Number(a.pinned));
-      const restored=state.tabs.find(t=>pathKey(t.path)===pathKey(saved.activePath));
-      if (restored) activateTab(restored.path);
-      else {renderTabs();if (!listRes?.pendingSave) persistWorkspaceState();}
+      if (child && !stillChild()) return;
+      const view=views?.get(key);
+      if (view && view.digest===tab.digest) {
+        tab.viewState=view.viewState;
+        tab.mdScroll=view.mdScroll;
+        tab.mdAnchor=view.mdAnchor;
+      }
+      tab.pinned=session.pins.has(key);
+      // Read priority must not change the order within either pin group.
+      const before=child || (tab.pinned && session.choice) ? state.tabs.findIndex(t=>!!t.pinned===tab.pinned &&
+        session.positions.get(pathKey(t.path))>session.positions.get(key)) : -1;
+      if (before<0) state.tabs.push(tab);
+      else state.tabs.splice(before,0,tab);
+      restored.push(tab);
+      indexTab(tab);
+      if (residentModels.size<modelBudget) getOrCreateModel(tab);
     }
-
-    if (state.tabs.length === 0 && files.length > 0) {
+    for (const path of Array.isArray(saved?.tabs)?saved.tabs:[]) {
+      if (typeof path!=='string' || !remaining.has(pathKey(path))) continue;
+      await restore(path);
+      if (!current()) return;
+    }
+    let attempted=0;
+    for (const [key,child] of children) {
+      if (childReads>=childLimit || childText>=textLimit) break;
+      if (attempted && attempted%16===0) {
+        await new Promise(resolve=>setTimeout(resolve,0));
+        if (!current()) return;
+      }
+      attempted++;
+      const path=session.pending.get(key);
+      if (!path) continue;
+      await restore(path,child);
+      if (!current()) return;
+    }
+    if (!state.tabs.length && files.length && !session.closed.size) {
       const zanFiles = files.filter(f => f.isZan);
       const preferred = zanFiles.find(f => /(^|\/)(Main|App)\.zan$/i.test(f.path)) || zanFiles[0] || files[0];
-      if (preferred) await openFile(preferred.path);
+      await restore(preferred.path);
+      if (!current()) return;
     }
+    // A tree click may still be awaiting its own read. Let it select the
+    // editor first, falling back to the saved selection if the open fails.
+    while (!getActiveTab() && session.reads.size) {
+      await Promise.race(session.reads.keys());
+      if (!current()) return;
+    }
+    state.tabs.sort((a,b)=>Number(!!b.pinned)-Number(!!a.pinned));
+    if (!getActiveTab() && state.tabs.length) {
+      const key=typeof saved?.activePath==='string' && pathKey(saved.activePath);
+      const tab=state.tabs.find(t=>pathKey(t.path)===key) || state.tabs.at(-1);
+      if (unwritten && saved===unwritten && restored.includes(tab)) session.edited=true;
+      session.fallback=tab.path;
+      activateTab(tab.path,undefined,undefined,session.intent===openIntent && document.activeElement===document.body);
+    } else {
+      if (restored.length) renderTabs();
+      if (!listRes.pendingSave && (restored.length || saved?.tabs?.length || session.edited)) persistWorkspaceState();
+    }
+    if (children.length && session.pending.size) {
+      let deferred=0, unavailable=0;
+      children.forEach(([key],i)=>{
+        if (!session.pending.has(key)) return;
+        if (i>=attempted) deferred++;
+        else unavailable++;
+      });
+      const reasons=[];
+      if (deferred) reasons.push(`${deferred} 个因${childReads>=childLimit?'自动打开数量':'文本总量'}达到上限而跳过`);
+      if (unavailable) reasons.push(`${unavailable} 个暂时无法核对或读取`);
+      if (reasons.length) global.showToast?.(`子项目标签中有 ${reasons.join('，')}。已保留恢复记录，可从搜索结果手动打开。`,'warning');
+    }
+    for (const tab of restored) if (tab!==getActiveTab() && state.tabs.includes(tab)) syncLspOpen(tab);
     updateStatusBar();
   }
 
@@ -6109,7 +8498,7 @@
   async function refreshWorkspaceSymbolIndex(files, changedDirectory) {
     // A full refresh already in progress may not have visited every unaffected file yet.
     const prefix=changedDirectory && !state.indexing ? pathKey(changedDirectory)+'/' : '';
-    const seq = ++_wsIndexSeq;
+    let seq = ++_wsIndexSeq;
     invalidIndexPaths.clear();
     state.indexing = true;
     global.ZanProjectMap?.changed();
@@ -6119,14 +8508,24 @@
       quickOpen?.refreshSymbols();
     };
     try {
-      if (!files) files = (await rpcInvoke("wb_list_files", {}))?.files;
+      if (!files) {
+        const listing=await rpcInvoke("wb_list_files", {});
+        if (seq!==_wsIndexSeq || !listing?.ok || !Array.isArray(listing.files) ||
+            (listing.rootPath && listing.rootPath!==state.workspaceRoot)) return;
+        files=listing.files;
+        if (updateProjectDirs(listing)) {
+          seq=_wsIndexSeq;
+          state.indexing=true;
+        }
+        if (listing.pendingSave || listing.agentActive) return;
+      }
       if (seq !== _wsIndexSeq || !Array.isArray(files)) return;
       const index = global.ZanIntelliSense;
       const paths = files.map(f => typeof f === 'string' ? f : f.path)
-        .filter(p => /\.(zan|html?)$/i.test(p) && !/(^|\/)(\.zan-packages|\.zanbuild|build)\//.test(p));
+        .filter(p => /\.(zan|html?)$/i.test(p) && !outsideProject(p) && !/(^|\/)(\.zan-packages|\.zanbuild|build)\//.test(p));
       state.quickOpenFiles = files;
       for (const path of paths) removedSourcePaths.delete(pathKey(path));
-      index.retainWorkspaceFiles([...paths, ...state.tabs.map(t => t.path)]);
+      index.retainWorkspaceFiles([...paths, ...state.tabs.filter(t=>!outsideProject(t.path)).map(t => t.path)]);
       // Finish views before their classes. Recheck live tabs after every await:
       // the user may open, edit or rename a file while a batch is in flight.
       const changed=prefix ? paths.filter(path=>pathKey(path).startsWith(prefix)) : paths;
@@ -6165,14 +8564,14 @@
           for (let i=0; i<items.length; i++) {
             if (seq !== _wsIndexSeq) return;
             const {path} = pending[i], key = pathKey(path);
-            if (invalidIndexPaths.has(key)) continue;
+            if (invalidIndexPaths.has(key) || outsideProject(path)) continue;
             let item = items[i];
             let content = item.content ?? index.matchingSource(path,item.digest);
             if (!findOpen(key) && (item.large || (item.ok && content === undefined))) {
               item = await rpcInvoke('wb_read_file',{path,expectedRoot:rootPath});
               if (seq !== _wsIndexSeq) return;
               if (diskBlocked(item)) return showDiskWarning(item);
-              if (invalidIndexPaths.has(key)) continue;
+              if (invalidIndexPaths.has(key) || outsideProject(path)) continue;
               content = item?.content;
             }
             const current = findOpen(key);
@@ -6206,11 +8605,25 @@
     }
     const ed=state.editor;
     const {readOnly=false,readOnlyMessage}=ed?.getRawOptions() || {};
+    const revision=workspaceRevision;
     switchingWorkspace=true;
     try {
+      releaseInputIntent(inputIntent);
       for (const tab of state.tabs) tab.diskCheck=null;
       ed?.updateOptions({readOnly:true,readOnlyMessage:{value:'正在切换工程，暂时只读'}});
       if (recovery && !await recovery.settle()) return false;
+      // A save can finish before its last native release. Do not ask the host
+      // to switch with an outstanding lease, or drop edits to make it switch.
+      if (sendingEdits) await sendingEdits;
+      else if (wantedEdits && !registeredEdits && !editsUnsupported) await sendEditorEdits(true);
+      const writing=flushWorkspaceTabs();
+      if (writing) await waitForTabs(writing);
+      if (revision!==workspaceRevision) return false;
+      if (wantedEdits && !editsUnsupported && (wantedEdits.paths.size || !registeredEdits || sendingEdits)) {
+        global.showToast?.(wantedEdits.paths.size ? '请先保存或撤销编辑器和设计器中的修改，再切换工程' :
+          '未能确认编辑保护已释放，请稍后再切换工程','warning');
+        return false;
+      }
       if (hasPendingEdits()) return false;
       return await action();
     } finally {
@@ -6229,11 +8642,16 @@
     return workspaceReady;
   }
   async function restoreWorkspace(normNew,revision) {
+    releaseInputIntent(inputIntent,false);
+    agentCommits.clear();
+    const saved=loadPersistedWorkspaceState(normNew);
+    rememberWorkspaceViews();
     recovery?.dispose();
     recovery=null;
-    batchSupported=false;
+    saveMode='unknown';
     commandHub?.reset();
     global.ZanLocalAgent?.reset();
+    openTabs?.hide();
     tabActions?.reset();
     stopPackages();
     if (el('sdkPreview')?.open) el('sdkPreview').close();
@@ -6244,10 +8662,7 @@
       if (lookup) {lookup.checked=false;lookup.disabled=true}
     }
     global.ZanProjectMap?.reset();
-    state.tabs.forEach(t => {
-      detachDocument(t);
-      if (t.path.toLowerCase().endsWith(".zan")) rpcInvoke("wb_lsp_close", { path: t.path });
-    });
+    state.tabs.forEach(tab=>detachDocument(tab,true));
     for (const model of previewModels) model.dispose();
     previewModels.clear();
     Object.values(state.modelsByKey).forEach(disposeEditorModel);
@@ -6256,8 +8671,8 @@
     relationTrail.length = 0;
     navigation.reset();
     state.quickOpenFiles = [];
+    projectDirs=null;
     removedSourcePaths.clear();
-    state.pendingOpenQueue.length = 0;
     quickOpen?.reset();
     global.ZanIntelliSense.clearWorkspaceIndex();
     state.lspStatus = { warmed: false };
@@ -6268,10 +8683,13 @@
     state.pubConfig = null;
     changes?.reset();
     state.workspaceRoot = normNew;
-    global.ZanDesigner?.onWorkspaceChanged?.();
     state.tabs = [];
     state.activePath = "";
     state.modelsByKey = {};
+    global.ZanFileTree?.changing?.();
+    global.ZanDesigner?.onWorkspaceChanged?.();
+    syncEditorEdits();
+    beginTabRestore(saved,revision);
     resetProjectCheck();
     state.diagnosticsByPath = {};
     state.breakpointsByPath = {};
@@ -6314,12 +8732,10 @@
     if (revision!==workspaceRevision) return;
     if (st && typeof st === "object") {
       if (!state.workspaceRoot && st.workspaceRoot) state.workspaceRoot = normPath(st.workspaceRoot);
-      state.lspStatus = st;
-      renderLspStatus();
-      if (st.warming) startLspStatusPoll();
+      if (acceptLspStatus(st) && st.warming) startLspStatusPoll();
     }
 
-    await openInitialOrPersistedFiles(normNew,revision);
+    await openInitialOrPersistedFiles(normNew,revision,saved);
     if (revision===workspaceRevision) navigation.reset();
   }
 
@@ -6588,15 +9004,8 @@
   const startLspStatusPoll = statusPoll(1500,async current => {
     const st = await rpcInvoke('wb_lsp_status',{});
     if (!current() || !st || st.error) return false;
-    const becameWarmed = !state.lspStatus.warmed && !!st.warmed;
-    state.lspStatus = st;
-    renderLspStatus();
-    if (becameWarmed) {
-      state.tabs.forEach(t => {
-        if (t.path.toLowerCase().endsWith('.zan')) { detachDocument(t); syncLspOpen(t); }
-      });
-    }
-    return st.warming;
+    acceptLspStatus(st);
+    return state.lspStatus.warming;
   });
 
   function handleFilePickedEvent(evt) {
@@ -6639,15 +9048,7 @@
           showDiskWarning(notice);
       });
       global.zan.on("lsp_status", (st) => {
-        if (!st) return;
-        const becameWarmed = !state.lspStatus.warmed && !!st.warmed;
-        state.lspStatus = st;
-        renderLspStatus();
-        if (becameWarmed) {
-          state.tabs.forEach(t => {
-            if (t.path.toLowerCase().endsWith(".zan")) { detachDocument(t); syncLspOpen(t); }
-          });
-        }
+        if (state.workspaceRoot && acceptLspStatus(st) && st.warming) startLspStatusPoll();
       });
 
       global.zan.on("lsp_diagnostics", (evt) => {
@@ -6726,9 +9127,7 @@
         state.workspaceRoot = normPath(st.workspaceRoot);
         global.ZanDesigner?.onWorkspaceChanged?.();
       }
-      state.lspStatus = st;
-      renderLspStatus();
-      if (st.warming) startLspStatusPoll();
+      if (acceptLspStatus(st) && st.warming) startLspStatusPoll();
     }
 
     rpcInvoke('wb_run_status',{}).then(rs=>{
@@ -6791,7 +9190,8 @@
   }
 
   function isFileUnsettled(path) {
-    return resolvingDisk() || state.tabs.some(t => (t.dirty || t.diskChanged || t.saving) && pathKey(t.path) === pathKey(path));
+    return resolvingDisk() || agentWriting(path) ||
+      state.tabs.some(t => (t.dirty || t.diskChanged || t.saving || t.saveUncertain) && pathKey(t.path) === pathKey(path));
   }
 
   async function openActiveInDesigner(focusFromCursor) {
@@ -6808,7 +9208,7 @@
     const targetName = focusFromCursor ? detectDesignerTargetAtLine(activeCode, active.path, cursorLine) : "";
 
     const view = /\.zan$/i.test(active.path) ? htmlViewBinding(active.path, activeCode) : {path:active.path};
-    const htmlPath = view.path;
+    const htmlPath = relPathFromAny(view.path);
     const zanPath = /\.zan$/i.test(active.path) ? active.path : active.path.replace(/\.html?$/i, ".zan");
     if (!/\.html?$/i.test(htmlPath)) return global.showToast?.("未找到 HTML 视图");
     const unsettled = () => isFileUnsettled(htmlPath) || isFileUnsettled(zanPath);
@@ -6822,16 +9222,19 @@
         originalPath !== active.path || global.ZanDesigner.isSaving?.()) return;
     if (diskBlocked(htmlDisk) || diskBlocked(zanDisk)) return showDiskWarning(diskBlocked(htmlDisk)?htmlDisk:zanDisk);
     const missing = zanDisk?.ok === false && zanDisk.missing === true;
-    if (!htmlDisk?.ok || !htmlDisk.digest || (!missing && (!zanDisk?.ok || !zanDisk.digest))) {
+    if (!validFileRead(htmlDisk, htmlPath, true) || (!missing &&
+        (!validFileRead(zanDisk, zanPath, true) || !!htmlDisk.rawDigest !== !!zanDisk.rawDigest))) {
       return global.showToast?.("读取设计器伴生文件失败，未更改当前画布");
     }
     const stale = (path, disk) => state.tabs.some(tab => pathKey(tab.path) === pathKey(path) &&
-      (!disk.ok || tab.savedContent !== disk.content));
+      (!disk.ok || !sameDisk(tab, disk)));
     if (unsettled() || stale(htmlPath, htmlDisk) || stale(zanPath, zanDisk)) {
       return global.showToast?.("文件已变化，请核对编辑器和磁盘内容后重新导入");
     }
     const ok = global.ZanDesigner.importFromSource(htmlDisk.content, htmlPath, {
-      root, paths:{htmlPath, zanPath}, className:view.className, htmlDigest:htmlDisk.digest, zanDigest:missing ? "missing" : zanDisk.digest
+      root, paths:{htmlPath, zanPath}, className:view.className,
+      htmlDigest:htmlDisk.digest, zanDigest:missing ? "missing" : zanDisk.digest,
+      ...(htmlDisk.rawDigest && {htmlRawDigest:htmlDisk.rawDigest, zanRawDigest:missing ? "missing" : zanDisk.rawDigest})
     });
     if (!ok) return global.showToast?.("未找到可解析的 HTML 视图，已保留原画布");
     if (typeof global.switchMainMode === "function") global.switchMainMode("designer");
@@ -6882,11 +9285,61 @@
     }
   }
 
-  async function workflowEdit(step, current, linkedDocument=false) {
-    if (!await openFile(step.path) || !current()) throw Error('无法打开目标文件');
+  // A pending edit needs both its exact buffer and its original disk baseline.
+  // After save (even with the tab closed) only the resulting digest is valid.
+  async function verifyWorkflowEdits(edits,current) {
+    // Pin every model before the first await. Undo in A while B is being read
+    // invalidates the whole pass, even if redo restores the same text.
+    const checks=Array.from(edits,({key,path,revision,root,base,rawBase,digest,rawDigest,step})=>{
+      const find=()=>state.tabs.find(t=>pathKey(t.path)===key);
+      const tab=find(), model=tab && revision===workspaceRevision && root===state.workspaceRoot ? getOrCreateModel(tab) : null;
+      const version=model?.getVersionId();
+      const dirty=!!tab?.dirty, expected=dirty?base:digest;
+      const expectedRaw=dirty?rawBase:rawDigest;
+      const matches=file=>sameSha(file.digest,expected) && (!expectedRaw || sameSha(file.rawDigest,expectedRaw));
+      const changed=()=>Error('无法确认第 '+step+' 步的修改（'+path+'），请核对并恢复该步结果，或回到开头');
+      function requireCurrent() {
+        if (!current() || switchingWorkspace || resolvingDisk() || revision!==workspaceRevision ||
+            root!==state.workspaceRoot || tab!==find() || (tab && (tab.saving || tab.saveUncertain ||
+            tab.diskChanged || !matches(tab) || tab.dirty!==dirty || !model || model.isDisposed() ||
+            model!==state.modelsByKey[key] || model.getVersionId()!==version))) throw changed();
+      }
+      async function verify() {
+        requireCurrent();
+        if (dirty) {
+          if (await utf8Digest(model.getValue())!==digest) throw changed();
+          requireCurrent();
+        }
+        const disk=await rpcInvoke('wb_read_file',{path,withDigest:true,expectedRoot:root});
+        if (!validFileRead(disk,path,true) || !matches(disk)) throw changed();
+        requireCurrent();
+      }
+      return {tab,verify,requireCurrent};
+    });
+    await withModelHolds(checks.map(c=>c.tab).filter(Boolean),async()=>{
+      for (const check of checks) await check.verify();
+      for (const check of checks) check.requireCurrent();
+    });
+  }
+
+  async function workflowEdit(step, current, linkedDocument=false, remember=null) {
+    const root=state.workspaceRoot, revision=workspaceRevision;
+    const active=()=>current() && !switchingWorkspace && root===state.workspaceRoot && revision===workspaceRevision;
+    if (!active() || !await openFile(step.path) || !active()) throw Error('无法打开目标文件');
     const tab=getActiveTab(), model=state.editor?.getModel();
-    if (switchingWorkspace || !tab || !model || tab.readOnly || tab.path!==step.path || findTabByModel(model)!==tab) throw Error('目标文件已改变或只读');
-    const version=model.getVersionId();
+    if (switchingWorkspace || !tab || !model || tab.readOnly || findTabByModel(model)!==tab ||
+        (remember ? pathKey(tab.path)!==pathKey(step.path) : tab.path!==step.path)) throw Error('目标文件已改变或只读');
+    const path=tab.path, version=model.getVersionId(), base=tab.digest, rawBase=tab.rawDigest, bom=tab.bom;
+    if (remember && (!isSha(base) || !validByteVersion(tab) || !global.crypto?.subtle || tab.saving || tab.diskChanged || tab.saveUncertain || resolvingDisk()))
+      throw Error('无法核对编辑版本，请先处理保存或冲突');
+    async function recordResult() {
+      const after=model.getVersionId(), text=model.getValue(), digest=await utf8Digest(text);
+      const rawDigest=rawBase && (bom ? await utf8Digest('\uFEFF'+text) : digest);
+      if (!active() || tab!==getActiveTab() || tab.path!==path || model!==state.editor.getModel() || after!==model.getVersionId() ||
+          tab.saving || tab.diskChanged || tab.saveUncertain || tab.digest!==base || tab.rawDigest!==rawBase)
+        throw Error('文件已变化，请重新确认');
+      remember({key:pathKey(path),path,revision,root,base,rawBase,digest,rawDigest});
+    }
     if (linkedDocument) {
       markdown.revealSource();
       const adjust=text=>text.replace(/\r?\n/g,model.getEOL());
@@ -6896,9 +9349,10 @@
     const start=change && model.getPositionAt(change.at), end=change && model.getPositionAt(change.end);
     const preview=change ? `第 ${start.lineNumber} 行，唯一匹配\n− ${step.find}\n+ ${step.text}` : '格式化整个文件';
     if (!global.confirm(`${tab.path}\n${preview}\n\n只修改编辑器内容，可用 Ctrl+Z 撤销。继续吗？`)) throw Error('已取消修改');
-    if (!current() || tab!==getActiveTab() || model!==state.editor.getModel() || version!==model.getVersionId()) throw Error('文件已变化，请重新确认');
+    if (!active() || tab!==getActiveTab() || model!==state.editor.getModel() || version!==model.getVersionId()) throw Error('文件已变化，请重新确认');
     if (!change) {
       if (!await formatActiveFile()) throw Error('当前文件不支持格式化');
+      if (remember) await recordResult();
       return '已执行格式化';
     }
     const range=state.monaco.Range.fromPositions(start,end);
@@ -6906,6 +9360,7 @@
     if (!state.editor.executeEdits('local-workflow',[{range,text:change.text}])) throw Error('编辑器拒绝替换');
     state.editor.pushUndoStop();
     state.editor.revealLineInCenter(start.lineNumber);
+    if (remember) await recordResult();
     return `已替换第 ${start.lineNumber} 行，尚未保存`;
   }
 
@@ -6916,13 +9371,15 @@
       switchBottomTab('debug');
       if (pauseCurrent(state.dapStatus)) el('debugFramesList').querySelector('.debug-frame-item.active')?.click();
     },
-    workflowEdit,
+    workflowEdit, verifyWorkflowEdits,
     findChanges:()=>changes?.find(),
     workspaceRoot:()=>state.workspaceRoot,
     recheckPackages:()=>queueProjectCheck(0),
+    relativePath:relPathFromAny,
     refreshTaskDocument:()=>checkTabExternalChange(state.tabs.find(t=>!t.dirty && /^tasks\.md$/i.test(t.path)),true),
     isWorkspaceFile:path=>state.quickOpenFiles.some(f=>f.path===path),
-    isFileUnsettled,
+    isFileUnsettled, treeFileState, prepareAgentCommit, finishAgentCommit,
+    designerEditsChanged:syncEditorEdits,
     httpBuffers:()=>new Map(state.tabs.filter(t=>t.dirty).map(t=>[t.path,state.modelsByKey[pathKey(t.path)]?.getValue() ?? t.content])),
     hasDirtyFiles:()=>state.tabs.some(pendingSave),
     hasPendingEdits,
@@ -6930,13 +9387,15 @@
       if (resolvingDisk()) return global.showToast?.('正在处理保存记录，请稍后再退出');
       if (global.ZanDesigner?.isSaving?.()) return global.showToast?.("正在保存设计文件，请完成后再退出");
       const drafts=recovery;
-      if (tabActions) tabActions.requestClose(state.tabs,{approve,message,retire:drafts && (async()=>{
-        for (const tab of state.tabs) drafts.clear(tab);
-        if (!await drafts.settle()) {
+      if (tabActions) tabActions.requestClose(state.tabs,{approve,message,retire:async()=>{
+        const writing=flushWorkspaceTabs();
+        if (drafts) for (const tab of state.tabs) drafts.clear(tab);
+        if (drafts && !await drafts.settle()) {
           if (recovery===drafts) for (const tab of state.tabs) if (tab.dirty) drafts.edited(tab);
           throw Error('未退出');
         }
-      })});
+        if (writing) await waitForTabs(writing);
+      }});
       else if (global.zan.window.canReload()) approve();
     },
     architectureAttachment,
@@ -6962,11 +9421,12 @@
     onWorkspaceChanged,
     onFileRenamed, onFileCopied,
     onFileDeleted,
-    isFileDirty: (path,directory=false)=>state.tabs.some(tab=>pendingSave(tab) &&
+    isFileDirty: (path,directory=false)=>agentWriting(path,directory) || state.tabs.some(tab=>pendingSave(tab) &&
       (directory ? pathKey(tab.path).startsWith(pathKey(path)+'/') : pathKey(tab.path)===pathKey(path))),
     checkExternalChanges,
-    refreshWorkspaceSymbolIndex, refreshPackages,
+    applyWorkspaceListing, refreshWorkspaceSymbolIndex, refreshPackages,
     refreshTreeDiagnostics, visitTreeProblem,
+    mountOpenFiles,
     getActivePath: ()=>state.activePath,
     getActiveFile: function () {
       const t = getActiveTab();

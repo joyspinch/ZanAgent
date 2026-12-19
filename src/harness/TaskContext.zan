@@ -122,9 +122,18 @@ public class TaskContext {
     public int compactionCount;
     public long totalDurationMs;
     public string lastError;
-    private object entriesLock = new object();
+    // ProjectInstance also holds this lock from the final page check to detachment.
+    internal object entriesLock = new object();
     // Stable for append-only updates. Never persisted or sent to the model.
     private string historyVersion = Guid.New();
+    // Bound after cold loading. Invalidate inside entriesLock, before the
+    // persistence callback, including entries that never reach the WAL.
+    internal SessionRecord historyOwner;
+
+    private void HistoryChanged(bool appended) {
+        if (!appended) this.historyVersion = Guid.New();
+        if (this.historyOwner != null) this.historyOwner.deleteVersion = Guid.New();
+    }
 
     public EntryAddedHandler onEntryAdded;
     public ContextCompactedHandler onContextCompacted;
@@ -157,11 +166,16 @@ public class TaskContext {
         }
     }
 
+    internal bool MatchesHistoryLocked(string version, int total) {
+        return this.historyVersion == version && this.entries.Count == total;
+    }
+
     public void AddEntry(string role, string content, string toolName, JsonValue pauseRef = null) {
         ContextEntry entry = new ContextEntry(role, content, toolName);
         entry.pauseRef = pauseRef;
         lock (this.entriesLock) {
             this.entries.Add(entry);
+            HistoryChanged(true);
         }
         EntryAddedHandler notify = this.onEntryAdded;
         if (notify != null) {
@@ -173,6 +187,7 @@ public class TaskContext {
         ContextEntry entry = new ContextEntry(role, content, toolName, attName, attType, attData);
         lock (this.entriesLock) {
             this.entries.Add(entry);
+            HistoryChanged(true);
         }
         EntryAddedHandler notify = this.onEntryAdded;
         if (notify != null) {
@@ -183,7 +198,7 @@ public class TaskContext {
     public void ForgetHistory() {
         lock (this.entriesLock) {
             for (int i = 0; i < this.entries.Count; i++) this.entries[i].archived = true;
-            this.historyVersion = Guid.New();
+            HistoryChanged(false);
         }
     }
 
@@ -273,7 +288,7 @@ public class TaskContext {
             }
 
             this.entries = newEntries;
-            this.historyVersion = Guid.New();
+            HistoryChanged(false);
             this.compactionCount++;
             compacted = true;
         }
@@ -292,7 +307,7 @@ public class TaskContext {
                     !entry.content.Contains("\"status\":\"pending\"") || !entry.content.Contains("\"confirmId\":\"" + confirmId + "\"")) continue;
                 string source = entry.content;
                 entry.content = source.Replace("\"status\":\"pending\"", "\"status\":\"resolved\",\"approved\":" + (approved ? "true" : "false"));
-                this.historyVersion = Guid.New();
+                HistoryChanged(false);
                 return source;
             }
         }
@@ -388,6 +403,13 @@ public class SessionRecord {
     public bool temporary = false;
     public long storedBytes = 0;
     public string storageNotice = "";
+    // Local persistence state only. Never serialize fingerprints to the WAL or UI.
+    internal SessionTranscript transcript = new SessionTranscript();
+    internal string indexLine = "";
+    internal string indexNotice = "";
+    internal string deleteVersion = Guid.New();
+    internal bool indexPending = false;
+    internal bool retryWrite = false;
 
     public SessionRecord(string id, string title, int taskId) {
         this.id = id != null ? id : ("sess_" + DateTime.UtcNow().epochMs);
@@ -402,11 +424,15 @@ public class SessionRecord {
     }
 
     public string ToJson() {
+        string notice = this.storageNotice;
+        if (this.indexPending) notice += (notice == "" ? "" : "。") + "消息已追加，但会话索引未更新，请核对工程目录";
+        if (this.indexNotice != "") notice += (notice == "" ? "" : "。") + this.indexNotice;
         return "{" +
             "\"id\":\"" + this.id + "\"," +
+            "\"deleteVersion\":\"" + this.deleteVersion + "\"," +
             "\"temporary\":" + (this.temporary ? "true" : "false") + "," +
             "\"storedBytes\":" + this.storedBytes + "," +
-            "\"storageNotice\":\"" + EscapeJson(this.storageNotice) + "\"," +
+            "\"storageNotice\":\"" + EscapeJson(notice) + "\"," +
             "\"title\":\"" + EscapeJson(this.title) + "\"," +
             "\"taskId\":" + this.taskId + "," +
             "\"createdAt\":" + this.createdAt + "," +
@@ -417,8 +443,10 @@ public class SessionRecord {
             "}";
     }
 
-    public string ToWalLine() {
-        return this.id + "|" + this.taskId + "|" + this.createdAt + "|" + this.updatedAt + "|" + this.messageCount + "|" + this.tokensUsed + "|" + this.title.Replace("\n", " ").Replace("\r", " ").Replace("|", "/") + "|" + this.summary.Replace("\n", " ").Replace("\r", " ").Replace("|", "/");
+    public string ToWalLine(bool cleared = false) {
+        string counts = cleared ? "0|0" : this.messageCount.ToString() + "|" + this.tokensUsed;
+        string preview = cleared ? "" : this.summary.Replace("\n", " ").Replace("\r", " ").Replace("|", "/");
+        return this.id + "|" + this.taskId + "|" + this.createdAt + "|" + this.updatedAt + "|" + counts + "|" + this.title.Replace("\n", " ").Replace("\r", " ").Replace("|", "/") + "|" + preview;
     }
 
     public static SessionRecord FromWalLine(string line) {

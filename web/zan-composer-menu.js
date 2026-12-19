@@ -11,10 +11,10 @@
   };
   const commands=[
     ['/spec','按需求更新任务清单和 TASKS.md'],['/plan','规划任务和依赖，更新 TASKS.md'],
-    ['/code','按要求编写代码'],['/test','运行任务测试'],['/review','审查待保存的修改'],
-    ['/api','查找 SDK 符号签名'],['/lsp','查询符号说明'],['/check','检查语法和类型'],
+    ['/code','按要求编写代码'],['/test','暂存全部草稿测试，不提交、不改变任务状态'],['/review','审查待保存的修改'],
+    ['/api','查找 SDK 符号签名'],['/lsp','查询符号说明'],['/check','暂存草稿检查语法和类型，不提交'],
     ['/build','构建工程'],['/pkg list','查看依赖包'],['/image','根据描述生成图片'],
-    ['/commit','保存 Agent 修改到磁盘'],['/fork','分叉当前会话'],
+    ['/commit','确认后保存全部 Agent 草稿，含删除项'],['/fork','分叉当前会话'],
     ['/debug','查看调试堆栈'],['/leaks','检查内存泄漏'],['/ir','导出中间表示'],['/ast','查看源码语法树']
   ];
   function attach({input,hideMention,catalog,tools,preview,skillPreview}){

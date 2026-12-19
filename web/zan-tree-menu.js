@@ -60,26 +60,55 @@
       promptPath({item:{type,path,name},remove,workspace:root()},path);
     }
     function promptPath(operation,path,collision=false) {
-      edit=operation;
-      const {item,remove=false,copy}=edit, blocked=!!dirty(item);
+      edit={...operation};
+      const {item,remove=false,copy}=edit;
       const directory=item.type==='dir', noun=directory?'目录':'文件';
       el('treeFileTitle').textContent=(remove?(directory?'删除空':'删除'):copy?'复制':'重命名或移动')+noun;
       el('treeFileTarget').textContent=item.path;
       input.hidden=remove;input.value=path;
-      hint.textContent=blocked?unsaved(item):remove?
+      edit.instructions=remove?
         (directory?'仅删除磁盘上的空目录，含有隐藏文件或资源时会保留该目录。':'将从磁盘永久删除该文件。此操作无法撤销。'):
         collision?'目标已存在，请确认新名称。原'+noun+'将保留。':
         directory?'输入新的工程相对路径。子目录和文件将一起移动。':'输入新的工程相对路径。修改目录即可移动文件。';
-      hint.classList.toggle('invalid',blocked);
       apply.textContent=remove?'删除':copy?'复制':'确定';apply.classList.toggle('danger',remove);
-      apply.disabled=blocked;dialog.showModal();
-      if (remove || blocked) cancel.focus();
+      checkPrompt();
+      dialog.showModal();
+      if (remove || apply.disabled) cancel.focus();
       else {
         input.focus();
         const start=path.lastIndexOf('/')+1, dot=path.lastIndexOf('.');
         input.setSelectionRange(start,!directory && dot>start?dot:path.length);
       }
     }
+    // Only an actual in-flight save may unlock this prompt. Refresh the guard
+    // in place, without replacing input, moving focus or submitting the form.
+    function checkPrompt(failed=false) {
+      const {item,workspace}=edit, directory=item.type==='dir';
+      const current=view.items.get(item.path.toLowerCase());
+      const state=global.ZanEditor?.treeFileState?.(item.path,directory);
+      edit.revision??=state?.revision;
+      edit.waiting=null;
+      let message='';
+      if (workspace!==root() || edit.revision!==state?.revision ||
+          current?.path!==item.path || current.type!==item.type || (edit.remove && directory && current.children.length))
+        message='工程或项目项已变化，请重新选择。';
+      else if (failed) message='保存未成功，请先核对文件后重试。';
+      else if (state?.blocked==='agent') message='Agent 正在提交相关文件，请稍后重试。';
+      else if (state?.blocked==='busy') message='正在切换工程或处理保存记录，请稍后重试。';
+      else if (state?.saving?.length) {
+        edit.waiting=state.saving;
+        message='正在保存，完成后请再确认。';
+      } else if (state?.blocked || dirty(item)) message=unsaved(item);
+      hint.textContent=message || edit.instructions;
+      hint.classList.toggle('invalid',!!message && !edit.waiting);
+      apply.disabled=!!message;
+      return !message;
+    }
+    global.addEventListener('zan-editor-save-finished',({detail})=>{
+      if (busy || !dialog.open || !edit?.waiting || edit.workspace!==root() ||
+          detail?.revision!==edit.revision || !detail.paths.some(path=>edit.waiting.includes(path))) return;
+      checkPrompt(!detail.ok);
+    });
     function availableName(path,item) {
       const dot=item.type==='dir'?-1:path.lastIndexOf('.'), split=dot>path.lastIndexOf('/')+1?dot:path.length;
       for (let i=1;;i++) {
@@ -102,7 +131,7 @@
     cancel.onclick=()=>dialog.close();
     dialog.oncancel=e=>{if (busy) e.preventDefault();};
     el('treeFileForm').onsubmit=e=>{
-      e.preventDefault();if (busy || !edit || apply.disabled) return;
+      e.preventDefault();if (busy || !dialog.open || !edit || apply.disabled || !checkPrompt()) return;
       const next=input.value.trim().replace(/\\/g,'/');
       if (!edit.remove && !edit.copy && next===edit.item.path) return dialog.close();
       commit(edit,next);

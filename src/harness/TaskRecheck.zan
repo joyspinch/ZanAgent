@@ -33,6 +33,7 @@ internal sealed class TaskRecheck {
         return action == "sync_tasks_md" || action == "retry_task" || action == "plan_project_dag" || action == "plan_task_steps" ||
             action == "start_autopilot" || action == "toggle_auto_worker" || action == "tick_worker_pool" ||
             action == "run_task_probe" || action == "execute_task_step" || action == "send_task_message" || action == "resolve_user_confirm" ||
+            action == "discard_dirty_file" || action == "rollback_and_reset" ||
             action == "commit_disk" || action == "commit_selected_files" || action == "audit_vfs" || action == "review_changes" ||
             action == "get_diff" || action == "zan_check" || action == "zan_test";
     }
@@ -141,7 +142,7 @@ internal sealed class TaskRecheck {
     }
 
     private void Validate(ProjectInstance project, bool initial) {
-        if (EditorSaveBatch.Pending(project.rootPath)) throw new IOException("工程正在验证或有未完成的保存，请稍后重新复测");
+        EditorSaveBatch.RequireRecheck(project.rootPath);
         if (AgentEngine.projectMgr.GetActiveProject() != project || !Matches(project.ledger.GetTask(task.id))) throw new IOException("项目或任务已变化，复测结果已作废");
         if (project.document.Status(true).Length > 0) throw new IOException("请先同步 TASKS.md，再复测");
         List<string> revisions = new List<string>();

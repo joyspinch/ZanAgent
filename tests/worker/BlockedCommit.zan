@@ -1,0 +1,468 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Threading;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// Standalone Windows host for agent.recovery-path.cjs --blocked-commit.
+class BlockedCommit {
+    [DllImport("kernel32", EntryPoint = "CreateFileW")]
+    private static extern nint OpenFile(nint path, int access, int share, nint security, int disposition, int flags, nint template);
+    [DllImport("kernel32", EntryPoint = "GetFileInformationByHandleEx")]
+    private static extern int FileInformation(nint handle, int kind, byte[] info, int length);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int CloseFile(nint handle);
+    [DllImport("kernel32", EntryPoint = "LockFile")]
+    private static extern int LockByte(nint handle, int low, int high, int length, int lengthHigh);
+    [DllImport("kernel32", EntryPoint = "GetLastError")]
+    private static extern int LastError();
+    [DllImport("user32", EntryPoint = "IsGUIThread")]
+    private static extern int GuiThread(int convert);
+
+    static void Require(bool valid, string message) {
+        if (!valid) throw new IOException(message);
+    }
+
+    static nint Open(string path, int share) {
+        nint name = Wide.Of(path);
+        Require(name != 0, "invalid path");
+        try {
+            nint handle = OpenFile(name, 1, share, 0, 3, 0, 0); // FILE_READ_DATA, OPEN_EXISTING
+            Require(handle != 0 && handle != (nint)(-1), "cannot open " + path);
+            return handle;
+        } finally { Wide.Free(name); }
+    }
+
+    static string Identity(string path) {
+        nint handle = Open(path, 7);
+        try {
+            byte[] id = new byte[24]; // FILE_ID_INFO (volume serial and 128-bit file ID)
+            Require(FileInformation(handle, 18, id, id.Length) != 0, "cannot query file ID " + path);
+            return Hex.Encode(id);
+        } finally { CloseFile(handle); }
+    }
+
+    static void Clean(string root, string local, int count) {
+        Require(!EditorSaveBatch.AgentActive(root) && !EditorSaveBatch.Pending(root), "owner or journal left behind");
+        Require(Directory.GetFiles(local + "/ZanWorkbench/saves").Count == 0, "journal residue");
+        Require(Directory.GetFiles(root + "/src").Count == count, "temporary files left in src");
+    }
+
+    // Arm before commit, but never deny deletion on the original. The first
+    // replacement grows the file. Confirm its new ID before taking the handle.
+    // One host runs exactly one batch. Hand the handle to Main atomically.
+    static AtomicInt watcher = new AtomicInt(0);
+
+    static void WatchFirst(string path, string initial) {
+        try {
+            long size = FileInfo.GetLength(path);
+            long limit = Environment.TickCount64 + 20000;
+            if (size <= 0 || watcher.CompareExchange(0, 1) != 0) return;
+            while (watcher.Load() == 1 && Environment.TickCount64 < limit) {
+                if (FileInfo.GetLength(path) > size && Identity(path) != initial) {
+                    nint handle = Open(path, 3);
+                    if (watcher.CompareExchange(1, (long)handle) != 1) CloseFile(handle);
+                    return;
+                }
+                Thread.Sleep(1);
+            }
+        } catch (Exception ex) { Console.WriteLine("watch failed: " + ex.Message); }
+        watcher.CompareExchange(1, -1);
+    }
+
+    // The last stage exists before publication and can only disappear in
+    // reverse cleanup: the deny-delete handle prevents reaching that item.
+    // Change the blocked target *after* the move failed, before Undo finishes.
+    static void WatchUndo(string journal, string last, string path, string change) {
+        nint handle = 0;
+        try {
+            long limit = Environment.TickCount64 + 20000;
+            if (watcher.CompareExchange(0, 1) != 0) return;
+            while (!File.Exists(journal) && watcher.Load() == 1 && Environment.TickCount64 < limit) Thread.Sleep(1);
+            JsonValue plan = JsonValue.Parse(File.ReadAllText(journal).Substring(65));
+            string temp = last + "." + plan.Str("token", "") + ".tmp";
+            while (!File.Exists(temp) && watcher.Load() == 1 && Environment.TickCount64 < limit) Thread.Sleep(1);
+            while (File.Exists(temp) && watcher.Load() == 1 && Environment.TickCount64 < limit) Thread.Sleep(1);
+            if (watcher.Load() != 1 || Environment.TickCount64 >= limit) throw new IOException("missed stage cleanup");
+            handle = Open(path, 3);
+            if (change == "unreadable") {
+                Require(LockByte(handle, 0, 0, 1, 0) != 0, "cannot lock first byte");
+                bool refused = false;
+                try { EditorFileSnapshot.ReadBytes(path); }
+                catch (Exception ex) { refused = true; }
+                Require(refused, "file still readable");
+            } else File.WriteAllBytes(path, Base64.Decode(change));
+            if (watcher.CompareExchange(1, (long)handle) == 1) handle = 0;
+        } catch (Exception ex) { Console.WriteLine("undo watcher failed: " + ex.Message); }
+        if (handle != 0) CloseFile(handle);
+        watcher.CompareExchange(1, -1);
+    }
+
+    static JsonValue Save(string request, bool editor) {
+        if (editor) return JsonValue.Parse(WorkbenchRouter.HandleSaveBatch(request));
+        return JsonValue.Parse(AgentEngine.DispatchAction("commit_disk", request));
+    }
+
+    // The forward stage was moved before this watcher starts. Only the
+    // original-byte restore can create the same sibling a second time.
+    static void ReleaseReader(string temp, string path, nint reader, string change, string mode, string journal) {
+        bool released = false;
+        try {
+            long until = Stopwatch.GetMilliseconds() + 1000;
+            watcher.Store(1);
+            while (!File.Exists(temp) && Stopwatch.GetMilliseconds() < until) {}
+            Require(File.Exists(temp), "missed restore stage");
+            long start = Stopwatch.GetMicroseconds();
+            nint wide = Wide.Of(path);
+            try {
+                nint check = OpenFile(wide, 0x10000, 0, 0, 3, 0x200000, 0);
+                int error = LastError();
+                if (check != (nint)(-1)) CloseFile(check);
+                Require(check == (nint)(-1) && error == 32, "not a sharing violation");
+            } finally { Wide.Free(wide); }
+            while (Stopwatch.GetMicroseconds() - start < 5000) {}
+            if (change != "") File.WriteAllBytes(path, Base64.Decode(change));
+            if (mode == "journal") File.Move(journal + ".other", journal, true);
+            if (mode == "stage") File.Move(path + ".other", temp, true);
+            released = CloseFile(reader) != 0;
+            Require(released, "reader release failed");
+            if (mode == "replace") File.Move(path + ".other", path, true);
+            if (mode == "missing") File.Delete(path);
+            watcher.Store(Stopwatch.GetMicroseconds() - start);
+        } catch (Exception ex) {
+            if (!released) CloseFile(reader);
+            Console.WriteLine("restore watcher failed: " + ex.Message);
+            watcher.Store(-1);
+        }
+    }
+
+    static void ProbeRestore(string dir, string root, string local, int mainGui) {
+        ProjectInstance project = AgentEngine.projectMgr.GetActiveProject();
+        if (project == null) throw new IOException("missing probe project");
+        MemVfs draft = project.vfs;
+        JsonValue input = JsonValue.Parse(File.ReadAllText(dir + "/request.json"));
+        string path = "src/探针稿.txt";
+        string mode = input.Str("probe", "");
+        string change = input.Str("external", "");
+        string before = draft.ReadText(path);
+        draft.WriteText(path, input.Str("content", ""));
+        int checkpoint = draft.CreateNamedSnapshot("probe");
+        int revision = draft.draftRevision;
+        string snapshots = draft.GetSnapshotsJson();
+        VfsStagedBackup backup = draft.StageToDiskForProbe();
+        string temp = path + "." + backup.plan.Str("token", "") + ".tmp";
+        string journal = Directory.GetFiles(local + "/ZanWorkbench/saves")[0];
+        string raw = File.ReadAllText(journal);
+        long size = FileInfo.GetLength(journal);
+        Require(raw == backup.record && raw.Contains(path) && size == backup.record.Length &&
+            size == raw.ToBytes().Length, "UTF-8 journal length mismatch");
+        string changed = raw.Replace("探针稿.txt", "外部稿.txt");
+        if (mode == "journal") {
+            Require(changed != raw && changed.Length == size, "expected same-length journal edit");
+            File.WriteAllText(journal + ".other", changed);
+        }
+        string id = Identity(path);
+        Require(!File.Exists(temp) && EditorSaveBatch.AgentActive(root), "probe not staged");
+        string otherId = "";
+        if (mode == "replace" || mode == "prior" || mode == "stage") {
+            File.WriteAllBytes(path + ".other", mode == "stage" ? Base64.Decode(backup.plan.Get("items").At(0).Str("original", "")) : File.ReadAllBytes(path));
+            otherId = Identity(path + ".other");
+            if (mode == "prior") File.Move(path + ".other", path, true);
+        }
+        nint reader = mode == "prior" ? 0 : Open(path, mode == "shared" ? 7 : 3);
+        bool permanent = mode == "held";
+        bool observe = !permanent && mode != "prior";
+        if (observe) {
+            Require(Thread.Start(() => { ReleaseReader(temp, path, reader, change, mode, journal); }), "reader start failed");
+            long deadline = Stopwatch.GetMilliseconds() + 5000;
+            while (watcher.Load() == 0 && Stopwatch.GetMilliseconds() < deadline) {}
+            Require(watcher.Load() == 1, "reader not ready");
+        }
+        string error = "";
+        int gui = GuiThread(0);
+        long start = Stopwatch.GetMicroseconds();
+        try { draft.RestoreAfterProbe(backup); }
+        catch (Exception ex) { error = ex.Message; }
+        finally { if (permanent) CloseFile(reader); }
+        long elapsed = Stopwatch.GetMicroseconds() - start;
+        if (observe) {
+            long deadline = Stopwatch.GetMilliseconds() + 5000;
+            while (watcher.Load() == 1 && Stopwatch.GetMilliseconds() < deadline) Thread.Sleep(1);
+            Require(watcher.Load() > 1, "release not witnessed");
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("mainGui", mainGui);
+        result.PutInt("gui", gui);
+        result.PutInt("restoreUs", elapsed);
+        result.PutInt("fileBytes", size);
+        result.PutInt("recordLength", raw.Length);
+        result.PutInt("utf8Bytes", raw.ToBytes().Length);
+        result.PutStr("error", error);
+        result.PutInt("heldUs", watcher.Load());
+        result.PutBool("pending", EditorSaveBatch.Pending(root));
+        bool exists = File.Exists(path);
+        result.PutBool("sameFile", exists && id == Identity(path));
+        result.PutStr("bytes", exists ? Base64.Encode(File.ReadAllBytes(path)) : "missing");
+        Require(!EditorSaveBatch.AgentActive(root), "probe owner retained");
+        if (mode == "stage") {
+            Require(File.Exists(temp) && Identity(temp) == otherId, "lost foreign restore stage");
+            result.PutStr("foreignStage", Base64.Encode(File.ReadAllBytes(temp)));
+        } else Require(!File.Exists(temp), "probe stage retained");
+        if (mode == "prior" || mode == "replace") Require(Identity(path) == otherId, "lost third-party file");
+        if (mode == "journal") {
+            Require(File.ReadAllText(journal) == changed && FileInfo.GetLength(journal) == size &&
+                !Recover(root, "inspect", "").Bool("ok", true), "changed journal not protected");
+        } else if (error != "") {
+            Require(File.ReadAllText(journal) == raw, "lost original probe journal");
+            JsonValue info = Recover(root, "inspect", "");
+            Require(info.Bool("ok", false) && info.Bool("pending", false), "cannot inspect failed restore");
+            result.PutBool("conflict", info.Bool("conflict", false));
+            // The journal stores bytes, not file IDs. Don't authorize manual
+            // replacement of an identical third-party file in this case.
+            if (mode != "replace" && mode != "prior" && mode != "stage") {
+                JsonValue restore = Recover(root, "restore", info.Str("version", ""));
+                result.Put("restore", restore);
+                if (change != "" || mode == "missing") {
+                    Require(!restore.Bool("ok", true) && File.ReadAllText(journal) == raw, "lost external change");
+                } else Require(restore.Bool("resolved", false), "restore after release failed");
+            }
+        }
+        if (mode == "held" || mode == "brief" || mode == "shared") Clean(root, local, 1);
+        Require(draft.draftRevision == revision && draft.GetSnapshotsJson() == snapshots && !draft.ChangedSince(checkpoint) &&
+            draft.ReadText(path) == input.Str("content", "") && draft.OriginalText(path) == before, "probe changed draft");
+        result.PutBool("ok", true);
+        File.WriteAllText(dir + "/reply.json", result.ToJson());
+    }
+
+    static JsonValue Recover(string root, string op, string version) {
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("expectedRoot", root);
+        req.PutStr("op", op);
+        if (op == "restore") req.PutStr("version", version);
+        return JsonValue.Parse(EditorSaveBatch.Handle(req));
+    }
+
+    static void CheckDraft(MemVfs draft, int revision, string snapshots, int checkpoint, JsonValue edits) {
+        Require(draft.draftRevision == revision && draft.HasPendingChanges() && draft.GetSnapshotsJson() == snapshots &&
+            !draft.ChangedSince(checkpoint), "draft revision or checkpoint lost");
+        for (int i = 0; i < edits.Count(); i++) {
+            JsonValue edit = edits.At(i);
+            string key = edit.Str("path", "");
+            Require(draft.ReadText(key) == edit.Str("content", "") && draft.OriginalText(key) == edit.Str("before", ""),
+                "draft or base changed " + key);
+        }
+    }
+
+    static void StillPending(string root, string journal, string raw, JsonValue rows, bool capture, int reconciled = -1) {
+        Require(!EditorSaveBatch.AgentActive(root) && EditorSaveBatch.Pending(root) && File.ReadAllText(journal) == raw,
+            "missing or changed pending record");
+        Require(Directory.GetFiles(Path.GetDirectoryName(journal)).Count == 1 &&
+            Directory.GetFiles(root + "/src").Count == rows.Count(), "unexpected temporary files");
+        for (int i = 0; i < rows.Count(); i++) {
+            JsonValue row = rows.At(i);
+            string path = row.Str("path", "");
+            string id = Identity(path);
+            string bytes = Base64.Encode(File.ReadAllBytes(path));
+            if (capture) {
+                row.PutStr("partialId", id);
+                row.PutStr("partialBytes", bytes);
+            } else Require(row.Str("partialId", "") == id && row.Str(i == reconciled ? "reconciled" : "partialBytes", "") == bytes,
+                "refusal changed " + path);
+        }
+    }
+
+    static AtomicInt done = new AtomicInt(0);
+
+    public static void Main() {
+        string dir = Environment.GetEnvironmentVariable("ZAN_PATH_CASE");
+        string local = dir + "/local";
+        string root = Directory.GetCurrentDirectory().Replace("\\", "/");
+        Require(Path.IsPathRooted(dir) && root == dir + "/Project" && File.ReadAllText(dir + "/fixture") == root &&
+            ProjectLocations.SettingsFile().Replace("\\", "/") == local + "/ZanWorkbench/project-locations.json", "isolated fixture required");
+        AgentEngine.Initialize();
+        Require(WorkbenchRouter.GetActiveProjectRoot() == root && !AgentEngine.llmDriver.HasApiKey(), "unexpected project or model");
+        ProjectInstance project = AgentEngine.projectMgr.GetActiveProject();
+        if (project == null) throw new IOException("missing active project");
+        MemVfs draft = project.vfs;
+        JsonValue input = JsonValue.Parse(File.ReadAllText(dir + "/request.json"));
+        if (input.Has("probe")) {
+            // Run on a worker as for /check. A GUI thread may never wait.
+            int mainGui = GuiThread(0);
+            Require(Thread.Start(() => {
+                try {
+                    ProbeRestore(dir, root, local, mainGui);
+                    done.Store(1);
+                } catch (Exception ex) {
+                    Console.WriteLine("probe failed: " + ex.Message);
+                    done.Store(-1);
+                }
+            }), "probe worker start failed");
+            while (done.Load() == 0) Thread.Sleep(1);
+            Require(done.Load() == 1, "probe worker failed");
+            return;
+        }
+        bool blockUndo = input.Bool("blockUndo", false);
+        bool editor = input.Bool("editor", false);
+        string change = input.Str("change", "");
+        JsonValue edits = input.Get("edits");
+        Require(edits.Count() == 180 && !draft.HasPendingChanges(), "unexpected fixture");
+        for (int i = 0; i < edits.Count(); i++) {
+            JsonValue edit = edits.At(i);
+            string path = "src/item" + i + ".txt";
+            Require(edit.Str("path", "") == path && draft.ReadText(path) == edit.Str("before", ""), "bad original " + path);
+            draft.WriteText(path, edit.Str("content", ""));
+        }
+        int checkpoint = draft.CreateNamedSnapshot("ready to commit");
+        string snapshots = draft.GetSnapshotsJson();
+        int revision = draft.draftRevision;
+        JsonValue body = JsonValue.NewObject();
+        body.PutStr("projectId", project.id);
+        body.PutStr("sessionId", project.activeSessionId);
+        body.PutInt("revision", revision);
+        // Use the VFS publication order, independent of dictionary ordering.
+        List<string> paths = draft.GetChangedPaths();
+        Require(paths.Count == edits.Count(), "missing dirty paths");
+        if (editor) {
+            body = JsonValue.NewObject();
+            body.PutStr("op", "save");
+            body.PutBool("editor", true);
+            body.PutStr("expectedRoot", root);
+            body.Put("files", edits);
+            paths = new List<string>();
+            for (int i = 0; i < edits.Count(); i++) paths.Add(edits.At(i).Str("path", ""));
+        }
+        string request = body.ToJson();
+        JsonValue rows = JsonValue.NewArray();
+        foreach (string path in paths) {
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("path", path);
+            row.PutStr("initial", Identity(path));
+            rows.Append(row);
+        }
+        int middle = paths.Count / 2;
+        JsonValue failed;
+        JsonValue result = JsonValue.NewObject();
+        string journal = local + "/ZanWorkbench/saves/" + Hex.Encode(Sha256.Hash(root.ToLower())) + ".pending";
+        string raw = "";
+        string version = "";
+        int reconciled = -1;
+        nint held = Open(paths[middle], 3); // FILE_SHARE_READ | FILE_SHARE_WRITE, deny DELETE
+        try {
+            if (change != "") {
+                string last = paths[paths.Count - 1];
+                string target = paths[middle];
+                string bytes = change == "after" ? input.Get("saved").Str(target, "") : change;
+                Require(bytes != "" && Thread.Start(() => { WatchUndo(journal, last, target, bytes); }), "undo watcher start failed");
+            } else if (blockUndo) {
+                string first = paths[0];
+                string initial = rows.At(0).Str("initial", "");
+                Require(Thread.Start(() => { WatchFirst(first, initial); }), "watcher start failed");
+            }
+            if (blockUndo || change != "") {
+                long deadline = Environment.TickCount64 + 5000;
+                while (watcher.Load() == 0 && Environment.TickCount64 < deadline) Thread.Sleep(1);
+                Require(watcher.Load() == 1, "watcher not ready");
+            }
+            failed = Save(request, editor);
+            Require(!failed.Bool("ok", true) && failed.Str("error", "").Contains(" -> " + root + "/" + paths[middle]),
+                "wrong refusal " + failed.ToJson());
+            if (change != "") {
+                Require(watcher.Load() > 1, "missed undo window " + failed.ToJson());
+                CheckDraft(draft, revision, snapshots, checkpoint, edits);
+                Console.WriteLine("pending=" + File.Exists(journal) + " " + failed.ToJson());
+                Require(File.Exists(journal), "unverified move retired the journal");
+                raw = File.ReadAllText(journal);
+                result.PutStr("journal", raw);
+                if (change == "unreadable") {
+                    JsonValue denied = Recover(root, "inspect", "");
+                    Require(!denied.Bool("ok", true) && File.ReadAllText(journal) == raw, "unreadable target accepted");
+                    result.Put("denied", denied);
+                }
+            }
+            if (blockUndo) {
+                Require(watcher.Load() > 1, "fixture missed replacement window " + failed.ToJson());
+                Console.WriteLine(failed.ToJson());
+                CheckDraft(draft, revision, snapshots, checkpoint, edits);
+                raw = File.ReadAllText(journal);
+                StillPending(root, journal, raw, rows, true);
+                result.PutStr("journal", raw);
+                JsonValue info = Recover(root, "inspect", "");
+                Require(info.Bool("pending", false) && info.Bool("ok", false), "inspect failed " + info.ToJson());
+                version = info.Str("version", "");
+                result.Put("inspect", info);
+                JsonValue locked = Recover(root, "restore", version);
+                Require(!locked.Bool("ok", true), "restored despite lock");
+                result.Put("locked", locked);
+                StillPending(root, journal, raw, rows, false);
+            }
+        } finally {
+            long handle = watcher.Exchange(-1);
+            int closed = CloseFile(held);
+            if (handle > 1) Require(CloseFile((nint)handle) != 0, "rollback lock release failed");
+            Require(closed != 0, "release failed");
+        }
+        if (change != "") {
+            StillPending(root, journal, raw, rows, true);
+            JsonValue info = Recover(root, "inspect", "");
+            Require(info.Bool("pending", false) && info.Bool("ok", false), "inspect failed " + info.ToJson());
+            result.Put("inspect", info);
+            version = info.Str("version", "");
+            JsonValue blocked = Save(request, editor);
+            Require(!blocked.Bool("ok", true), "retry bypassed pending");
+            result.Put("blocked", blocked);
+            if (info.Bool("conflict", false)) {
+                JsonValue refused = Recover(root, "restore", version);
+                Require(!refused.Bool("ok", true), "overwrote external change");
+                result.Put("refused", refused);
+            }
+            StillPending(root, journal, raw, rows, false);
+            if (change != "unreadable") {
+                // User reconciles the external change outside the application.
+                result.PutStr("observed", rows.At(middle).Str("partialBytes", ""));
+                JsonValue item = JsonValue.Parse(raw.Substring(65)).Get("items").At(middle);
+                File.WriteAllBytes(paths[middle], Base64.Decode(item.Str("original", "")));
+                reconciled = middle;
+                rows.At(middle).PutStr("reconciled", item.Str("original", ""));
+                result.Put("previous", Recover(root, "restore", version));
+                Require(File.ReadAllText(journal) == raw, "stale version consumed the record");
+                JsonValue fresh = Recover(root, "inspect", "");
+                result.Put("fresh", fresh);
+                version = fresh.Str("version", "");
+                StillPending(root, journal, raw, rows, false, reconciled);
+            }
+        }
+        if (blockUndo || change != "") {
+            JsonValue stale = Recover(root, "restore", Hex.Encode(Sha256.Hash("stale")));
+            Require(!stale.Bool("ok", true), "stale restore accepted");
+            result.Put("stale", stale);
+            StillPending(root, journal, raw, rows, false, reconciled);
+            JsonValue restored = Recover(root, "restore", version);
+            Require(restored.Bool("ok", false) && restored.Bool("resolved", false), "restore failed " + restored.ToJson());
+            result.Put("restore", restored);
+            result.Put("after", Recover(root, "inspect", ""));
+        }
+        Clean(root, local, paths.Count);
+        CheckDraft(draft, revision, snapshots, checkpoint, edits);
+        for (int i = 0; i < paths.Count; i++) {
+            rows.At(i).PutStr("restored", Identity(paths[i]));
+            rows.At(i).PutStr("bytes", Base64.Encode(File.ReadAllBytes(paths[i])));
+        }
+
+        // No restaging, snapshot restore or revision refresh between attempts.
+        JsonValue retry = Save(request, editor);
+        Require(retry.Bool("ok", false), "retry failed " + retry.ToJson());
+        if (editor) CheckDraft(draft, revision, snapshots, checkpoint, edits);
+        else Require(!draft.HasPendingChanges() && draft.GetSnapshotsJson() == "[]", "commit retained draft");
+        Clean(root, local, paths.Count);
+        result.PutBool("ok", true);
+        result.PutInt("middle", middle);
+        result.PutInt("revision", revision);
+        result.Put("snapshots", JsonValue.Parse(snapshots));
+        result.Put("rows", rows);
+        result.Put("failed", failed);
+        result.Put("retry", retry);
+        File.WriteAllText(dir + "/reply.json", result.ToJson());
+    }
+}

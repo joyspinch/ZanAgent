@@ -2,7 +2,9 @@ using System;
 using System.IO;
 using System.Platform;
 using System.Collections.Generic;
+using System.Text;
 using Zan.Json;
+using Zan.Security.Cryptography;
 
 // One directory per request keeps cancellation independent of project size.
 // A caller cannot choose an arbitrary file, follow a link or cross a nested manifest.
@@ -47,6 +49,16 @@ public class SolutionSources {
         return WorkbenchRouter.SourceBlock(baseDir);
     }
 
+    // The cursor indexes all sorted names, even those Include will skip.
+    // Bind it to this directory and its first-page child list as well.
+    static string DirectoryVersion(string dir, string marker, bool review, List<string> dirs, List<string> names) {
+        StringBuilder key = new StringBuilder();
+        key.Append(dir.Length.ToString()).Append(":").Append(dir).Append(marker).Append(review ? "1" : "0");
+        foreach (string child in dirs) key.Append("d").Append(child.Length.ToString()).Append(":").Append(child);
+        foreach (string name in names) key.Append("f").Append(name.Length.ToString()).Append(":").Append(name);
+        return Hex.Encode(Sha256.Hash(key.ToString()));
+    }
+
     static string ReadDirectory(JsonValue req, JsonValue result) {
         string active = WorkbenchRouter.GetActiveProjectRoot();
         string root = req.Str("root", "");
@@ -76,15 +88,21 @@ public class SolutionSources {
         JsonValue folders = JsonValue.NewArray();
         JsonValue files = JsonValue.NewArray();
         string only = req.Str("only", "");
+        bool verify = req.Bool("verifyContent", false);
         int offset = req.Int("offset", 0);
         int skipped = 0;
         int bytes = 0;
+        int checkedBytes = 0;
         int next = -1;
         if (offset < 0) return error;
-        if (offset == 0 && only.Length == 0) {
-            List<string> dirs = Directory.GetDirectories(dir);
+        bool listChildren = offset == 0 && only.Length == 0;
+        List<string> dirs = null;
+        if (listChildren || verify) {
+            dirs = Directory.GetDirectories(dir);
             if (dirs == null) return error;
             dirs.Sort();
+        }
+        if (listChildren) {
             for (int i = 0; i < dirs.Count; i++) {
                 if (i >= 512) { skipped += dirs.Count - i; break; }
                 if (!Child(baseDir, relative, dirs[i])) continue;
@@ -93,10 +111,17 @@ public class SolutionSources {
             }
         }
         List<string> names = Directory.GetFileNames(dir);
-        if (names == null || offset > names.Count) return error;
+        if (names == null) return error;
         names.Sort();
-        JsonValue known = req.Get("known");
         bool review = req.Bool("reviewLinks", false);
+        if (verify) {
+            string version = DirectoryVersion(dir, marker, review, dirs, names);
+            // Check before the offset bound: a deletion can shorten the list.
+            if (offset > 0 && req.Str("directoryVersion", "") != version) return WorkbenchRouter.SourceRetry();
+            result.PutStr("directoryVersion", version);
+        }
+        if (offset > names.Count) return error;
+        JsonValue known = req.Get(verify ? "knownDigests" : "known");
         long now = DateTime.UtcNow().epochMs / 1000;
         for (int i = offset; i < names.Count; i++) {
             string name = names[i];
@@ -107,27 +132,45 @@ public class SolutionSources {
             string stamp = "";
             bool unchanged = false;
             if (files.Count() >= 96) { next = i; break; }
+            int used = verify ? checkedBytes : bytes;
+            byte[] raw = null;
             lock (EditorSaveBatch.Gate) {
                 blocked = Blocked(root, baseDir);
                 if (blocked.Length > 0) return blocked;
                 size = Pal.FileSystem.IsReparsePoint(full) ? -1 : FileInfo.GetLength(full);
-                if (size >= 0 && size <= 393216 && bytes + size <= 524288) {
+                if (size >= 0 && size <= 393216 && used + size <= 524288) {
                     long modified = FileInfo.GetLastWriteTime(full);
                     // Never cache a file still inside its modification second.
                     stamp = modified > 0 && modified < now ? "" + modified + "/" + size : "";
-                    unchanged = only.Length == 0 && stamp.Length > 0 && known != null && known.Str(name, "") == stamp;
+                    unchanged = !verify && only.Length == 0 && stamp.Length > 0 && known != null && known.Str(name, "") == stamp;
                     if (!unchanged) {
-                        text = File.ReadAllText(full);
-                        if (text == null || FileInfo.GetLastWriteTime(full) != modified || FileInfo.GetLength(full) != size)
+                        if (verify) {
+                            raw = File.ReadAllBytes(full);
+                            if (raw.Length != size) return WorkbenchRouter.SourceRetry();
+                        } else {
+                            text = File.ReadAllText(full);
+                            if (text == null) return WorkbenchRouter.SourceRetry();
+                        }
+                        if (FileInfo.GetLastWriteTime(full) != modified || FileInfo.GetLength(full) != size)
                             return WorkbenchRouter.SourceRetry();
                     }
                 }
             }
             if (size < 0 || size > 393216) { skipped++; continue; }
-            if (bytes + size > 524288) { next = i; break; }
+            if (used + size > 524288) { next = i; break; }
             JsonValue file = JsonValue.NewObject();
             file.PutStr("name", name);
             file.PutStr("stamp", stamp);
+            if (verify) {
+                // Charge every read, including hits and BOM. Hash exactly the
+                // UTF-8 source the HTTP worker sees, outside the file gate.
+                checkedBytes += raw.Length;
+                int start = raw.Length >= 3 && (raw[0] & 255) == 239 && (raw[1] & 255) == 187 && (raw[2] & 255) == 191 ? 3 : 0;
+                text = raw.Length == start ? "" : raw.ToStr(start, raw.Length - start);
+                string digest = Hex.Encode(Sha256.Hash(text));
+                file.PutStr("digest", digest);
+                unchanged = only.Length == 0 && known != null && known.Str(name, "") == digest;
+            }
             if (unchanged) {
                 file.PutBool("unchanged", true);
             } else {
@@ -137,7 +180,7 @@ public class SolutionSources {
                     file.Put("testInputs", inputs.Locations());
                     if (inputs.errorLine > 0) file.PutBool("invalidInputs", true);
                 }
-                bytes += (int)size;
+                bytes += verify ? text.Length : (int)size;
             }
             files.Append(file);
         }
@@ -149,6 +192,7 @@ public class SolutionSources {
         result.Put("files", files);
         result.PutInt("next", next);
         result.PutInt("bytes", bytes);
+        if (verify) result.PutInt("checkedBytes", checkedBytes);
         result.PutInt("skipped", skipped);
         return "";
     }

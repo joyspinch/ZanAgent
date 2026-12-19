@@ -91,6 +91,10 @@ public class DapClient {
         if (activeInstance != null) activeInstance.EmitOutput("stderr", line + "\n");
     }
 
+    static void DispatchAdapterExit(RpcStdioTransport source, bool cleaned) {
+        if (activeInstance != null) activeInstance.AdapterExited(source, cleaned);
+    }
+
     static void LaunchWorkerProc() {
         if (activeInstance != null) activeInstance.RunLaunchWorker();
     }
@@ -101,19 +105,22 @@ public class DapClient {
 
     public bool IsRunning() {
         lock (this.stateLock) {
-            return this.finishing || this.compiling || (this.running && this.rpc.IsRunning());
+            // Keep ownership until the exit callback has published the error and
+            // released this build. SolutionLaunch uses this to decide its outcome.
+            return this.finishing || this.compiling || this.running;
         }
     }
 
     public string GetStatusJson() {
         JsonValue doc = JsonValue.NewObject();
         lock (this.stateLock) {
-            doc.PutBool("finishing", this.finishing);
+            bool lost = this.running && !this.rpc.IsRunning();
+            doc.PutBool("finishing", this.finishing || lost);
             doc.PutBool("compiling", this.compiling);
             doc.PutBool("rebuilding", this.rebuilding);
             doc.PutInt("buildId", this.buildId);
-            doc.PutBool("running", this.running && this.rpc.IsRunning());
-            doc.PutBool("paused", this.paused && this.running && this.rpc.IsRunning());
+            doc.PutBool("running", this.running && !lost);
+            doc.PutBool("paused", this.paused && this.running && !lost);
             doc.PutInt("stopId", this.stopId);
             doc.PutInt("frameVersion", this.frameVersion);
             doc.PutInt("revision", this.revision);
@@ -289,7 +296,7 @@ public class DapClient {
                     LspClient.NormalizePath(root) != this.workspaceRoot) return false;
                 this.rebuilding = true;
             } else {
-                if (this.running && this.rpc.IsRunning()) return false;
+                if (this.running) return false;
                 this.workspaceRoot = LspClient.NormalizePath(root);
                 this.targetSource = targetSrc != null ? LspClient.NormalizePath(targetSrc) : "";
                 this.programArgs = argsStr != null ? argsStr : "";
@@ -311,6 +318,7 @@ public class DapClient {
 
     void ResetInspection() {
         this.debugTypes = "{}";
+        this.localsReference = 0;
         this.lastStopReason = "";
         this.breakpointResults = JsonValue.NewObject();
         this.localsError = "";
@@ -457,11 +465,23 @@ public class DapClient {
         }
 
         List<string> dapArgs = new List<string>();
-        this.rpc = new RpcStdioTransport();
-        this.rpc.OnMessage = DispatchActiveEvent;
-        this.rpc.OnLog = DispatchActiveLog;
-        if (!this.rpc.Start(dapExe, dapArgs, root)) {
+        RpcStdioTransport adapter = new RpcStdioTransport();
+        adapter.OnMessage = DispatchActiveEvent;
+        adapter.OnLog = DispatchActiveLog;
+        adapter.OnExit = DispatchAdapterExit;
+        if (!adapter.Start(dapExe, dapArgs, root)) {
             FinishLaunchError("启动 zan-dap 失败: " + dapExe);
+            return;
+        }
+        // Stop can arrive during process creation. A cancelled launch still
+        // owns this local transport until it hands it to the session.
+        bool cancelled = false;
+        lock (this.stateLock) {
+            cancelled = !this.compiling;
+            if (!cancelled) this.rpc = adapter;
+        }
+        if (cancelled) {
+            adapter.Stop();
             return;
         }
 
@@ -513,11 +533,19 @@ public class DapClient {
             }
         }
 
+        bool disconnected = false;
         lock (this.stateLock) {
             if (!this.compiling) return;
-            this.compiling = false;
-            this.running = true;
-            this.revision++;
+            disconnected = !this.rpc.IsRunning();
+            if (!disconnected) {
+                this.compiling = false;
+                this.running = true;
+                this.revision++;
+            }
+        }
+        if (disconnected) {
+            FinishLaunchError("启动期间调试适配器意外断开");
+            return;
         }
         NotifyStatus();
 
@@ -526,6 +554,8 @@ public class DapClient {
         JsonValue cfgReq = MakeRequest(cfgSeq, "configurationDone", JsonValue.NewObject());
         JsonValue cfgResp = this.rpc.Request("dap:" + cfgSeq, cfgReq, 30000);
         if (cfgResp == null || !cfgResp.Bool("success", true)) {
+            // Once running, the reader owns an unexpected transport exit.
+            if (!this.rpc.IsRunning()) return;
             string cfgErr = cfgResp != null ? cfgResp.Str("message", "调试后端启动失败") : "未收到调试器确认";
             FinishLaunchError("调试启动失败: " + cfgErr);
             this.rpc.Stop();
@@ -681,6 +711,7 @@ public class DapClient {
     }
 
     void Disconnect() {
+        this.rpc.OnExit = null;
         this.rpc.OnMessage = null;
         this.rpc.OnLog = null;
         if (this.rpc.IsRunning()) {
@@ -696,11 +727,12 @@ public class DapClient {
 
     // A status poll must not advertise a new launch while the old build is being released.
     // The adapter may emit both exited and terminated for a single process.
-    bool BeginFinish(bool manual) {
+    bool BeginFinish(bool manual, RpcStdioTransport lost = null) {
         lock (this.stateLock) {
+            if (lost != null && this.rpc != lost) return false;
             if (this.finishing || (!manual && !this.running)) return false;
             this.finishing = true;
-            if (manual) {
+            if (manual || lost != null) {
                 this.rebuilding = false;
                 this.lastError = "";
                 this.compiling = false;
@@ -723,6 +755,26 @@ public class DapClient {
     public void Stop() {
         if (!BeginFinish(true)) return;
         try { Disconnect(); } finally { EndFinish(); }
+    }
+
+    void AdapterExited(RpcStdioTransport source, bool cleaned) {
+        // No disconnect request on the reader thread. A normal terminal event
+        // or explicit stop has already claimed the session in BeginFinish.
+        if (!BeginFinish(false, source)) return;
+        try {
+            string error = "调试适配器意外断开，请重新启动调试";
+            if (!cleaned) error += "，无法确认调试进程已清理";
+            // The transport has released outstanding requests. Let any frame
+            // edits finish before discarding their results and allowing F5.
+            lock (this.frameLock) {
+                lock (this.stateLock) {
+                    ResetInspection();
+                    this.lastError = error;
+                }
+            }
+            ReleaseDebugDir();
+            EmitOutput("stderr", "[调试错误] " + error + "\n");
+        } finally { EndFinish(); }
     }
 
     void HandleServerEvent(JsonValue msg) {
@@ -809,9 +861,14 @@ public class DapClient {
         }
 
         lock (this.frameLock) {
-            JsonValue locals = frames.Count() > 0 ? ReadFrameLocals(topFrameId) : null;
             lock (this.stateLock) {
-                if (!this.paused || snapshotId != this.stopId) return;
+                if (!this.paused || snapshotId != this.stopId || !this.rpc.IsRunning()) return;
+            }
+            int reference = 0;
+            JsonValue locals = frames.Count() > 0 ? ReadFrameLocals(topFrameId, ref reference) : null;
+            lock (this.stateLock) {
+                if (!this.paused || snapshotId != this.stopId || !this.rpc.IsRunning()) return;
+                this.localsReference = reference;
                 this.currentFrameId = frames.Count() > 0 ? topFrameId : -1;
                 this.cachedFrames = frames;
                 this.frameVersion++;
@@ -832,15 +889,17 @@ public class DapClient {
         lock (this.frameLock) {
             bool found = false;
             lock (this.stateLock) {
-                if (!this.paused || this.stopId != snapshotId) return "{\"error\":\"暂停位置已改变\"}";
+                if (!this.paused || this.stopId != snapshotId || !this.rpc.IsRunning()) return "{\"error\":\"暂停位置已改变\"}";
                 for (int i = 0; i < this.cachedFrames.Count(); i++) {
                     if (this.cachedFrames.At(i).Int("id", -1) == frameId) found = true;
                 }
             }
             if (!found) return "{\"error\":\"栈帧不存在\"}";
-            JsonValue locals = ReadFrameLocals(frameId);
+            int reference = 0;
+            JsonValue locals = ReadFrameLocals(frameId, ref reference);
             lock (this.stateLock) {
-                if (!this.paused || this.stopId != snapshotId) return "{\"error\":\"暂停位置已改变\"}";
+                if (!this.paused || this.stopId != snapshotId || !this.rpc.IsRunning()) return "{\"error\":\"暂停位置已改变\"}";
+                this.localsReference = reference;
                 this.currentFrameId = frameId;
                 this.frameVersion++;
                 this.cachedLocals = locals != null ? locals : JsonValue.NewArray();
@@ -852,8 +911,7 @@ public class DapClient {
         return GetStatusJson();
     }
 
-    JsonValue ReadFrameLocals(int frameId) {
-        int varRef = 0;
+    JsonValue ReadFrameLocals(int frameId, ref int varRef) {
         int scSeq = this.rpc.NextId();
         JsonValue scArgs = JsonValue.NewObject();
         scArgs.PutInt("frameId", frameId);
@@ -872,7 +930,6 @@ public class DapClient {
             }
         }
 
-        this.localsReference = varRef;
         return ReadVariables(varRef);
     }
 
@@ -893,7 +950,7 @@ public class DapClient {
     // Variable handles may be recycled even when a user switches away and back to the same frame.
     bool MatchesFrame(JsonValue req) {
         lock (this.stateLock) {
-            return this.running && this.paused && this.currentFrameId >= 0 &&
+            return this.running && this.paused && this.rpc.IsRunning() && this.currentFrameId >= 0 &&
                 req.Int("stopId", -1) == this.stopId && req.Int("frameId", -1) == this.currentFrameId &&
                 req.Int("frameVersion", -1) == this.frameVersion;
         }

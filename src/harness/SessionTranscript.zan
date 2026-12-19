@@ -1,0 +1,148 @@
+using System;
+using System.IO;
+using System.Platform;
+using Zan.Security.Cryptography;
+
+// Keep the digest of the bytes actually opened, extended by each exact JSONL
+// append. Never rebase an already displayed transcript on an external edit.
+internal sealed class SessionTranscript {
+    private bool exists;
+    private long stamp;
+    private long change;
+    private long prefix;
+    private string digest = "";
+    internal string separator = "";
+
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "CreateFileW")]
+    private static extern nint OpenAttributes(nint path, int access, int share, nint security, int disposition, int flags, nint template);
+    [DllImport("kernel32", EntryPoint = "GetFileInformationByHandleEx")]
+    private static extern int FileInformation(nint handle, int kind, byte[] info, int length);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int CloseAttributes(nint handle);
+    #endif
+
+    // FILE_BASIC_INFO.ChangeTime is independent of restoring LastWriteTime.
+    // A metadata match can skip a read on append. Deletion verifies content.
+    private static long ChangeTime(string path) {
+        #if WINDOWS
+        nint name = Wide.Of(path);
+        if (name == 0) return 0;
+        nint handle = 0;
+        try {
+            handle = OpenAttributes(name, 128, 7, 0, 3, 0, 0);
+            if (handle == 0 || handle == (nint)(-1)) return 0;
+            byte[] info = new byte[40];
+            if (FileInformation(handle, 0, info, 40) == 0) return 0;
+            long value = 0;
+            for (int i = 31; i >= 24; i--) value = (value << 8) | (long)(info[i] & 255);
+            return value;
+        } finally {
+            if (handle != 0 && handle != (nint)(-1)) CloseAttributes(handle);
+            Wide.Free(name);
+        }
+        #else
+        return 0;
+        #endif
+    }
+
+    private static bool Exists(string path) {
+        if (Pal.FileSystem.IsReparsePoint(Path.GetDirectoryName(path)) ||
+            Pal.FileSystem.IsReparsePoint(path) || Directory.ExistsOnDisk(path))
+            throw new IOException("会话路径不可用");
+        return File.Exists(path);
+    }
+
+    // Listing sessions only takes metadata. Empty and absent are distinct.
+    internal long Observe(string path) {
+        this.exists = Exists(path);
+        if (!this.exists) return 0;
+        this.stamp = FileInfo.GetLastWriteTime(path);
+        this.change = ChangeTime(path);
+        long length = FileInfo.GetLength(path);
+        if (length < 0) throw new IOException("无法读取会话大小");
+        return length;
+    }
+
+    private bool MatchesSize(string path, long length) {
+        if (Exists(path) != this.exists) return false;
+        return this.exists ? FileInfo.GetLength(path) == length : length == 0;
+    }
+
+    private byte[] Read(string path, long length) {
+        if (!MatchesSize(path, length)) throw new IOException("会话文件已变化");
+        byte[] bytes = File.ReadAllBytes(path);
+        if (bytes.Length != length || !MatchesSize(path, length)) throw new IOException("会话文件读取不完整");
+        return bytes;
+    }
+
+    internal string Open(string path, long length) {
+        byte[] bytes = Read(path, length);
+        string text = File.StripBom(bytes.ToStr(0, bytes.Length));
+        // Legacy JSONL may end at the closing brace of the last record.
+        this.separator = text.Length > 0 && !text.EndsWith("\n") ? "\n" : "";
+        this.prefix = length;
+        this.digest = Hex.Encode(Sha256.Hash(bytes));
+        return text;
+    }
+
+    internal bool SameMetadata(string path) {
+        return FileInfo.GetLastWriteTime(path) == this.stamp && this.change != 0 && ChangeTime(path) == this.change;
+    }
+
+    internal bool NeedsOpen() {
+        return this.exists && this.digest == "" && this.change == 0;
+    }
+
+    internal bool Append(string path, long length, string line) {
+        if ((length > 0 && this.digest == "") || !MatchesSize(path, length))
+            return false;
+        if (length > 0 && !SameMetadata(path) && !MatchesContent(path, length)) return false;
+        // HistoryLine emits one LF-terminated JSON record. Persist only its
+        // fingerprint in the chain, even when earlier entries are compacted.
+        string head = this.digest == "" ? Hex.Encode(Sha256.Hash("")) : this.digest;
+        if (this.separator != "") head = Hex.Encode(Sha256.Hash(head + this.separator));
+        string next = Hex.Encode(Sha256.Hash(head + line));
+        File.AppendAllText(path, this.separator + line);
+        if (!Exists(path) || FileInfo.GetLength(path) != length + this.separator.Length + line.Length)
+            throw new IOException("无法确认会话写入");
+        this.exists = true;
+        this.separator = "";
+        this.digest = next;
+        this.stamp = FileInfo.GetLastWriteTime(path);
+        this.change = ChangeTime(path);
+        return true;
+    }
+
+    internal bool MatchesContent(string path, long length) {
+        if (!MatchesSize(path, length)) return false;
+        if (!this.exists) return true;
+        if (this.digest == "") {
+            // Direct deletion from the session list need not open the chat.
+            // Pin the file for the second check, streaming even oversized legacy files.
+            if (FileInfo.GetLastWriteTime(path) != this.stamp || (this.change != 0 && ChangeTime(path) != this.change)) return false;
+            string actual = Hex.Encode(Sha256.HashFile(path));
+            if (!MatchesSize(path, length) || FileInfo.GetLastWriteTime(path) != this.stamp ||
+                (this.change != 0 && ChangeTime(path) != this.change)) return false;
+            this.prefix = length;
+            this.digest = actual;
+            return true;
+        }
+        if (this.prefix == length) return Hex.Encode(Sha256.HashFile(path)) == this.digest;
+        byte[] bytes = Read(path, length);
+        int offset = (int)this.prefix;
+        string head = Hex.Encode(Sha256.Hash(bytes, offset));
+        for (int i = offset; i < bytes.Length; i++) {
+            if (bytes[i] != 10) continue;
+            head = Hex.Encode(Sha256.Hash(head + bytes.ToStr(offset, i + 1 - offset)));
+            offset = i + 1;
+        }
+        return offset == bytes.Length && head == this.digest;
+    }
+
+    internal void DeleteVerified(string path, long length) {
+        if (!MatchesContent(path, length)) throw new IOException("会话文件已变化");
+        if (this.exists) File.Delete(path);
+        if (Exists(path)) throw new IOException("会话文件被占用或已变化");
+    }
+}

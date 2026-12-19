@@ -379,6 +379,10 @@
     }
     function renderEvidence(active) {
       const box=el('taskEvidence'), totals=new Map();
+      if(notice.textContent) {
+        if(evidenceKey){evidenceKey='';box.replaceChildren();}
+        return;
+      }
       for(const t of tasks) if(t.state==='COMPLETED'&&!t.review) {
         const label=({suite:'测试通过',build:'仅构建',gate:'手动门禁',targeted:'关联复测通过',manual:'人工保留'})[t.evidenceKind]||'历史未核验';
         totals.set(label,(totals.get(label)||0)+1);
@@ -537,6 +541,7 @@
           if(testPaths.includes(path)) {link.title='本次将运行的测试入口';link.classList.add('task-test-file');}
           files.append(link);
         }}
+        if(notice.textContent)return entry;
         const result=!running&&run?.id===task.numericId&&run.version===task.reviewVersion?run:null;
         if(result) {
           const status=node('p',result.message);status.setAttribute('role','status');entry.append(status);
@@ -604,16 +609,16 @@
       if(data.activeTask?.numericId===selected&&data.activeTask.evidenceFiles) {
         tasks=tasks.map(t=>t.numericId===selected?{...t,evidenceFiles:data.activeTask.evidenceFiles}:t);
       }
+      const statusChanged=notice.textContent!==(data.taskSyncNotice||'');
+      if(statusChanged)notice.textContent=data.taskSyncNotice||'';
       renderEvidence(data.activeTask);
-      const completed=tasks.filter(t=>!t.review&&t.state==='COMPLETED').length;
-      const counts=[`进度与文档 · ${completed}/${tasks.length} 完成`];
+      const counts=['进度与文档'];
+      if(data.taskSyncNotice)counts.push('待同步');
+      else counts.push(`${tasks.filter(t=>!t.review&&t.state==='COMPLETED').length}/${tasks.length} 完成`);
       for(const [label,test] of [['执行中',t=>t.state==='RUNNING'],['待复核',t=>t.review],['失败',t=>!t.review&&t.state==='FAILED'],['阻塞',t=>!t.review&&t.state==='BLOCKED']]){
         const n=tasks.filter(test).length;if(n)counts.push(`${n} ${label}`);
       }
-      const statusChanged=notice.textContent!==(data.taskSyncNotice||'');
-      notice.textContent=data.taskSyncNotice||'';
       trackCriteria(data.activeTask,switched);
-      if(data.taskSyncNotice)counts.push('待同步');
       if(data.taskRecheck?.state==='running')counts.push('复测中');
       const text=counts.join(' · ');
       if(summary.textContent!==text)summary.textContent=text;
@@ -624,7 +629,7 @@
       const next=JSON.stringify(tasks.map(t=>[t.numericId,t.reviewVersion,t.review,t.writeFiles,t.title,t.requirements,t.evidenceKind,t.evidenceLimited,t.evidenceFiles,t.testEntries,t.dependencies,(t.state==='COMPLETED'||t.review)?t.state:'']));
       if(next!==signature){signature=next;renderRows();if(panel.open)documents();}
       else {
-        if(newRun)renderRows();
+        if(newRun||(statusChanged&&!running))renderRows();
         else if(running) {
           const progress=reviews.querySelector('[role="status"] span'),text=`任务 #${run.id} · ${run.message}`;
           if(progress&&progress.textContent!==text)progress.textContent=text;

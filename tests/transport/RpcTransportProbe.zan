@@ -1,0 +1,210 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+class RpcTransportProbe {
+    static RpcStdioTransport rpc = new RpcStdioTransport();
+    static Semaphore held = new Semaphore(0, 1);
+    static Semaphore stopped = new Semaphore(0, 1);
+    static Semaphore diagnostic = new Semaphore(0, 1);
+    static Semaphore done = new Semaphore(0, 1);
+    static Semaphore exited = new Semaphore(0, 1);
+    static string python;
+    static string folder;
+    static List<string> command = new List<string>();
+    static int failures;
+    static int checks;
+    static JsonValue other;
+
+    static void Check(bool ok, string name) {
+        checks++;
+        if (!ok) {
+            Console.WriteLine("FAIL " + name);
+            failures++;
+        }
+    }
+
+    static void Empty(string phase) {
+        int n = rpc.TestEntries();
+        Console.WriteLine(phase + " retained=" + n);
+        Check(n == 0, phase);
+    }
+
+    static void Receive(JsonValue msg) {
+        if (msg.Str("method", "") == "held") held.Release();
+        if (msg.Str("method", "") == "diagnostics") diagnostic.Release();
+        if (msg.Str("event", "") == "stopped") stopped.Release();
+    }
+
+    static void Start() {
+        if (!rpc.Start(python, command, folder)) throw new Exception("Cannot start pipe peer");
+        Check(Matches(Call("lsp", "ready"), "lsp", "ready"), "ready");
+    }
+
+    static JsonValue Message(string protocol, int id, string action) {
+        JsonValue m = JsonValue.NewObject();
+        if (protocol == "dap") {
+            m.PutStr("type", "request");
+            m.PutInt("seq", id);
+            m.PutStr("command", action);
+        } else {
+            m.PutStr("jsonrpc", "2.0");
+            m.PutInt("id", id);
+            m.PutStr("method", action);
+        }
+        return m;
+    }
+
+    static JsonValue Call(string protocol, string action, int timeout = 2000, int id = 0) {
+        if (id == 0) id = rpc.NextId();
+        return rpc.Request(protocol + ":" + id, Message(protocol, id, action), timeout);
+    }
+
+    static bool Matches(JsonValue value, string protocol, string action) {
+        return value != null && value.Str(protocol == "dap" ? "body" : "result", "") == action;
+    }
+
+    static void Exercise(string protocol) {
+        Start();
+        Check(Matches(Call(protocol, "normal"), protocol, "normal"), protocol + " normal");
+        Empty(protocol + " normal");
+        for (int i = 1; i <= 32; i++) {
+            Check(Call(protocol, "late", 12) == null, protocol + " timeout");
+            Check(Matches(Call(protocol, "release"), protocol, "release"), protocol + " release");
+            // A subsequent frame is a barrier for the released late response.
+            Check(Matches(Call(protocol, "barrier"), protocol, "barrier"), protocol + " barrier");
+            if (i % 8 == 0) Empty(protocol + " late " + i);
+        }
+        rpc.Stop();
+        Empty(protocol + " stopped");
+
+        Start();
+        for (int i = 0; i < 8; i++) {
+            Check(Matches(Call(protocol, "orphan"), protocol, "orphan"), protocol + " valid after orphan");
+        }
+        Empty(protocol + " orphan");
+        Start();
+        Check(Matches(Call(protocol, "duplicate"), protocol, "duplicate"), protocol + " first reply wins");
+        Check(Matches(Call(protocol, "barrier"), protocol, "barrier"), protocol + " duplicate barrier");
+        Empty(protocol + " duplicate");
+        Start();
+        for (int i = 0; i < 12; i++) {
+            JsonValue edge = Call(protocol, "edge", 10);
+            Check(edge == null || Matches(edge, protocol, "edge"), protocol + " timeout boundary");
+            Check(Matches(Call(protocol, "barrier"), protocol, "barrier"), protocol + " edge barrier");
+        }
+        Empty(protocol + " timeout boundary");
+        Check(Matches(Call(protocol, "last"), protocol, "last"), protocol + " final frame");
+        Check(exited.WaitOne(3000) && !rpc.IsRunning(), protocol + " natural exit");
+        Empty(protocol + " exited");
+    }
+
+    static void BeginHeld(int id) {
+        other = null;
+        if (!Thread.Start(() => {
+            other = Call("lsp", "hold", 4000, id);
+            done.Release();
+        })) throw new Exception("Cannot start request");
+        if (!held.WaitOne(2500)) throw new Exception("Missing pipe barrier");
+    }
+
+    static void Interleave() {
+        Start();
+        int id = rpc.NextId();
+        BeginHeld(id);
+        Check(Matches(Call("dap", "release", 2000, id), "dap", "release"), "same numeric id DAP");
+        Check(done.WaitOne(2500) && Matches(other, "lsp", "hold"), "reversed LSP response");
+        Empty("interleaved");
+
+        id = rpc.NextId();
+        BeginHeld(id);
+        Check(Call("lsp", "collision", 100, id) == null, "reject second live owner");
+        Check(Matches(Call("lsp", "release"), "lsp", "release"), "release original");
+        Check(done.WaitOne(2500) && Matches(other, "lsp", "hold"), "original kept");
+        Check(Matches(Call("lsp", "barrier"), "lsp", "barrier"), "collision barrier");
+        Empty("collision");
+
+        id = rpc.NextId();
+        BeginHeld(id);
+        rpc.Stop();
+        Start();
+        Check(Matches(Call("lsp", "replacement", 2000, id), "lsp", "replacement"), "new generation");
+        Check(done.WaitOne(1500) && other == null, "retired waiter cancelled");
+        Empty("restart");
+    }
+
+    static void OneWay() {
+        Start();
+        for (int i = 0; i < 16; i++) {
+            Check(rpc.SendJson(Message("dap", rpc.NextId(), "continue")), "async DAP continue");
+            Check(stopped.WaitOne(2000), "stopped event");
+        }
+        Empty("DAP continue");
+        Check(rpc.SendRaw("{\"jsonrpc\":\"2.0\",\"method\":\"notify\"}") &&
+            diagnostic.WaitOne(2000), "LSP callback");
+        JsonValue error = Call("lsp", "error");
+        Check(error != null && error.Has("error"), "LSP error");
+        Start();
+        Check(Matches(Call("dap", "broken"), "dap", "broken"), "peer closed input");
+        Check(!rpc.SendJson(Message("dap", rpc.NextId(), "write")) && rpc.IsRunning(), "real failed pipe write");
+        Check(Call("dap", "write", 100) == null && rpc.IsRunning(), "failed request");
+        Empty("failed write");
+        rpc.Stop();
+        Check(Call("lsp", "offline") == null, "offline request");
+        Empty("offline");
+    }
+
+    static void StopWriter() {
+        Start();
+        Check(rpc.SendJson(Message("dap", rpc.NextId(), "stall")) && held.WaitOne(2000), "peer stops reading");
+        int id = rpc.NextId();
+        if (!Thread.Start(() => {
+            string bytes = "x";
+            for (int i = 0; i < 20; i++) bytes = bytes + bytes;
+            JsonValue message = Message("dap", id, "large");
+            message.PutStr("data", bytes);
+            other = rpc.Request("dap:" + id, message, 2000);
+            done.Release();
+        })) throw new Exception("Cannot start writer");
+        long limit = Stopwatch.GetMilliseconds() + 1500;
+        while (rpc.TestEntries() == 0 && Stopwatch.GetMilliseconds() < limit) Thread.Sleep(2);
+        Check(rpc.TestEntries() == 1, "registered before blocked write");
+        Check(!done.WaitOne(50), "writer still pending");
+        rpc.Stop();
+        Check(done.WaitOne(2000) && other == null, "stop interrupts writer");
+        Empty("stalled write");
+        Start();
+        Check(Matches(Call("dap", "again", 2000, id), "dap", "again"), "new child after blocked write");
+        Empty("after stalled write");
+    }
+
+    public static void Main(string[] args) {
+        python = args[0];
+        command.Add("-I");
+        command.Add("-B");
+        command.Add(args[1]);
+        command.Add("--peer");
+        folder = args[2];
+        rpc.OnMessage = Receive;
+        rpc.OnExit = (RpcStdioTransport source, bool cleaned) => {
+            if (cleaned) exited.Release();
+        };
+        try {
+            Exercise("lsp");
+            Exercise("dap");
+            Interleave();
+            OneWay();
+            StopWriter();
+        } finally {
+            rpc.Stop();
+            held.Dispose();
+            stopped.Dispose();
+            diagnostic.Dispose();
+            done.Dispose();
+            exited.Dispose();
+        }
+        Console.WriteLine("checks=" + checks + " failures=" + failures);
+        if (failures != 0) Environment.Exit(1);
+    }
+}

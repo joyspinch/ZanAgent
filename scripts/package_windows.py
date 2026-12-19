@@ -27,7 +27,8 @@ def sha(path):
 
 
 def inputs(compiler):
-    paths = [ROOT / f for f in ('scripts/build.sh', 'tools/PackWeb.zan', 'zan.proj', 'assets/app.ico')]
+    paths = [ROOT / f for f in ('scripts/build.sh', 'scripts/build_transaction.py',
+                               'scripts/licenses/monaco.txt', 'tools/PackWeb.zan', 'zan.proj', 'assets/app.ico')]
     paths.extend(p for p in (ROOT / 'src').rglob('*.zan') if p != ROOT / 'src/WebAssets.zan')
     paths.extend(p for p in (ROOT / 'web').rglob('*') if p.is_file())
     hashes = {p.relative_to(ROOT).as_posix(): sha(p) for p in paths}
@@ -66,6 +67,7 @@ def payload():
     yield ROOT / 'scripts/QuickStart.txt', 'QuickStart.txt'
     yield ROOT / 'web/assets/markdown-it/LICENSE.txt', 'licenses/markdown-it.txt'
     yield ROOT / 'scripts/licenses/monaco.txt', 'licenses/monaco.txt'
+    yield ROOT / 'web/assets/monaco/ThirdPartyNotices.txt', 'licenses/ThirdPartyNotices.txt'
     for base, dirs, files in os.walk(SDK, onerror=raise_error):
         dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP | {'.zan'})
         for d in dirs:

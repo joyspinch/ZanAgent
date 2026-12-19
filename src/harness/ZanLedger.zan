@@ -59,6 +59,26 @@ public class TaskRecord {
     internal string review = "";
     internal int reviewVersion = 0;
     internal TaskEvidence evidence;
+    // Immutable per-entry digests only. A retry never inherits
+    // completion, reached flags, file permissions or a list of tests to run.
+    internal Dictionary<string, string> retryBindings;
+
+    internal Dictionary<string, string> retryAssertions;
+    internal Dictionary<string, string> retryLinks;
+
+    internal void InheritRetry(TaskRecord previous) {
+        if (previous != null && previous.state != 3) {
+            retryBindings = previous.retryBindings;
+            retryAssertions = previous.retryAssertions;
+            retryLinks = previous.retryLinks;
+            return;
+        }
+        TaskEvidence proof = previous == null ? null : previous.evidence;
+        if (proof != null && (proof.limited || proof.bindings.Keys.Count == 0)) proof = null;
+        retryBindings = proof == null ? null : proof.bindings;
+        retryAssertions = proof == null ? null : proof.assertions;
+        retryLinks = proof == null ? null : proof.links;
+    }
 
     // Only explicit task metadata grants a file lease. A command argument is not a write target.
     internal static string ParseWriteFiles(string raw, bool combined, MemVfs vfs = null) {
@@ -328,6 +348,7 @@ public class ZanLedger {
         lock (this.ledgerLock) {
             if (!this.taskTable.ContainsKey(id)) return;
             TaskRecord rec = this.taskTable[id];
+            rec.InheritRetry(state == 3 ? null : rec);
             if (state == 0 || (state == 2 && (rec.state != 2 || assignedWorker != rec.assignedWorker))) {
                 rec.impactRows = "[]";
                 rec.coverage = "";
@@ -422,6 +443,7 @@ public class ZanLedger {
             TaskRecord copy = new TaskRecord(t.id, t.priority, t.state, t.progress, worker, t.title, t.probeCommand, t.dependencies);
             copy.requirements = t.requirements;
             copy.writeFiles = t.writeFiles;
+            copy.InheritRetry(t);
             copy.updatedAtMs = t.updatedAtMs;
             copy.steps.Clear();
             if (t.steps != null) {
@@ -529,6 +551,9 @@ public class ZanLedger {
                 rec.updatedAtMs = updated;
 
                 if (this.taskTable.ContainsKey(id)) {
+                    // Rebuild from existing WAL events, including retries queued
+                    // by older versions. A new declaration may reuse the same id.
+                    if (op != "DECLARE" && state != 3) rec.InheritRetry(this.taskTable[id]);
                     this.taskTable[id] = rec;
                 } else {
                     this.taskTable.Add(id, rec);

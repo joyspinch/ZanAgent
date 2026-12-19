@@ -3,12 +3,13 @@
   'use strict';
   const relations = global.ZanRelations;
   const ident = /^[A-Za-z_]\w*$/;
-  const { substitute } = relations;
+  const { substitute, generationType } = relations;
+  const generationHierarchy = type => relations.hierarchy(type, [], generationType);
 
   function missingMethods(target) {
     if (!target?.bases.length || target.abstract || !['class', 'struct'].includes(target.kind) ||
-        relations.uniqueType(target.name) !== target) return [];
-    const { entries, complete } = relations.hierarchy(target);
+        generationType(target.name, target) !== target) return [];
+    const { entries, complete } = generationHierarchy(target);
     if (!complete) return [];
     const required = new Map(), existing = new Map();
     // Derived classes precede their bases. A concrete override satisfies its ancestors.
@@ -100,7 +101,7 @@
     const target = header || (selection ? relations.fieldOwnerInRange(path, source, selection) :
       relations.fieldOwnerAt(path, line, column, source));
     if (!target || target.kind !== 'class' || target.modifiers.includes('static') ||
-        target.modifiers.includes('partial') || relations.uniqueType(target.name) !== target) return null;
+        target.modifiers.includes('partial') || generationType(target.name, target) !== target) return null;
     const fields = target.fieldDefs.filter(f => f.kind === 'field' &&
       !f.modifiers.some(m => ['const', 'static', 'event'].includes(m)) &&
       (header || (selection ? f.offset >= selection.start && f.offset + f.name.length <= selection.end :
@@ -115,10 +116,10 @@
     if (!context || context.target.abstract) return null;
     const { target } = context;
     const fields = context.fields.filter(f => !f.initialized);
-    if (!fields.length || !relations.hierarchy(target).complete) return null;
+    if (!fields.length || !generationHierarchy(target).complete) return null;
     // A generated constructor has no base arguments. Avoid silently bypassing required initialization.
     for (const base of target.bases) {
-      const parent = relations.uniqueType(base.name);
+      const parent = generationType(base.name, target);
       if (!base.simple || !parent?.close || parent === target) return null;
       if (parent.kind === 'interface') continue;
       const ctors = constructors(parent);
@@ -143,7 +144,7 @@
     const context = fieldContext(path, source, line, column, selection);
     if (!context || context.header) return null;
     const { target, fields } = context;
-    const { entries, complete } = relations.hierarchy(target);
+    const { entries, complete } = generationHierarchy(target);
     if (!complete) return null;
     const occupied = new Set([target.name, ...target.parameters]);
     for (const { type } of entries) {
@@ -193,11 +194,11 @@
     if (!site) return null;
     const { file, call } = site;
     const scope = relations.scopeAt(file, { lineNumber: line, column });
-    if (!scope || reserved.has(call.name) || relations.uniqueType(scope.owner.name) !== scope.owner) return null;
+    if (!scope || reserved.has(call.name) || generationType(scope.owner.name, scope.owner) !== scope.owner) return null;
     const owner = scope.owner;
     function field(type, name) {
       if (!type) return null;
-      for (const entry of relations.hierarchy(type).entries) {
+      for (const entry of generationHierarchy(type).entries) {
         if (entry.type.fields.has(name)) return substitute(entry.type.fields.get(name), entry.bindings);
       }
       return null;
@@ -207,11 +208,36 @@
       if ('type' in expr) return expr.type;
       if (expr.name === 'this') return owner.name;
       if (expr.name) return field(owner, expr.name);
-      if (expr.member) return field(relations.uniqueType(expressionType(expr.object)), expr.member);
+      if (expr.member) return field(generationType(expressionType(expr.object), owner), expr.member);
       if ('call' in expr) {
         const nested = file.calls.find(c => c.index === expr.call);
-        const method = nested && relations.at(nested)?.symbol;
-        return method?.kind === 'method' ? method.ret : null;
+        const hit = nested && relations.at(nested);
+        const method = hit?.resolvedSymbol || hit?.symbol;
+        if (method?.kind !== 'method' || !method.ret) return null;
+        // The linked return is already specialized in the caller's scope.
+        // A different insertion file can bind even the same short name differently.
+        const dest = target.path === path ? file : relations.facts(target.path, relations.sourceOf(target.path))?.file;
+        if (!dest) return null;
+        // Substitution can introduce a new short name even in the same file.
+        // Give scopedType a distinct scope so it also checks that name for ambiguity.
+        const destMeta = dest === file ? { ...dest.meta } : dest.meta;
+        const ret = relations.scopedType(method.ret, file.meta, destMeta, owner, call.caller);
+        if (!ret) return null;
+        const origin = method.path ? relations.facts(method.path, relations.sourceOf(method.path))?.file : null;
+        if (origin && origin.meta.target !== file.meta.target) return null;
+        const declaring = origin?.types.find(t => t.name === method.owner && t.methods.includes(hit.symbol));
+        const names = ret.match(/[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*/g) || [];
+        const bindings = new Map();
+        for (const name of names) {
+          if (target === owner && owner.parameters.includes(name)) continue;
+          if (declaring?.parameters.includes(name) || method.parameters?.includes(name) ||
+              call.caller.parameters?.includes(name) || target.parameters.includes(name)) return null;
+          // Bind substitutions in the caller and original names in the declaring part.
+          const ns = !name.includes('.') && (generationType(name, owner) || generationType(name, declaring))?.namespace;
+          if (ns && ns !== dest.meta.namespace && !dest.meta.imports.some(u => u.name === ns))
+            bindings.set(name, ns + '.' + name);
+        }
+        return substitute(ret, bindings);
       }
       return null;
     }
@@ -219,11 +245,11 @@
     if (call.qualified) {
       const typeName = expressionType(call.target);
       isStatic = !typeName && !!call.target?.name && call.target.name !== 'this';
-      target = relations.uniqueType(isStatic ? call.target.name : typeName);
+      target = generationType(isStatic ? call.target.name : typeName, owner);
     } else if (scope.variables.has(call.name)) return null;
     if (!target?.close || target.kind !== 'class' || target.modifiers.includes('partial') ||
         (!isStatic && target.modifiers.includes('static')) || target.name === call.name) return null;
-    const { entries, complete } = relations.hierarchy(target);
+    const { entries, complete } = generationHierarchy(target);
     if (!complete || entries.some(e => e.type.fields.has(call.name) || e.type.genericMethods.has(call.name) ||
         e.type.methods.some(m => m.name === call.name))) return null;
     // Tokenize only when no existing method can handle the call. Keep the common

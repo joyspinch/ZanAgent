@@ -1,6 +1,6 @@
 (function(global) {
   const el=id=>document.getElementById(id), dialog=el('httpPanel'), list=el('httpList'), detail=el('httpDetail');
-  const {labels,sites,dependencies,location,version,eligible,evidence,linkLabel}=global.ZanHttpReview;
+  const {labels,sites,dependencies,location,version,eligible,evidence,fileKey,linkLabel}=global.ZanHttpReview;
   const review=global.ZanHttpReview.create(), track=el('httpTrack');
   let active='', level, change, generation=0, cache=new Map(), routes=[], selected='', partial=false;
   const supported=p=>['zan.proj','package.json'].includes(p.manifest);
@@ -26,6 +26,7 @@
   const rpc=(path,directory,extra)=>global.zan.invoke('wb_solution_sources',{root:level.root,expectedRoot:active,path,directory,reviewLinks:true,...extra});
   const current=id=>id===generation && dialog.open && active===global.ZanEditor.workspaceRoot();
   const hint=text=>{el('httpHint').textContent=text};
+  const analysisHint=()=>hint(partial?'结果不完整，未匹配项需手动核对。':'按方法和字面量路径匹配，未核实主机、代理或运行时路由。');
   function actions(route) {
     const tracked=route && review.status(route,partial);
     track.disabled=!route;
@@ -37,8 +38,18 @@
     const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(source));
     return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
   }
+  // `only` bypasses the directory stamp cache, even for same-size, same-time edits.
+  async function readSource(site) {
+    const slash=site.path.lastIndexOf('/'), only=site.path.slice(slash+1);
+    const data=await rpc(site.project,site.path.slice(0,Math.max(0,slash)),{only});
+    if (!data?.ok || data.retry || data.skipped || !Array.isArray(data.files)) throw Error('read');
+    if (!data.files.length) return null;
+    const file=data.files[0];
+    if (file.name!==only || typeof file.source!=='string') throw Error('source');
+    return file.source;
+  }
   // One outstanding batch at a time. Never fall back to parsing on the UI thread.
-  let parser=null, cancelParse=null,renderId=0,filterVersion=0;
+  let parser=null, cancelParse=null,renderId=0,filterVersion=0,fieldQuery='';
   function stopParser() {
     parser?.terminate(); parser=null;
     cancelParse?.(); cancelParse=null;
@@ -64,92 +75,184 @@
       try { worker.postMessage(data); } catch { stopParser(); }
     });
   }
-  async function scan(point,full=false,verify=null) {
+  async function scan(point,full=false) {
+    checking=null;
     stopParser();
     const ticket=++generation;renderId++;
-    try { return await collect(ticket,point,full,verify); }
-    catch {
+    list.replaceChildren(); detail.replaceChildren(); routes=[]; partial=false;
+    actions(null);
+    el('httpStats').textContent='索引中…';
+    hint('仅读取本地源文件，关闭窗口可取消');
+    const initialFilter=filterVersion;
+    try {
+      const index=await collect(()=>current(ticket),point,full,!full && review.hasCompleted());
+      if (!current(ticket) || !index) return;
+      publish(index);
+      if (index.focus&&initialFilter===filterVersion) {
+        selected=index.focus.key;
+        fieldQuery='';
+        el('httpQuery').value=index.focus.query;
+      }
+      analysisHint();
+      await render();
+    } catch {
       if(current(ticket)) {
         el('httpStats').textContent='分析未完成';
         hint('后台分析中断，请刷新重试。原有核对记录已保留。');
       }
     } finally { if (generation===ticket) stopParser(); }
   }
-  async function collect(ticket,point,full,verify) {
-    const initialFilter=filterVersion;
+  function publish(index) {
+    cache=index.cache;
+    routes=review.reconcile(index.found);
+    partial=index.partial;
+    el('httpStats').textContent=index.stats;
+  }
+  // Global search opens frontend/src/page.js under the solution root. In
+  // frontend itself the same tab is src/page.js. Never match a sibling by suffix.
+  const pathKey=path=>path.replaceAll('\\','/').toLowerCase();
+  function editorPath(project,path) {
+    if (active===level.root) return project+'/'+path;
+    return active===level.root+'/'+project ? path : null;
+  }
+  function editorBuffers() {
+    const edits=new Map();
+    for (const [path,text] of global.ZanEditor.httpBuffers()) edits.set(pathKey(path),text);
+    return edits;
+  }
+  function sourcePoint(point) {
+    if (!point?.path) return;
+    const key=pathKey(point.path);
+    for (const p of level.projects) {
+      if (!supported(p)) continue;
+      const prefix=editorPath(p.path,'');
+      if (prefix!==null && key.startsWith(pathKey(prefix)))
+        return {...point,project:p.path,path:point.path.slice(prefix.length)};
+    }
+  }
+  function unsettled(site) {
+    const path=editorPath(site.project,site.path);
+    return site.dirty || (path!==null && global.ZanEditor.isFileUnsettled(path));
+  }
+  // A previously unrelated open file may become a caller and be saved again
+  // between two pages. Its dirty flag alone cannot detect that race.
+  function bufferVersions(paths) {
+    const prefix=(active+'/').toLowerCase(), versions=new Map();
+    for (const model of global.monaco?.editor.getModels?.() || []) {
+      const path=model.uri.fsPath.replaceAll('\\','/').replace(/^\/(?=[a-z]:\/)/i,'').toLowerCase();
+      if (model.uri.scheme==='file' && path.startsWith(prefix) && /\.(zan|sql|[jt]sx?|vue|md|markdown)$/.test(path) &&
+          (!paths || paths.has(path.slice(prefix.length))))
+        versions.set(model,model.getVersionId());
+    }
+    return versions;
+  }
+  function sameBuffers(before,after) {
+    if (before.size!==after.size) return false;
+    for (const [key,value] of before) if (after.get(key)!==value) return false;
+    return true;
+  }
+  function watchFiles(files) {
+    const paths=new Set();
+    for (const s of files) {
+      const path=editorPath(s.project,s.path);
+      if (path!==null) paths.add(pathKey(path));
+    }
+    if (!paths.size) return ()=>false;
+    const versions=bufferVersions(paths);
+    return ()=>!sameBuffers(versions,bufferVersions(paths));
+  }
+  // Walk the current directory pages, never the old cache keys. Missing entries
+  // disappear from the new index, including whole subtrees. Publish only when live.
+  async function collect(live,point,full,verify=false) {
     const next=new Map(),incomplete=new Set();
-    const edits=global.ZanEditor.httpBuffers();
+    const edits=editorBuffers(), versions=bufferVersions();
     const trackedUrls=review.paths(), trackedFiles=review.files();
     const queue=level.projects.filter(supported).map(p=>[p.path,'']);
-    let files=0, skipped=0, reused=0, bytes=0, pages=0;
-    list.replaceChildren(); detail.replaceChildren(); routes=[]; partial=false;
-    actions(null);
-    el('httpStats').textContent='索引中…';
-    hint('仅读取本地源文件，关闭窗口可取消');
+    const byteLimit=32*1024*1024;
+    let files=0, skipped=0, reused=0, bytes=0, pages=0, limited=false;
     work: for(let d=0;d<queue.length;d++) {
       const [project,directory]=queue[d];
       const key=project+'\n'+directory;
+      if (next.has(key)) throw Error('duplicate directory');
       const prev=full?null:cache.get(key);
       const entries=new Map(), known=Object.create(null);
       for (const [name,entry] of prev || []) {
         const file=project+'\n'+(directory?directory+'/':'')+name;
-        if (entry.stamp && !(active===level.root+'/'+project&&edits.has(directory?directory+'/'+name:name)) &&
-            !verify?.has(file) && !trackedFiles.has(file) && !entry.sites.some(s=>trackedUrls.has(s.url))) known[name]=entry.stamp;
+        const local=editorPath(project,directory?directory+'/'+name:name);
+        if (local!==null && edits.has(pathKey(local))) continue;
+        if (verify) {
+          if (entry.digest) known[name]=entry.digest;
+        } else if (entry.stamp && !trackedFiles.has(file) && !entry.sites.some(s=>trackedUrls.has(s.url)))
+          known[name]=entry.stamp;
       }
       next.set(key,entries);
-      let offset=0;
+      let offset=0, directoryVersion;
       do {
-        if (!current(ticket)) return;
-        if (++pages>512 || bytes>=32*1024*1024 || files>=4096) { partial=true; break work; }
+        if (!live()) return;
+        if (++pages>512 || bytes>=byteLimit || files>=4096) { limited=true; break work; }
         let data;
-        try { data=await rpc(project,directory,{offset,known}); } catch {}
-        if (!current(ticket)) return;
-        if (!data?.ok || !Array.isArray(data.files)) { incomplete.add(project); skipped++; break; }
+        try {
+          data=await rpc(project,directory,verify?
+            {offset,verifyContent:true,knownDigests:known,directoryVersion}:{offset,known});
+        } catch {}
+        if (!live()) return;
+        if (!data?.ok || data.retry || !Array.isArray(data.files) || !Array.isArray(data.directories) ||
+            !Number.isInteger(data.next) || (data.next!==-1&&data.next<=offset) ||
+            !Number.isInteger(data.bytes) || data.bytes<0 || !Number.isInteger(data.skipped)) {
+          if (verify) throw Error('directory');
+          incomplete.add(project); skipped++; break;
+        }
+        if (verify) {
+          if (data.skipped || !Number.isSafeInteger(data.checkedBytes) || data.checkedBytes<data.bytes ||
+              typeof data.directoryVersion!=='string' || !data.directoryVersion ||
+              (offset && directoryVersion!==data.directoryVersion)) throw Error('incomplete directory');
+          directoryVersion=data.directoryVersion;
+        }
         if (data.skipped) incomplete.add(project);
         skipped+=data.skipped;
-        bytes+=data.bytes;
+        bytes+=verify?data.checkedBytes:data.bytes;
+        if (bytes>byteLimit) { limited=true; break work; }
         for(const name of data.directories) queue.push([project,directory?directory+'/'+name:name]);
         for(let at=0;at<data.files.length;at+=32) {
           const batch=[];
           for(const file of data.files.slice(at,at+32)) {
-            if(files+batch.length>=4096){partial=true;break;}
+            if(files+batch.length>=4096){limited=true;break;}
             const path=directory?directory+'/'+file.name:file.name;
-            const buffer=active===level.root+'/'+project?edits.get(path):undefined;
+            const local=editorPath(project,path);
+            const buffer=local===null?undefined:edits.get(pathKey(local));
             const cached=prev?.get(file.name);
-            if(file.unchanged&&cached?.stamp===file.stamp&&buffer===undefined) {
+            if (verify && !/^[0-9a-f]{64}$/.test(file.digest)) throw Error('missing digest');
+            if(file.unchanged) {
+              const token=verify?file.digest:file.stamp;
+              if(!cached || !token || known[file.name]!==token || buffer!==undefined) throw Error('invalid cache hit');
               batch.push({name:file.name,cached});reused++;
             } else batch.push({...file,path,source:buffer??file.source,dirty:buffer!==undefined});
           }
           const result=await parseBatch({project,files:batch});
-          if(!current(ticket))return;
+          if(!live())return;
           if(!result)throw Error('parse');
           skipped+=result.skipped;
-          for(const [name,entry] of result.entries)entries.set(name,entry??prev.get(name));
+          for(const [name,entry] of result.entries) {
+            if(entries.has(name))throw Error('duplicate file');
+            entries.set(name,entry??prev.get(name));
+          }
           files+=result.entries.length;
-          el('httpStats').textContent=`已分析 ${files} 个文件`;
-          if(result.limited||partial){partial=true;break work;}
+          if(!verify)el('httpStats').textContent=`已分析 ${files} 个文件`;
+          if(result.limited||limited){limited=true;break work;}
         }
         offset=data.next;
       } while (offset>=0);
     }
-    if (!current(ticket)) return;
+    if (!live()) return;
+    if (verify && (limited||skipped)) throw Error('incomplete index');
     const found=[];
-    const result=await parseBatch({incomplete,partial,skipped,point:point&&{path:point.path,line:point.line,column:point.column,
-      project:level.projects.find(p=>level.root+'/'+p.path===active)?.path}},found);
-    if(!current(ticket))return;
+    const result=await parseBatch({incomplete,partial:limited,skipped,point:sourcePoint(point)},found);
+    if(!live())return;
     if(!result?.done)throw Error('group');
-    cache=next;
-    routes=review.reconcile(found);
-    const limited=partial;
-    partial=limited || skipped>0;
-    el('httpStats').textContent=`${found.length} 组 · ${files} 个文件 · 复用 ${reused}`+(skipped?` · 跳过 ${skipped} 项`:'')+(limited?' · 达到分析上限':'');
-    if (result.focus&&initialFilter===filterVersion) {
-      selected=result.focus.key;
-      el('httpQuery').value=result.focus.query;
-    }
-    hint(partial?'结果不完整，未匹配项需手动核对。':'按方法和字面量路径匹配，未核实主机、代理或运行时路由。');
-    await render();
-    return ticket;
+    if (!sameBuffers(edits,editorBuffers()) || !sameBuffers(versions,bufferVersions()))
+      throw Error('buffers changed');
+    const stats=`${found.length} 组 · ${files} 个文件 · 复用 ${reused}`+(skipped?` · 跳过 ${skipped} 项`:'')+(limited?' · 达到分析上限':'');
+    return {cache:next,found,stats,partial:limited||skipped>0,focus:result.focus};
   }
   let navigating=false;
   async function visit(site,route,field,model,comparison) {
@@ -159,19 +262,16 @@
     finally { navigating=false; }
   }
   async function navigate(site,route,field,model,comparison) {
-    const id=generation, goal=level.root+'/'+site.project;
-    const stale=()=>hint('位置已变化，请刷新后重新选择。');
-    async function read(s) {
-      const slash=s.path.lastIndexOf('/'), only=s.path.slice(slash+1);
-      let data;
-      try { data=await rpc(s.project,s.path.slice(0,Math.max(0,slash)),{only}); } catch {}
-      const file=data?.files?.find(f=>f.name===only);
-      if (!file || !current(id)) return;
-      return (level.root+'/'+s.project===active?global.ZanEditor.httpBuffers().get(s.path):null) ?? file.source;
-    }
-    const source=await read(site);
-    if (!current(id)) return;
-    if (typeof source!=='string') return stale();
+    const id=generation, view=renderId, key=selected;
+    const live=()=>current(id) && view===renderId && selected===key;
+    const local=editorPath(site.project,site.path);
+    const inBuffer=site.dirty && local!==null;
+    const goal=inBuffer?active:level.root+'/'+site.project;
+    const stale=()=>{
+      if (selected===route.key && review.status(route,partial)) invalidateReview(route);
+      hint('位置已变化，请刷新后重新选择。');
+    };
+    let source;
     // A database link also depends on the declaring model and the response expression.
     const linked=['model','database'].includes(site.role);
     {
@@ -192,16 +292,30 @@
         checks.push(model,...model.database.filter(s=>s.label==='结果赋值' || s.slot));
       }
       const checked=new Set();
+      const changed=watchFiles(checks), edits=editorBuffers();
+      const valid=s=>{
+        const path=editorPath(s.project,s.path);
+        if (path===null) return !s.dirty;
+        return s.dirty ? edits.has(pathKey(path)) : !global.ZanEditor.isFileUnsettled(path);
+      };
+      if (!checks.every(valid)) return stale();
       for (const s of checks) {
-        const file=global.ZanHttpReview.fileKey(s);
+        const file=fileKey(s);
         if (checked.has(file)) continue;
         checked.add(file);
-        const text=s===site?source:await read(s);
-        if (!current(id)) return;
+        let disk;
+        try { disk=await readSource(s); } catch {
+          if (live()) hint('暂时无法核验位置，请稍后重试。');
+          return;
+        }
+        if (!live()) return;
+        const text=s.dirty?edits.get(pathKey(editorPath(s.project,s.path))):disk;
         const ok=typeof text==='string' && await fingerprint(text)===s.digest;
-        if (!current(id)) return;
+        if (!live()) return;
         if (!ok) return stale();
+        if (s===site) source=text;
       }
+      if (changed() || !checks.every(valid) || !sameBuffers(edits,editorBuffers())) return stale();
     }
     if (goal!==active) {
       if (!await change('wb_set_project',{path:goal,expectedRoot:active})) {
@@ -213,9 +327,103 @@
     if (current(id)) dialog.close();
     else if (dialog.open) return;
     const target=field || site;
-    if (!await global.ZanEditor.openFile(site.path,target.line,target.column,false,tab=>
+    // Reuse the dirty solution tab without triggering save-all or opening its disk twin.
+    if (!await global.ZanEditor.openFile(inBuffer?local:site.path,target.line,target.column,false,tab=>
         global.ZanEditor.workspaceRoot()===goal && source===tab.content))
       global.showToast?.('目标文件已变化或无法打开，请刷新接口列表。','warning');
+  }
+  let checking=null;
+  function cancelCheck() {
+    if (!checking) return;
+    stopParser();
+    for (const box of checking.marks.values()) box.checked=box.indeterminate=false;
+    analysisHint();
+    checking=null;
+  }
+  function startCheck(route,kind) {
+    const files=[...new Map(evidence(route).map(s=>[fileKey(s),s])).values()];
+    const id=generation, job={kind,files,remaining:new Set(),marks:new Map()};
+    job.live=()=>checking===job && current(id) && selected===route.key;
+    // A save or undo can leave no dirty tab by the time the last page arrives.
+    const changed=watchFiles(files);
+    job.edited=()=>changed() || files.some(unsettled);
+    checking=job;
+    return job;
+  }
+  function invalidateReview(route) {
+    cancelCheck();
+    review.invalidate(route.key);
+    for (const box of detail.querySelectorAll('.http-site input')) box.checked=box.indeterminate=false;
+    updateProgress(route);
+  }
+  function toggleReview(route,site,box) {
+    if (!box.isConnected || !current(generation) || selected!==route.key) return;
+    if (checking && checking.kind!=='mark') cancelCheck();
+    if (!box.checked) {
+      // Undo is local, including a second click while the first is in flight.
+      checking?.marks.delete(site);
+      if (!checking?.marks.size) cancelCheck();
+      review.mark(route,site,false);
+      updateProgress(route);
+      return;
+    }
+    box.indeterminate=true;
+    if (!checking) {
+      analysisHint();
+      const job=startCheck(route,'mark');
+      queueMicrotask(()=>verifyMarks(route,job));
+    }
+    checking.marks.set(site,box);
+    // Share queued reads. Only files already requested before this click need another read.
+    for (const s of checking.files) checking.remaining.add(s);
+    updateProgress(route);
+  }
+  async function verifyMarks(route,job) {
+    const {live}=job;
+    if (!live()) return;
+    const changed=message=>{
+      invalidateReview(route);
+      hint(message);
+    };
+    const edited='接口相关文件有编辑或磁盘冲突，请先处理并刷新后重新核对。';
+    try {
+      if (job.edited()) return changed(edited);
+      do {
+        let stale=false;
+        for (const s of job.remaining) {
+          job.remaining.delete(s);
+          const source=await readSource(s);
+          if (!live()) return;
+          const digest=source===null?null:await fingerprint(source);
+          if (!live()) return;
+          // A changed file may no longer be a caller or a linked document.
+          if (digest!==s.digest) { stale=true; job.remaining.clear(); break; }
+        }
+        if (job.edited()) return changed(edited);
+        const status=review.status(route,partial);
+        if (!stale && status.done+job.marks.size<status.count) break;
+        const index=await collect(live,null,false,true);
+        if (!live()) return;
+        stopParser();
+        if (job.edited()) return changed(edited);
+        // An undo and a fresh click during the walk require a new snapshot.
+        if (!job.remaining.size && !acceptIndex(route,job,index)) return;
+        if (stale) return changed('文件在核验时发生变化，请重新核对。');
+      } while(job.remaining.size);
+    } catch {
+      if (!live()) return;
+      if (job.edited()) return changed(edited);
+      cancelCheck();
+      updateProgress(route);
+      return hint('暂时无法核验相关文件，本次勾选未生效，请稍后重试。');
+    }
+    checking=null;
+    for (const [site,box] of job.marks) {
+      review.mark(route,site,true);
+      box.indeterminate=false;
+    }
+    analysisHint();
+    updateProgress(route);
   }
   function section(title,items,route,reviewing=false) {
     detail.append(node('h4',`${title} · ${items.length}`));
@@ -229,7 +437,7 @@
           box.type='checkbox'; box.checked=review.checked(route,s); box.disabled=!!s.dirty || dependencies(route).some(m=>m.dirty);
           box.setAttribute('aria-label',`已核对 ${location(s)}`);
           label.title=box.disabled?'请先保存文件和关联实体、数据库引用，刷新后再核对':'手动确认已核对这处代码';
-          box.onchange=()=>{review.mark(route,s,box.checked); updateProgress(route);};
+          box.onchange=()=>toggleReview(route,s,box);
           label.prepend(box); row.append(b,label); detail.append(row);
         } else detail.append(b);
       }
@@ -254,27 +462,78 @@
     if (item) item.textContent=describe(route);
     const status=review.status(route,partial), progress=el('httpProgress');
     if (!progress || !status) return;
+    if (checking) {
+      progress.textContent=checking.kind==='mark'?
+        `已核对 ${status.done}/${status.count} 处 · 正在核验相关文件，可再次点击取消勾选`:'正在核验接口影响范围，关闭可取消';
+      return;
+    }
     const pending=new Set(sites(route).filter(s=>!review.checked(route,s)).map(s=>s.project));
-    progress.textContent=`已核对 ${status.done}/${status.count} 处`+
+    progress.textContent=(status.unverified?`待核验 · 保留 ${status.done}/${status.count} 处记录`:`已核对 ${status.done}/${status.count} 处`)+
       (status.changed?' · 接口或相关文件已变化，请重新核对':'')+
       (pending.size?' · 待核对项目 '+[...pending].slice(0,4).join('、')+(pending.size>4?` 等 ${pending.size} 个`:''):
        status.pending?' · 仍需核实匹配情况':' · 仍需联调验证');
     // Keep the last checkbox focused when a row stops matching the pending filter.
     if (el('httpFilter').value==='pending' && !status.pending) progress.textContent+=' · 切换筛选后移出待核对';
   }
-  async function revalidate(route,forTask=false) {
-    // Recheck participating files even if timestamp and length are unchanged.
-    const verify=new Set(evidence(route).map(global.ZanHttpReview.fileKey));
-    const previous=version(route), wasPartial=partial,filter=filterVersion;
-    const id=await scan(null,false,verify);
-    if (!current(id)) return null;
-    const next=routes.find(r=>r.key===route.key);
-    if (!next || filter!==filterVersion || selected!==route.key || version(next)!==previous || wasPartial!==partial) {
-      hint(forTask?'接口或文件已变化，已更新列表。请重新核对并选择必改文件。':'接口或文件已变化，已保留 AI 草稿。请重新核对后再添加。');
-      if (dialog.open && document.activeElement===document.body) el('httpQuery').focus();
+  function acceptIndex(route,job,index) {
+    const next=index.found.find(r=>r.key===route.key);
+    if (next && version(next)===version(route) && !partial) {
+      cache=index.cache;
+      review.setVerified(route.key,true);
+      const stale=review.flagStale(index.found);
+      if (stale.size) {
+        for (const button of list.querySelectorAll('button[data-key]')) {
+          if (stale.has(button.dataset.key)) {
+            const old=routes.find(r=>r.key===button.dataset.key);
+            if (old) button.querySelector('small').textContent=describe(old);
+          }
+        }
+      }
+      return true;
+    }
+    cancelCheck();
+    publish(index);
+    hint(job.kind==='task'?'接口或文件已变化，已更新列表。请重新核对并选择必改文件。':
+      job.kind==='ai'?'接口或文件已变化，已保留 AI 草稿。请重新核对后再添加。':'接口或相关文件已变化，已更新列表，请重新核对。');
+    render(true);
+    return false;
+  }
+  async function revalidate(route,kind) {
+    if (checking?.kind==='focus') cancelCheck();
+    if (checking?.kind==='mark') {
+      hint('正在核验勾选，请等待完成或再次点击取消勾选。');
       return null;
     }
-    return next;
+    if (checking || !current(generation) || selected!==route.key || !routes.includes(route)) return null;
+    const job=startCheck(route,kind);
+    const rejectEdit=()=>{
+      invalidateReview(route);
+      hint('请先保存接口相关文件并处理磁盘冲突，再刷新面板。');
+      return null;
+    };
+    if (job.edited()) return rejectEdit();
+    review.setVerified(route.key,false);
+    updateProgress(route);
+    hint('正在核验接口影响范围，关闭可取消');
+    try {
+      const index=await collect(job.live,null,false,true);
+      if (!job.live()) return null;
+      stopParser();
+      if (!acceptIndex(route,job,index)) return null;
+      if (job.edited()) return rejectEdit();
+      checking=null;
+      updateProgress(route);
+      analysisHint();
+      return route;
+    } catch {
+      if (job.live()) {
+        if (job.edited()) return rejectEdit();
+        cancelCheck();
+        updateProgress(route);
+        hint('无法完整核验接口影响范围，已保留原记录，请稍后重试。');
+      }
+      return null;
+    }
   }
   function offerTask(route) {
     const project=level.projects.find(p=>level.root+'/'+p.path===active)?.path;
@@ -294,6 +553,9 @@
         const label=node('label',path), box=node('input');
         box.type='checkbox'; box.value=path;
         box.onchange=()=>{
+          if (checking?.kind==='task') {
+            cancelCheck(); updateProgress(route); analysisHint();
+          }
           if (box.checked && chosen.size>=32) { box.checked=false; hint('必改文件最多 32 个，请拆分任务。'); return; }
           if (box.checked) chosen.add(path); else chosen.delete(path);
           submit.disabled=!chosen.size;
@@ -310,13 +572,11 @@
       const writeFiles=[...chosen].join(',');
       if (!writeFiles || !group.isConnected || !current(generation) || selected!==route.key) return;
       if (new TextEncoder().encode(writeFiles).length>4096) return hint('文件路径超过 4096 字节，请拆分任务。');
-      const unsettled=()=>evidence(route).some(s=>s.dirty || (s.project===project && global.ZanEditor.isFileUnsettled(s.path)));
-      if (unsettled()) return hint('请先保存接口相关文件并处理磁盘冲突，再刷新面板。');
-      const next=await revalidate(route,true);
-      if (!next) return;
-      if (unsettled()) return hint('请先保存接口相关文件并处理磁盘冲突，再刷新面板。');
+      const next=await revalidate(route,'task');
+      if (!next || !current(generation) || !group.isConnected || [...chosen].join(',')!==writeFiles) return;
+      if (evidence(route).some(unsettled)) return hint('请先保存接口相关文件并处理磁盘冲突，再刷新面板。');
       const combined=[...chosen].some(p=>/^src\/.+\.zan$/.test(p)) && [...chosen].some(p=>/^tests\/.+\.zan$/.test(p));
-      const features=review.summary(next,partial,project);
+      const features=review.summary(next,partial,project,fieldQuery);
       dialog.close();
       if (!global.openChangeTask({root:active,goal:'',features,writeFiles,combined,
         acceptance:'核对请求方法、路径、参数和返回字段的兼容性。'+
@@ -329,7 +589,8 @@
     };
   }
   const databaseMatch=(use,query)=>[location(use),global.ZanHttpDatabase.describe(use)].some(value=>value.toLowerCase().includes(query));
-  const fieldMatch=(row,query)=>row.name.toLowerCase().includes(query) || row.candidate?.name.toLowerCase().includes(query) || !!row.model &&
+  const fieldMatch=(row,query,raw)=>row.name.toLowerCase().includes(query) || row.candidate?.name.toLowerCase().includes(query) ||
+    global.ZanHttpFields.matchName(row.name,raw) || (row.candidate && global.ZanHttpFields.matchName(row.candidate.name,raw)) || !!row.model &&
     ([row.model.label,row.model.mapping,row.model.table,location(row.model)].some(value=>value.toLowerCase().includes(query)) ||
       row.model.database.some(use=>databaseMatch(use,query)));
   function fieldSection(route) {
@@ -337,8 +598,23 @@
     const box=node('details',null,'http-fields');
     const summary=node('summary',`响应字段 · ${rows.length} 项`+(risks?` · ${risks} 项待核对`:''));
     box.append(summary);
-    const query=el('httpQuery').value.trim().toLowerCase();
-    const matches=r=>query && fieldMatch(r,query);
+    const raw=el('httpQuery').value.trim(), query=raw.toLowerCase();
+    const gaps=global.ZanHttpReview.fieldGaps(route,partial,fieldQuery);
+    if (gaps.length) {
+      const notices=node('div');
+      box.append(notices);
+      const show=start=>{
+        for (const site of gaps.slice(start,start+8))
+          notices.append(node('small',global.ZanHttpReview.gapText(site),'http-field-gap'));
+        if (start+8<gaps.length) {
+          const more=node('button',`更多消费者文件（${gaps.length-start-8}）`);
+          more.onclick=()=>{more.remove();show(start+8);};
+          notices.append(more);
+        }
+      };
+      show(0);
+    }
+    const matches=r=>query && fieldMatch(r,query,raw);
     const ordered=rows.filter(matches).concat(rows.filter(r=>!matches(r)));
     if (el('httpFilter').value==='names') ordered.sort((a,b)=>Number(!!b.candidate)-Number(!!a.candidate));
     function locations(container,items,start=0,comparison=null) {
@@ -409,7 +685,7 @@
   const linkMatch=(link,query)=>(location(link)+' '+linkLabel(link)).toLowerCase().includes(query);
   function relatedSection(route) {
     const links=route.links||[],tests=new Set(),docs=new Set();
-    for(const link of links)(link.role==='test'?tests:docs).add(global.ZanHttpReview.fileKey(link));
+    for(const link of links)(link.role==='test'?tests:docs).add(fileKey(link));
     const group=node('details',null,'http-related'),query=el('httpQuery').value.trim().toLowerCase();
     const matches=s=>query&&linkMatch(s,query),items=links.filter(matches).concat(links.filter(s=>!matches(s)));
     const missing=links.filter(s=>s.mismatch).length;
@@ -434,6 +710,7 @@
     detail.append(group);
   }
   function choose(route) {
+    cancelCheck();
     selected=route.key;
     for (const b of list.querySelectorAll('button[data-key]')) b.setAttribute('aria-pressed',String(b.dataset.key===selected));
     detail.replaceChildren(node('h3',route.key),node('small',labels[route.state]+(partial?' · 部分结果':'')));
@@ -454,9 +731,10 @@
     section('请求位置',route.clients,route,reviewing);
     for(const other of route.alternatives) section(`同路径 ${other.verb}，仅供核对`,other.servers,other);
   }
-  async function render() {
+  async function render(restore=false) {
+    cancelCheck();
     const seq=++renderId;
-    const query=el('httpQuery').value.trim().toLowerCase(), mode=el('httpFilter').value;
+    const raw=el('httpQuery').value.trim(),query=raw.toLowerCase(),mode=el('httpFilter').value;
     const inFilter=r=>{
       switch(mode) {
         case 'docs':return r.links?.some(s=>s.mismatch);
@@ -468,7 +746,7 @@
         default:return !mode||mode===r.state;
       }
     };
-    const matches=r=>inFilter(r)&&(!query || r.key.toLowerCase().includes(query) || r.fields?.rows.some(row=>fieldMatch(row,query)) ||
+    const matches=r=>inFilter(r)&&(!query || r.key.toLowerCase().includes(query) || r.fields?.rows.some(row=>fieldMatch(row,query,raw)) ||
       r.links?.some(s=>linkMatch(s,query)) || sites(r).some(s=>(location(s)+' '+s.label).toLowerCase().includes(query)));
     const found=[];
     let start=performance.now();
@@ -480,16 +758,24 @@
         start=performance.now();
       }
     }
+    const focused=document.activeElement;
+    const restoreDetail=restore && detail.contains(focused);
+    const restoreList=restore && list.contains(focused);
+    const previous=selected;
     list.replaceChildren(); detail.replaceChildren(); actions(null);
     el('httpFilter').querySelector('[value="tracked"]').textContent=`跟踪中 (${review.size()})`;
-    if (!found.length) { list.append(node('p',routes.length?'没有符合筛选条件的接口':'未识别到静态 HTTP 接口')); return; }
+    if (!found.length) {
+      list.append(node('p',routes.length?'没有符合筛选条件的接口':'未识别到静态 HTTP 接口'));
+      if (restoreDetail || restoreList) el('httpQuery').focus();
+      return;
+    }
     const focus=found.find(r=>r.key===selected) || found[0];
     const fill=start=>{
       const end=start+100;
       for (const r of found.slice(start,end)) {
         const b=node('button'); b.dataset.key=r.key;
         b.append(node('strong',r.key),node('small',describe(r)));
-        b.onclick=()=>choose(r);
+        b.onclick=()=>{choose(r); checkCompleted();};
         list.append(b);
       }
       if (end<found.length) {
@@ -500,24 +786,35 @@
     };
     if (found.indexOf(focus)>=100) { found.splice(found.indexOf(focus),1); found.unshift(focus); }
     fill(0); choose(focus);
-    list.querySelector('[aria-pressed="true"]')?.scrollIntoView({block:'nearest'});
+    const row=list.querySelector('[aria-pressed="true"]');
+    row?.scrollIntoView({block:'nearest'});
+    if (restoreDetail || restoreList) {
+      const label=focused.getAttribute('aria-label');
+      const box=label && [...detail.querySelectorAll('.http-site input')].find(b=>b.getAttribute('aria-label')===label && !b.disabled);
+      const target=previous===selected && restoreDetail && (box || detail.querySelector('.http-task summary'));
+      (target || row || el('httpQuery')).focus();
+    }
+  }
+  function checkCompleted() {
+    if (checking || navigating || !current(generation)) return;
+    const route=routes.find(r=>r.key===selected);
+    const status=route && review.status(route,partial);
+    if (status?.count && status.count===status.done) revalidate(route,'focus');
   }
   function open(point) {
     if (navigating) return global.showToast?.('正在切换项目并定位接口，请稍候');
     if (!level?.projects.some(supported)) return global.showToast?.('请从包含 Zan 或 Web 子项目的总目录打开工作区');
     if (el('projectMap').open) el('projectMap').close();
-    el('httpQuery').value=el('httpFilter').value='';
+    fieldQuery=el('httpQuery').value=el('httpFilter').value='';
     dialog.showModal(); el('httpQuery').focus();
     scan(point);
   }
   el('httpAi').onclick=async()=>{
     let route=routes.find(r=>r.key===selected);
     if (!route || active!==global.ZanEditor.workspaceRoot()) return;
-    if (route.links?.length||route.fields?.rows.some(row=>row.candidate)) {
-      route=await revalidate(route);
-      if (!route || !current(generation) || !routes.includes(route)) return;
-    }
-    const previous=el('taskMessageInput').value, summary=review.summary(route,partial);
+    route=await revalidate(route,'ai');
+    if (!route || !current(generation) || !routes.includes(route)) return;
+    const previous=el('taskMessageInput').value, summary=review.summary(route,partial,'',fieldQuery);
     dialog.close();
     global.openAiWithPrompt(previous.includes(summary)?previous:[previous,summary].filter(Boolean).join('\n'));
   };
@@ -537,10 +834,13 @@
   el('btnHttpRefs').onclick=el('mapHttpRefs').onclick=()=>open();
   el('httpClose').onclick=()=>dialog.close();
   el('httpRefresh').onclick=()=>scan(null,true);
-  el('httpFilter').onchange=el('httpQuery').oninput=()=>{
+  global.addEventListener('focus',checkCompleted);
+  el('httpFilter').onchange=el('httpQuery').oninput=event=>{
+    // A reverse jump may populate the search box without an explicit field query.
+    if (event.target===el('httpQuery')) fieldQuery=event.target.value.trim();
     filterVersion++;
     if(routes.length)render();
   };
-  dialog.addEventListener('close',()=>{if(!dialog.open) { generation++; renderId++; stopParser(); routes=[]; list.replaceChildren(); detail.replaceChildren(); }});
+  dialog.addEventListener('close',()=>{if(!dialog.open) { checking=null; generation++; renderId++; stopParser(); routes=[]; list.replaceChildren(); detail.replaceChildren(); }});
   global.ZanHttpPanel={setWorkspace,open};
 })(window);

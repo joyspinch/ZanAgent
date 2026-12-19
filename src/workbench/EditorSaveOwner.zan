@@ -8,10 +8,13 @@ using Zan.Security.Cryptography;
 internal class EditorSaveOwner {
     static Dictionary<string, EditorSaveOwner> owners = new Dictionary<string, EditorSaveOwner>();
     string key;
-    internal string probeToken = "";
+    bool reader;
+    bool fileLease;
 
     #if WINDOWS
     nint handle;
+    nint purpose;
+    string operation;
 
     [DllImport("kernel32", EntryPoint = "CreateEventW")]
     private static extern nint WinCreateEvent(nint attrs, int manualReset, int initialState, nint name);
@@ -21,57 +24,211 @@ internal class EditorSaveOwner {
     private static extern int WinGetLastError();
     [DllImport("kernel32", EntryPoint = "CloseHandle")]
     private static extern int WinCloseHandle(nint handle);
+    [DllImport("kernel32", EntryPoint = "SetEvent")]
+    private static extern int WinSetEvent(nint handle);
+    [DllImport("kernel32", EntryPoint = "WaitForSingleObject")]
+    private static extern int WinWait(nint handle, int milliseconds);
 
-    static nint Name(string key) {
-        return Wide.Of("Global\\ZanAgent.Save." + Hex.Encode(Sha256.Hash(key)));
+    static nint Name(string key, string prefix = "") {
+        return Wide.Of("Global\\ZanAgent.Save." + prefix + Hex.Encode(Sha256.Hash(key)));
+    }
+
+    // A separate manual-reset event survives a complete stage/undo between
+    // two checks. Never reset it: the last overlapping reader closes it.
+    static void InvalidateReaders(string key) {
+        nint name = Name("read:" + key);
+        if (name == 0) throw new IOException("无法核对工程读取状态");
+        try {
+            nint h = WinOpenEvent(2, 0, name); // EVENT_MODIFY_STATE
+            int error = WinGetLastError();
+            if (h == 0 && error == 2) return;
+            if (h == 0) throw new IOException("无法核对工程读取状态");
+            try {
+                if (WinSetEvent(h) == 0) throw new IOException("无法通知工程读取方");
+            } finally { WinCloseHandle(h); }
+        } finally { Wide.Free(name); }
     }
 
     // Only the creator owns the transaction. No wait, thread affinity, inherited
     // handle or lock file. Windows removes the event when the last handle closes.
-    static nint Create(string key) {
-        nint name = Name(key);
+    static nint Create(string key, string prefix = "", bool shared = false) {
+        nint name = Name(key, prefix);
         if (name == 0) throw new IOException("无法创建工程保存标识");
         try {
             nint h = WinCreateEvent(0, 1, 0, name);
             int error = WinGetLastError();
             if (h == 0) throw new IOException("无法取得工程保存权限，系统错误 " + error);
-            if (error == 183) { // ERROR_ALREADY_EXISTS
+            if (!shared && error == 183) { // ERROR_ALREADY_EXISTS
                 WinCloseHandle(h);
-                throw new IOException("工程正在保存、验证或恢复，请稍后重试");
+                return 0;
             }
             return h;
         } finally { Wide.Free(name); }
     }
 
-    internal static bool Active(string key) {
+    static int EventStatus(string key, string prefix) {
         // Also covers local operations. No Gate, wait or creation on this path.
-        nint name = Name(key);
-        if (name == 0) return true;
+        nint name = Name(key, prefix);
+        if (name == 0) return EditorSaveBatch.Unknown;
         try {
             nint h = WinOpenEvent(0x00100000, 0, name); // SYNCHRONIZE
             int error = WinGetLastError();
-            if (h == 0) return error != 2; // Only ERROR_FILE_NOT_FOUND means idle.
+            if (h == 0) return error == 2 ? EditorSaveBatch.Idle : EditorSaveBatch.Unknown;
             WinCloseHandle(h);
-            return true;
+            return EditorSaveBatch.Occupied;
         } finally { Wide.Free(name); }
     }
+
+    internal static int Status(string key) { return EventStatus(key, ""); }
     #else
     // Without the Windows event, status readers still need the local leaf lock.
     static object activity = new object();
 
-    internal static bool Active(string key) {
-        lock (activity) { return owners.ContainsKey(key); }
+    internal static int Status(string key) {
+        lock (activity) { return owners.ContainsKey(key) ? EditorSaveBatch.Occupied : EditorSaveBatch.Idle; }
     }
     #endif
 
-    // Acquire, ForProbe and Release are called only under the existing Gate.
-    internal static EditorSaveOwner Acquire(string key) {
-        if (owners.ContainsKey(key)) throw new IOException("工程正在保存、验证或恢复，请稍后重试");
+    internal static bool Active(string key) {
+        return Status(key) != EditorSaveBatch.Idle;
+    }
+
+    // The normalized recovery directory includes both profile and project.
+    // Draft events never enter the workspace registry or take Gate.
+    internal static EditorSaveOwner TryClaimDraft(string dirKey, string id) {
+        EditorSaveOwner owner = new EditorSaveOwner();
+        owner.fileLease = true;
+        #if WINDOWS
+        owner.handle = Create(dirKey + "/" + id, "draft:");
+        if (owner.handle == 0) return null;
+        #endif
+        return owner;
+    }
+
+    internal static bool DraftBusy(string dirKey, string id) {
+        #if WINDOWS
+        return EventStatus(dirKey + "/" + id, "draft:") != EditorSaveBatch.Idle;
+        #else
+        return false;
+        #endif
+    }
+
+    // Serialize quota checks and publication across hosts. Never wait for a
+    // peer while holding the host's recovery lock, or enter the workspace Gate.
+    internal static EditorSaveOwner TryClaimDraftDirectory(string dirKey) {
+        EditorSaveOwner owner = new EditorSaveOwner();
+        owner.fileLease = true;
+        #if WINDOWS
+        owner.handle = Create(dirKey, "draft-dir:");
+        if (owner.handle == 0) return null;
+        #endif
+        return owner;
+    }
+
+    // File events never enter the workspace registry. Each editor keeps its
+    // own shared handle, even if an overlapping writer is already in progress.
+    internal static EditorSaveOwner OpenEdit(string key) {
+        #if WINDOWS
+        EditorSaveOwner owner = new EditorSaveOwner();
+        owner.fileLease = true;
+        owner.handle = Create(key, "edit:", true);
+        return owner;
+        #else
+        throw new IOException("此平台不支持跨实例编辑保护");
+        #endif
+    }
+
+    internal static int CommitStatus(string key) {
+        #if WINDOWS
+        return EventStatus(key, "commit:");
+        #else
+        return EditorSaveBatch.Unknown;
+        #endif
+    }
+
+    // Only used to explain an already observed conflict. The shared commit:
+    // name remains the sole exclusion check, including for older hosts.
+    internal static string WriterDescription(string key) {
+        #if WINDOWS
+        int probe = EventStatus(key, "probe:");
+        if (probe == EditorSaveBatch.Occupied) return "Agent 正在临时验证文件";
+        int restore = EventStatus(key, "restore:");
+        if (restore == EditorSaveBatch.Occupied) return "正在手动还原文件";
+        if (probe == EditorSaveBatch.Unknown || restore == EditorSaveBatch.Unknown || CommitStatus(key) != EditorSaveBatch.Occupied)
+            return "检测到并发写入文件";
+        #endif
+        return "Agent 正在提交文件";
+    }
+
+    // Publish the entire write set before checking any edit event. Platforms
+    // without Windows named events retain their existing save behaviour.
+    internal static EditorSaveOwner ClaimCommit(string key, string kind = "commit") {
+        EditorSaveOwner owner = new EditorSaveOwner();
+        owner.key = key;
+        owner.fileLease = true;
+        #if WINDOWS
+        owner.operation = kind == "probe" ? "运行临时验证" : (kind == "restore" ? "手动还原" : "提交");
+        owner.handle = Create(key, "commit:");
+        if (owner.handle == 0) throw new IOException("目标文件正在写入，请稍后重试" + owner.operation);
+        if (kind == "probe" || kind == "restore") {
+            try {
+                // A description lookup may briefly outlive the previous writer.
+                owner.purpose = Create(key, kind + ":", true);
+            } catch (Exception ex) {
+                owner.Release();
+                throw new IOException(ex.Message);
+            }
+        }
+        #endif
+        return owner;
+    }
+
+    internal void RequireUnedited(string relative) {
+        #if WINDOWS
+        int state = EventStatus(this.key, "edit:");
+        if (state == EditorSaveBatch.Occupied)
+            throw new IOException(relative + " 有未保存的编辑，请先处理后再" + this.operation);
+        if (state != EditorSaveBatch.Idle)
+            throw new IOException("无法核对 " + relative + " 的编辑状态，请稍后重试" + this.operation);
+        #endif
+    }
+
+    // All changes to ownership run under the existing Gate.
+    // Publish the reader before testing Active. Writers publish ownership
+    // before signalling, so either the reader sees them or they signal it.
+    internal static EditorSaveOwner Watch(string key) {
+        EditorSaveOwner watch = new EditorSaveOwner();
+        watch.reader = true;
+        #if WINDOWS
+        nint name = Name("read:" + key);
+        if (name == 0) throw new IOException("无法核对工程读取状态");
+        try {
+            watch.handle = WinCreateEvent(0, 1, 0, name);
+            if (watch.handle == 0) throw new IOException("无法核对工程读取状态");
+        } finally { Wide.Free(name); }
+        #endif
+        return watch;
+    }
+
+    internal bool Unchanged() {
+        #if WINDOWS
+        return !this.reader || WinWait(this.handle, 0) == 258; // WAIT_TIMEOUT
+        #else
+        return true;
+        #endif
+    }
+
+    internal static EditorSaveOwner TryAcquire(string key) {
+        if (owners.ContainsKey(key)) return null;
         EditorSaveOwner owner = new EditorSaveOwner();
         owner.key = key;
         #if WINDOWS
         owner.handle = Create(key);
-        try { owners.Add(key, owner); }
+        if (owner.handle == 0) return null;
+        try {
+            InvalidateReaders(key);
+            owners.Add(key, owner);
+        }
         catch (Exception ex) {
             WinCloseHandle(owner.handle);
             throw new IOException(ex.Message);
@@ -82,18 +239,17 @@ internal class EditorSaveOwner {
         return owner;
     }
 
-    internal static EditorSaveOwner ForProbe(string key, string token) {
-        if (token == "" || !owners.ContainsKey(key) || owners[key].probeToken != token) throw new IOException("临时验证记录已变化");
-        return owners[key];
-    }
-
     internal void Release() {
         #if WINDOWS
-        owners.Remove(this.key);
+        if (!this.reader && !this.fileLease) owners.Remove(this.key);
+        if (this.purpose != 0) {
+            WinCloseHandle(this.purpose);
+            this.purpose = 0;
+        }
         WinCloseHandle(this.handle);
         this.handle = 0;
         #else
-        lock (activity) { owners.Remove(this.key); }
+        if (!this.reader && !this.fileLease) { lock (activity) { owners.Remove(this.key); } }
         #endif
     }
 }

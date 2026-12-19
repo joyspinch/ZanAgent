@@ -681,7 +681,7 @@
         const res = await global.zan.invoke(action, payloadObj || {});
         return typeof res === "string" ? JSON.parse(res) : res;
       } catch (e) {
-        return { ok: false, error: String(e) };
+        return { ok: false, transportError: true, error: String(e) };
       }
     }
     try {
@@ -690,9 +690,10 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: action, payload: JSON.stringify(payloadObj || {}) })
       });
+      if (!resp.ok) throw Error(`HTTP ${resp.status}`);
       return await resp.json();
     } catch (e) {
-      return { ok: false, error: String(e) };
+      return { ok: false, transportError: true, error: String(e) };
     }
   }
 
@@ -721,26 +722,96 @@
 
   const workspaceRoot = () => global.ZanEditor?.workspaceRoot?.() || "";
   const newSource = () => ({root: workspaceRoot(), htmlDigest: "missing", zanDigest: "missing"});
+  // Undo entries share a source. Compare the actual canvas, including property
+  // edits that do not push history. Keep the extra baseline in memory only.
+  const cleanDesigns = new WeakMap();
+  const uncertainDesigns = new WeakMap();
+  let writingDesign = null;
+  const diskWarnings = new Map();
+  function renderDiskWarnings() {
+    const note = document.getElementById("dsDiskWarning");
+    if (!note) return;
+    note.hidden = !diskWarnings.size;
+    note.textContent = [...diskWarnings.values()].map(w=>w.message).join("；");
+    note.title = note.textContent;
+  }
+  function notifyEdits() {
+    if (diskWarnings.size) {
+      const paths = getCompanionPaths(state.doc);
+      const dirty = designChanged(state.doc, state.source);
+      const count = diskWarnings.size;
+      for (const [kind, warning] of diskWarnings) {
+        if (!dirty || warning.doc !== state.doc || warning.source !== state.source ||
+            warning.path !== paths[kind + "Path"]) diskWarnings.delete(kind);
+      }
+      if (count !== diskWarnings.size) renderDiskWarnings();
+    }
+    global.ZanEditor?.designerEditsChanged?.();
+  }
+  function designChanged(doc, source) {
+    return doc.htmlDraft != null || JSON.stringify(doc) !== (cleanDesigns.get(source) ?? source.importedDoc);
+  }
+
+  function getPendingPaths(root, track) {
+    const {doc, source} = state;
+    const paths = writingDesign?.root === root ? [writingDesign.htmlPath, writingDesign.zanPath] : [];
+    const uncertain = source?.root === root && uncertainDesigns.get(source);
+    if (uncertain) paths.push(uncertain.htmlPath, uncertain.zanPath);
+    if (doc && source?.root === root && designChanged(doc, source)) {
+      const {htmlPath, zanPath} = getCompanionPaths(doc);
+      paths.push(htmlPath, zanPath);
+      if (!state.saving && track) {
+        track(htmlPath, doc);
+        track(zanPath, doc);
+      }
+    }
+    return [...new Set(paths)];
+  }
+
+  // A writer may have finished before registration. Never advance the pair's
+  // save baselines or replace the canvas with the result of a background read.
+  function checkPendingDisk(root, path, disk) {
+    const {doc, source} = state;
+    if (!doc || source?.root !== root || !designChanged(doc, source)) return;
+    const paths = getCompanionPaths(doc);
+    const key = p => p.replace(/\\/g, "/").toLowerCase();
+    const kind = ["html", "zan"].find(k => key(paths[k + "Path"]) === key(path));
+    if (!kind) return;
+    const digest = source[kind + "Digest"], raw = source[kind + "RawDigest"];
+    const warning = {doc, source, path:paths[kind + "Path"]};
+    if (disk === undefined || (disk && raw && raw !== "missing" && !disk.rawDigest)) {
+      warning.message = "写入前请核对 " + path;
+    } else if (!disk ? digest !== "missing" : disk.digest !== digest || (raw !== undefined && disk.rawDigest !== raw)) {
+      warning.message = "磁盘已变化，请核对 " + path;
+      global.showToast?.(`磁盘上的 ${path} 已变化，已保留画布，请核对设计文件`, "warning");
+    }
+    if (warning.message) diskWarnings.set(kind, warning);
+    else diskWarnings.delete(kind);
+    renderDiskWarnings();
+  }
 
   function loadInitialDoc() {
     state.source = newSource();
     try {
       const raw = state.source.root && localStorage.getItem(STORAGE_KEY + ":" + state.source.root);
       if (raw) {
-        const {doc, source} = JSON.parse(raw);
+        const {doc, source, pending} = JSON.parse(raw);
         if (doc?.root && doc.window && source?.root === state.source.root) {
           state.source = source;
+          if (!pending && !source.importedDoc) cleanDesigns.set(source, JSON.stringify(doc));
           return doc;
         }
       }
     } catch (_) {}
-    return buildTemplate("dashboard");
+    const doc = buildTemplate("dashboard");
+    cleanDesigns.set(state.source, JSON.stringify(doc));
+    return doc;
   }
 
   function saveDocToStorage() {
     try {
       const {doc, source} = state;
-      if (source?.root) localStorage.setItem(STORAGE_KEY + ":" + source.root, JSON.stringify({doc, source}));
+      if (source?.root) localStorage.setItem(STORAGE_KEY + ":" + source.root, JSON.stringify({doc, source, pending:designChanged(doc, source)}));
     } catch (_) {}
   }
 
@@ -1554,6 +1625,7 @@
   }
 
   function renderCanvasAndCode() {
+    notifyEdits();
     const winFrame = document.getElementById("dsWinFrame");
     const winBody = document.getElementById("dsWinBody");
     const winTitle = document.getElementById("dsWinTitle");
@@ -1681,12 +1753,17 @@
   let previewTimer, previewGeneration = 0;
   function updatePreview(evt) {
     const current = state.nativePreview;
-    if (!current || evt?.ticket !== current.ticket || evt.root !== workspaceRoot()) return;
+    if (!current || evt?.ticket !== current.ticket || evt.root !== current.root || evt.root !== workspaceRoot()) return;
     const busy = ["building", "running", "stopping"].includes(evt.phase);
     if (busy && current.phase === "stopping" && evt.phase !== "stopping") return;
     if (evt.phase === "building" && current.phase === "running") return;
     state.nativePreview = busy ? evt : null;
-    if (state.previewStatus === current || state.previewStatus.phase === "idle" || evt.phase === "error") {
+    // A lost response can still be confirmed by a push or status poll. Keep
+    // the retry warning if the host still reports an active, unstopped job.
+    const shown = state.previewStatus;
+    const confirmed = shown.ticket === evt.ticket && (shown.unconfirmed === "start" ||
+      (shown.unconfirmed === "stop" && (!busy || evt.phase === "stopping")));
+    if (shown === current || shown.phase === "idle" || evt.phase === "error" || confirmed) {
       state.previewStatus = evt;
     }
     clearTimeout(previewTimer);
@@ -1699,12 +1776,23 @@
     const current = state.nativePreview, generation = previewGeneration;
     const evt = await invokeRpc("wb_designer_preview_status", {});
     if (generation !== previewGeneration || current !== state.nativePreview) return;
-    if (evt?.phase === "idle" || (evt?.ticket && evt.root === workspaceRoot())) {
+    if (evt?.phase === "idle" || (evt?.ticket && evt.root === workspaceRoot() &&
+      ["building","running","stopping","cancelled","exited","error"].includes(evt.phase))) {
       if (current && current.ticket !== evt.ticket) {
         clearTimeout(previewTimer);
         state.nativePreview = null;
-        if (state.previewStatus === current) state.previewStatus = {phase:"idle"};
+        if (state.previewStatus === current ||
+          (state.previewStatus.unconfirmed && state.previewStatus.ticket === current.ticket)) {
+          state.previewStatus = {phase:"idle"};
+        }
         renderPreviewStatusBar();
+      }
+      // Unlike a delayed push, this poll was ordered after the stop request.
+      if (current?.phase === "stopping" && current.ticket === evt.ticket && ["building","running"].includes(evt.phase)) {
+        state.nativePreview = evt;
+        if (state.previewStatus === current) {
+          state.previewStatus = {ticket:evt.ticket,unconfirmed:"stop",phase:"error",message:"未确认停止，请重试"};
+        }
       }
       if (!state.nativePreview && ["building","running","stopping"].includes(evt.phase)) state.nativePreview = evt;
       updatePreview(evt);
@@ -1726,7 +1814,8 @@
     const gen = generateCode(state.doc);
     const ticket = crypto.randomUUID();
     previewGeneration++;
-    state.nativePreview = state.previewStatus = {ticket, root, phase:"building", message:"正在准备原生预览…"};
+    const pending = {ticket, root, phase:"building", message:"正在准备原生预览…"};
+    state.nativePreview = state.previewStatus = pending;
     renderPreviewStatusBar();
 
     const res = await invokeRpc("wb_designer_preview", {
@@ -1735,12 +1824,20 @@
       html: gen.html,
       zan: gen.zan
     });
-    if (state.nativePreview?.ticket !== ticket) return;
-    if (!res || res.ok === false) {
-      state.nativePreview = null;
+    if (state.nativePreview?.ticket !== ticket || workspaceRoot() !== root) return;
+    if (res?.cancelled && res.ticket === ticket) {
+      updatePreview({ticket, root, phase:"cancelled", message:"已取消预览启动"});
+      return;
+    }
+    // A rejected start response does not prove the worker never started.
+    // Once stop is pending, only its outcome or a host event can unlock retry.
+    if (state.nativePreview !== pending) return;
+    if (!res?.ok) {
+      const rejected = res?.ok === false && !res.transportError;
+      if (rejected) state.nativePreview = null;
       state.previewStatus = {
-        phase: "error",
-        message: "预览启动失败",
+        phase: "error", ticket, unconfirmed:rejected ? null : "start",
+        message: rejected ? "预览启动失败" : "未确认预览启动，正在核对状态…",
         output: (res && (res.error || res.message)) || "无法连接原生预览服务，请确认 ZanAgent 原生后端正在运行。"
       };
       renderPreviewStatusBar();
@@ -1750,13 +1847,19 @@
 
   async function stopNativePreview() {
     const current = state.nativePreview;
-    if (!current || current.phase === "stopping") return;
+    if (!current || current.phase === "stopping" || current.root !== workspaceRoot()) return;
+    previewGeneration++;
+    if (state.previewStatus.phase === "error" && state.previewStatus.ticket === current.ticket) {
+      state.previewStatus = current;
+    }
     updatePreview({...current, phase:"stopping", message:"正在停止原生预览…"});
     const res = await invokeRpc("wb_designer_preview_stop", {ticket:current.ticket, expectedRoot:current.root});
-    if (state.nativePreview?.ticket !== current.ticket) return;
-    if (!res?.ok) {
+    if (state.nativePreview?.ticket !== current.ticket || workspaceRoot() !== current.root) return;
+    if (res?.cancelled && res.ticket === current.ticket) {
+      updatePreview({...current, phase:"cancelled", message:"已取消预览启动"});
+    } else if (!res?.ok) {
       state.nativePreview = current;
-      state.previewStatus = {phase:"error",message:"未确认停止，请重试",output:res?.error};
+      state.previewStatus = {ticket:current.ticket,unconfirmed:"stop",phase:"error",message:"未确认停止，请重试",output:res?.error};
       renderPreviewStatusBar();
       refreshPreview();
     }
@@ -1788,7 +1891,11 @@
 
   function getCompanionPaths(doc) {
     const cls = sanitizeIdent((doc && doc.window && doc.window.className) || "MainForm", "MainForm");
-    return state.source?.paths || deriveCompanionPaths("", cls);
+    const paths = state.source?.paths;
+    if (!paths) return deriveCompanionPaths("", cls);
+    const relative = global.ZanEditor?.relativePath;
+    if (!relative || state.source.root !== workspaceRoot()) return paths;
+    return {htmlPath:relative(paths.htmlPath), zanPath:relative(paths.zanPath)};
   }
 
   // collectEventHandlers 已在模块顶部统一定义为同时包含 { name, method, eventType, nodeId }
@@ -1840,6 +1947,16 @@
     return { code: merged, added: missing.map(h => h.name) };
   }
 
+  function validDesignRead(result, path) {
+    if (result?.ok !== true || (result.path !== undefined && result.path !== path) ||
+        typeof result.content !== "string" || typeof result.digest !== "string" || !result.digest) return false;
+    const {digest, rawDigest, bom} = result;
+    if (rawDigest === undefined && bom === undefined) return true;
+    const sha = /^[a-f0-9]{64}$/i;
+    return typeof rawDigest === "string" && sha.test(digest) && sha.test(rawDigest) &&
+      bom === (digest.toLowerCase() !== rawDigest.toLowerCase());
+  }
+
   async function syncDesignFilesToWorkspace(extraHandler) {
     if (state.saving) return {ok:false, busy:true};
     const {source, doc} = state;
@@ -1853,6 +1970,8 @@
       }
     };
     state.saving = true;
+    writingDesign = {root:source.root, ...paths};
+    notifyEdits();
     const buttons = ["dsBtnWrite","dsBtnOpenZan"].map(id => document.getElementById(id));
     buttons.forEach(btn => btn.disabled = true);
     state.previewStatus = {phase:"saving", message:"正在核对并保存设计文件…"};
@@ -1866,41 +1985,59 @@
       }
       const handlers = collectEventHandlers(doc.root);
       if (extraHandler && extraHandler.name && !handlers.some(h => h.name === extraHandler.name)) handlers.push(extraHandler);
-      const read = async (path, expected) => {
+      const read = async (path, expected, raw) => {
         const result = await invokeRpc("wb_read_file", {path, withDigest:true, expectedRoot:source.root});
         validate();
         if (result?.ok === false && result.missing === true) {
-          if (expected === "missing") return null;
+          if (expected === "missing" && (raw === undefined || raw === "missing")) return null;
           throw Error(path + " 已被删除，请核对后重新导入");
         }
-        if (!result?.ok || !result.digest || typeof result.content !== "string") {
+        if (!validDesignRead(result, path)) {
           throw Error(path + " 读取失败，" + (result?.error || "无法确认文件版本"));
         }
         if (expected === "missing") throw Error(path + " 已存在，请先导入，或为新窗口更名");
-        if (result.digest !== expected) throw Error(path + " 已被外部修改，请核对后重新导入");
-        return result.content;
+        if (result.digest !== expected || (raw !== undefined && result.rawDigest !== raw))
+          throw Error(path + " 已被外部修改，请核对后重新导入");
+        return result;
       };
-      const html = await read(paths.htmlPath, source.htmlDigest);
-      const zan = await read(paths.zanPath, source.zanDigest);
+      const layout = await read(paths.htmlPath, source.htmlDigest, source.htmlRawDigest);
+      const companion = await read(paths.zanPath, source.zanDigest, source.zanRawDigest);
+      if (JSON.stringify(doc) !== snapshot) throw Error("核对期间画布有新编辑，请再次保存");
+      // Upgrade a legacy canvas only after both originals match. Keep the pair pinned even on retry.
+      if (layout?.rawDigest || companion?.rawDigest) {
+        if ((layout && !layout.rawDigest) || (companion && !companion.rawDigest))
+          throw Error("无法确认设计文件的原始版本，请重新导入");
+        if (source.htmlRawDigest === undefined || source.zanRawDigest === undefined) {
+          source.htmlRawDigest = layout?.rawDigest ?? "missing";
+          source.zanRawDigest = companion?.rawDigest ?? "missing";
+          saveDocToStorage();
+        }
+      }
+      const html = layout?.content ?? null, zan = companion?.content ?? null;
       const merged = zan === null ? {code:gen.zan, added:[]} : injectEventStubsIntoZan(zan, gen.className, handlers);
       if (merged.error) throw Error(paths.zanPath + " " + merged.error);
       const changes = [];
       // A parsed layout may omit custom markup. Opening its code must not reserialize that markup.
       if (snapshot !== source.importedDoc && html !== gen.html)
-        changes.push({path:paths.htmlPath, key:"htmlDigest", content:gen.html});
-      if (zan !== merged.code) changes.push({path:paths.zanPath, key:"zanDigest", content:merged.code});
+        changes.push({path:paths.htmlPath, key:"htmlDigest", rawKey:"htmlRawDigest", content:gen.html});
+      if (zan !== merged.code) changes.push({path:paths.zanPath, key:"zanDigest", rawKey:"zanRawDigest", content:merged.code});
       if (changes.length) {
         validate();
-        const files = changes.map(({path,content,key})=>({path,content,expectedDigest:source[key]}));
+        const files = changes.map(({path,content,key,rawKey})=>({
+          path, content, expectedDigest:source[key], ...(source[rawKey] !== undefined && {expectedRaw:source[rawKey]})
+        }));
         const rows = await global.ZanEditor.commitFiles(source.root,files);
-        for (const [i,{path,key}] of changes.entries()) {
+        for (const [i,{path,key,rawKey}] of changes.entries()) {
           written.push(path);
           source[key] = rows[i].digest;
+          source[rawKey] = rows[i].rawDigest;
           if (key === "htmlDigest") delete source.importedDoc;
         }
         source.paths = paths;
-        if (state.source === source) saveDocToStorage();
       }
+      uncertainDesigns.delete(source);
+      cleanDesigns.set(source, snapshot);
+      if (state.source === source) saveDocToStorage();
       validate();
       if (written.length) {
         try { await global.ZanEditor.checkExternalChanges(written); } catch (_) {}
@@ -1909,12 +2046,17 @@
       if (JSON.stringify(doc) !== snapshot) throw Error("保存期间画布有新编辑，请再次保存");
       return {ok:true, paths, written, className:gen.className, zanCode:merged.code, addedStubs:merged.added, createdZan:zan === null};
     } catch (error) {
+      // Even an untouched template may have been written before losing its
+      // receipt. Keep the submitted pair until verified or explicitly replaced.
+      if (error.saveUncertain) uncertainDesigns.set(source, paths);
       if (written.length && source.root === workspaceRoot()) {
         try { await global.ZanEditor.checkExternalChanges(written); } catch (_) {}
       }
       return {ok:false, error:error.message, written, stale:source !== state.source};
     } finally {
+      writingDesign = null;
       state.saving = false;
+      notifyEdits();
       buttons.forEach(btn => btn.disabled = false);
     }
   }
@@ -1977,6 +2119,14 @@
   // ==========================================================================
   // 14. 主界面挂载 & 交互式窗口缩放手柄
   // ==========================================================================
+  function editHtml(text) {
+    if (state.codeTab !== "html") return;
+    const pending = state.doc.htmlDraft != null;
+    if (text === state.generatedHtml) delete state.doc.htmlDraft;
+    else state.doc.htmlDraft = text;
+    if (pending !== (state.doc.htmlDraft != null)) notifyEdits();
+  }
+
   function mount() {
     const stage = document.getElementById("designerWorkbenchStage");
     if (!stage || state.mounted) return;
@@ -2016,6 +2166,7 @@
       '    </div>',
       '    <div class="ds-tb-group">',
       '      <span id="dsPreviewPill" class="ds-preview-pill" role="status" style="display:none;"></span>',
+      '      <span id="dsDiskWarning" class="ds-preview-pill phase-error" role="status" hidden></span>',
       '      <button type="button" id="dsBtnOpenZan" class="ds-tb-btn" title="打开伴生 .zan 逻辑代码">↗ 伴生 .zan</button>',
       '      <button type="button" id="dsBtnCode" class="ds-tb-btn">⟨/⟩ 查看代码</button>',
       '      <button type="button" id="dsBtnWrite" class="ds-tb-btn" title="同步写入 .html 并增量保留 .zan 业务代码 (Cmd+S)">💾 写入项目</button>',
@@ -2146,11 +2297,7 @@
     window.addEventListener("resize", () => {
       if (state.mounted && state.zoomMode === "auto") renderCanvasAndCode();
     });
-    document.getElementById("dsCodeArea").addEventListener("input", ev => {
-      if (state.codeTab !== "html") return;
-      if (ev.target.value === state.generatedHtml) delete state.doc.htmlDraft;
-      else state.doc.htmlDraft = ev.target.value;
-    });
+    document.getElementById("dsCodeArea").addEventListener("input", ev => editHtml(ev.target.value));
     window.addEventListener("pagehide", saveDocToStorage);
     document.getElementById("dsBtnApplyCode").addEventListener("click", () => {
       const area = document.getElementById("dsCodeArea");
@@ -2502,7 +2649,7 @@
   // 暴露全局接口供 app.js / editor.js 调用
   global.ZanDesigner = {
     onWorkspaceChanged() {
-      if (!state.mounted || state.source?.root === workspaceRoot()) return;
+      if (!state.doc || state.source?.root === workspaceRoot()) return;
       previewGeneration++;
       clearTimeout(previewTimer);
       state.nativePreview = null;
@@ -2512,6 +2659,7 @@
       state.selectedId = "root";
       state.previewStatus = {phase:"idle"};
       state.doc = loadInitialDoc();
+      if (!state.mounted) return notifyEdits();
       renderAll();
       refreshPreview();
     },
@@ -2520,10 +2668,15 @@
       else renderAll();
     },
     importFromSource: importFromSource,
+    getPendingPaths,
+    checkPendingDisk,
     isSaving: () => state.saving,
     focusNodeByEventOrId: focusNodeByEventOrId,
     getGeneratedCode: function () {
-      if (!state.doc) state.doc = loadInitialDoc();
+      if (!state.doc) {
+        state.doc = loadInitialDoc();
+        notifyEdits();
+      }
       return generateCode(state.doc);
     },
     loadTemplate: function (name) {
@@ -2532,6 +2685,7 @@
       state.doc = buildTemplate(name);
       state.selectedId = "root";
       state.source = newSource();
+      cleanDesigns.set(state.source, JSON.stringify(state.doc));
       state.previewStatus = {phase:"idle"};
       saveDocToStorage();
       renderAll();

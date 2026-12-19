@@ -1266,7 +1266,7 @@ public class RunPublishService {
     }
 
     internal static JsonValue RunRecordedTests(string root, TaskRecheck job, CancellationToken token, TaskEvidence evidence) {
-        if (EditorSaveBatch.Pending(root)) throw new IOException("工程正在验证或有未完成的保存，请稍后重新复测");
+        EditorSaveBatch.RequireRecheck(root);
         string normRoot = LspClient.NormalizePath(root);
         List<string> files = new List<string>();
         foreach (string path in TaskRegression.Order(job.acceptance, evidence)) {

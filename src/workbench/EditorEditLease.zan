@@ -1,0 +1,122 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Threading;
+using System.Collections.Generic;
+using Zan.Json;
+
+// One host owns one complete set of unsaved files. No workspace Gate, model
+// contents or recovery files are involved in registering an edit.
+internal class EditorEditLease {
+    private Dictionary<string, EditorSaveOwner> held = new Dictionary<string, EditorSaveOwner>();
+    private AtomicInt state = new AtomicInt(0); // 0 idle, 1 updating, 2 closed
+
+    internal static string CanonicalRoot(string root) {
+        if (!Path.IsPathRooted(root)) throw new IOException("请指定工程绝对路径");
+        #if WINDOWS
+        string value = root.Replace("\\", "/");
+        if (value.StartsWith("//?/") || value.StartsWith("//./") ||
+            (!value.StartsWith("//") && (value.Length < 3 || value[1] != ':' || value[2] != '/')))
+            throw new IOException("请指定工程绝对路径");
+        #endif
+        string dir = EditorSaveBatch.FileKey(root);
+        if (!Directory.ExistsOnDisk(dir) || Pal.FileSystem.IsReparsePoint(dir))
+            throw new IOException("工程目录无效");
+        return dir;
+    }
+
+    // Only accept project-relative file names. The target itself may be new.
+    internal static string CanonicalPath(string root, string path) {
+        if (path == null) throw new IOException("文件名无效");
+        return ValidatedKey(CanonicalRoot(root), path.Replace("\\", "/"));
+    }
+
+    static string ValidatedKey(string dir, string relative) {
+        #if WINDOWS
+        if (relative.Contains("|") || relative.Contains("*") || relative.Contains("?") ||
+            relative.Contains("\"") || relative.Contains("<") || relative.Contains(">"))
+            throw new IOException("文件名无效");
+        #endif
+        return EditorSaveBatch.FileKey(EditorSaveBatch.Target(dir, relative));
+    }
+
+    static JsonValue Reply(bool registered, JsonValue conflicts, string error) {
+        JsonValue reply = JsonValue.NewObject();
+        reply.PutBool("ok", registered && error == "");
+        reply.PutBool("registered", registered);
+        reply.Put("conflicts", conflicts);
+        if (error != "") reply.PutStr("error", error);
+        return reply;
+    }
+
+    internal JsonValue Update(string root, List<string> paths) {
+        JsonValue conflicts = JsonValue.NewArray();
+        if (this.state.CompareExchange(0, 1) != 0)
+            return Reply(false, conflicts, "编辑保护正在更新或已关闭");
+        JsonValue result;
+        try {
+            string notice = this.Replace(root, paths, conflicts);
+            result = Reply(true, conflicts, notice);
+        } catch (Exception ex) {
+            result = Reply(false, conflicts, ex.Message);
+        } finally {
+            if (this.state.CompareExchange(1, 0) == 2) {
+                this.ReleaseAll();
+                result = Reply(false, conflicts, "编辑保护已关闭");
+            }
+        }
+        return result;
+    }
+
+    private string Replace(string root, List<string> paths, JsonValue conflicts) {
+        if (paths == null) throw new IOException("缺少编辑文件列表");
+        string dir = CanonicalRoot(root);
+        Dictionary<string, string> names = new Dictionary<string, string>();
+        foreach (string path in paths) {
+            if (path == null) throw new IOException("文件名无效");
+            string relative = path.Replace("\\", "/");
+            string key = ValidatedKey(dir, relative);
+            if (!names.ContainsKey(key)) names.Add(key, relative);
+        }
+        Dictionary<string, EditorSaveOwner> next = new Dictionary<string, EditorSaveOwner>();
+        string notice = "";
+        bool ready = false;
+        try {
+            foreach (string key in names.Keys) {
+                if (this.held.ContainsKey(key)) next.Add(key, this.held[key]);
+                else next.Add(key, EditorSaveOwner.OpenEdit(key));
+            }
+            // Even an existing editor must report an overlapping writer.
+            foreach (string key in names.Keys) {
+                int status = EditorSaveOwner.CommitStatus(key);
+                if (status == EditorSaveBatch.Unknown) throw new IOException("无法核对文件写入状态");
+                if (status == EditorSaveBatch.Occupied) {
+                    conflicts.Append(JsonValue.NewStr(names[key]));
+                    if (notice == "") notice = EditorSaveOwner.WriterDescription(key) + " " + names[key] + "，请保留编辑并核对磁盘版本";
+                }
+            }
+            ready = true;
+        } finally {
+            if (!ready) {
+                foreach (string key in next.Keys) {
+                    if (!this.held.ContainsKey(key)) next[key].Release();
+                }
+            }
+        }
+        foreach (string key in this.held.Keys) {
+            if (!next.ContainsKey(key)) this.held[key].Release();
+        }
+        this.held = next;
+        return notice;
+    }
+
+    private void ReleaseAll() {
+        foreach (string key in this.held.Keys) this.held[key].Release();
+        this.held.Clear();
+    }
+
+    // Close is terminal. A concurrent update owns cleanup until it returns.
+    internal void Close() {
+        if (this.state.Exchange(2) == 0) this.ReleaseAll();
+    }
+}

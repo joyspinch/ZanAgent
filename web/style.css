@@ -4413,24 +4413,24 @@ select option:checked {
 
 .editor-topbar {
   display: flex;
-  flex-wrap: wrap;
-  row-gap: 0;
   align-items: center;
-  justify-content: space-between;
+  min-width: 0;
+  overflow-x: auto;
+  container: editorTools / inline-size;
   background: var(--bg-sidebar);
-  border-bottom: 1px solid var(--border);
-  min-height: 36px;
-  padding: 0 8px;
-  column-gap: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  min-height: 32px;
+  padding: 0 6px;
+  column-gap: 6px;
   flex-shrink: 0;
 }
 
 [data-wb-icon="arrow-left"]::before { content:"\ea9b"; }
 [data-wb-icon="chevron-down"]::before { content:"\eab4"; }
-.editor-navigation-strip {display:flex;align-items:center;flex:1 1 364px;min-width:0;max-width:100%;}
+.editor-navigation-strip {display:flex;align-items:center;flex:1 0 112px;container:editorNav / inline-size;}
 .editor-history {display:flex;padding-right:4px;margin-right:5px;border-right:1px solid var(--border);}
 .editor-history button {background:transparent;color:var(--text-primary);border:0;border-radius:4px;display:grid;place-items:center;width:25px;height:24px;padding:0;cursor:pointer;font-size:16px;}
-.editor-history #btnNavigationHistory {width:18px;font-size:14px;}
+.editor-history #btnNavigationHistory {width:24px;font-size:14px;}
 .editor-history button:disabled {color:var(--text-secondary);opacity:.45;cursor:default;}
 .editor-history button:enabled:is(:hover,[aria-expanded="true"]) {background:var(--bg-selected);color:var(--blue);}
 .editor-history button:focus-visible {outline:1px solid var(--border-focus);}
@@ -4446,36 +4446,127 @@ select option:checked {
 #navigationMenu button:focus code {color:var(--text-primary);}
 #navigationMenu button :is(span,code) {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 #navigationMenu button code:empty {display:none;}
+
+/* Only the tab list scrolls. The file chooser stays outside the rebuilt list. */
+.editor-tabs-row {
+  --tab-height: 28px;
+  display: flex;
+  flex: none;
+  min-width: 0;
+  align-items: flex-start;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border);
+  container: editorTabs / inline-size;
+}
+.editor-tabs-row:has(> .editor-tabs-bar > .editor-tabs-placeholder:only-child) { display: none; }
+
 .editor-tabs-bar {
   display: flex;
-  align-items: center;
-  gap: 3px;
-  overflow-x: auto;
-  flex: 1 1 300px;
+  flex: 1 1 0;
   min-width: 0;
-  padding: 4px 0;
+  align-content: flex-start;
+  max-height: calc(2 * var(--tab-height));
+  overflow: auto hidden;
+  overscroll-behavior: contain;
+  scroll-snap-type: y mandatory;
 }
 
-.editor-tabs-placeholder {
-  font-size: 11px;
-  color: var(--text-muted);
+/* Wrapping changes the scroll axis. Taller windows can spare a second row sooner. */
+@media (min-height: 600px) {
+  @container editorTabs (min-width: 540px) {
+    .editor-tabs-bar { flex-wrap: wrap; overflow: hidden auto; }
+  }
+}
+@media (min-height: 720px) {
+  @container editorTabs (min-width: 400px) {
+    .editor-tabs-bar { flex-wrap: wrap; overflow: hidden auto; }
+    .editor-tab:has(> .editor-tab-name > .tab-name-end):not(:has(> .editor-tab-dir)) {
+      max-width: min(208px, 50%);
+    }
+  }
+}
+
+/* The opt-in changes the ceiling, never the height of a sparse strip. */
+@media (min-height: 720px) {
+  .editor-tabs-bar.expanded-rows {
+    flex-wrap: wrap;
+    overflow: hidden auto;
+    max-height: calc(3 * var(--tab-height));
+  }
+}
+@media (min-height: 800px) {
+  .editor-tabs-bar.expanded-rows { max-height: calc(4 * var(--tab-height)); }
+}
+
+.editor-tabs-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex: none;
+  align-self: stretch;
+  min-width: 42px;
   padding: 0 6px;
+  min-height: var(--tab-height);
+  border: 0;
+  border-left: 1px solid var(--border);
+  color: var(--text-secondary);
+  background: transparent;
+  font: 12px var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.editor-tabs-toggle [data-wb-icon] { font-size: 15px; }
+.editor-tabs-toggle:is(:hover,[aria-expanded="true"]) {
+  background: var(--bg-selected);
+  color: var(--blue);
+}
+.editor-tabs-row button:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: -2px;
 }
 
 .editor-tab {
   display: inline-flex;
+  flex: none;
+  scroll-snap-align: start none;
+  min-width: min(76px, 100%);
+  max-width: min(208px, 100%);
+  height: var(--tab-height);
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 5px;
+  gap: 3px;
+  padding: 0 2px 0 8px;
   background: transparent;
-  border: 1px solid transparent;
+  border-right: 1px solid var(--border-subtle);
   color: var(--text-secondary);
   font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
   user-select: none;
 }
+
+.editor-tab-name, .editor-tab > .editor-tab-dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.editor-tab-name { flex: 1 1 auto; }
+.editor-tab-name:has(> .tab-name-end),
+#openTabsList .quick-open-name:has(> .tab-name-end) { display: flex; }
+.tab-name-start, .tab-name-end {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab-name-end { flex: none; max-width: 70%; }
+.editor-tab > .editor-tab-dir {
+  flex: none;
+  max-width: min(8em, 40cqw);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.editor-tab > :not(.editor-tab-name, .editor-tab-dir) { flex: none; }
+.editor-tab:has(> .editor-tab-dir) { max-width: min(240px, 100%); }
 
 .editor-tab:hover {
   background: var(--bg-subtle-tint);
@@ -4484,10 +4575,11 @@ select option:checked {
 
 .editor-tab.active {
   background: var(--bg-surface);
-  border-color: var(--border);
+  box-shadow: inset 0 2px var(--accent);
   color: var(--text-primary);
-  font-weight: 600;
 }
+/* Thicken the glyphs without changing the advance widths used for wrapping. */
+.editor-tab.active .editor-tab-name { -webkit-text-stroke: .4px currentColor; }
 
 .editor-tab-dirty {
   color: var(--amber);
@@ -4513,31 +4605,36 @@ select option:checked {
 }
 
 .editor-tab-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
   background: none;
   border: none;
   color: var(--text-muted);
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
-  padding: 0 2px;
 }
 
 .editor-tab-close:hover {
+  background: var(--bg-selected);
   color: var(--text-primary);
 }
 
 .editor-actions-bar {
   display: flex;
-  max-width: 100%;
-  overflow-x: auto;
-  padding-block: 4px;
+  flex: none;
+  padding-block: 3px;
   white-space: nowrap;
   align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
+  gap: 3px;
 }
 
 .editor-actions-bar > button { flex: none; }
+.editor-actions-bar > .btn { padding-inline: 4px; }
+@container editorTools (width < 420px) {
+  .editor-actions-bar > .btn > [data-wb-icon] { display: none; }
+}
 .editor-actions-bar > .btn:not(.btn-primary):not(.btn-danger) {background:transparent;border-color:transparent;color:var(--text-secondary);}
 .editor-actions-bar > .btn:not(.btn-primary):hover {background:var(--bg-subtle-tint);color:var(--text-primary);}
 .editor-actions-bar > #btnBuildCheck {margin-left:4px;border-left:1px solid var(--border);border-radius:0;}
@@ -8440,12 +8537,83 @@ button.debug-frame-item { width:100%; white-space:nowrap; }
 [data-wb-icon="files"]::before {content:"\eaf0";}
 #viewFiles .sidebar-search-box {display:flex;align-items:center;gap:4px;}
 #fileTreeSearch {flex:1;min-width:0;order:-1;}
-#btnFollowFile,#btnLocateFile {height:27px;width:27px;padding:0;font-size:15px;justify-content:center;}
-#btnFollowFile[aria-pressed="true"] {background:var(--bg-selected);border-color:var(--accent);color:var(--accent);}
-#btnLocateFile:disabled {opacity:.5;}
+#btnOpenFilesOnly,#btnFollowFile,#btnLocateFile {height:27px;width:27px;padding:0;font-size:15px;justify-content:center;}
+:is(#btnOpenFilesOnly,#btnFollowFile)[aria-pressed="true"] {background:var(--bg-selected);border-color:var(--accent);color:var(--accent);}
+#btnLocateFile:disabled,#btnFollowFile:disabled {opacity:.5;}
+#projectFilesList[hidden],#openFilesList [hidden] {display:none;}
+#openFilesList {flex:1;min-height:0;overflow:auto;padding:8px;}
+#openFilesList button {
+  display:flex;align-items:center;gap:6px;width:100%;padding:6px 8px;
+  border:0;border-radius:4px;background:transparent;color:var(--text-primary);
+  text-align:left;font:12px/1.4 var(--font-sans);cursor:pointer;
+}
+#openFilesList button:hover {background:var(--bg-subtle-tint);}
+#openFilesList button[aria-current="page"] {background:var(--bg-selected);box-shadow:inset 3px 0 var(--accent);}
+#openFilesList button:is(.menu-target,:focus-visible) {outline:1px solid var(--border-focus);outline-offset:-1px;}
+.open-file-label {flex:1;min-width:0;display:flex;flex-direction:column;white-space:nowrap;}
+.open-file-label .editor-tab-dir {font-size:11px;color:var(--text-secondary);white-space:normal;overflow-wrap:anywhere;}
+#openFilesList .tab-pin {color:var(--accent);font-size:14px;}
 .file-tree-row.is-file:focus {outline:1px solid var(--border-focus);outline-offset:-1px;}
 .editor-tab.pinned .tab-pin {font-size:14px;color:var(--accent);}
 .editor-tab.menu-target,.editor-tab:focus-visible {background:var(--bg-selected);outline:1px solid var(--border-focus);outline-offset:-1px;}
+.editor-tabs-menu:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  width: min(400px, calc(100vw - 12px));
+  padding: 0;
+}
+.editor-tabs-menu .quick-open-input-wrap { flex: none; }
+.editor-tabs-menu .quick-open-input-wrap:focus-within { box-shadow: inset 0 0 0 1px var(--border-focus); }
+#openTabsSidebar {
+  display: block;
+  flex: none;
+  width: auto;
+  min-height: 24px;
+  padding: 0 6px;
+  color: var(--accent);
+  font-size: 12px;
+  white-space: nowrap;
+}
+#openTabsSidebar:focus-visible { outline: 1px solid var(--border-focus); }
+#openTabsList { min-height: 0; max-height: min(360px, 50vh); }
+#openTabsList .editor-tabs-option { display: flex; gap: 6px; padding: 6px 8px; white-space: nowrap; }
+#openTabsList .quick-open-name { min-width: 0; white-space: nowrap; }
+#openTabsList .editor-tab-dir {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+#openTabsList .tab-pin, #openTabsList [aria-label="当前文件"] { color: var(--blue); }
+.editor-tabs-status { flex: none; color: var(--amber); font-size: 11px; }
+.editor-tabs-path {
+  flex: none;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  max-height: 5.5em;
+  overflow: auto;
+}
+#tabMenu [role="menuitemcheckbox"] > span:first-child {
+  display: grid;
+  place-items: center;
+  justify-self: center;
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--text-secondary);
+  border-radius: 3px;
+}
+#tabMenu [aria-checked="true"] > span:first-child::before {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
 #tabMenu .tree-menu-title {direction:rtl;text-align:left;}
 #tabCloseDialog {width:min(450px,90vw);padding:18px;margin:auto;}
 #tabCloseDialog::backdrop, #recoveryDialog::backdrop {background:rgba(7,13,23,.44);}
@@ -8473,6 +8641,10 @@ button.debug-frame-item { width:100%; white-space:nowrap; }
 
 /* Editor commands, settings and project-wide edit preview */
 #ideLauncher {display:inline-flex;align-items:center;gap:4px;color:var(--text-primary);border:1px solid var(--border);background:var(--bg-surface);border-radius:4px;padding:3px 7px;font-size:12px;white-space:nowrap;margin-right:6px;cursor:pointer;}
+@container editorNav (width < 152px) {
+  #ideLauncher {width:26px;height:24px;justify-content:center;padding:0;margin-right:0;}
+  #ideLauncher .command-label {display:none;}
+}
 #ideLauncher:hover, #ideHub header button:hover {background:var(--bg-card-hover);color:var(--text-primary);}
 #ideHub {width:min(680px,calc(100vw - 24px));max-width:100%;max-height:calc(100dvh - 24px);margin:auto;padding:0;background:var(--bg-elevated);color:var(--text-primary);border:1px solid var(--border);box-shadow:var(--shadow-popover);border-radius:9px;font:13px var(--font-sans);overflow:auto;}
 #ideHub::backdrop {background:rgba(4,9,17,.46);}

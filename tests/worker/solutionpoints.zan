@@ -1,0 +1,56 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Mvc;
+using Zan.Net.Http;
+using Zan.Net.Sockets;
+using Zan.Web;
+
+// Standalone fixture entry. Only zan-mvc's generated routes can reach the controller.
+class SolutionPoints {
+    private static WebApp app;
+
+    // Keep MVC's default login requirement. Identity exists only in this fixture.
+    private static async string FixtureUser(string token) {
+        return token == "local-user" ? "points-user" : "";
+    }
+
+    private static async HttpResponse Forward(HttpRequest request) {
+        string target = request.path;
+        if (request.queryString.Length > 0) target = target + "?" + request.queryString;
+        Console.WriteLine("REQUEST " + request.method + " " + target);
+        return await app.DispatchRequest(request);
+    }
+
+    public static async void Main() {
+        app = new WebApp("127.0.0.1", 0);
+        TcpListener listener = new TcpListener("127.0.0.1", 0);
+        // Also bound the accept loop if the parent disappears between requests.
+        Timer deadline = new Timer(30000, () => { listener.Stop(); });
+        try {
+            app.AuthHeader("X-Fixture-User", "");
+            app.AuthResolver(SolutionPoints.FixtureUser);
+            MvcRoutes.Register(app);
+            listener.Start();
+            if (!deadline.Start()) throw new Exception("Could not arm route host timeout");
+            File.WriteAllText("ready", Convert.ToString(listener.GetPort()) + "\n");
+            // Two clients x three balances, then missing identity, wrong path and wrong verb.
+            for (int i = 0; i < 9; i++) {
+                nint sock = await listener.AcceptAsync();
+                if (sock < 0) throw new Exception("Loopback accept failed or timed out");
+                if (Socket.RemoteIp(sock) != "127.0.0.1") {
+                    Socket.Close(sock);
+                    throw new Exception("Unexpected peer");
+                }
+                // ServeConnection owns the accepted socket and its request deadline.
+                await HttpServer.ServeConnection(sock, SolutionPoints.Forward, 16384, 65536, 5000);
+            }
+        } finally {
+            deadline.Dispose();
+            listener.Dispose();
+            app.Dispose();
+        }
+        if (listener.IsRunning() || listener.GetSocket() >= 0) throw new Exception("Listener still open");
+        Console.WriteLine("CLOSED");
+    }
+}

@@ -85,39 +85,62 @@
     const record=el('changeBaseline'), compare=el('changeCompare');
     let scan=0, busy=false;
     function forget(f) { delete f.base; delete f.check; }
+    const readable=(reply,path)=>reply?.ok===true && !reply.retry && !reply.agentActive && !reply.pendingSave &&
+      (reply.path===undefined || typeof reply.path==='string' && pathKey(reply.path)===pathKey(path));
     async function inspect(capture) {
       if (busy) return;
       const writes=[...files.values()].filter(f=>f.write), workspace=root();
       if (!writes.length || !workspace) return;
       if (capture && writes.some(f=>f.base) && !global.confirm('用当前磁盘内容替换必改文件的基线？')) return;
-      const id=++scan, valid=f=>id===scan && workspace===root() && files.get(f.key)===f && f.write;
+      const id=++scan, valid=(f,path)=>id===scan && workspace===root() && files.get(f.key)===f && f.write && f.path===path;
       busy=true;
-      if (capture) writes.forEach(forget);
+      if (capture) {
+        // Free legacy text before allocating another bounded set. Keep known raw
+        // versions until a successful read can replace them.
+        for (const f of writes) {
+          if (!f.base?.rawDigest) forget(f);
+          else delete f.check;
+        }
+      }
       render();
       let remaining=4*1024*1024;
       try {
         for (const f of writes) {
-          if (!valid(f)) continue;
+          const path=f.path;
+          if (!valid(f,path)) continue;
           if (!capture && !f.base) { f.check='无基线'; continue; }
           try {
-            const stat=await rpc('wb_stat_file',{path:f.path});
-            if (!valid(f)) continue;
-            if (!stat?.ok) { f.check='读取失败'; continue; }
+            const stat=await rpc('wb_stat_file',{path,expectedRoot:workspace});
+            if (!valid(f,path)) continue;
+            if (!readable(stat,path)) { f.check='读取失败'; continue; }
             if (!stat.exists) { f.check='文件缺失'; continue; }
             const cap=Math.min(512*1024,remaining);
-            if (Number(stat.size)>cap) { f.check='超出上限'; continue; }
-            const disk=await rpc('wb_read_file',{path:f.path});
-            if (!valid(f)) continue;
-            if (!disk?.ok || typeof disk.content!=='string') { f.check='读取失败'; continue; }
-            const content=new TextEncoder().encode(disk.content);
-            if (content.length>cap) { f.check='超出上限'; continue; }
-            if (capture) {
-              remaining-=content.length;
-              f.base=content; f.check='已记基线';
-            } else {
-              f.check=content.length===f.base.length && content.every((v,i)=>f.base[i]===v)?'磁盘未改':'磁盘已改';
+            if (!cap || Number(stat.size)>cap) { f.check='超出上限'; continue; }
+            const disk=await rpc('wb_read_file',{path,expectedRoot:workspace,withDigest:true});
+            if (!valid(f,path)) continue;
+            if (!readable(disk,path) || typeof disk.content!=='string') { f.check='读取失败'; continue; }
+            // Prefer the byte count from the read. Older hosts may only include BOM bytes in stat.
+            const raw=disk.rawDigest;
+            const size=raw && disk.size!==undefined ? Number(disk.size) :
+              Math.max(Number(disk.size??stat.size??0),bytes(disk.content)+(disk.bom?3:0));
+            if (size>cap) { f.check='超出上限'; continue; }
+            if (!Number.isSafeInteger(size) || size<disk.content.length) { f.check='读取失败'; continue; }
+            remaining-=size;
+            if ((raw!==undefined || f.base?.rawDigest) && (typeof raw!=='string' || !/^[0-9a-f]{64}$/i.test(raw))) {
+              f.check='读取失败'; continue;
             }
-          } catch { if (valid(f)) f.check='读取失败'; }
+            if (capture) {
+              // Only legacy hosts need the bounded text fallback. Never downgrade a raw baseline.
+              f.base=raw ? {rawDigest:raw.toLowerCase()} : {content:disk.content,bom:disk.bom,size};
+              f.check='已记基线';
+            } else if (f.base.rawDigest) {
+              f.check=raw.toLowerCase()===f.base.rawDigest?'磁盘未改':'磁盘已改';
+            } else if (raw || typeof f.base.bom!==typeof disk.bom) {
+              f.check='读取失败';
+            } else {
+              f.check=size===f.base.size && disk.bom===f.base.bom && disk.content===f.base.content?'磁盘未改':'磁盘已改';
+            }
+          } catch { if (valid(f,path)) f.check='读取失败'; }
         }
       } finally { if (id===scan) { busy=false; render(); } }
     }

@@ -183,6 +183,148 @@ async function checkDebugRestart(page,dir,rpc) {
   console.log('PASS live logpoint prints amount=48 without source edits, continues and cleans run/debug outputs');
 }
 
+async function checkDesignerBom(page,dir) {
+  const root=dir.replaceAll('\\','/');
+  assert.match(root,/\/zan-project-check-[a-f\d]{32}$/i);
+  assert.equal((await page.evaluate(()=>ZanEditor.workspaceRoot())).toLowerCase(),root.toLowerCase());
+  assert.ok(!fs.lstatSync(root+'/src').isSymbolicLink());
+  const html='src/DesignerBom.html', zanPath='src/DesignerBom.zan';
+  const layout='<body><button id="submit" data-on-click="OnSubmit">提交订单</button></body>';
+  const business='class DesignerBom {\r\n    public int KeepBusiness() { return 7; }\r\n}\r\n';
+  const hash=data=>require('node:crypto').createHash('sha256').update(data).digest('hex');
+  const marked=text=>Buffer.from('\uFEFF'+text);
+  const original={[html]:marked(layout),[zanPath]:Buffer.from(business)};
+  const flipped={[html]:Buffer.from(layout),[zanPath]:marked(business)};
+  const disk=path=>fs.readFileSync(root+'/'+path);
+  const stamp=new Date(Math.floor(Date.now()/1000)*1000-60000);
+  const put=(path,data,flag='w')=>{
+    fs.writeFileSync(root+'/'+path,data,{flag});
+    fs.utimesSync(root+'/'+path,stamp,stamp);
+  };
+  for (const path of [html,zanPath]) put(path,original[path],'wx');
+  for (const path of [zanPath,html]) assert.ok(await page.evaluate(p=>ZanEditor.openFile(p),path));
+  const importPair=()=>page.evaluate(()=>ZanEditor.openActiveInDesigner(false));
+  for (const path of [html,zanPath]) {
+    put(path,flipped[path]);
+    await importPair();
+    assert.ok(await page.locator('#btnModeEditor.active').count(),path+' stale tab imported');
+    put(path,original[path]);
+  }
+  await importPair();
+  await page.locator('#btnModeDesigner.active').waitFor();
+  await page.click('#dsBtnCode');
+  const area=page.locator('#dsCodeArea');
+  const canvas=()=>page.evaluate(()=>ZanDesigner.getGeneratedCode().html);
+  const draft=(await area.inputValue()).replace('提交订单','确认订单📌');
+  assert.match(draft,/确认订单📌/);
+  await area.fill(draft);
+  const save=async error=>{
+    await page.click('#dsBtnWrite');
+    await page.waitForFunction(()=>!ZanDesigner.isSaving());
+    const status=await page.textContent('#dsPreviewPill'), log=await page.textContent('#dsPreviewLogPre');
+    if (error) {
+      assert.match(status,/未完成/,status+' '+log);
+      assert.ok(log.includes(error),log);
+    } else assert.match(status,/^已(?:写入|保留)/,status+' '+log);
+  };
+  const batches=[];
+  let race, typing;
+  const intercept=async route=>{
+    const request=route.request(), {method,params}=request.postDataJSON();
+    if (method==='wb_read_file' && params.path===zanPath && params.withDigest && typing) {
+      await area.fill(typing);
+      typing=null;
+    }
+    if (method==='wb_lsp_save_batch' && params.op==='save') {
+      batches.push(request);
+      // Change the actual target after both reads. Leave the original native request and response intact.
+      if (race) { put(race,flipped[race]);race=null; }
+    }
+    await route.continue();
+  };
+  await page.route('**/api/rpc',intercept);
+  try {
+    await save('同步回画布');
+    assert.equal(await area.inputValue(),draft);
+    await page.click('#dsBtnApplyCode');
+    const preview=await canvas();
+    assert.match(preview,/确认订单📌/);
+    const newer=preview.replace('确认订单','继续编辑');
+    typing=newer;
+    await save('新编辑');
+    assert.equal(await area.inputValue(),newer);
+    await area.fill(preview);
+    const retained=async(path,data)=>{
+      for (const p of [html,zanPath]) assert.deepEqual(disk(p),p===path?data:original[p],p);
+      assert.equal(await canvas(),preview);
+      assert.equal(await area.inputValue(),preview);
+    };
+    for (const [path,data] of [[html,marked(layout.replace('提交','外部'))],[zanPath,Buffer.from(business.replace('7','9'))],
+      [html,flipped[html]],[zanPath,flipped[zanPath]]]) {
+      put(path,data);
+      await save(path+' 已被外部修改');
+      await retained(path,data);
+      put(path,original[path]);
+    }
+    assert.equal(batches.length,0,'failed preflight submitted a batch');
+    const batch=async error=>{
+      const count=batches.length;
+      await save(error);
+      assert.equal(batches.length,count+1,'expected one native save');
+      const request=batches.at(-1), files=request.postDataJSON().params.files;
+      assert.deepEqual(files.map(f=>[f.path,f.expectedDigest.toLowerCase(),f.expectedRaw?.toLowerCase()]),
+        [[html,hash(layout),hash(original[html])],[zanPath,hash(business),hash(original[zanPath])]]);
+      return (await request.response()).json();
+    };
+    for (const path of [html,zanPath]) {
+      race=path;
+      const reply=await batch(path+' 已被外部修改');
+      assert.equal(reply.ok,false);
+      assert.equal(reply.conflict,true);
+      assert.equal(reply.path,path);
+      assert.equal(reply.diskDigest.toLowerCase(),hash(path===html?layout:business));
+      assert.equal(reply.diskRawDigest.toLowerCase(),hash(flipped[path]));
+      assert.equal(reply.diskBom,path===zanPath);
+      await retained(path,flipped[path]);
+      put(path,original[path]);
+    }
+    const reply=await batch();
+    assert.equal(reply.ok,true);
+    assert.deepEqual(disk(html),marked(preview));
+    const code=disk(zanPath).toString('utf8');
+    assert.ok(code.startsWith(business.slice(0,business.lastIndexOf('}'))));
+    assert.doesNotMatch(code,/(?<!\r)\n/);
+    assert.equal(code.match(/void OnSubmit\(/g)?.length,1);
+    assert.deepEqual(reply.items.map(row=>row.path),[html,zanPath]);
+    for (const row of reply.items) {
+      assert.equal(row.bom,row.path===html);
+      assert.equal(row.rawDigest.toLowerCase(),hash(disk(row.path)));
+      assert.equal(row.digest.toLowerCase(),hash(row.path===html?preview:code));
+    }
+    await save();
+    assert.equal(batches.length,3,'unchanged pair rewritten');
+    await area.fill(newer);
+    await page.click('#dsBtnApplyCode');
+    const revised=await canvas();
+    assert.match(revised,/继续编辑📌/);
+    // Even an unchanged companion must pass preflight before a layout-only edit.
+    put(zanPath,marked(code));
+    await save(zanPath+' 已被外部修改');
+    assert.equal(batches.length,3);
+    assert.deepEqual(disk(html),marked(preview));
+    assert.deepEqual(disk(zanPath),marked(code));
+    assert.equal(await canvas(),revised);
+    put(zanPath,Buffer.from(code));
+    await save();
+    assert.equal(batches.length,4);
+    const next=batches.at(-1).postDataJSON().params.files;
+    assert.deepEqual(next.map(f=>[f.path,f.expectedRaw.toLowerCase()]),[[html,hash(marked(preview))]]);
+    assert.deepEqual(disk(html),marked(revised));
+    assert.deepEqual(disk(zanPath),Buffer.from(code));
+    console.log('PASS designer pair, stale import, draft retention, BOM preflight and native races, retry and inherited bytes');
+  } finally { await page.unroute('**/api/rpc',intercept); }
+}
+
 async function run(dir) {
   let url;
   for(let i=0; i<80 && !url; i++) {
@@ -217,6 +359,7 @@ async function run(dir) {
     const active=async()=>page.evaluate(()=>ZanEditor.getActiveFile().path);
     await at('src/App.zan');
     await page.evaluate(()=>{window.ed=monaco.editor.getEditors()[0];ed.setPosition({lineNumber:5,column:13});ed.focus()});
+    await require('./editor.workflow-writes.cjs')(page,dir);
     await press('Control+t');await page.locator('#quickOpenInput').fill('App.Price(int)');
     await page.locator('#quickOpenFilters [data-group=method]').click();
     await page.locator('#quickOpenPreview mark').filter({hasText:'Price'}).waitFor();
@@ -345,9 +488,65 @@ async function run(dir) {
     await folder.waitFor();
     await page.locator('#btnRefreshFiles').click();await folder.waitFor();
     await folder.locator('.tree-add').click();assert.equal(await input.inputValue(),'src/Ui/Forms/');
-    await create('class','src/Ui/Forms/InvoiceViewModel');
-    await at('src/Ui/Forms/InvoiceViewModel.zan');
+    // Delay the real reply outside the bridge's request queue. This lets a
+    // second action finish while the first is still waiting for its result.
+    async function delayedItem(method,path,submit,during) {
+      await page.evaluate(({method,path})=>{
+        const invoke=zan.invoke;
+        const pending=window.pendingItem={invoke};
+        const gate=new Promise(resolve=>pending.release=resolve);
+        zan.invoke=async(name,params)=>{
+          const reply=await invoke(name,params);
+          if(name===method && params?.path===path){
+            pending.held=true;
+            await gate;
+          }
+          return reply;
+        };
+      },{method,path});
+      try {
+        await submit();
+        await page.waitForFunction(()=>window.pendingItem.held);
+        await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+        assert.ok(await input.isDisabled());
+        await during();
+      } finally {
+        await page.evaluate(()=>{
+          zan.invoke=window.pendingItem.invoke;
+          window.pendingItem.release();
+          delete window.pendingItem;
+        });
+      }
+      await page.locator('#treeNotice').filter({hasText:'已创建 '+path}).waitFor();
+      assert.ok(fs.existsSync(dir+'/'+path));
+    }
+    const viewModel='src/Ui/Forms/InvoiceViewModel.zan';
+    await delayedItem('wb_create_item',viewModel,()=>create('class',viewModel.slice(0,-4)),async()=>{
+      assert.ok(await input.evaluate(n=>document.activeElement!==n));
+    });
+    await at(viewModel);
+    assert.ok(await page.evaluate(()=>ed.hasTextFocus() && ed.getPosition().lineNumber===4 && ed.getPosition().column===5));
     assert.match(fs.readFileSync(dir+'/'+await active(),'utf8'),/public class InvoiceViewModel/);
+    console.log('PASS delayed class creation opens the new file at its insertion point after Enter');
+    const search=page.locator('#fileTreeSearch');
+    await folder.locator('.tree-add').click();
+    await delayedItem('wb_create_item','src/Focus.txt',()=>create('file','src/Focus.txt'),async()=>{
+      await search.click();await search.fill('Forms');
+    });
+    assert.equal(await active(),viewModel);
+    assert.ok(await search.evaluate(n=>n===document.activeElement && n.value==='Forms'));
+    await search.fill('');
+    await folder.locator('.tree-add').click();
+    await delayedItem('wb_read_file','src/Deferred.txt',async()=>{
+      await panel.locator('[data-item-kind="file"]').click();
+      await input.fill('src/Deferred.txt');await page.click('#btnNewFileCreate');
+    },async()=>{
+      await page.locator('.editor-tab[data-path="src/App.zan"]').click();await at('src/App.zan');
+    });
+    assert.equal(await active(),'src/App.zan');
+    assert.ok(await page.evaluate(()=>ed.hasTextFocus()));
+    assert.equal(await page.locator('.editor-tab[data-path="src/Focus.txt"],.editor-tab[data-path="src/Deferred.txt"]').count(),0);
+    console.log('PASS delayed creation preserves search focus and delayed file read respects a later tab switch');
     const menu=page.locator('#treeMenu'),sub=page.locator('#treeNewMenu');
     const action=id=>menu.locator(`[data-action="${id}"]`);
     const treeRow=path=>page.locator(`.file-tree-node[data-path="${path.toLowerCase()}"] > .file-tree-row`);
@@ -444,19 +643,97 @@ async function run(dir) {
     await right(moved);await action('delete').click();await change.waitFor();
     assert.ok(await page.locator('#treeFileApply').isDisabled());await press('Escape');
     await moved.click();await at('src/Ui/Moved.txt');assert.equal(await page.evaluate(()=>ed.getValue()),'unsaved');
-    await page.evaluate(()=>ed.getModel().undo());await press('Control+s');
-    await moved.focus();await press('Shift+F10');await menu.waitFor();await press('Escape');
-    await menu.waitFor({state:'hidden'});await press('F2');await change.waitFor();await press('Escape');
-    await moved.focus();await press('Delete');await change.waitFor();await press('Escape');
-    assert.ok(fs.existsSync(dir+'/src/Ui/Moved.txt'));
-    for (const method of ['wb_rename_file','wb_copy_file','wb_delete_file']) {
-      const path='src/Ui/Moved.txt';
-      const result=await rpc(method,{rootPath:dir+'/Previous',path,oldPath:path,newPath:'src/Ui/Stale.txt'});
-      assert.equal(result.ok,false);assert.match(result.error,/工程已切换/);
-      assert.ok(fs.existsSync(dir+'/'+path));
-    }
-    await right(moved);await action('delete').click();await page.locator('#treeFileApply').click();
-    await moved.waitFor({state:'detached'});assert.ok(!fs.existsSync(dir+'/src/Ui/Moved.txt'));
+    // Hold only delivery of the real save reply, outside the bridge's write queue.
+    const deleteDuringSave=async(mode,during)=>{
+      const path='src/Ui/Moved.txt', file=dir+'/'+path, failed=mode==='readonly', clean=mode==='clean';
+      const apply=change.locator('#treeFileApply'), cancel=change.locator('#treeFileCancel');
+      const saving=page.locator(`.editor-tab[data-path="${path}"] .editor-tab-saving`);
+      const permissions=fs.lstatSync(file);
+      assert.ok(permissions.isFile() && !permissions.isSymbolicLink());
+      assert.equal(fs.readFileSync(file,'utf8'),'');
+      await page.evaluate(path=>{
+        const invoke=zan.invoke, gate=window.treeSaveCheck={invoke,saves:0,deletes:0};
+        const held=new Promise(resolve=>gate.release=resolve);
+        zan.invoke=function(method,params){
+          if(params?.path===path && method==='wb_delete_file') gate.deletes++;
+          if(params?.path!==path || method!=='wb_lsp_save') return invoke.apply(this,arguments);
+          gate.saves++;
+          return invoke.apply(this,arguments).then(async reply=>{
+            gate.reply={ok:reply.ok,content:params.content};
+            await held;
+            return reply;
+          });
+        };
+        ed.focus();
+      },path);
+      try {
+        if(failed) fs.chmodSync(file,0o444);
+        await press('Control+s');
+        await saving.waitFor();
+        if(mode==='typing') await page.keyboard.type('later');
+        if(during) await during();
+        await right(moved);await action('delete').click();await change.waitFor();
+        assert.equal(await change.locator('#treeFileTarget').textContent(),path);
+        assert.ok(await saving.isVisible() && await apply.isDisabled());
+        assert.ok(await cancel.evaluate(e=>e===document.activeElement));
+        await page.waitForFunction(()=>window.treeSaveCheck.reply);
+        const receipt=await page.evaluate(()=>{
+          const gate=window.treeSaveCheck;
+          gate.release();
+          return gate.reply;
+        });
+        assert.deepEqual(receipt,{ok:!failed,content:failed?'unsaved':''},mode);
+        await saving.waitFor({state:'detached'});
+        console.log('Tree save',mode,JSON.stringify(await page.evaluate(path=>({
+          ok:window.treeSaveCheck.reply.ok,saves:window.treeSaveCheck.saves,deletes:window.treeSaveCheck.deletes,
+          dirty:ZanEditor.isFileDirty(path),length:ed.getValue().length,
+          disabled:document.getElementById('treeFileApply').disabled,cancel:document.activeElement.id==='treeFileCancel'
+        }),path)));
+        if(clean) await change.locator('#treeFileApply:enabled').waitFor();
+        await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+        assert.deepEqual(await page.evaluate(path=>({
+          active:ZanEditor.getActivePath(), dirty:ZanEditor.isFileDirty(path), text:ed.getValue(),
+          saves:window.treeSaveCheck.saves, deletes:window.treeSaveCheck.deletes
+        }),path),{active:path,dirty:!clean,text:failed?'unsaved':clean?'':'later',saves:1,deletes:0},mode);
+        assert.ok(await change.isVisible() && await cancel.evaluate(e=>e===document.activeElement));
+        assert.equal(await apply.isDisabled(),!clean);
+        assert.equal(fs.readFileSync(file,'utf8'),'');
+        if(clean) {
+          await apply.click();
+          await moved.waitFor({state:'detached'});assert.ok(!fs.existsSync(file));
+          assert.equal(await page.evaluate(()=>window.treeSaveCheck.deletes),1);
+        } else {
+          await cancel.click();await change.waitFor({state:'hidden'});
+          assert.equal(fs.readFileSync(file,'utf8'),'');
+        }
+      } finally {
+        try {
+          await page.evaluate(()=>{
+            window.treeSaveCheck.release();
+            zan.invoke=window.treeSaveCheck.invoke;
+            delete window.treeSaveCheck;
+          });
+        } finally {
+          if(failed && fs.existsSync(file)) fs.chmodSync(file,permissions.mode & 0o777);
+        }
+      }
+    };
+    await deleteDuringSave('readonly');
+    await page.evaluate(()=>ed.getModel().undo());
+    await deleteDuringSave('typing');
+    await page.evaluate(()=>ed.getModel().undo());
+    await deleteDuringSave('clean',async()=>{
+      await moved.focus();await press('Shift+F10');await menu.waitFor();await press('Escape');
+      await menu.waitFor({state:'hidden'});await press('F2');await change.waitFor();await press('Escape');
+      await moved.focus();await press('Delete');await change.waitFor();await press('Escape');
+      assert.ok(fs.existsSync(dir+'/src/Ui/Moved.txt'));
+      for (const method of ['wb_rename_file','wb_copy_file','wb_delete_file']) {
+        const path='src/Ui/Moved.txt';
+        const result=await rpc(method,{rootPath:dir+'/Previous',path,oldPath:path,newPath:'src/Ui/Stale.txt'});
+        assert.equal(result.ok,false);assert.match(result.error,/工程已切换/);
+        assert.ok(fs.existsSync(dir+'/'+path));
+      }
+    });
     await right(folder);await action('collapse').click();assert.ok(!await formRow.isVisible());
     await right(folder);await action('expand').click();await formRow.waitFor();
     await page.locator('#projectFilesList').focus();await press('Shift+F10');await menu.waitFor();
@@ -749,13 +1026,20 @@ async function run(dir) {
     fs.writeFileSync(dir+'/'+two,'external');
     await tabRight(tabApp);await tabAction('others').click();await page.locator('#tabCloseSave').click();
     await page.locator('#tabCloseHint.invalid').waitFor();assert.deepEqual(await paths(),allPaths);
-    assert.equal(fs.readFileSync(dir+'/'+one,'utf8'),'first');assert.equal(fs.readFileSync(dir+'/'+two,'utf8'),'external');
-    await page.locator('#tabCloseCancel').click();await tabFor(two).click();await at(two);
+    // Closing multiple dirty tabs uses one checked batch. A conflict in the
+    // second file must leave even the first file untouched and both drafts open.
+    assert.match(await page.locator('#editorRunOutput').textContent(),/\[关联保存失败\].*Two\.txt 已被外部修改/);
+    assert.equal(fs.readFileSync(dir+'/'+one,'utf8'),'');assert.equal(fs.readFileSync(dir+'/'+two,'utf8'),'external');
+    assert.ok(await page.evaluate(([a,b])=>ZanEditor.isFileDirty(a) && ZanEditor.isFileDirty(b),[one,two]));
+    await page.locator('#tabCloseCancel').click();await tabFor(one).click();await at(one);
+    assert.equal(await page.evaluate(()=>ed.getValue()),'first');
+    await tabFor(two).click();await at(two);
     assert.equal(await page.evaluate(()=>ed.getValue()),'second');
     await tabFor(two).click({button:'middle'});await closeDialog.waitFor();await page.locator('#tabCloseDiscard').click();
     assert.equal(fs.readFileSync(dir+'/'+two,'utf8'),'external');assert.deepEqual(await paths(),[tabApp,one,tabCaller]);
-    await editTab(one,'saved');await tabRight(tabApp);await tabAction('unpinned').click();await page.locator('#tabCloseSave').click();
-    await closeDialog.waitFor({state:'hidden'});assert.deepEqual(await paths(),[tabApp]);assert.match(fs.readFileSync(dir+'/'+one,'utf8'),/saved/);
+    await tabRight(tabApp);await tabAction('unpinned').click();await page.locator('#tabCloseSave').click();
+    await closeDialog.waitFor({state:'hidden'});assert.deepEqual(await paths(),[tabApp]);
+    assert.equal(fs.readFileSync(dir+'/'+one,'utf8'),'first');assert.equal(fs.readFileSync(dir+'/'+two,'utf8'),'external');
     await tabRight(tabApp);assert.ok(await tabAction('right').isDisabled());assert.ok(await tabAction('others').isDisabled());
     await tabAction('pin').click();assert.equal(await tabBar.locator('.pinned').count(),0);
     await tabRight(tabApp);await tabAction('all').click();assert.deepEqual(await paths(),[]);
@@ -767,6 +1051,7 @@ async function run(dir) {
       'src','--check-only','--auto-stdlib','--pkg-dir',process.env.ZAN_HOME+'/packages','--package-project',dir
     ],{cwd:dir,encoding:'utf8',windowsHide:true,timeout:120000});
     assert.equal(check.status,0,(check.stdout+check.stderr).slice(-1400));
+    await checkDesignerBom(page,dir);
     assert.deepEqual(errors,[]);
     console.log('PASS empty directories, class, interface, paired window, companion view, no replacement, empty file');
   } catch(err) {

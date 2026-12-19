@@ -7,9 +7,11 @@
   let session,contextVersion=0;
   let project,invoke,owner='',epoch=0,previous='',library=[],draft=sample(),values=Object.create(null),rows=[];
   let recording=false,running=false,stop=false,cursor=0,paused=false,busy=false,dirty=false;
+  // Keep only the latest successful edit per file, never model text or a tab reference.
+  const edits=new Map();
   const current=token=>epoch===token && owner && project()===owner;
   const notice=message=>{$('Notice').textContent=message};
-  const fresh=()=>{cursor=0; $('Output').textContent='';notice(''); progress()};
+  const fresh=()=>{edits.clear();cursor=0; $('Output').textContent='';notice(''); progress()};
   const changed=()=>{dirty=true;fresh()};
   function progress(){
     $('Progress').textContent=`${cursor} / ${draft.steps.length}`;
@@ -241,7 +243,12 @@
       }
     });
   }
-  async function execute(s,token){
+  async function verifyEdits(token){
+    if(!current(token))throw Error('工程已切换');
+    if(edits.size)await global.ZanEditor.verifyWorkflowEdits(edits.values(),()=>current(token));
+    if(!current(token))throw Error('工程已切换');
+  }
+  async function execute(s,token,i){
     const ed=global.ZanEditor;
     if(!current(token))throw Error('工程已切换');
     switch(s.op){
@@ -254,10 +261,15 @@
         if(n<(s.minHits||0))throw Error(`仅命中 ${n} 处，期望至少 ${s.minHits} 处`);
         return `命中 ${n} 处（最多显示 200）`;
       }
-      case 'format':case 'replace':return ed.workflowEdit(s,()=>current(token));
+      case 'format':case 'replace':
+        return ed.workflowEdit(s,()=>current(token),false,result=>{
+          if(current(token))edits.set(result.key,{...result,step:i+1});
+        });
       case 'check':
         if(ed.hasDirtyFiles())throw Error('有未保存编辑，请先检查并保存，再继续此步');
-        await rpc('check');return '工程检查通过';
+        await rpc('check');
+        await verifyEdits(token);
+        return '工程检查通过';
       default:throw Error('操作未注册');
     }
   }
@@ -270,11 +282,12 @@
       if(cursor===steps.length)fresh();
       if(!one && !cursor){sequence=W.signature(steps);started=performance.now()}
       running=true;stop=false;controls();
+      if(cursor)await verifyEdits(token);
       await W.run(steps,cursor,async(s,i)=>{
         const name=`${i+1} · ${W.tools[s.op].label}`;
         notice('正在执行 '+name);const start=performance.now();let ok=false;
         try {
-          const result=await execute(s,token);
+          const result=await execute(s,token,i);
           if(!current(token))return;
           ok=true;cursor=i+1;progress();
           $('Output').textContent+=`${name}　${result} · ${Math.round(performance.now()-start)} ms\n`;

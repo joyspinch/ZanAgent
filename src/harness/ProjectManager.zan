@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Text;
 using System.Collections.Generic;
+using System.Platform;
 
 public class ProjectInstance {
     public string id;
@@ -109,11 +110,21 @@ public class ProjectInstance {
     private long MeasureHistory() {
         long size = 0;
         string dir = GetSessionsDir();
-        if (!Directory.Exists(dir)) return 0;
-        List<string> paths = Directory.GetFiles(dir);
-        for (int i = 0; i < paths.Count; i++) {
-            string name = Path.GetFileName(paths[i]);
-            if (name.EndsWith(".jsonl")) size += FileInfo.GetLength(dir + "/" + name);
+        if (Pal.FileSystem.IsReparsePoint(dir)) return -1;
+        if (!Directory.ExistsOnDisk(dir)) return 0;
+        // Windows already returns file sizes in the directory enumeration.
+        // The POSIX backend returns names only, so stat just the JSONL files.
+        List<PlatformFileEntry> files = Pal.FileSystem.EnumerateEntries(dir, false, true);
+        for (int i = 0; i < files.Count; i++) {
+            PlatformFileEntry file = files[i];
+            if (!file.name.EndsWith(".jsonl")) continue;
+            #if WINDOWS
+            long length = file.length;
+            #else
+            long length = FileInfo.GetLength(dir + "/" + file.name);
+            #endif
+            if (length < 0) return -1;
+            size += length;
         }
         return size;
     }
@@ -121,6 +132,7 @@ public class ProjectInstance {
     // The UI can compact live entries freely. Never rewrite a saved transcript from
     // that lossy window, or a previously skipped message could reappear on disk.
     private void BindHistory(SessionRecord rec, TaskContext ctx) {
+        ctx.historyOwner = rec;
         ctx.onEntryAdded = (ContextEntry entry) => {
             lock (this.historyLock) {
                 if (!this.sessionContexts.ContainsKey(rec.id) || this.sessionContexts[rec.id] != ctx) return;
@@ -130,62 +142,125 @@ public class ProjectInstance {
                     rec.updatedAt = DateTime.UtcNow().epochMs;
                     return;
                 }
-                if (rec.storageNotice.Length > 0) return;
+                if (rec.storageNotice.Length > 0 && !rec.retryWrite) return;
+                SessionIndex index = new SessionIndex();
+                bool appended = false;
                 try {
                     string path = HistoryPath(rec.id);
                     string line = entry.HistoryLine();
-                    int bytes = Encoding.UTF8.GetByteCount(line);
-                    long oldSize = File.Exists(path) ? FileInfo.GetLength(path) : 0;
-                    if (oldSize != rec.storedBytes) {
-                        rec.storageNotice = "会话文件已在外部修改，暂停保存";
+                    int bytes = rec.transcript.separator.Length + Encoding.UTF8.GetByteCount(line);
+                    long oldSize = rec.storedBytes;
+                    if (oldSize + bytes > SessionBudget) {
+                        rec.storageNotice = "会话容量不足，后续消息仅在内存中，请保留副本";
+                        rec.retryWrite = false;
                         return;
                     }
-                    // Include pre-existing files even if another window created them after startup.
-                    if (oldSize == 0 || this.historyBytes + bytes > ProjectBudget) this.historyBytes = MeasureHistory();
-                    if (oldSize + bytes > SessionBudget || this.historyBytes + bytes > ProjectBudget) {
-                        rec.storageNotice = "容量不足，后续消息仅在内存中保留";
+                    if (!index.Begin(GetSessionsWalPath(), rec)) {
+                        rec.storageNotice = index.failure + "，部分消息仅在内存中";
+                        rec.retryWrite = true;
+                        return;
+                    }
+                    // Another JSONL can grow without any WAL update. Measure only
+                    // on an eligible write, under the same lock as the append.
+                    long used = MeasureHistory();
+                    if (used < oldSize) throw new IOException("无法核对会话用量");
+                    this.historyBytes = used;
+                    if (used + bytes > ProjectBudget) {
+                        rec.storageNotice = "工程会话容量不足，部分消息仅在内存中，请保留副本。释放空间后新消息将重试保存";
+                        rec.retryWrite = true;
                         return;
                     }
                     if (!Directory.Exists(GetSessionsDir())) Directory.CreateDirectory(GetSessionsDir());
-                    File.AppendAllText(path, line);
-                    rec.storedBytes = FileInfo.GetLength(path);
-                    this.historyBytes += rec.storedBytes - oldSize;
+                    if (!rec.transcript.Append(path, oldSize, line)) {
+                        rec.storageNotice = "会话文件已在外部修改，新消息仅在内存中，请保留输入并重新打开工程核对";
+                        rec.retryWrite = false;
+                        return;
+                    }
+                    appended = true;
+                    if (rec.retryWrite) rec.storageNotice = "此前部分消息未能确认保存，请保留对话副本";
+                    rec.storedBytes += bytes;
+                    this.historyBytes += bytes;
                     rec.messageCount++;
                     rec.updatedAt = DateTime.UtcNow().epochMs;
                     if (entry.role == "user" && rec.summary.Length == 0) {
                         rec.summary = entry.content.Length > 50 ? ContextEntry.Prefix(entry.content, 50) + "…" : entry.content;
                     }
-                    SaveSessionsIndex();
-                } catch (Exception ex) { rec.storageNotice = "写入失败，后续消息仅在内存中保留"; }
+                    // A creation blocked by a busy writer can complete on the
+                    // next message. Ordinary appends preserve the disk selection.
+                    bool create = rec.indexLine == "";
+                    rec.indexPending = true;
+                    if (!index.Publish(rec, create && this.activeSessionId == rec.id ? "create" : "append")) return;
+                    rec.indexLine = index.line;
+                    rec.indexPending = false;
+                    if (create) rec.indexNotice = "";
+                } catch (Exception ex) {
+                    if (appended) rec.indexPending = true;
+                    else {
+                        rec.storageNotice = "无法确认写入，消息可能仅在内存中，请保留对话副本";
+                        rec.retryWrite = true;
+                    }
+                } finally { index.Close(); }
             }
         };
     }
 
-    private bool SaveSessionsIndex() {
+    private string CheckStoredSession(SessionRecord rec) {
+        SessionIndex snapshot = new SessionIndex();
         try {
-            string dbDir = this.rootPath + "/.zan";
-            if (!Directory.Exists(dbDir)) Directory.CreateDirectory(dbDir);
-            SessionRecord active = GetActiveSession();
-            string content = "ACTIVE|" + (active != null && !active.temporary ? active.id : "") + "\n";
-            for (int i = 0; i < this.sessions.Count; i++) {
-                if (!this.sessions[i].temporary) content += this.sessions[i].ToWalLine() + "\n";
+            if (!snapshot.Inspect(GetSessionsWalPath(), rec)) return snapshot.failure;
+        } catch (Exception ex) { return "无法核对会话索引，请稍后重试"; }
+        return "";
+    }
+
+    private string SaveActiveSession(SessionRecord rec, string op) {
+        if (rec.temporary) return "";
+        SessionIndex index = new SessionIndex();
+        bool create = rec.indexLine == "";
+        bool verified = false;
+        string notice = create ? "，此会话尚未写入索引" : "，本次会话选择仅在内存中";
+        try {
+            if (!index.Begin(GetSessionsWalPath(), rec)) {
+                if (!create) return index.failure;
+                rec.indexNotice = index.failure + notice;
+            } else if (create && !rec.transcript.MatchesContent(HistoryPath(rec.id), rec.storedBytes)) {
+                rec.indexNotice = "会话文件已变化，请保留输入并重新打开工程核对" + notice;
+            } else {
+                verified = true;
+                if (index.Publish(rec, op)) {
+                    rec.indexLine = index.line;
+                    if (create) rec.indexPending = false;
+                    rec.indexNotice = "";
+                    this.activeSessionId = rec.id;
+                    return "";
+                } else rec.indexNotice = index.failure + notice;
             }
-            string path = GetSessionsWalPath();
-            File.WriteAllText(path + ".tmp", content);
-            File.Move(path + ".tmp", path, true);
-            return true;
         } catch (Exception ex) {
-            SessionRecord rec = GetActiveSession();
-            if (rec != null) rec.storageNotice = "会话索引保存失败";
-            return false;
+            if (!verified && !create) return "无法核对会话索引，请稍后重试";
+            rec.indexNotice = "会话索引保存失败，请检查工程目录" + notice;
+        } finally { index.Close(); }
+        // A failed publication can also mean the row disappeared. Only
+        // preserve the memory-only selection when the row still matches.
+        if (!create) {
+            string error = CheckStoredSession(rec);
+            if (error != "") return error;
         }
+        this.activeSessionId = rec.id;
+        return "";
     }
 
     private bool LoadPersistedSessions() {
         string walPath = GetSessionsWalPath();
         this.historyBytes = MeasureHistory();
+        if (this.historyBytes < 0) this.historyBytes = 0;
         if (!File.Exists(walPath)) return false;
-        List<string> lines = File.ReadAllText(walPath).Split('\n');
+        string raw = "";
+        try { raw = SessionIndex.Read(walPath); }
+        catch (Exception ex) {
+            // The default session remains usable. Its writer must still pass
+            // Begin on the existing index, so an unreadable WAL is never reset.
+            return false;
+        }
+        List<string> lines = File.StripBom(raw).Split('\n');
         string active = "";
         for (int i = 0; i < lines.Count; i++) {
             string line = lines[i].Trim();
@@ -193,7 +268,9 @@ public class ProjectInstance {
             SessionRecord rec = SessionRecord.FromWalLine(line);
             if (rec == null || FindSession(rec.id) != null) continue;
             string path = HistoryPath(rec.id);
-            rec.storedBytes = File.Exists(path) ? FileInfo.GetLength(path) : 0;
+            rec.indexLine = lines[i];
+            try { rec.storedBytes = rec.transcript.Observe(path); }
+            catch (Exception ex) { rec.storageNotice = "无法核对会话文件，暂停保存"; }
             if (rec.storedBytes >= SessionBudget) rec.storageNotice = "已达到单会话容量，暂停保存";
             this.sessions.Add(rec);
         }
@@ -210,7 +287,10 @@ public class ProjectInstance {
                 if (rec.storedBytes > ProjectBudget) {
                     rec.storageNotice = "旧文件超过 4 MiB，未加载，请在工程目录中查看";
                 } else {
-                    List<string> lines = File.ReadAllText(HistoryPath(rec.id)).Split('\n');
+                    string path = HistoryPath(rec.id);
+                    List<string> lines = rec.transcript.Open(path, rec.storedBytes).Split('\n');
+                    // Opening can accept an external edit since the list was read.
+                    if (!rec.transcript.SameMetadata(path)) rec.deleteVersion = Guid.New();
                     int start = lines.Count > 161 ? lines.Count - 161 : 0;
                     if (start > 0) ctx.AddEntry("system", "仅显示最近 160 条记录，原文件保留。", "");
                     for (int i = start; i < lines.Count; i++) {
@@ -244,7 +324,7 @@ public class ProjectInstance {
             this.sessions.Add(rec);
             this.activeSessionId = id;
             OpenHistory(rec);
-            if (!temporary) SaveSessionsIndex();
+            SaveActiveSession(rec, "create");
             return rec;
         }
     }
@@ -271,60 +351,152 @@ public class ProjectInstance {
         }
     }
 
-    public bool SelectSession(string id) {
+    public bool SelectSession(string id) { return SelectSessionError(id) == ""; }
+
+    internal string SelectSessionError(string id, bool persist = true) {
         lock (this.historyLock) {
             SessionRecord rec = FindSession(id);
-            if (rec == null) return false;
+            if (rec == null) return "会话不存在，请刷新后重试";
+            if (persist && !rec.temporary) return SaveActiveSession(rec, "select");
+            if (rec.indexLine != "") {
+                string error = CheckStoredSession(rec);
+                if (error != "") return error;
+            }
             this.activeSessionId = id;
-            if (!rec.temporary) SaveSessionsIndex();
-            return true;
+            return "";
         }
     }
 
-    // Delete the selected transcript only. Invalidate callbacks from its old context.
+    internal string ClearConfirmedHistory(string id, string version, int total) {
+        if ((version == "") != (total == -1)) return "会话版本无效，请重新确认";
+        return ChangeHistory(id, false, true, version, total);
+    }
+
+    internal string DeleteHistory(string id, string deleteVersion) {
+        return ChangeHistory(id, true, false, deleteVersion, -1);
+    }
+
     public bool ClearHistory(string id, bool removeSession) {
+        return ChangeHistory(id, removeSession, false, "", -1) == "";
+    }
+
+    public bool DeleteSession(string id) { return DeleteHistory(id, "") == ""; }
+
+    // Appends release entriesLock before notifying the history writer. Keep the
+    // history -> entries -> non-waiting index order through detachment. Never
+    // resolve a missing target via GetSessionContext's active-session fallback.
+    private string ChangeHistory(string id, bool remove, bool activeOnly, string version, int total) {
         lock (this.historyLock) {
             SessionRecord rec = FindSession(id);
-            if (rec == null || (removeSession && this.sessions.Count <= 1)) return false;
-            if (!rec.temporary) {
-                try {
-                    string path = HistoryPath(id);
-                    if (File.Exists(path)) {
-                        if (FileInfo.GetLength(path) != rec.storedBytes) return false;
-                        File.Delete(path);
-                        if (File.Exists(path)) return false;
-                    }
-                    this.historyBytes = MeasureHistory();
-                } catch (Exception ex) { return false; }
+            if (rec == null || (activeOnly && id != this.activeSessionId)) return "会话不存在或已切换，请重新确认";
+            if (remove && this.sessions.Count <= 1) return "请至少保留一个会话";
+            if (!this.sessionContexts.ContainsKey(id)) {
+                if (version != "" && (!remove || rec.deleteVersion != version)) return "会话已更新，请重新确认";
+                return ClearHistoryLocked(rec, remove);
             }
-            if (this.sessionContexts.ContainsKey(id)) {
-                this.sessionContexts[id].onEntryAdded = null;
-                this.sessionContexts.Remove(id);
+            TaskContext ctx = this.sessionContexts[id];
+            lock (ctx.entriesLock) {
+                if (ctx.traceSession != id || ctx.historyOwner != rec) return "会话已切换，请重新确认";
+                if (version != "" && (remove ? rec.deleteVersion != version : !ctx.MatchesHistoryLocked(version, total)))
+                    return "会话已更新，请重新确认";
+                return ClearHistoryLocked(rec, remove);
             }
-            AgentActivity.Forget(this.rootPath, id);
-            rec.storedBytes = 0;
-            rec.messageCount = 0;
-            rec.tokensUsed = 0;
-            rec.summary = "";
-            rec.storageNotice = "";
-            if (removeSession) {
-                this.sessions.Remove(rec);
-                if (this.activeSessionId == id) this.activeSessionId = this.sessions[0].id;
-            }
-            return rec.temporary || SaveSessionsIndex();
         }
     }
 
-    public bool DeleteSession(string id) { return ClearHistory(id, true); }
+    private string ClearStoredHistory(SessionRecord rec, bool remove, SessionIndex index, string replacement) {
+        string path = HistoryPath(rec.id);
+        bool opened = this.sessionContexts.ContainsKey(rec.id);
+        // A context can exist even if the old transcript was oversized or
+        // unreadable. Without a reliable change time we still need its digest.
+        if (rec.storedBytes > 0 && rec.transcript.NeedsOpen()) {
+            if (opened) return "未能读取原始会话文件，无法确认版本，请保留输入并在工程目录中核对";
+            return "无法确认列表中的文件版本，请先打开该会话核对后重试";
+        }
+        if (!rec.transcript.MatchesContent(path, rec.storedBytes)) {
+            if (!opened) return "会话文件已变化，请先打开该会话核对，仍有冲突时请保留输入并重新打开工程";
+            return "会话文件已变化，请保留输入并重新打开工程核对";
+        }
+        long bytes = MeasureHistory();
+        if (bytes < rec.storedBytes) return "无法核对会话用量，请稍后重试";
+        if (!index.Publish(rec, remove ? "delete" : "clear", replacement)) return index.failure;
+        try {
+            if (!index.StillPublished()) return "会话索引再次变化，已保留会话文件，请重新打开工程核对";
+            rec.transcript.DeleteVerified(path, rec.storedBytes);
+        } catch (Exception ex) {
+            if (!index.Restore()) return "会话清理失败，索引已变化或未能恢复，请核对会话文件和索引";
+            return "会话文件已变化或被占用，请核对后重试";
+        }
+        rec.indexLine = index.line;
+        rec.transcript = new SessionTranscript();
+        this.historyBytes = bytes - rec.storedBytes;
+        return "";
+    }
+
+    private string ClearHistoryLocked(SessionRecord rec, bool remove) {
+        string replacement = "";
+        if (remove && rec.indexLine == "") {
+            // A purely local successor needs no disk admission. A temporary
+            // conversation must never be used to justify removing the last WAL row.
+            foreach (SessionRecord other in this.sessions) {
+                if (other != rec && other.indexLine == "") { replacement = other.id; break; }
+            }
+        }
+        SessionIndex index = new SessionIndex();
+        try {
+            if (!rec.temporary || (remove && replacement == "")) {
+                string wal = GetSessionsWalPath();
+                bool ready = rec.temporary ? index.Inspect(wal, rec) : index.Begin(wal, rec);
+                if (!ready) return index.failure;
+                if (remove && replacement == "") {
+                    replacement = index.Replacement(this.sessions, this.activeSessionId);
+                    if (replacement == "") return "请至少保留一个可核对的普通会话，会话列表已变化时请重新打开工程";
+                }
+                if (!rec.temporary) {
+                    string error = ClearStoredHistory(rec, remove, index, replacement);
+                    if (error != "") return error;
+                }
+            }
+            DetachHistory(rec, remove, replacement);
+        } catch (Exception ex) { return "无法核对会话文件或索引，请检查工程目录后重试"; }
+        finally { index.Close(); }
+        AgentActivity.Forget(this.rootPath, rec.id);
+        return "";
+    }
+
+    private void DetachHistory(SessionRecord rec, bool remove, string replacement) {
+        string id = rec.id;
+        if (this.sessionContexts.ContainsKey(id)) {
+            this.sessionContexts[id].onEntryAdded = null;
+            this.sessionContexts[id].historyOwner = null;
+            this.sessionContexts.Remove(id);
+        }
+        rec.storedBytes = 0;
+        rec.messageCount = 0;
+        rec.tokensUsed = 0;
+        rec.summary = "";
+        rec.storageNotice = "";
+        rec.indexNotice = "";
+        rec.deleteVersion = Guid.New();
+        rec.indexPending = false;
+        rec.retryWrite = false;
+        if (remove) {
+            if (this.activeSessionId == id) this.activeSessionId = replacement;
+            this.sessions.Remove(rec);
+        }
+    }
 
     public string SessionsToJson() {
-        string json = "[";
-        for (int i = 0; i < this.sessions.Count; i++) {
-            if (i > 0) json += ",";
-            json += this.sessions[i].ToJson();
+        lock (this.historyLock) {
+            StringBuilder json = new StringBuilder();
+            json.Append("[");
+            for (int i = 0; i < this.sessions.Count; i++) {
+                if (i > 0) json.Append(",");
+                json.Append(this.sessions[i].ToJson());
+            }
+            json.Append("]");
+            return json.ToString();
         }
-        json += "]";
-        return json;
     }
 
     public string ToJson() {

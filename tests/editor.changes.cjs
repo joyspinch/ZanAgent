@@ -2,6 +2,7 @@
 const {chromium}=require('playwright-core');
 const {loadEditor}=require('./editor.browser.cjs');
 const assert=require('node:assert/strict');
+const {createHash,randomUUID}=require('node:crypto');
 const files={
   'src/App.zan':'class App {\n    int Total(Checkout order) { return order.Pay(); }\n}',
   'src/Checkout.zan':'class Checkout {\n    Invoice bill;\n    int Pay() { return bill.Price(1) + bill.Price(3); }\n}',
@@ -13,6 +14,52 @@ const files={
   'src/Report.zan':'class Report { int Balance(Customer user) { return user.Points; } }',
   'docs/Notes.md':'# Notes'
 };
+// node tests/editor.changes.cjs --desktop <running isolated zan-project-check directory>
+async function desktopBaseline(page,dir){
+  const fs=require('node:fs'),path=require('node:path');
+  const root=fs.realpathSync(dir);
+  assert.match(root,/[\\/]zan-project-check-[a-f\d]{32}$/i);
+  assert.equal(fs.realpathSync(path.join(root,'src')),path.join(root,'src'));
+  const url=fs.readFileSync(path.join(root,'out.log'),'utf8').match(/dev server: (http:\/\/127\.0\.0\.1:\d+\/\w+\/index.html)/)?.[1];
+  assert.ok(url,'Expected a running isolated desktop fixture');
+  page.setDefaultTimeout(17000);
+  await page.addInitScript(()=>localStorage.setItem('zan.projectDiagnostics','off'));
+  await page.goto(url,{waitUntil:'domcontentloaded'});
+  await page.waitForFunction(()=>window.ZanEditor && window.monaco?.editor?.getEditors()[0]?.getModel());
+  await page.click('#btnModeEditor');
+  const workspace=await page.evaluate(()=>ZanEditor.workspaceRoot());
+  assert.equal(fs.realpathSync(workspace),root);
+  const rel=`src/Changes-${randomUUID()}.txt`, file=path.join(root,rel);
+  const text='发票🙂\r\n正文\uFEFF保留\n', original=Buffer.from(text);
+  const row=page.locator(`#changeRows [data-path="${rel}"]`);
+  const compare=async(bytes,status)=>{
+    fs.writeFileSync(file,bytes);
+    await page.click('#changeCompare');
+    await page.locator('#changeCompare:enabled').waitFor();
+    assert.match(await row.innerText(),status);
+    assert.deepEqual(fs.readFileSync(file),bytes);
+  };
+  fs.writeFileSync(file,original,{flag:'wx'});
+  try {
+    await page.evaluate(rel=>ZanEditor.openFile(rel),rel);
+    await page.click('[data-dtab="changes"]');
+    await page.click('#changeAdd');
+    await row.locator('[data-act=write]').check();
+    await page.click('#changeBaseline');
+    await row.filter({hasText:'已记基线'}).waitFor();
+    const marked=Buffer.from('\uFEFF'+text);
+    await compare(marked,/磁盘已改/);
+    const disk=await page.evaluate(({rel,workspace})=>zan.invoke('wb_read_file',
+      {path:rel,expectedRoot:workspace,withDigest:true}),{rel,workspace});
+    assert.equal(disk.content,text);
+    assert.equal(disk.rawDigest.toLowerCase(),createHash('sha256').update(marked).digest('hex'));
+    assert.equal(disk.digest.toLowerCase(),createHash('sha256').update(original).digest('hex'));
+    await compare(original,/磁盘未改/);
+    await compare(Buffer.from(text.replace('发票','账单')),/磁盘已改/);
+    await compare(original,/磁盘未改/);
+    console.log('PASS desktop change panel compares raw bytes across BOM-only edits, same-size text edits and restoration');
+  } finally { fs.unlinkSync(file); }
+}
 async function run(){
   const browser=await chromium.launch({executablePath:process.env.CHROME_PATH,headless:true});
   const page=await browser.newPage({viewport:{width:1512,height:962}});
@@ -20,17 +67,38 @@ async function run(){
   page.on('pageerror',e=>errors.push(e.stack || e.message));
   page.setDefaultTimeout(7000);
   try {
+    if (process.argv[2]==='--desktop') {
+      await desktopBaseline(page,process.argv[3]);
+      assert.deepEqual(errors,[]);
+      return;
+    }
     await loadEditor(page,files=>{
       localStorage.setItem('zan.projectDiagnostics','off');
       window.disk=files; window.drafts=[]; window.openChangeTask=d=>drafts.push(d);
       window.zan={on(){},async invoke(method,params){
+        if (window.baselineCalls && params?.path==='src/Invoice.zan' && ['wb_stat_file','wb_read_file'].includes(method))
+          baselineCalls.push([method,params.expectedRoot,params.withDigest===true]);
         switch(method){
-          case 'wb_solution_sources':return new Promise(resolve=>{window.replyHttp=resolve;});
+          case 'wb_solution_sources':
+            if (params.only) return new Promise(resolve=>{window.httpRead={params,resolve};});
+            window.httpPage=params;
+            return new Promise(resolve=>{window.replyHttp=resolve;});
           case 'wb_change_impact':return new Promise(resolve=>{window.replyLookup=resolve;});
           case 'wb_lsp_start':return {workspaceRoot:'D:/Shop',warmed:false};
           case 'wb_list_files':return {ok:true,files:Object.keys(files).map(path=>({path,isZan:path.endsWith('.zan')}))};
-          case 'wb_read_file':return {ok:true,path:params.path,content:files[params.path],mtime:1};
-          case 'wb_stat_file':return {ok:true,exists:true,mtime:1};
+          case 'wb_read_file': {
+            const content=files[params.path], reply={ok:true,path:params.path,content,mtime:1};
+            if (params.path!=='src/Invoice.zan' || !params.withDigest || window.omitRawVersion) return reply;
+            const hash=async text=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))),
+              byte=>byte.toString(16).padStart(2,'0')).join('');
+            const bom=!!window.invoiceBom, digest=await hash(content);
+            return {...reply,bom,digest,rawDigest:bom?await hash('\uFEFF'+content):digest,
+              size:String(new TextEncoder().encode(content).length+(bom?3:0))};
+          }
+          case 'wb_stat_file': {
+            const bom=params.path==='src/Invoice.zan'?window.invoiceBom:params.path==='tests/InvoiceTest.zan' && window.testBom;
+            return {ok:true,exists:true,path:params.path,mtime:1,size:String(new TextEncoder().encode(files[params.path]).length+(bom?3:0))};
+          }
           default:return {ok:true};
         }
       }};
@@ -246,8 +314,12 @@ async function run(){
     await row('src/Invoice.zan').locator('[data-act=write]').check();
     await row('tests/InvoiceTest.zan').locator('[data-act=write]').check();
     await checkout.locator('[data-act=done]').check();
+    await page.evaluate(()=>{window.baselineCalls=[];});
     await page.click('#changeBaseline');
     await row('src/Invoice.zan').filter({hasText:'已记基线'}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>baselineCalls.slice(0,2)),[
+      ['wb_stat_file','D:/Shop',false],['wb_read_file','D:/Shop',true]
+    ]);
     await page.evaluate(()=>{disk['src/Invoice.zan']+=' ';});
     await page.click('#changeCompare');
     await row('src/Invoice.zan').filter({hasText:'磁盘已改'}).waitFor();
@@ -255,6 +327,24 @@ async function run(){
     await page.evaluate(()=>{disk['src/Invoice.zan']=disk['src/Invoice.zan'].slice(0,-1);});
     await page.click('#changeCompare');
     await row('src/Invoice.zan').filter({hasText:'磁盘未改'}).waitFor();
+    await page.evaluate(()=>{window.invoiceBom=true;});
+    await page.click('#changeCompare');
+    await row('src/Invoice.zan').filter({hasText:'磁盘已改'}).waitFor();
+    assert.match(await row('tests/InvoiceTest.zan').innerText(),/磁盘未改/);
+    assert.match(await page.innerText('#changeProgress'),/未改 1/);
+    await page.evaluate(()=>{window.invoiceBom=false;window.omitRawVersion=true;});
+    await page.click('#changeCompare');
+    await row('src/Invoice.zan').filter({hasText:'读取失败'}).waitFor();
+    assert.match(await page.innerText('#changeProgress'),/未改 1/);
+    await page.evaluate(()=>{window.omitRawVersion=false;window.testBom=true;});
+    await page.click('#changeCompare');
+    await row('tests/InvoiceTest.zan').filter({hasText:'磁盘已改'}).waitFor();
+    assert.match(await row('src/Invoice.zan').innerText(),/磁盘未改/);
+    await page.evaluate(()=>{window.testBom=false;delete window.baselineCalls;});
+    await page.click('#changeCompare');
+    await row('tests/InvoiceTest.zan').filter({hasText:'磁盘未改'}).waitFor();
+    assert.match(await page.innerText('#changeProgress'),/未改 2/);
+    console.log('PASS disk content and BOM-only changes, unavailable raw digest, restored bytes and legacy text comparison');
     assert.equal(await checkout.locator('[data-act=done]').isChecked(),true);
     if(process.env.SHOT_DIR) await page.locator('#editorWorkbenchStage').screenshot({path:process.env.SHOT_DIR+'/changes56.png'});
     await page.click('#changeTask');
@@ -343,11 +433,30 @@ async function run(){
       },root);
       await page.waitForFunction(()=>typeof window.replyHttp==='function');
     };
-    const respond=()=>page.evaluate(()=>{
-      replyHttp({ok:true,skipped:0,bytes:120,directories:[],next:-1,files:[{name:'src/Api.zan',stamp:'1',
-        source:'class Server { void Register(HttpRouter r) { r.Get("/points",handle); } }'}]});
-      delete window.replyHttp;
-    });
+    const apiSource='class Server { void Register(HttpRouter r) { r.Get("/points",handle); } }';
+    const apiDigest=require('node:crypto').createHash('sha256').update(apiSource).digest('hex');
+    const respond=async(overrides={})=>{
+      await page.waitForFunction(()=>typeof window.replyHttp==='function');
+      return page.evaluate(({source,digest,overrides})=>{
+        const request=window.httpPage, name='src/Api.zan', stamp='1';
+        const hit=request.verifyContent && request.knownDigests[name]===digest;
+        replyHttp({ok:true,skipped:0,bytes:hit?0:source.length,directories:[],next:-1,
+          directoryVersion:'page-v1',checkedBytes:source.length,
+          files:[hit?{name,stamp,digest,unchanged:true}:{name,stamp,digest,source}],...overrides});
+        delete window.replyHttp;
+        return request;
+      },{source:apiSource,digest:apiDigest,overrides});
+    };
+    const replyOnly=async source=>{
+      await page.waitForFunction(()=>!!window.httpRead);
+      const request=await page.evaluate(source=>{
+        const {params,resolve}=window.httpRead;
+        delete window.httpRead;
+        resolve(source===null?{ok:false,retry:true}:{ok:true,skipped:0,files:[{name:params.only,stamp:'1',source}]});
+        return [params.expectedRoot,params.path,params.directory,params.only];
+      },source);
+      assert.deepEqual(request,['D:/Shop','Shop','src','Api.zan']);
+    };
     // A changed entity can invalidate the inferred JSON type even when the API file is clean.
     const originalModel=await page.evaluate(()=>ed.getValue());
     await page.evaluate(()=>ed.setValue('class Customer { public string Points { get; set; } }'));
@@ -377,9 +486,72 @@ async function run(){
     console.log('PASS unsaved entity takes precedence, blocks review and task handoff, preserves disk');
     await openHttp('D:'); await respond();
     await page.click('#httpTrack');
+    const reviewBox=page.locator('.http-site input'), reviewProgress=page.locator('#httpProgress');
+    await reviewBox.click();
+    await replyOnly(null);
+    await page.locator('#httpHint',{hasText:'稍后重试'}).waitFor();
+    assert.match(await reviewProgress.innerText(),/0\/1/);
+    assert.ok(!await reviewBox.isChecked());
+    // Same stamp, length and route. Reject the old snapshot even if only the handler changed.
+    await reviewBox.click();
+    await replyOnly(apiSource.replace('handle','update'));
+    // Even if the file changes back before the directory check, discard this click.
+    await respond();
+    await reviewProgress.filter({hasText:/0\/1.*重新核对/}).waitFor();
+    assert.ok(!await reviewBox.isChecked());
+    assert.ok(await reviewBox.evaluate(box=>document.activeElement===box && !box.indeterminate));
+    assert.equal(await page.evaluate(()=>typeof window.replyHttp),'undefined');
     await page.locator('.http-site input').check();
+    await replyOnly(apiSource);
+    const first=await respond({next:1});
+    assert.equal(first.verifyContent,true);
+    assert.equal(first.knownDigests['src/Api.zan'],apiDigest);
+    const second=await respond({ok:false,retry:true,files:[]});
+    assert.equal(second.offset,1);
+    assert.equal(second.directoryVersion,'page-v1');
+    await page.locator('#httpHint',{hasText:'稍后重试'}).waitFor();
+    assert.ok(!await reviewBox.isChecked());
+    assert.match(await reviewProgress.innerText(),/0\/1/);
+    await reviewBox.click();
+    await replyOnly(apiSource);
+    await respond({checkedBytes:32*1024*1024+1});
+    await page.locator('#httpHint',{hasText:'稍后重试'}).waitFor();
+    assert.ok(!await reviewBox.isChecked());
+    await reviewBox.click();
+    await replyOnly(apiSource);
+    await page.waitForFunction(()=>typeof window.replyHttp==='function');
+    await reviewBox.click();
+    await respond();
+    assert.ok(!await reviewBox.isChecked());
+    assert.match(await reviewProgress.innerText(),/0\/1/);
+    // A clean tab outside the old evidence can gain a caller and be saved or
+    // reverted before the response. The model revision must retire that walk.
+    await reviewBox.click();
+    await replyOnly(apiSource);
+    await page.waitForFunction(()=>typeof window.replyHttp==='function');
+    await page.evaluate(()=>{
+      const text=ed.getValue();
+      ed.setValue(text+'\n// edit during review');
+      ed.setValue(text);
+    });
+    await respond();
+    await page.locator('#httpHint',{hasText:'稍后重试'}).waitFor();
+    assert.ok(!await reviewBox.isChecked());
+    assert.equal(await page.evaluate(()=>ed.getValue()),originalModel);
+    await reviewBox.click();
+    await replyOnly(apiSource);
+    await respond();
+    await reviewProgress.filter({hasText:/1\/1/}).waitFor();
+    console.log('PASS HTTP single-file read failure, stale digest, directory retry, checked byte limit, retained focus and successful retry');
     await page.click('.http-task summary'); await page.locator('.http-task input').check();
     const totalDrafts=await page.evaluate(()=>drafts.length);
+    await page.click('.http-task button');
+    await respond({ok:false,retry:true});
+    await page.locator('#httpHint',{hasText:'稍后重试'}).waitFor();
+    assert.ok(await reviewBox.isChecked());
+    assert.match(await reviewProgress.innerText(),/待核验.*1\/1/);
+    assert.ok(await page.locator('.http-task input').isChecked());
+    assert.equal(await page.evaluate(()=>drafts.length),totalDrafts);
     await page.click('.http-task button');
     await page.waitForFunction(()=>typeof window.replyHttp==='function');
     await page.keyboard.press('Escape'); await respond();

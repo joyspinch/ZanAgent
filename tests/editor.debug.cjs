@@ -2,20 +2,50 @@
 const {chromium} = require('playwright-core');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
+const execFile = require('node:util').promisify(require('node:child_process').execFile);
 const wait = ms => new Promise(resolve=>setTimeout(resolve,ms));
+
+// Observe the editor's own didOpen. Opening the file again would replace its version.
+async function waitForAppOpen(page,root){
+  const response=await page.waitForResponse(async res=>{
+    const request=res.request();
+    if(request.method()!=='POST'||!res.url().endsWith('/api/rpc')) return false;
+    const {method,params}=request.postDataJSON();
+    return method==='wb_lsp_open' && params?.path==='src/App.zan' && (await res.json()).ok===true;
+  });
+  const {path:file,expectedRoot,lspSession,targetSeq}=response.request().postDataJSON().params;
+  const opened=await response.json();
+  assert.equal(path.resolve(expectedRoot),root);
+  assert.ok(Number.isInteger(lspSession)&&lspSession>0);
+  assert.equal(targetSeq,0);
+  assert.equal(opened.path,file);
+  assert.equal(opened.lspSession,lspSession);
+  assert.equal(opened.targetSeq,targetSeq);
+  assert.ok(Number.isInteger(opened.version)&&opened.version>0);
+  assert.equal(opened.openVersion,opened.version);
+  return {path:file,expectedRoot,lspSession,targetSeq,documentVersion:opened.version};
+}
+
 // Verify actual Monaco paint, including nested brackets, partial spans and
 // repeated identifiers. The fixture has mixed EOLs and is also used by DAP.
-async function checkColors(page,rpc){
+async function checkColors(page,rpc,doc){
   await page.locator('#lspStatusBadge').filter({hasText:'就绪'}).waitFor();
+  const obsolete={path:doc.path,documentVersion:2147483647};
+  assert.notEqual(doc.documentVersion,obsolete.documentVersion);
+  const legacy=await rpc('wb_lsp_complete',obsolete);
+  assert.equal(legacy.staleTarget,true);
+  assert.equal(legacy.ok,false);
+  console.log('PASS untagged completion rejected with staleTarget',doc.lspSession,doc.targetSeq,doc.documentVersion);
   // An obsolete version must never reach any of the position-based handlers.
   for(const query of ['complete','hover','signature','definition','references','symbols','format','semantic_tokens',
     'inlay_hints','prepare_rename','rename','code_actions','highlight','folding']){
-    const stale=await rpc('wb_lsp_'+query,{path:'src/App.zan',documentVersion:2147483647});
+    const stale=await rpc('wb_lsp_'+query,{...doc,documentVersion:obsolete.documentVersion});
     assert.equal(stale.staleDocument,true,query);
     assert.equal(stale.ok,false,query);
   }
   console.log('PASS all 14 native document queries reject stale versions');
-  const remote=await rpc('wb_lsp_semantic_tokens',{path:'src/App.zan'});
+  const remote=await rpc('wb_lsp_semantic_tokens',doc);
   assert.ok(remote.data?.length&&remote.tokenTypes?.includes('method'),'missing negotiated token types');
   await page.evaluate(()=>{
     ed.updateOptions({fontSize:20,lineHeight:30});
@@ -38,11 +68,19 @@ async function checkColors(page,rpc){
       return color('Main') && color('Main')===color('WriteLine');
     });
     const {colors,clip}=await page.evaluate(()=>{
-      const lines=[...ed.getDomNode().querySelectorAll('.view-line')];
+      const editor=ed.getDomNode(),top=editor.getBoundingClientRect().top;
+      const lines=[...editor.querySelectorAll('.view-line')];
       const colors={},rects=[];
       for(let n=10;n<=24;n++){
         const source=ed.getModel().getLineContent(n);
-        const row=lines.find(el=>el.textContent.replaceAll('\u00a0',' ')===source);
+        // Several classes end with the same "}". Match the rendered line as well as its text.
+        const pos=ed.getScrolledVisiblePosition({lineNumber:n,column:1});
+        const center=top+pos.top+pos.height/2;
+        const row=lines.find(el=>{
+          if(el.textContent.replaceAll('\u00a0',' ')!==source) return false;
+          const bounds=el.getBoundingClientRect();
+          return bounds.top<=center && center<bounds.bottom;
+        });
         if(!row) throw Error('Missing line '+n+' '+source);
         const rect=row.getBoundingClientRect();rects.push(rect);
         const paint=[...row.querySelectorAll('span[class]')].flatMap(el=>Array(el.textContent.length).fill(getComputedStyle(el).color));
@@ -65,7 +103,205 @@ async function checkColors(page,rpc){
   await page.evaluate(()=>{ed.updateOptions({fontSize:13,lineHeight:20});ed.setPosition({lineNumber:20,column:9});ed.focus()});
   console.log('PASS negotiated semantic legend, whole identifiers, punctuation and bracket colors in both themes');
 }
+// The launcher owns the workspace and closes the desktop in its finally block.
+// Refuse standalone runs, ambiguous siblings, stale PIDs and unrelated SDK sessions.
+const interruptAdapter = String.raw`
+$ErrorActionPreference = 'Stop'
+$f = ConvertFrom-Json -InputObject $env:ZAN_DEBUG_FIXTURE
+function Get-FixtureChild($parent, $image) {
+    $name = [IO.Path]::GetFileName($image)
+    $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$($parent.Id)" |
+        Where-Object Name -eq $name)
+    if ($rows.Count -ne 1) { throw "Expected one $name under $($parent.Id), found $($rows.Count)" }
+    $row = $rows[0]
+    $child = [Diagnostics.Process]::GetProcessById($row.ProcessId)
+    # Pin the Windows process object before comparing both views of its identity.
+    $null = $child.Handle
+    if ($child.HasExited -or $parent.HasExited -or $child.MainModule.FileName -ne $image -or
+        $row.ExecutablePath -ne $image -or $child.StartTime -lt $parent.StartTime -or
+        [Math]::Abs(($child.StartTime - $row.CreationDate).TotalMilliseconds) -gt 1) {
+        throw "Unverified fixture process $name"
+    }
+    return $child
+}
+$runner = [Diagnostics.Process]::GetProcessById($f.runner)
+$null = $runner.Handle
+if ($runner.ProcessName -ne 'pwsh') { throw 'Expected the isolated PowerShell launcher' }
+$node = Get-FixtureChild $runner $f.node
+$app = Get-FixtureChild $runner $f.app
+if ($node.Id -ne $f.test -or $app.StartTime -gt $node.StartTime) { throw 'Unexpected test ancestry' }
+$adapter = Get-FixtureChild $app $f.adapter
+if ([DateTimeOffset]::new($adapter.StartTime).ToUnixTimeMilliseconds() -lt $f.launch) {
+    throw 'Adapter predates this F5'
+}
+$gdb = Get-FixtureChild $adapter $f.gdb
+$target = Get-FixtureChild $gdb $f.target
+foreach ($member in $runner,$node,$app,$adapter,$gdb,$target) {
+    if ($member.HasExited) { throw 'Fixture changed during identity check' }
+}
+# Only the pinned adapter. GDB and the program are observed, never killed here.
+$adapter.Kill()
+if (!$adapter.WaitForExit(3000)) { throw 'Adapter did not exit' }
+$clock = [Diagnostics.Stopwatch]::StartNew()
+while ((!$gdb.HasExited -or !$target.HasExited) -and $clock.ElapsedMilliseconds -lt 6000) {
+    Start-Sleep -Milliseconds 100
+}
+ConvertTo-Json -Compress -InputObject @{gdbExited=$gdb.HasExited; targetExited=$target.HasExited}
+`;
+
+function fixtureRoot(dir) {
+  assert.equal(process.platform,'win32');
+  const root=path.resolve(dir);
+  assert.equal(path.dirname(root),path.resolve(process.env.TEMP));
+  assert.match(path.basename(root),/^zan-project-check-[a-f0-9]{32}$/);
+  assert.equal(fs.realpathSync.native(root).toLowerCase(),root.toLowerCase());
+  return root;
+}
+
+async function interruptPausedFixture(dir,info,st,launch) {
+  const root=fixtureRoot(dir);
+  assert.equal(path.resolve(info.rootPath),root);
+  assert.equal(path.resolve(st.workspaceRoot),root);
+  assert.ok(st.running && st.paused && !st.compiling && !st.finishing);
+  const target=path.resolve(st.builtExe), folder=path.dirname(target);
+  assert.equal(path.dirname(folder),path.join(root,'.test','tool temp'));
+  assert.match(path.basename(folder),/^zan-agent-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i);
+  assert.equal(path.basename(target),'debug.exe');
+  const installs=[path.join(root,'bin'),path.join(root,'bin','Zan Agent')]
+    .filter(folder=>fs.existsSync(path.join(folder,'ZanAgent.exe')));
+  assert.equal(installs.length,1,'expected one isolated desktop installation');
+  const app=path.join(installs[0],'ZanAgent.exe');
+  const adapter=path.resolve(info.dapPath), gdb=path.resolve(info.gdbPath);
+  const sdk=path.join(installs[0],'sdk');
+  if(fs.existsSync(sdk)) {
+    assert.equal(path.resolve(info.sdkRoot),sdk);
+    assert.equal(adapter,path.join(sdk,'toolchain','zan-dap.exe'));
+    assert.equal(gdb,path.join(sdk,'toolchain','debugger','bin','gdb.exe'));
+  }
+  assert.equal(adapter,path.resolve(st.dapPath));
+  assert.equal(path.basename(adapter).toLowerCase(),'zan-dap.exe');
+  assert.equal(path.basename(gdb).toLowerCase(),'gdb.exe');
+  for(const file of [app,target,adapter,gdb])
+    assert.equal(fs.realpathSync.native(file).toLowerCase(),file.toLowerCase());
+  const fixture={runner:process.ppid,test:process.pid,node:process.execPath,app,adapter,gdb,target,launch};
+  const {stdout}=await execFile('pwsh.exe',['-NoProfile','-NonInteractive','-Command',interruptAdapter],{
+    windowsHide:true,timeout:25000,env:{...process.env,ZAN_DEBUG_FIXTURE:JSON.stringify(fixture)}
+  });
+  return JSON.parse(stdout);
+}
+
+async function checkAdapterExit(page,dir,rpc) {
+  const file='src/App.zan', condition='adjustment > 0';
+  const disk=()=>fs.readFileSync(path.join(dir,file),'utf8');
+  const key=async chord=>{await page.evaluate(()=>ed.focus());await page.keyboard.press(chord)};
+  async function save() {
+    const text=await page.evaluate(()=>ed.getValue());
+    await key('Control+s');
+    await page.waitForFunction(file=>!ZanEditor.isFileDirty(file),file);
+    assert.equal(disk(),text);
+  }
+  async function pause(line,value) {
+    await key('F5');
+    await page.locator('#debugLocalsList [data-name="adjustment"] .debug-var-val')
+      .filter({hasText:new RegExp('^'+value+'$')}).waitFor({timeout:50000});
+    const st=await rpc('wb_dap_status');
+    assert.ok(st.running && st.paused);
+    assert.equal(st.frames[0].path,file);
+    assert.equal(st.frames[0].line,line);
+    assert.deepEqual(st.breakpointResults[file].map(({line,condition,verified})=>({line,condition,verified})),
+      [{line,condition,verified:true}]);
+    return st;
+  }
+  // The existing color and dirty-source checks left a comment above the original line 20.
+  await save();
+  const original=disk();
+  await page.click('#editorStatusBps');
+  const point=page.locator('.bp-row');
+  assert.match(await point.innerText(),/App\.zan:21.*order\.Total.*adjustment/);
+  await point.locator('.bp-edit').click();
+  await point.locator('input').fill(condition);
+  await page.keyboard.press('Enter');
+  assert.equal(await point.locator('.bp-edit').getAttribute('title'),condition);
+  const launch=Date.now();
+  const before=await pause(21,1);
+  const {stopId,frameId,frameVersion}=before;
+  const stale={stopId,frameId,frameVersion};
+  const dirty=await page.evaluate(()=>{
+    const line=ed.getModel().getLineContent(20);
+    const col=line.indexOf('1;')+1;
+    if(!line.includes('int adjustment = 1;') || !col) throw Error('Unexpected debug fixture');
+    ed.executeEdits('test',[
+      {range:new monaco.Range(20,col,20,col+1),text:'8'},
+      {range:new monaco.Range(1,1,1,1),text:'// shifted while paused\n'}
+    ]);
+    ed.focus();
+    return ed.getValue();
+  });
+  await page.locator('#debugStatusText').filter({hasText:'当前仍为旧版本'}).waitFor();
+  assert.equal(disk(),original);
+  const info=await rpc('wb_workspace_info'), current=await rpc('wb_dap_status');
+  assert.equal(current.buildId,before.buildId);
+  assert.equal(current.builtExe,before.builtExe);
+  assert.equal(current.stopId,stopId);
+  assert.equal(current.frameId,frameId);
+  assert.equal(current.frameVersion,frameVersion);
+  const children=await interruptPausedFixture(dir,info,current,launch);
+  // Inspect spontaneous recovery before any Stop or new launch can hide a leak.
+  const folder=path.dirname(before.builtExe);
+  let ended;
+  for(let n=0;n<60;n++) {
+    ended=await rpc('wb_dap_status');
+    if(!ended.running && !ended.finishing && !ended.compiling && !ended.builtExe && !fs.existsSync(folder)) break;
+    await wait(100);
+  }
+  console.log('Adapter exit before recovery',children,{
+    running:ended.running,paused:ended.paused,finishing:ended.finishing,error:ended.lastError,
+    builtExe:ended.builtExe,folderExists:fs.existsSync(folder),frames:ended.frames.length,locals:ended.locals.length
+  });
+  await page.waitForFunction(()=>!document.querySelector('#btnDebugProject').disabled);
+  assert.equal(await page.evaluate(()=>ed.getValue()),dirty);
+  assert.ok(await page.evaluate(file=>ZanEditor.isFileDirty(file),file));
+  assert.equal(disk(),original);
+  assert.equal(await page.locator('#debugFramesList .debug-frame-item,#debugLocalsList .debug-var-item').count(),0);
+  assert.ok(await page.isDisabled('#btnDbgAnalyze') && await page.isDisabled('#btnDebugEval'));
+  assert.equal(await page.locator('#debugWatchList [data-name="prices[1]"] .debug-var-val').innerText(),'等待暂停');
+  assert.equal((await rpc('wb_dap_eval',{...stale,expression:'adjustment'})).ok,false);
+  const oldFrame=await rpc('wb_dap_frame',stale);
+  const loss=/异常|断开|失联|意外|崩溃|连接中断/;
+  const notice=await page.locator('#debugStatusText:visible, #editorRunOutput:visible')
+    .filter({hasText:loss}).count();
+  assert.deepEqual({
+    ...children,oldFrameRejected:!!oldFrame.error,visibleError:notice>0,
+    nativeError:loss.test(ended.lastError),revisionAdvanced:ended.revision>current.revision,
+    frames:ended.frames.length,locals:ended.locals.length,frameId:ended.frameId,stopReason:ended.stopReason,
+    running:ended.running,paused:ended.paused,finishing:ended.finishing,compiling:ended.compiling,
+    builtExe:ended.builtExe,folderExists:fs.existsSync(folder)
+  },{
+    gdbExited:true,targetExited:true,oldFrameRejected:true,visibleError:true,
+    nativeError:true,revisionAdvanced:true,frames:0,locals:0,frameId:-1,stopReason:'',
+    running:false,paused:false,finishing:false,compiling:false,builtExe:'',folderExists:false
+  });
+  assert.match(oldFrame.error,/暂停位置已改变/);
+  assert.deepEqual(await rpc('wb_dap_types'),{});
+  assert.match((await rpc('wb_dap_variables',{...stale,variablesReference:3000})).error,/已改变/);
+  assert.match((await rpc('wb_dap_set_int',{...stale,name:'adjustment',value:'2',previous:'1'})).error,/已改变/);
+  await save();
+  const next=await pause(22,8);
+  assert.ok(next.stopId>before.stopId && next.buildId>before.buildId);
+  assert.equal(next.lastError,'');
+  assert.notEqual(next.builtExe,before.builtExe);
+  assert.equal((await rpc('wb_dap_eval',{...stale,expression:'adjustment'})).ok,false);
+  assert.match((await rpc('wb_dap_frame',stale)).error,/暂停位置已改变/);
+  assert.equal((await rpc('wb_dap_status')).stopId,next.stopId);
+  await key('F5');
+  await page.locator('#editorDebugBar').waitFor({state:'hidden'});
+  await page.waitForFunction(()=>/(?:^|\s)56(?:\s|$)/.test(document.querySelector('#editorRunOutput').textContent));
+  assert.ok(!fs.existsSync(path.dirname(next.builtExe)));
+  console.log('PASS isolated adapter loss, child and build cleanup, dirty text, relocated conditional breakpoint, stale frame rejection and amount=56');
+}
+
 async function run(dir) {
+  const root=fixtureRoot(dir);
   let url;
   for(let i=0; i<80 && !url; i++) {
     await wait(200);
@@ -91,9 +327,12 @@ async function run(dir) {
         await wait(250);
       }
     }
-    await page.goto(url,{waitUntil:'domcontentloaded'});
-    await page.waitForFunction(()=>window.ZanEditor && window.monaco?.editor?.getEditors()[0]?.getModel());
-    await page.evaluate(()=>{document.getElementById('btnModeEditor').click();monaco.editor.getEditors()[0].focus()});
+    async function showEditor(){
+      await page.goto(url,{waitUntil:'domcontentloaded'});
+      await page.waitForFunction(()=>window.ZanEditor && window.monaco?.editor?.getEditors()[0]?.getModel());
+      await page.evaluate(()=>{document.getElementById('btnModeEditor').click();monaco.editor.getEditors()[0].focus()});
+    }
+    const [doc]=await Promise.all([waitForAppOpen(page,root),showEditor()]);
     const at=path=>page.waitForFunction(path=>ZanEditor.getActiveFile()?.path===path,path);
     const press=key=>page.keyboard.press(key);
     const active=async()=>page.evaluate(()=>ZanEditor.getActiveFile().path);
@@ -102,8 +341,9 @@ async function run(dir) {
       const response=await fetch('api/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method,params})});
       return response.json();
     },{method,params});
+    assert.equal(path.resolve((await rpc('wb_workspace_info')).rootPath),root);
     await page.evaluate(()=>{window.ed=monaco.editor.getEditors()[0];ed.setPosition({lineNumber:20,column:9});ed.focus()});
-    await checkColors(page,rpc);
+    await checkColors(page,rpc,doc);
     await press('F9');await press('F5');
     const locals=page.locator('#debugLocalsList'), watches=page.locator('#debugWatchList');
     const row=(box,name)=>box.locator(`.debug-var-item[data-name="${name}"]`);
@@ -206,7 +446,25 @@ async function run(dir) {
     console.log('PASS live edits with Unicode before an array reference, semantic colors off and on');
     assert.deepEqual(errors,[]);
     console.log('PASS inline int edit, Esc, overflow, stale handles, step refresh, changed values, amount=55 and cleanup');
+    await checkAdapterExit(page,dir,rpc);
+    assert.deepEqual(errors,[]);
   } catch(err) {
+    // Ask the isolated desktop to close its managed job even if the adapter is
+    // already dead. Never look for or terminate leftover processes by name.
+    try {
+      const call=async method=>(await page.request.post(new URL('api/rpc',url).href,{
+        data:{method,params:{}},maxRedirects:0,timeout:5000
+      })).json();
+      const info=await call('wb_workspace_info'), st=await call('wb_dap_status');
+      if(path.resolve(info.rootPath)===root && st.workspaceRoot && path.resolve(st.workspaceRoot)===root) {
+        const stopped=await call('wb_dap_stop');
+        assert.equal(stopped.running,false);
+        assert.equal(stopped.compiling,false);
+        assert.equal(stopped.builtExe,'');
+        if(st.builtExe) assert.ok(!fs.existsSync(path.dirname(st.builtExe)),'debug directory still occupied');
+        console.log('Fixture DAP stop acknowledged after failure');
+      }
+    } catch(cleanup) {console.error('Fixture DAP cleanup failed, launcher will close its isolated desktop',cleanup.message)}
     console.log(await page.evaluate(()=>['debugStatusText','debugLocalsList','debugEvalResult','debugWatchList','editorBreakpointPanel','editorStatusBps','debugFramesList','pubProgressText','pubStudioLog','newItemPreview','editorRunOutput'].map(id=>document.getElementById(id)?.textContent.slice(-1100))).catch(e=>e.message),errors);
     if(process.env.SHOT_DIR) await page.screenshot({path:process.env.SHOT_DIR+'/zan-debug-failure.png'}).catch(()=>{});
     throw err;

@@ -145,28 +145,7 @@ class ZanAgentApp {
         string themeFile = WorkbenchThemeFile();
         string layoutFile = themeFile.Length > 0 ? Path.GetDirectoryName(themeFile) + "/layout.json" : "";
         bridge.Register("workbenchLayout", (string payload) => {
-            if (layoutFile.Length == 0) return "null";
-            try {
-                if (payload == "read") {
-                    if (File.Exists(layoutFile) && File.GetSize(layoutFile) <= 1024) {
-                        JsonValue doc = JsonValue.Parse(File.ReadAllText(layoutFile));
-                        if (doc != null && doc.IsObject()) return doc.ToJson();
-                    }
-                    return "{}";
-                }
-                if (payload.Length > 1024) return "false";
-                JsonValue sizes = JsonValue.Parse(payload);
-                if (sizes == null || !sizes.IsObject()) return "false";
-                JsonValue clean = JsonValue.NewObject();
-                foreach (string key in new string[] { "left", "right", "ai", "bottom", "md", "stack", "watch", "composer", "palette", "properties" }) {
-                    int size = sizes.Int(key, 0);
-                    if (size > 0 && size <= 8192) clean.PutInt(key, size);
-                }
-                string folder = Path.GetDirectoryName(layoutFile);
-                if (!Directory.Exists(folder)) Directory.CreateDirectory(folder);
-                File.WriteAllText(layoutFile, clean.ToJson());
-                return "true";
-            } catch (Exception ex) { return "null"; }
+            return WorkbenchLayout(layoutFile, payload);
         });
         bridge.Register("saveWorkbenchTheme", (string mode) => {
             if (themeFile == "" || (mode != "light" && mode != "dark")) return "false";
@@ -185,6 +164,61 @@ class ZanAgentApp {
             }
         } catch (Exception ex) {}
         MainWebBox.Navigate(startUrl);
+    }
+
+    // Legacy writes replace the pane snapshot. New pages also identify the
+    // committed fields so a late load or another window cannot reset the rest.
+    static int TabRows(JsonValue layout) {
+        JsonValue value = layout.Get("tabRows");
+        if (value == null || !value.IsInt() || !value.numIsInt) return 0;
+        long n = value.AsLong(0);
+        return n == 2 || n == 4 ? (int)n : 0;
+    }
+
+    static JsonValue ReadLayout(string file) {
+        #if WINDOWS
+        if (!EditorSaveBatch.CheckWindowsPath(file, false, "布局设置")) return JsonValue.NewObject();
+        #else
+        if (!File.Exists(file)) return JsonValue.NewObject();
+        #endif
+        if (File.GetSize64(file) > 1024) throw new IOException("布局设置过大");
+        JsonValue doc = JsonValue.Parse(File.ReadAllText(file));
+        if (doc == null || !doc.IsObject()) throw new IOException("布局设置无效");
+        if (doc.Has("tabRows") && TabRows(doc) == 0) doc.Remove("tabRows");
+        return doc;
+    }
+
+    static string WorkbenchLayout(string file, string payload) {
+        if (file.Length == 0) return "null";
+        try {
+            if (payload == "read") return ReadLayout(file).ToJson();
+            if (payload == null || payload.Length > 1024) return "false";
+            JsonValue request = JsonValue.Parse(payload);
+            if (request == null || !request.IsObject()) return "false";
+            JsonValue edits = request.Has("patch") ? request.Get("patch") : request;
+            if (edits == null || !edits.IsObject()) return "false";
+            if (edits.Has("tabRows") && TabRows(edits) == 0) return "false";
+            bool merge = request.Has("patch") || (edits.Has("tabRows") && edits.Count() == 1);
+            string folder = Path.GetDirectoryName(file);
+            if (!Directory.Exists(folder)) Directory.CreateDirectory(folder);
+            long handle = File.TryLock(file + ".lock");
+            if (handle == 0) return "false";
+            try {
+                JsonValue previous = ReadLayout(file);
+                JsonValue clean = JsonValue.NewObject();
+                foreach (string key in new string[] { "left", "right", "ai", "bottom", "md", "stack", "watch", "composer", "palette", "properties" }) {
+                    int size = merge && !edits.Has(key) ? previous.Int(key, 0) : edits.Int(key, 0);
+                    if (size > 0 && size <= 8192) clean.PutInt(key, size);
+                }
+                int rows = edits.Has("tabRows") ? TabRows(edits) : TabRows(previous);
+                if (rows != 0) clean.PutInt("tabRows", rows);
+                string temp = folder + "/" + WebSecurity.GenerateToken() + ".part";
+                EditorSaveBatch.WriteNew(temp, clean.ToJson().ToBytes());
+                try { File.Move(temp, file, true); }
+                catch (Exception ex) { File.Delete(temp); return "false"; }
+                return "true";
+            } finally { File.Unlock(handle); }
+        } catch (Exception ex) { return "null"; }
     }
 
     static string WorkbenchThemeFile() {

@@ -1,0 +1,79 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Json;
+
+// Standalone entry for editor.recovery-race.cjs. The parent controls two
+// long-lived native hosts through private files, without a Form or HTTP server.
+class RecoveryRace {
+    static void WaitFor(string file) {
+        long limit = Environment.TickCount64 + 30000;
+        while (!File.Exists(file)) {
+            if (Environment.TickCount64 >= limit) throw new IOException("Recovery fixture deadline");
+            Thread.Sleep(1);
+        }
+    }
+
+    static void Reply(string file, string value) {
+        File.WriteAllText(file + ".tmp", value);
+        File.Move(file + ".tmp", file, false);
+    }
+
+    static string SwitchRoot(string root, JsonValue req) {
+        string target = req.Str("path", "");
+        if (req.Str("expectedRoot", "") != WorkbenchRouter.GetActiveProjectRoot() ||
+            (target != root + "/project" && target != root + "/other"))
+            throw new IOException("Unexpected fixture project");
+        // wb_set_project also posts to a GUI Form. Use its native project
+        // activation path, including OnWorkspaceChanged, without a fake Form.
+        ProjectInstance project = AgentEngine.projectMgr.RegisterProject(Path.GetFileName(target), target);
+        string result = AgentEngine.DispatchAction("switch_project", project.id);
+        if (WorkbenchRouter.GetActiveProjectRoot() != target) throw new IOException("Project switch failed");
+        return result;
+    }
+
+    public static void Main() {
+        string root = Environment.GetEnvironmentVariable("ZAN_RACE_ROOT");
+        string role = Environment.GetEnvironmentVariable("ZAN_RACE_ROLE");
+        if (root == null || !Path.IsPathRooted(root) || !Path.GetFileName(root).StartsWith("zan-recovery-race-") ||
+            (role != "A" && role != "B" && role != "B2") ||
+            Directory.GetCurrentDirectory().Replace("\\", "/") != root + "/project" ||
+            ProjectLocations.SettingsFile().Replace("\\", "/") != root + "/local/ZanWorkbench/project-locations.json" ||
+            !File.Exists(root + "/fixture")) throw new IOException("Isolated recovery fixture required");
+        AgentEngine.Initialize();
+        if (WorkbenchRouter.GetActiveProjectRoot() != root + "/project" || AgentEngine.llmDriver.HasApiKey())
+            throw new IOException("Unexpected project or model configuration");
+        WebBridge bridge = new WebBridge(); // parameterless constructor from WorkerRecovery.zan
+        WorkbenchRouter.Register(bridge);
+        string channel = root + "/" + role + "/";
+        try {
+            Reply(channel + "ready", "ready");
+            for (int i = 1; i <= 1024; i++) {
+                string slot = channel + i;
+                WaitFor(slot + ".req");
+                JsonValue packet = JsonValue.Parse(File.ReadAllText(slot + ".req"));
+                if (packet == null) throw new IOException("Missing recovery packet");
+                if (packet.Bool("stop", false)) return;
+                JsonValue req = packet.Get("request");
+                if (req == null || req.Str("expectedRoot", "") == "") throw new IOException("Missing expectedRoot");
+                string payload = req.ToJson();
+                int race = packet.Int("race", 0);
+                if (race > 0) {
+                    Reply(slot + ".armed", "armed");
+                    WaitFor(root + "/go-" + race);
+                }
+                // Windows performance-counter ticks share a clock across processes.
+                long start = Stopwatch.GetTimestamp();
+                string response = packet.Bool("switchRoot", false)
+                    ? SwitchRoot(root, req)
+                    : bridge.ExecuteHandler("wb_editor_recovery", payload);
+                long finish = Stopwatch.GetTimestamp();
+                Reply(slot + ".reply", "{\"start\":" + start + ",\"finish\":" + finish +
+                    ",\"frequency\":" + Stopwatch.Frequency() + ",\"result\":" + response + "}");
+            }
+            throw new IOException("Recovery request limit");
+        } finally {
+            WorkbenchRouter.Shutdown();
+        }
+    }
+}

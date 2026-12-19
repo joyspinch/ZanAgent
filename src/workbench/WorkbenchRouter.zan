@@ -9,6 +9,7 @@ public delegate string LspDocumentQuery(LspClient lsp, string full, JsonValue re
 
 public class WorkbenchRouter {
     static LspClient lspClient;
+    static object lspLock = new object();
     static DapClient dapClient;
     static RunPublishService runSvc;
     static KnowledgeIndex knowledgeIdx;
@@ -31,6 +32,8 @@ public class WorkbenchRouter {
         string normPath = filePath != null ? filePath.Replace("\\", "/") : "";
         payload.PutStr("fullPath", normPath);
         payload.PutStr("path", ToRelativeProjectPath(normPath));
+        payload.PutInt("lspSession", snapshot.Int("lspSession", 0));
+        payload.PutInt("targetSeq", snapshot.Int("targetSeq", 0));
         payload.PutInt("version", snapshot.Int("version", 0));
         payload.PutInt("sequence", snapshot.Int("sequence", 0));
         payload.Put("diagnostics", snapshot.Get("diagnostics"));
@@ -87,13 +90,71 @@ public class WorkbenchRouter {
         WebBridge.Broadcast("ai_assist_done", statusJson != null ? statusJson : "{}");
     }
 
+    static LspClient NewLspClient() {
+        LspClient client = new LspClient();
+        client.OnDiagnostics = OnLspDiagnostics;
+        client.OnStatusChanged = OnLspStatus;
+        return client;
+    }
+
     static LspClient EnsureLspInstance() {
-        if (lspClient == null) {
-            lspClient = new LspClient();
-            lspClient.OnDiagnostics = OnLspDiagnostics;
-            lspClient.OnStatusChanged = OnLspStatus;
+        lock (lspLock) {
+            if (lspClient == null) lspClient = NewLspClient();
+            return lspClient;
         }
-        return lspClient;
+    }
+
+    static LspClient StartLanguageService(string root, string warmFile, JsonValue packages = null, LspClient replacing = null) {
+        List<string> imports = null;
+        if (packages != null && packages.IsArray()) {
+            imports = new List<string>();
+            for (int i = 0; i < packages.Count(); i++) {
+                string name = packages.At(i).AsString("");
+                if (name.Length > 0 && !imports.Contains(name)) imports.Add(name);
+            }
+        }
+        lock (lspLock) {
+            if (root != GetActiveProjectRoot()) return null;
+            LspClient previous = lspClient;
+            if (replacing != null && (previous != replacing || !(replacing.IsWarming() || replacing.IsWarmed()))) return previous;
+            if (previous != null) {
+                if (replacing == null && previous.CanReuse(root, imports)) return previous;
+                previous.Retire();
+            }
+            lspClient = NewLspClient();
+            lspClient.StartAsync(root, warmFile, imports, previous);
+            return lspClient;
+        }
+    }
+
+    internal static void RestartLanguageService(LspClient previous) {
+        StartLanguageService(previous.GetWorkspaceRoot(), "", null, previous);
+    }
+
+    static bool BoundaryFile(string path) {
+        string name = Path.GetFileName(path);
+        List<string> names = new List<string>();
+        names.Add(name);
+        return ProjectManager.Manifest(names) != "" || name == "zan.pkg" || name == "zan.json";
+    }
+
+    // Only after closing any disk scope. A committed write stays successful
+    // even if a server is unavailable or a document has just changed owners.
+    static void RefreshLspPath(string root, string dir, string other = "") {
+        HashSet<string> affected = new HashSet<string>();
+        affected.Add(dir);
+        if (other != "") affected.Add(other);
+        RefreshLspBoundaries(root, affected);
+    }
+
+    static void RefreshLspBoundaries(string root, HashSet<string> projects = null, bool complete = false) {
+        try {
+            LspClient client;
+            lock (lspLock) { client = lspClient; }
+            if (client != null && client.RefreshTargets(root, projects, complete)) {
+                RestartLanguageService(client);
+            }
+        } catch (Exception ex) { AppendLogLine("语言服务工程范围更新失败 " + ex.Message); }
     }
 
     internal static DapClient EnsureDapInstance() {
@@ -132,6 +193,19 @@ public class WorkbenchRouter {
         return aiSvc;
     }
 
+    // Both transports share the exact same document-query allowlist and checks.
+    static Dictionary<string, LspDocumentQuery> queries = new Dictionary<string, LspDocumentQuery>();
+
+    static void RegisterQuery(WebBridge bridge, string name, LspDocumentQuery query) {
+        queries[name] = query;
+        bridge.Register(name, (string payload) => { return QueryDocument(payload, query); });
+    }
+
+    internal static LspDocumentQuery FindQuery(string name) {
+        if (name.StartsWith("wb_lsp_") && queries.ContainsKey(name)) return queries[name];
+        return null;
+    }
+
     public static void Register(WebBridge bridge) {
         if (bridge == null) return;
         EnsureLspInstance();
@@ -142,6 +216,10 @@ public class WorkbenchRouter {
 
         bridge.Register("wb_workspace_info", (string payload) => {
             return GetWorkspaceInfoJson();
+        });
+
+        bridge.Register("wb_workspace_tabs", (string payload) => {
+            return WorkspaceTabs.Handle(payload);
         });
 
         bridge.Register("wb_list_files", (string payload) => {
@@ -240,61 +318,20 @@ public class WorkbenchRouter {
             return HandleLspClose(payload);
         });
 
-        bridge.Register("wb_lsp_complete", (string payload) => {
-            return QueryDocument(payload, HandleLspComplete);
-        });
-
-        bridge.Register("wb_lsp_hover", (string payload) => {
-            return QueryDocument(payload, HandleLspHover);
-        });
-
-        bridge.Register("wb_lsp_signature", (string payload) => {
-            return QueryDocument(payload, HandleLspSignature);
-        });
-
-        bridge.Register("wb_lsp_definition", (string payload) => {
-            return QueryDocument(payload, HandleLspDefinition);
-        });
-
-        bridge.Register("wb_lsp_references", (string payload) => {
-            return QueryDocument(payload, HandleLspReferences);
-        });
-
-        bridge.Register("wb_lsp_symbols", (string payload) => {
-            return QueryDocument(payload, HandleLspSymbols);
-        });
-
-        bridge.Register("wb_lsp_format", (string payload) => {
-            return QueryDocument(payload, HandleLspFormat);
-        });
-
-        bridge.Register("wb_lsp_semantic_tokens", (string payload) => {
-            return QueryDocument(payload, HandleLspSemanticTokens);
-        });
-
-        bridge.Register("wb_lsp_inlay_hints", (string payload) => {
-            return QueryDocument(payload, HandleLspInlayHints);
-        });
-
-        bridge.Register("wb_lsp_prepare_rename", (string payload) => {
-            return QueryDocument(payload, HandleLspPrepareRename);
-        });
-
-        bridge.Register("wb_lsp_rename", (string payload) => {
-            return QueryDocument(payload, HandleLspRename);
-        });
-
-        bridge.Register("wb_lsp_code_actions", (string payload) => {
-            return QueryDocument(payload, HandleLspCodeActions);
-        });
-
-        bridge.Register("wb_lsp_highlight", (string payload) => {
-            return QueryDocument(payload, HandleLspHighlight);
-        });
-
-        bridge.Register("wb_lsp_folding", (string payload) => {
-            return QueryDocument(payload, HandleLspFolding);
-        });
+        RegisterQuery(bridge, "wb_lsp_complete", HandleLspComplete);
+        RegisterQuery(bridge, "wb_lsp_hover", HandleLspHover);
+        RegisterQuery(bridge, "wb_lsp_signature", HandleLspSignature);
+        RegisterQuery(bridge, "wb_lsp_definition", HandleLspDefinition);
+        RegisterQuery(bridge, "wb_lsp_references", HandleLspReferences);
+        RegisterQuery(bridge, "wb_lsp_symbols", HandleLspSymbols);
+        RegisterQuery(bridge, "wb_lsp_format", HandleLspFormat);
+        RegisterQuery(bridge, "wb_lsp_semantic_tokens", HandleLspSemanticTokens);
+        RegisterQuery(bridge, "wb_lsp_inlay_hints", HandleLspInlayHints);
+        RegisterQuery(bridge, "wb_lsp_prepare_rename", HandleLspPrepareRename);
+        RegisterQuery(bridge, "wb_lsp_rename", HandleLspRename);
+        RegisterQuery(bridge, "wb_lsp_code_actions", HandleLspCodeActions);
+        RegisterQuery(bridge, "wb_lsp_highlight", HandleLspHighlight);
+        RegisterQuery(bridge, "wb_lsp_folding", HandleLspFolding);
 
         bridge.Register("wb_lsp_diagnostics", (string payload) => {
             return HandleLspDiagnostics(payload);
@@ -512,6 +549,7 @@ public class WorkbenchRouter {
             if (autoSwitch && IsWorkspaceBusy()) return "{\"ok\":false,\"error\":\"请先结束正在运行的任务或调试\"}";
             string createdJson = ProjectScaffoldService.CreateProjectJson(parentDir, name, templateId, initTests);
             JsonValue created = JsonValue.Parse(createdJson);
+            if (created != null && created.Bool("ok", false)) RefreshLspPath(GetActiveProjectRoot(), created.Str("rootPath", ""));
             if (autoSwitch && created != null && created.Bool("ok", false)) {
                 string rootPath = created.Str("rootPath", "");
                 ProjectLocations.Remember(rootPath);
@@ -541,7 +579,8 @@ public class WorkbenchRouter {
             JsonValue req = (payload != null && payload.Trim().StartsWith("{")) ? JsonValue.Parse(payload) : null;
             string filter = req != null ? req.Str("filter", "") : "";
             string root = GetActiveProjectRoot();
-            if (EditorSaveBatch.Pending(root)) return EditorSaveBatch.PendingReply();
+            string blocked = EditorSaveBatch.LaunchBlock(root);
+            if (blocked != "") return blocked;
             return RunPublishService.RunDeterministicTestSync(root, filter, null);
         });
     }
@@ -553,7 +592,31 @@ public class WorkbenchRouter {
             (aiSvc != null && aiSvc.IsRunning()) || (dapClient != null && dapClient.IsRunning()) || (runSvc != null && runSvc.IsBusy());
     }
 
+    #if WINDOWS
+    // Covers both transports before AgentEngine changes the active project.
+    // Deleting an inactive entry and scaffolding without switching are harmless.
+    internal static bool ChangesEditorRoot(string method, string payload) {
+        if (method == "wb_set_project") return true;
+        if (method == "wb_project_create") {
+            JsonValue req = ParseJsonObj(payload);
+            return req == null || req.Bool("autoSwitch", true);
+        }
+        if (method != "dispatchAction" || payload == null) return false;
+        int colon = payload.IndexOf(':');
+        string action = colon < 0 ? payload : payload.Substring(0, colon);
+        if (action == "add_project" || action == "switch_project") return true;
+        if (action != "remove_project") return false;
+        ProjectInstance project = AgentEngine.projectMgr?.GetActiveProject();
+        return project == null || colon < 0 || project.id == payload.Substring(colon + 1).Trim();
+    }
+    #endif
+
     public static void OnWorkspaceChanged() {
+        EditorRecovery.RootChanged();
+        LspHttpQuery.RefreshRoot();
+        #if WINDOWS
+        if (WebBridge.Instance != null) WebBridge.Instance.EditorRootChanged();
+        #endif
         SolutionLaunch.Shutdown();
         string root = GetActiveProjectRoot();
         if (dapClient != null) {
@@ -564,22 +627,24 @@ public class WorkbenchRouter {
             try { runSvc.ResetWorkspace(); } catch (Exception ex) {}
         }
         lock (outputLogLock) { outputLogRing.Clear(); }
-        if (lspClient != null) {
-            string curRoot = LspClient.NormalizePath(lspClient.GetWorkspaceRoot());
-            string nextRoot = LspClient.NormalizePath(root);
-            if (curRoot.ToLower() != nextRoot.ToLower() || !lspClient.IsReady()) {
-                lspClient.StartAsync(root, "");
-            }
-        }
+        if (lspClient != null) StartLanguageService(root, "");
         JsonValue evt = JsonValue.NewObject();
         evt.PutStr("rootPath", root);
         WebBridge.Broadcast("workspace_changed", evt.ToJson());
     }
 
     public static void Shutdown() {
+        #if WINDOWS
+        if (WebBridge.Instance != null) WebBridge.Instance.CloseEditorEdits();
+        #endif
         SolutionLaunch.Shutdown();
-        if (lspClient != null) {
-            try { lspClient.Stop(); } catch (Exception ex) {}
+        LspClient stopping;
+        lock (lspLock) {
+            stopping = lspClient;
+            if (stopping != null) stopping.Retire();
+        }
+        if (stopping != null) {
+            try { stopping.Stop(); } catch (Exception ex) {}
         }
         if (dapClient != null) {
             try { dapClient.Stop(); } catch (Exception ex) {}
@@ -636,74 +701,108 @@ public class WorkbenchRouter {
     }
 
     static string ListProjectFilesJson() {
-        string root = GetActiveProjectRoot();
-        JsonValue filesArr = JsonValue.NewArray();
-        JsonValue directories = JsonValue.NewArray();
-        JsonValue projects = JsonValue.NewArray();
-        CollectFiles(root, "", filesArr, directories, projects, 0);
+        try {
+            string root = GetActiveProjectRoot();
+            // Write the large files array in traversal order. Only the two
+            // following sections need to be held back until the walk finishes.
+            JsonWriter doc = new JsonWriter();
+            List<string> directories = new List<string>();
+            JsonWriter projects = new JsonWriter();
+            doc.WriteStartObject();
+            doc.WriteProperty("ok", true);
+            doc.WriteProperty("rootPath", root);
+            doc.WritePropertyName("files");
+            doc.WriteStartArray();
+            projects.WriteStartArray();
+            HashSet<string> boundaries = new HashSet<string>();
+            CollectFiles(root, "", doc, directories, projects, boundaries, 0);
+            doc.WriteEndArray();
+            projects.WriteEndArray();
+            doc.WritePropertyName("directories");
+            doc.WriteStartArray();
+            foreach (string path in directories) doc.WriteString(path);
+            doc.WriteEndArray();
+            doc.WriteRawProperty("projects", projects.ToJson());
+            doc.WriteProperty("restoreChildTabs", true);
+            doc.WriteProperty("indexSources", true);
+            doc.WriteProperty("editorRecovery", true);
+            doc.WriteProperty("saveBatch", true);
 
-        JsonValue doc = JsonValue.NewObject();
-        doc.PutBool("ok", true);
-        doc.PutStr("rootPath", root);
-        doc.Put("files", filesArr);
-        doc.Put("directories", directories);
-        doc.Put("projects", projects);
-        doc.PutBool("indexSources", true);
-        doc.PutBool("editorRecovery", true);
-        doc.PutBool("saveBatch", true);
-        lock (EditorSaveBatch.Gate) {
-            bool active = EditorSaveBatch.AgentActive(root);
-            doc.PutBool("agentActive", active);
-            doc.PutBool("pendingSave", !active && EditorSaveBatch.Pending(root));
+            int state;
+            lock (EditorSaveBatch.Gate) { state = EditorSaveBatch.Status(root); }
+            if (state == EditorSaveBatch.Unknown) {
+                RefreshLspBoundaries(root, new HashSet<string>());
+                return SourceRetry();
+            }
+            doc.WriteProperty("agentActive", state == EditorSaveBatch.Occupied);
+            doc.WriteProperty("pendingSave", state == EditorSaveBatch.Recorded);
+            doc.WriteProperty("sdkSources", true);
+            doc.WriteProperty("packageSources", true);
+            doc.WriteEndObject();
+            string result = doc.ToJson();
+            if (!Directory.ExistsOnDisk(root)) throw new IOException("工程目录不可用");
+            if (state == EditorSaveBatch.Idle) RefreshLspBoundaries(root, boundaries, true);
+            else RefreshLspBoundaries(root, new HashSet<string>());
+            if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+            return result;
+        } catch (Exception ex) {
+            JsonValue error = JsonValue.NewObject();
+            error.PutBool("ok", false);
+            error.PutStr("error", "读取工程文件清单失败 " + ex.Message);
+            return error.ToJson();
         }
-        doc.PutBool("sdkSources", true);
-        doc.PutBool("packageSources", true);
-        return doc.ToJson();
     }
 
-    static void CollectFiles(string root, string relDir, JsonValue outArr, JsonValue directories, JsonValue projects, int depth) {
+    static void CollectFiles(string root, string relDir, JsonWriter doc, List<string> directories, JsonWriter projects, HashSet<string> boundaries, int depth) {
         if (depth > 32) return;
         string fullDir = relDir.Length > 0 ? (root + "/" + relDir) : root;
-        if (!Directory.ExistsOnDisk(fullDir)) return;
-
-        List<string> files = Directory.GetFileNames(fullDir);
-        string manifest = ProjectManager.Manifest(files);
-        if (depth > 0 && manifest.Length > 0) {
-            JsonValue project = JsonValue.NewObject();
-            project.PutStr("path", relDir);
-            project.PutStr("manifest", manifest);
-            if (manifest == "zan.proj") project.PutStr("type", LspClient.ReadZanProjField(fullDir, "type"));
-            projects.Append(project);
+        if (!Directory.ExistsOnDisk(fullDir)) {
+            if (depth == 0) throw new IOException("工程目录不可用");
             return;
         }
-        if (depth > 0) directories.Append(JsonValue.NewStr(relDir));
-        List<string> dirs = Directory.GetDirectories(fullDir);
-        if (dirs != null) {
-            dirs.Sort();
-            for (int i = 0; i < dirs.Count; i++) {
-                string dn = dirs[i];
-                if (ShouldIgnoreDir(dn)) continue;
-                string subRel = relDir.Length > 0 ? (relDir + "/" + dn) : dn;
-                if (Pal.FileSystem.IsReparsePoint(root + "/" + subRel)) continue;
-                // Installed packages have a separate read-only source index.
-                if (relDir == "packages" && ZanPackageCatalog.PackageSourceDir(root + "/" + subRel).Length > 0) continue;
-                CollectFiles(root, subRel, outArr, directories, projects, depth + 1);
+
+        // Match Directory.ListEntryNames for both kinds using one disk scan.
+        List<string> files = new List<string>();
+        List<string> dirs = new List<string>();
+        Pal.EnumerateNames(Directory.ReadPath(fullDir), true, files, dirs);
+        Directory.MergeEmbed(files, fullDir, false);
+        string manifest = depth > 0 ? ProjectManager.Manifest(files) : "";
+        if (manifest.Length > 0) {
+            boundaries.Add(LspClient.Key(fullDir));
+            projects.WriteStartObject();
+            projects.WriteProperty("path", relDir);
+            projects.WriteProperty("manifest", manifest);
+            if (manifest == "zan.proj") projects.WriteProperty("type", LspClient.ReadZanProjField(fullDir, "type", root));
+            projects.WriteEndObject();
+            return;
+        }
+        if (depth > 0) directories.Add(relDir);
+        Directory.MergeEmbed(dirs, fullDir, true);
+        dirs.Sort();
+        for (int i = 0; i < dirs.Count; i++) {
+            string dn = dirs[i];
+            if (ShouldIgnoreDir(dn)) continue;
+            string subRel = relDir.Length > 0 ? (relDir + "/" + dn) : dn;
+            if (Pal.FileSystem.IsReparsePoint(root + "/" + subRel)) continue;
+            // Installed packages have a separate read-only source index.
+            if (relDir == "packages" && ZanPackageCatalog.PackageSourceDir(root + "/" + subRel).Length > 0) {
+                boundaries.Add(LspClient.Key(root + "/" + subRel));
+                continue;
             }
+            CollectFiles(root, subRel, doc, directories, projects, boundaries, depth + 1);
         }
 
-        if (files != null) {
-            files.Sort();
-            for (int i = 0; i < files.Count; i++) {
-                string fn = files[i];
-                if (!IsEditableFile(fn)) continue;
-                string fRel = relDir.Length > 0 ? (relDir + "/" + fn) : fn;
-                JsonValue item = JsonValue.NewObject();
-                item.PutStr("path", fRel);
-                item.PutStr("name", fn);
-                item.PutStr("fullPath", fullDir + "/" + fn);
-                item.PutBool("isZan", fn.EndsWith(".zan"));
-                outArr.Append(item);
-            }
+        files.Sort();
+        for (int i = 0; i < files.Count; i++) {
+            string fn = files[i];
+            if (!IsEditableFile(fn)) continue;
+            string fRel = relDir.Length > 0 ? (relDir + "/" + fn) : fn;
+            doc.WriteStartObject();
+            doc.WriteProperty("path", fRel);
+            doc.WriteProperty("name", fn);
+            doc.WriteProperty("fullPath", fullDir + "/" + fn);
+            doc.WriteProperty("isZan", fn.EndsWith(".zan"));
+            doc.WriteEndObject();
         }
     }
 
@@ -746,6 +845,16 @@ public class WorkbenchRouter {
         return root + "/" + p;
     }
 
+    // Call under Gate. The scope stays live through IO, including any off-Gate
+    // copying. A blocked child never inherits the editor root's review exception.
+    static string GuardPath(EditorSaveBatch scope, string root, string full, bool write, bool folder = false, string other = "") {
+        if (root != GetActiveProjectRoot()) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        string blocked = scope.Begin(root, write);
+        if (blocked == "") blocked = scope.Cover(full, folder);
+        if (blocked == "" && other != "") blocked = scope.Cover(other, folder);
+        return blocked;
+    }
+
     // No persistent cache. A matching digest refers to text already held by this editor.
     // Return a prefix when the byte budget runs out, so foreground opens can run next.
     static string IndexSourcesJson(string payload) {
@@ -755,6 +864,17 @@ public class WorkbenchRouter {
         if (req.Str("rootPath", "") != root || files == null || !files.IsArray() || files.Count() < 1 || files.Count() > 32) {
             return "{\"ok\":false,\"error\":\"索引请求无效或工程已切换\"}";
         }
+        EditorSaveBatch scope = new EditorSaveBatch();
+        try {
+            string blocked = scope.Begin(root, false);
+            if (blocked != "") return blocked;
+            string result = IndexFiles(scope, root, files, req.Bool("documents", false));
+            return scope.Unchanged() ? result : SourceRetry();
+        } catch (Exception ex) { return SourceRetry(); }
+        finally { scope.Close(); }
+    }
+
+    static string IndexFiles(EditorSaveBatch scope, string root, JsonValue files, bool documents) {
         JsonValue items = JsonValue.NewArray();
         long remaining = 393216;
         for (int i = 0; i < files.Count(); i++) {
@@ -763,14 +883,15 @@ public class WorkbenchRouter {
             JsonValue item = JsonValue.NewObject();
             item.PutStr("path", rel);
             try {
-                bool markdown = req.Bool("documents", false) && (rel.ToLower().EndsWith(".md") || rel.ToLower().EndsWith(".markdown"));
+                bool markdown = documents && (rel.ToLower().EndsWith(".md") || rel.ToLower().EndsWith(".markdown"));
                 if (rel.Contains("\\") || (!markdown && !rel.EndsWith(".zan") && !rel.EndsWith(".html"))) throw new IOException("无效源码路径");
                 ValidateProjectItemPath(root, rel, false);
                 string full = root + "/" + rel;
                 string content = "";
                 long size = 0;
                 lock (EditorSaveBatch.Gate) {
-                    string blocked = EditorDiskBlock(root);
+                    if (root != GetActiveProjectRoot()) return SourceRetry();
+                    string blocked = scope.Cover(full);
                     if (blocked.Length > 0) return blocked;
                     if (!File.Exists(full)) throw new IOException("文件不存在");
                     size = FileInfo.GetLength(full);
@@ -806,42 +927,142 @@ public class WorkbenchRouter {
         return doc.ToJson();
     }
 
-    static string ReadProjectFileJson(string payload) {
+    static string RestoreExcluded() {
+        return "{\"ok\":false,\"restoreExcluded\":true,\"error\":\"文件不符合子项目标签自动恢复条件\"}";
+    }
+
+    // Local tab history is not a file list. Require the literal relative path
+    // from a search hit, before the ordinary open can normalize an alias.
+    static bool ChildTabPath(string root, string child, string rel) {
+        if (!Path.IsPathRooted(root) || child == "" || !rel.StartsWith(child + "/") || rel.Contains("\\")) return false;
+        #if WINDOWS
+        string full = root + (root.EndsWith("/") ? "" : "/") + rel;
+        if (full.Length > 259) {
+            int units = Wide.ToWide(Wide.Utf8(), 8, (nint)full, full.Length, 0, 0);
+            if (units <= 0 || units > 259) return false;
+        }
+        if (rel.Contains("*") || rel.Contains("?") || rel.Contains("\"") || rel.Contains("<") || rel.Contains(">") || rel.Contains("|")) return false;
+        #endif
+        for (int i = 0; i < rel.Length; i++) {
+            if ((rel[i] & 255) < 32) return false;
+        }
+        List<string> parts = rel.Split('/');
+        if (parts.Count < 2 || parts.Count > 9) return false;
+        string name = parts[parts.Count - 1];
+        if (name.StartsWith(".") || name.ToLower() == "webassets.zan" || !IsEditableFile(name)) return false;
+        if (Pal.FileSystem.IsReparsePoint(root)) return false;
+        try { ValidateProjectItemPath(root, rel, false); }
+        catch (Exception ex) { return false; }
+        return true;
+    }
+
+    // The first manifest must still be the one the parent tree exposes.
+    // Below it, match actual entry names and stop at any deeper manifest.
+    static bool ChildTabOnDisk(string root, string child, string rel) {
+        string marker = SolutionProjects.Manifest(root, child);
+        if (marker == "") return false;
+        List<string> parts = rel.Split('/');
+        string dir = root;
+        string boundary = root + "/" + child;
+        bool inside = false;
+        for (int i = 0; i < parts.Count; i++) {
+            string part = parts[i];
+            bool file = i + 1 == parts.Count;
+            if (inside) {
+                List<string> files = new List<string>();
+                List<string> dirs = new List<string>();
+                Pal.EnumerateNames(dir, true, files, dirs);
+                if (file ? !files.Contains(part) : !dirs.Contains(part)) return false;
+                if (ProjectManager.Manifest(files) != (dir == boundary ? marker : "")) return false;
+            }
+            dir = dir + "/" + part;
+            long attrs = FileInfo.GetAttributes(dir);
+            if (attrs < 0) throw new IOException("无法核对工程文件");
+            if ((attrs & 2L) != 0 || Pal.FileSystem.IsReparsePoint(dir)) return false;
+            if (!file && (part.ToLower() == "packages" || (i > 0 && parts[i - 1].ToLower() == "packages")) &&
+                ZanPackageCatalog.PackageSourceDir(dir) != "") return false;
+            if (dir == boundary) inside = true;
+        }
+        return inside;
+    }
+
+    internal static string ReadProjectFileJson(string payload) {
         JsonValue req = ParseJsonObj(payload);
         string root = GetActiveProjectRoot();
         string expected = req.Str("expectedRoot", "");
         if (expected.Length > 0 && expected != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
         string reqPath = req.Str("path", payload.Trim().StartsWith("{") ? "" : payload.Trim());
+        bool restore = req.Has("restoreChild");
+        string child = "";
+        if (restore) {
+            JsonValue field = req.Get("restoreChild");
+            if (field == null || !field.IsString() || expected == "" || !req.Get("expectedRoot").IsString() ||
+                !req.Has("path") || !req.Get("path").IsString()) return RestoreExcluded();
+            child = field.AsString("");
+            if (!ChildTabPath(root, child, reqPath)) return RestoreExcluded();
+        }
         string full = ResolveProjectFileAt(root, reqPath);
         try {
-            string content = "";
+            byte[] data = null;
             long mtime = 0;
-            long fsize = 0;
-            bool allowed = PendingFileAllowed(root, full, true);
+            if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
             lock (EditorSaveBatch.Gate) {
-                string blocked = EditorDiskBlock(root, allowed);
-                if (blocked.Length > 0) return blocked;
-                if (full.Length == 0 || !File.Exists(full)) {
-                    JsonValue err = JsonValue.NewObject();
-                    err.PutBool("ok", false);
-                    err.PutBool("missing", full.Length > 0 && !Directory.ExistsOnDisk(full) && GetActiveProjectRoot() == root);
-                    err.PutStr("error", "文件不存在或超出工作区边界: " + reqPath);
-                    return err.ToJson();
-                }
-                content = File.ReadAllText(full);
-                mtime = FileInfo.GetLastWriteTime(full);
-                fsize = FileInfo.GetLength(full);
+                EditorSaveBatch scope = new EditorSaveBatch();
+                try {
+                    if (root != GetActiveProjectRoot()) return SourceRetry();
+                    // Automatic restore has no interrupted-editor review exception.
+                    string blocked = restore ? GuardPath(scope, root, full, false) : scope.OpenFile(root, full, false, true);
+                    if (blocked.Length > 0) return blocked;
+                    if (restore && Directory.ExistsOnDisk(full)) return RestoreExcluded();
+                    if (!scope.ProjectFileExists(full)) {
+                        JsonValue err = JsonValue.NewObject();
+                        err.PutBool("ok", false);
+                        err.PutBool("missing", true);
+                        err.PutStr("path", reqPath);
+                        err.PutStr("error", "文件不存在或超出工作区边界: " + reqPath);
+                        if (!scope.Unchanged() || root != GetActiveProjectRoot()) return SourceRetry();
+                        return err.ToJson();
+                    }
+                    if (restore) {
+                        bool allowed = ChildTabOnDisk(root, child, reqPath);
+                        if (!scope.Unchanged() || root != GetActiveProjectRoot()) return SourceRetry();
+                        if (!allowed) return RestoreExcluded();
+                        // Same byte budget as search. Bound the read itself even
+                        // if another program grows the file after the size check.
+                        long size = FileInfo.GetLength(full);
+                        if (size < 0) return SourceRetry();
+                        if (size > 400003) return RestoreExcluded();
+                        // A zero-count SDK read skips open. Probe one byte so
+                        // only a successful empty read can restore an empty tab.
+                        data = File.ReadBytes(full, 0, size == 0 ? 1 : (int)size);
+                        if (data.Length != size || FileInfo.GetLength(full) != size) return SourceRetry();
+                    } else data = EditorFileSnapshot.ReadBytes(full);
+                    mtime = FileInfo.GetLastWriteTime(full);
+                    if (!scope.Unchanged()) return SourceRetry();
+                } finally { scope.Close(); }
             }
-            if (content == null) return SourceRetry();
-            if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
             JsonValue doc = JsonValue.NewObject();
+            string content = "";
+            try {
+                content = EditorFileSnapshot.ReadContent(data, req.Bool("withDigest", false), doc);
+            } catch (Exception ex) {
+                if (restore) return RestoreExcluded();
+                JsonValue err = JsonValue.NewObject();
+                err.PutBool("ok", false);
+                err.PutStr("error", ex.Message);
+                return err.ToJson();
+            }
+            if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+            if (restore) {
+                if (content.Length > 400000) return RestoreExcluded();
+                doc.PutBool("restoredChild", true);
+            }
             doc.PutBool("ok", true);
             doc.PutStr("path", reqPath);
             doc.PutStr("fullPath", full);
             doc.PutStr("content", content);
-            if (req.Bool("withDigest", false)) doc.PutStr("digest", Hex.Encode(Sha256.Hash(content)));
             doc.PutStr("mtime", "" + mtime);
-            doc.PutStr("size", "" + fsize);
+            doc.PutStr("size", "" + data.Length);
             return doc.ToJson();
         } catch (Exception ex) { return SourceRetry(); }
     }
@@ -887,20 +1108,24 @@ public class WorkbenchRouter {
             ValidateProjectItemPath(root, rel, folder);
             if (windowItem && !rel.EndsWith(".zan")) throw new IOException("窗口类文件应以 .zan 结尾");
             string full = root + "/" + rel;
-            string view = windowItem ? full.Substring(0, full.Length - 4) + ".html" : "";
-            if (File.Exists(full) || Directory.ExistsOnDisk(full)) throw new IOException("已存在同名项目项 " + rel);
-            if (windowItem && (File.Exists(view) || Directory.ExistsOnDisk(view))) throw new IOException("同名 .html 视图已存在，未创建窗口");
             string dir = folder ? full : Path.GetDirectoryName(full);
             lock (EditorSaveBatch.Gate) {
-                string blocked = EditorDiskBlock(root);
-                if (blocked.Length > 0) return blocked;
-                if (!Directory.ExistsOnDisk(dir)) Directory.CreateDirectoryRecursive(dir);
-                if (!Directory.ExistsOnDisk(dir)) throw new IOException("无法创建目录");
                 if (windowItem) {
                     string saved = EditorSaveBatch.CreateWindow(root, rel, req.Str("content", ""), req.Str("html", ""));
                     if (!ParseJsonObj(saved).Bool("ok", false)) return saved;
-                } else if (!folder) CreateNewFile(full, req.Str("content", ""));
+                } else {
+                    EditorSaveBatch scope = new EditorSaveBatch();
+                    try {
+                        string blocked = GuardPath(scope, root, full, true, folder);
+                        if (blocked != "") return blocked;
+                        if (File.Exists(full) || Directory.ExistsOnDisk(full)) throw new IOException("已存在同名项目项 " + rel);
+                        if (!Directory.ExistsOnDisk(dir)) Directory.CreateDirectoryRecursive(dir);
+                        if (!Directory.ExistsOnDisk(dir)) throw new IOException("无法创建目录");
+                        if (!folder) CreateNewFile(full, req.Str("content", ""));
+                    } finally { scope.Close(); }
+                }
             }
+            if (folder || BoundaryFile(rel)) RefreshLspPath(root, dir);
             result.PutBool("ok", true);
             result.PutStr("path", rel);
         } catch (Exception ex) {
@@ -909,7 +1134,7 @@ public class WorkbenchRouter {
         return result.ToJson();
     }
 
-    static string WriteProjectFileJson(string payload) {
+    internal static string WriteProjectFileJson(string payload) {
         if (payload == null || payload.Trim().Length == 0) {
             return "{\"ok\":false,\"error\":\"请求载荷为空\"}";
         }
@@ -919,21 +1144,18 @@ public class WorkbenchRouter {
             string expectedRoot = req.Str("expectedRoot", "");
             if (expectedRoot.Length > 0 && expectedRoot != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
             string reqPath = req.Str("path", "");
-            string content = req.Str("content", "");
             string full = ResolveProjectFileAt(root, reqPath);
             if (full.Length == 0) {
                 return "{\"ok\":false,\"error\":\"非法文件路径或越界访问\"}";
             }
-            long newMtime = 0;
-            string error = SaveEditorText(root, full, req, content, ref newMtime, true);
-            if (error.Length > 0) return error;
-
             JsonValue doc = JsonValue.NewObject();
+            string error = SaveEditorText(root, full, req, doc, true);
+            if (error.Length > 0) return error;
+            if (BoundaryFile(full)) RefreshLspPath(root, Path.GetDirectoryName(full));
+
             doc.PutBool("ok", true);
             doc.PutStr("path", reqPath);
             doc.PutStr("fullPath", full);
-            doc.PutStr("mtime", "" + newMtime);
-            if (req.Has("expectedDigest")) doc.PutStr("digest", Hex.Encode(Sha256.Hash(content)));
             return doc.ToJson();
         } catch (Exception ex) {
             JsonValue err = JsonValue.NewObject();
@@ -960,14 +1182,20 @@ public class WorkbenchRouter {
         JsonValue doc = JsonValue.NewObject();
         doc.PutBool("ok", true);
         doc.PutStr("path", reqPath);
-        bool allowed = PendingFileAllowed(root, full, true);
         lock (EditorSaveBatch.Gate) {
-            string blocked = EditorDiskBlock(root, allowed);
-            if (blocked.Length > 0) return blocked;
-            bool exists = File.Exists(full);
-            doc.PutBool("exists", exists);
-            doc.PutStr("mtime", exists ? ("" + FileInfo.GetLastWriteTime(full)) : "0");
-            doc.PutStr("size", exists ? ("" + FileInfo.GetLength(full)) : "0");
+            EditorSaveBatch scope = new EditorSaveBatch();
+            try {
+                if (root != GetActiveProjectRoot()) return SourceRetry();
+                string blocked = scope.OpenFile(root, full, false, true);
+                if (blocked.Length > 0) return blocked;
+                bool exists = scope.ProjectFileExists(full);
+                doc.PutBool("exists", exists);
+                doc.PutStr("mtime", exists ? ("" + FileInfo.GetLastWriteTime(full)) : "0");
+                long size = exists ? FileInfo.GetLength(full) : 0L;
+                if (size < 0) return SourceRetry();
+                doc.PutStr("size", "" + size);
+                if (!scope.Unchanged() || root != GetActiveProjectRoot()) return SourceRetry();
+            } finally { scope.Close(); }
         }
         return doc.ToJson();
     }
@@ -979,17 +1207,13 @@ public class WorkbenchRouter {
     // File.Copy opens the destination for writing. Only publish a complete copy, without replacing anything.
     static void CopyNewFile(string root, string source, string target) {
         string temp = target + "." + WebSecurity.GenerateToken() + ".tmp";
-        long size = 0;
-        long modified = 0;
-        lock (EditorSaveBatch.Gate) {
-            RequireEditorWrite(root);
-            size = FileInfo.GetLength(source);
-            modified = FileInfo.GetLastWriteTime(source);
-        }
+        RequireActiveRoot(root);
+        long size = FileInfo.GetLength(source);
+        long modified = FileInfo.GetLastWriteTime(source);
         try {
             File.Copy(source, temp);
             lock (EditorSaveBatch.Gate) {
-                RequireEditorWrite(root);
+                RequireActiveRoot(root);
                 if (!File.Exists(temp) || FileInfo.GetLength(temp) != size || FileInfo.GetLength(source) != size ||
                     FileInfo.GetLastWriteTime(source) != modified) throw new IOException("复制未完成或源文件已更改");
                 File.Move(temp, target, false);
@@ -1001,7 +1225,7 @@ public class WorkbenchRouter {
 
     // Inspect actual disk entries, including resources which the source tree does not display.
     // A blank staging path is a move preflight. Moving the directory itself preserves its contents.
-    static void WalkProjectDirectory(string root, string source, string staging, int depth) {
+    static void WalkProjectDirectory(EditorSaveBatch scope, string root, string source, string target, string staging, int depth) {
         if (depth > 32) throw new IOException("目标目录层级超过工作区索引范围");
         if (Pal.FileSystem.IsReparsePoint(source) || !Directory.ExistsOnDisk(source)) throw new IOException("目录不可用或包含链接: " + source);
         List<string> files = new List<string>();
@@ -1020,14 +1244,23 @@ public class WorkbenchRouter {
         for (int j = 0; j < dirs.Count; j++) {
             string name = dirs[j];
             if (name.ToLower() == ".git") throw new IOException("目录中包含独立的 Git 仓库，请单独处理");
-            WalkProjectDirectory(root, source + "/" + name, staging.Length > 0 ? staging + "/" + name : "", depth + 1);
+            string child = source + "/" + name;
+            string dest = target + "/" + name;
+            lock (EditorSaveBatch.Gate) {
+                RequireActiveRoot(root);
+                string blocked = scope.Cover(child, true);
+                if (blocked == "") blocked = scope.Cover(dest, true);
+                if (blocked != "") throw new IOException(ParseJsonObj(blocked).Str("error", "目录正在使用"));
+            }
+            WalkProjectDirectory(scope, root, child, dest, staging.Length > 0 ? staging + "/" + name : "", depth + 1);
         }
     }
 
-    static string ProjectDirectoryActionJson(string payload) {
+    internal static string ProjectDirectoryActionJson(string payload) {
         JsonValue req = ParseJsonObj(payload);
         JsonValue doc = JsonValue.NewObject();
         doc.PutBool("ok", false);
+        EditorSaveBatch scope = new EditorSaveBatch();
         try {
             string root = GetActiveProjectRoot();
             if (req.Str("rootPath", "") != root) throw new IOException("工程已切换，请重新选择目录");
@@ -1036,11 +1269,12 @@ public class WorkbenchRouter {
             string newPath = req.Str("newPath", "").Replace("\\", "/");
             ValidateProjectItemPath(root, oldPath, true);
             string source = root + "/" + oldPath;
-            if (!Directory.ExistsOnDisk(source)) throw new IOException("源目录不存在");
             if (action == "deleteEmpty") {
                 // RemoveDirectory/rmdir refuses non-empty directories, even if an entry appeared after the dialog opened.
                 lock (EditorSaveBatch.Gate) {
-                    RequireEditorWrite(root);
+                    string blocked = GuardPath(scope, root, source, true, true);
+                    if (blocked != "") return blocked;
+                    if (!Directory.ExistsOnDisk(source)) throw new IOException("源目录不存在");
                     Directory.Delete(source);
                     if (Directory.ExistsOnDisk(source)) throw new IOException("仅可删除空目录，请检查隐藏文件、其他资源或目录权限");
                 }
@@ -1049,15 +1283,19 @@ public class WorkbenchRouter {
                 ValidateProjectItemPath(root, newPath, true);
                 if ((newPath.ToLower() + "/").StartsWith(oldPath.ToLower() + "/")) throw new IOException("不能将目录放入自身或其子目录");
                 string target = root + "/" + newPath;
+                lock (EditorSaveBatch.Gate) {
+                    string blocked = GuardPath(scope, root, source, true, true, target);
+                    if (blocked != "") return blocked;
+                }
+                if (!Directory.ExistsOnDisk(source)) throw new IOException("源目录不存在");
                 if (File.Exists(target) || Directory.ExistsOnDisk(target)) throw new IOException("目标已存在，请换一个名称");
                 string parent = Path.GetDirectoryName(target);
                 string staging = action == "copy" ? root + "/.zan-copy-" + WebSecurity.GenerateToken() : "";
                 if (staging.Length > 0 && (Directory.ExistsOnDisk(staging) || File.Exists(staging) || Pal.FileSystem.IsReparsePoint(staging))) throw new IOException("临时目录冲突");
                 try {
-                    lock (EditorSaveBatch.Gate) { RequireEditorWrite(root); }
-                    WalkProjectDirectory(root, source, staging, newPath.Split('/').Count);
+                    WalkProjectDirectory(scope, root, source, target, staging, newPath.Split('/').Count);
                     lock (EditorSaveBatch.Gate) {
-                        RequireEditorWrite(root);
+                        RequireActiveRoot(root);
                         if (!Directory.ExistsOnDisk(parent)) Directory.CreateDirectoryRecursive(parent);
                         if (!Directory.ExistsOnDisk(parent)) throw new IOException("无法创建目标目录");
                         try {
@@ -1078,11 +1316,12 @@ public class WorkbenchRouter {
             doc.PutBool("ok", true);
         } catch (Exception ex) {
             doc.PutStr("error", ex.Message);
-        }
+        } finally { lock (EditorSaveBatch.Gate) { scope.Close(); } }
+        if (doc.Bool("ok", false)) RefreshLspBoundaries(req.Str("rootPath", ""));
         return doc.ToJson();
     }
 
-    static string TransferProjectFileJson(string payload, bool copy) {
+    internal static string TransferProjectFileJson(string payload, bool copy) {
         JsonValue req = ParseJsonObj(payload);
         JsonValue doc = JsonValue.NewObject();
         doc.PutBool("ok", false);
@@ -1097,17 +1336,24 @@ public class WorkbenchRouter {
             if (fullOld.Length <= baseDir.Length + 1 || fullNew.Length <= baseDir.Length + 1) throw new IOException("非法文件路径或越界访问");
             ValidateProjectItemPath(baseDir, fullOld.Substring(baseDir.Length + 1), false);
             ValidateProjectItemPath(baseDir, fullNew.Substring(baseDir.Length + 1), false);
-            if (!File.Exists(fullOld) || Directory.ExistsOnDisk(fullOld)) throw new IOException("源文件不存在: " + oldPath);
-            if (File.Exists(fullNew) || Directory.ExistsOnDisk(fullNew)) throw new IOException("目标已存在，请换一个名称: " + newPath);
             string parentDir = Path.GetDirectoryName(fullNew);
-            lock (EditorSaveBatch.Gate) {
-                RequireEditorWrite(root);
-                if (!Directory.ExistsOnDisk(parentDir)) Directory.CreateDirectoryRecursive(parentDir);
-                if (!Directory.ExistsOnDisk(parentDir)) throw new IOException("无法创建目标目录");
-                if (!copy) File.Move(fullOld, fullNew, false);
+            EditorSaveBatch scope = new EditorSaveBatch();
+            try {
+                lock (EditorSaveBatch.Gate) {
+                    string blocked = GuardPath(scope, root, fullOld, true, false, fullNew);
+                    if (blocked != "") return blocked;
+                    if (!File.Exists(fullOld) || Directory.ExistsOnDisk(fullOld)) throw new IOException("源文件不存在: " + oldPath);
+                    if (File.Exists(fullNew) || Directory.ExistsOnDisk(fullNew)) throw new IOException("目标已存在，请换一个名称: " + newPath);
+                    if (!Directory.ExistsOnDisk(parentDir)) Directory.CreateDirectoryRecursive(parentDir);
+                    if (!Directory.ExistsOnDisk(parentDir)) throw new IOException("无法创建目标目录");
+                    if (!copy) File.Move(fullOld, fullNew, false);
+                }
+                if (copy) CopyNewFile(root, fullOld, fullNew);
+            } finally { lock (EditorSaveBatch.Gate) { scope.Close(); } }
+            if (BoundaryFile(fullOld) || BoundaryFile(fullNew)) {
+                RefreshLspPath(root, Path.GetDirectoryName(fullOld), Path.GetDirectoryName(fullNew));
             }
-            if (copy) CopyNewFile(root, fullOld, fullNew);
-            else if (lspClient != null) lspClient.DidClose(fullOld);
+            if (!copy) EnsureLspInstance().TargetFor(fullOld).DidClose(fullOld);
             doc.PutBool("ok", true);
             doc.PutStr("oldPath", oldPath);
             doc.PutStr("newPath", newPath);
@@ -1129,11 +1375,16 @@ public class WorkbenchRouter {
         }
         try {
             lock (EditorSaveBatch.Gate) {
-                RequireEditorWrite(root);
-                if (!File.Exists(full)) return "{\"ok\":false,\"error\":\"文件不存在\"}";
-                File.Delete(full);
+                EditorSaveBatch scope = new EditorSaveBatch();
+                try {
+                    string blocked = GuardPath(scope, root, full, true);
+                    if (blocked != "") return blocked;
+                    if (!File.Exists(full)) return "{\"ok\":false,\"error\":\"文件不存在\"}";
+                    File.Delete(full);
+                } finally { scope.Close(); }
             }
-            if (lspClient != null) lspClient.DidClose(full);
+            if (BoundaryFile(full)) RefreshLspPath(root, Path.GetDirectoryName(full));
+            EnsureLspInstance().TargetFor(full).DidClose(full);
             JsonValue doc = JsonValue.NewObject();
             doc.PutBool("ok", true);
             doc.PutStr("path", reqPath);
@@ -1153,10 +1404,11 @@ public class WorkbenchRouter {
     // ChangeImpact's ordinary MemVfs disk fallback waits for the worker probe.
     // Give it only the bounded in-memory candidates, with no disk root to rescan.
     static string ChangeImpactJson(JsonValue request) {
+        EditorSaveBatch scope = new EditorSaveBatch();
         try {
             string root = GetActiveProjectRoot();
             if (root.Length == 0 || request.Str("expectedRoot", "") != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
-            string blocked = EditorDiskBlock(root);
+            string blocked = scope.Begin(root, false);
             if (blocked.Length > 0) return blocked;
             bool field = request.Bool("field", false);
             WorkspaceSources candidates = WorkspaceSources.Enumerate(null, root, "", "", true, field);
@@ -1168,7 +1420,8 @@ public class WorkbenchRouter {
                 string full = root + "/" + path;
                 string text = null;
                 lock (EditorSaveBatch.Gate) {
-                    blocked = EditorDiskBlock(root);
+                    if (root != GetActiveProjectRoot()) return SourceRetry();
+                    blocked = scope.Cover(full);
                     if (blocked.Length > 0) return blocked;
                     if (!Pal.FileSystem.IsReparsePoint(full) && File.Exists(full) && FileInfo.GetLength(full) <= 1048576) {
                         text = File.ReadAllText(full);
@@ -1179,6 +1432,7 @@ public class WorkbenchRouter {
                 remaining -= text.Length;
                 snapshot.WriteText(path, text);
             }
+            if (!scope.Unchanged()) return SourceRetry();
             JsonValue result = ChangeImpact.Scan(snapshot, request.Str("terms", ""), false, "", "", field);
             blocked = EditorDiskBlock(root);
             if (blocked.Length > 0) return blocked;
@@ -1188,6 +1442,7 @@ public class WorkbenchRouter {
             }
             return result.ToJson();
         } catch (Exception ex) { return SourceRetry(); }
+        finally { scope.Close(); }
     }
 
     public static string SearchProjectTextJson(string payload) {
@@ -1218,13 +1473,15 @@ public class WorkbenchRouter {
 
         string root = GetActiveProjectRoot();
         if (req.Str("expectedRoot", root) != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
-        string blocked = EditorDiskBlock(root);
-        if (blocked.Length > 0) return blocked;
         string needle = caseSensitive ? query : query.ToLower();
         bool truncated = false;
-        SearchDirRecursive(root, root, "", needle, caseSensitive, maxHits, hits, ref truncated, 0);
-        blocked = EditorDiskBlock(root);
-        if (blocked.Length > 0) return blocked;
+        EditorSaveBatch scope = new EditorSaveBatch();
+        try {
+            string blocked = scope.Begin(root, false);
+            if (blocked != "") return blocked;
+            SearchDirRecursive(scope, root, "", needle, caseSensitive, maxHits, hits, ref truncated, 0);
+            if (!scope.Unchanged() || root != GetActiveProjectRoot()) return SourceRetry();
+        } finally { scope.Close(); }
 
         JsonValue doc = JsonValue.NewObject();
         doc.PutBool("ok", true);
@@ -1235,7 +1492,7 @@ public class WorkbenchRouter {
         return doc.ToJson();
     }
 
-    static void SearchDirRecursive(string root, string project, string relDir, string needle, bool caseSensitive, int maxHits, JsonValue hits, ref bool truncated, int depth) {
+    static void SearchDirRecursive(EditorSaveBatch scope, string root, string relDir, string needle, bool caseSensitive, int maxHits, JsonValue hits, ref bool truncated, int depth) {
         if (depth > 8 || hits.Count() >= maxHits) {
             if (hits.Count() >= maxHits) truncated = true;
             return;
@@ -1243,8 +1500,8 @@ public class WorkbenchRouter {
         string fullDir = relDir.Length > 0 ? (root + "/" + relDir) : root;
         if (!Directory.ExistsOnDisk(fullDir) || Pal.FileSystem.IsReparsePoint(fullDir)) return;
 
+        if (depth > 0 && scope.Cover(fullDir, true) != "") throw new IOException("工程文件正在变化");
         List<string> files = Directory.GetFileNames(fullDir);
-        if (depth > 0 && ProjectManager.Manifest(files).Length > 0) project = fullDir;
         List<string> dirs = Directory.GetDirectories(fullDir);
         if (dirs != null) {
             dirs.Sort();
@@ -1252,7 +1509,7 @@ public class WorkbenchRouter {
                 string dn = dirs[i];
                 if (ShouldIgnoreDir(dn)) continue;
                 string subRel = relDir.Length > 0 ? (relDir + "/" + dn) : dn;
-                SearchDirRecursive(root, project, subRel, needle, caseSensitive, maxHits, hits, ref truncated, depth + 1);
+                SearchDirRecursive(scope, root, subRel, needle, caseSensitive, maxHits, hits, ref truncated, depth + 1);
                 if (hits.Count() >= maxHits) { truncated = true; return; }
             }
         }
@@ -1267,8 +1524,7 @@ public class WorkbenchRouter {
                 string fRel = relDir.Length > 0 ? (relDir + "/" + fn) : fn;
                 string text = null;
                 lock (EditorSaveBatch.Gate) {
-                    if (EditorDiskBlock(root).Length > 0 || (project != root && SourceBlock(project).Length > 0))
-                        throw new IOException("工程文件正在变化");
+                    RequireActiveRoot(root);
                     if (!Pal.FileSystem.IsReparsePoint(fullFile) && FileInfo.GetLength(fullFile) <= 400003)
                         text = File.ReadAllText(fullFile);
                 }
@@ -1343,103 +1599,113 @@ public class WorkbenchRouter {
         return res.ToJson();
     }
 
+    internal static string OutsideProject() {
+        return "{\"ok\":false,\"outsideProject\":true,\"error\":\"请先切换到文件所属工程\"}";
+    }
+
+    // Resolve once before dispatch. Retiring a workspace also retires its
+    // single-file client, so an old request can never follow a replacement.
+    static string RouteDocument(string root, string full, JsonValue req, ref LspClient client, ref int seq) {
+        LspClient service = EnsureLspInstance();
+        if (req.Has("lspSession") && !service.CurrentSession(req.Int("lspSession", -1))) return LspClient.StaleTarget();
+        if (!service.IsWarmed()) return MakeWarmingJson();
+        if (service.GetWorkspaceRoot() != root) return SourceRetry();
+        client = service.TargetFor(full);
+        return client.CheckRequest(full, req, ref seq);
+    }
+
     static string HandleLspStart(string payload) {
         JsonValue req = ParseJsonObj(payload);
+        string root = GetActiveProjectRoot();
         string reqRoot = req.Str("rootPath", "");
-        if (reqRoot.Length == 0) reqRoot = GetActiveProjectRoot();
-        string warmFile = req.Str("warmFile", "");
-        if (warmFile.Length > 0) warmFile = ResolveSafeProjectFile(warmFile);
-
-        LspClient lsp = EnsureLspInstance();
-        if (LspClient.NormalizePath(reqRoot).ToLower() != GetActiveProjectRoot().ToLower()) return lsp.GetStatusJson();
-        lsp.StartAsync(reqRoot, warmFile, req.Get("packages"));
-        return lsp.GetStatusJson();
+        if (reqRoot != "" && LspClient.NormalizePath(reqRoot).ToLower() != root.ToLower()) return EnsureLspInstance().GetStatusJson();
+        string warmFile = ResolveProjectFileAt(root, req.Str("warmFile", ""));
+        LspClient lsp = StartLanguageService(root, warmFile, req.Get("packages"));
+        return lsp != null ? lsp.GetStatusJson() : SourceRetry();
     }
 
     static string HandleLspOpen(string payload) {
         JsonValue req = ParseJsonObj(payload);
         string reqPath = req.Str("path", "");
-        string full = ResolveSafeProjectFile(reqPath);
+        string root = GetActiveProjectRoot();
+        string full = ResolveProjectFileAt(root, reqPath);
         if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
 
-        LspClient lsp = EnsureLspInstance();
-        string root = GetActiveProjectRoot();
-        if (!lsp.IsReady() && !lsp.IsWarming()) {
-            lsp.StartAsync(root, full);
-            return MakeWarmingJson();
-        }
-        if (!lsp.IsWarmed()) {
-            return MakeWarmingJson();
-        }
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        // A delayed activation must not start a replacement for an unrelated
+        // generation, even if its current process has just exited.
+        if ((req.Has("lspSession") || req.Has("targetSeq") || req.Has("openVersion")) &&
+            (!req.Has("targetSeq") || !EnsureLspInstance().CurrentSession(req.Int("lspSession", -1)))) return LspClient.StaleTarget();
+        LspClient service = StartLanguageService(root, full);
+        if (service == null) return SourceRetry();
+        if (req.Has("lspSession") && !service.CurrentSession(req.Int("lspSession", -1))) return LspClient.StaleTarget();
+        if (!service.IsWarmed()) return MakeWarmingJson();
+        LspClient lsp = service.TargetFor(full);
 
         string text = req.Has("content") ? req.Str("content", "") : "";
         if (!req.Has("content")) {
-            lock (EditorSaveBatch.Gate) {
-                string blocked = EditorDiskBlock(root);
-                if (blocked.Length > 0) return blocked;
-                if (File.Exists(full)) text = File.ReadAllText(full);
-            }
+            string blocked = EditorSaveBatch.ReadText(root, full, ref text);
+            if (blocked != "") return blocked;
         }
-        int version = lsp.OpenVersion(full, text != null ? text : "");
+        if (root != GetActiveProjectRoot()) return SourceRetry();
+        int version = 0;
+        int seq = 0;
+        string error = lsp.OpenRequest(full, text != null ? text : "", req, ref seq, ref version);
+        if (error != "") return error;
         JsonValue doc = JsonValue.NewObject();
-        doc.PutBool("ok", version > 0);
+        lsp.Stamp(doc, seq);
+        doc.PutBool("ok", true);
         doc.PutStr("path", reqPath);
         doc.PutStr("fullPath", full);
         doc.Put("diagnostics", lsp.GetDiagnostics(full));
+        error = lsp.CheckReply(full, seq, version);
+        if (error != "") return error;
         doc.PutInt("version", version);
+        doc.PutInt("openVersion", version);
         return doc.ToJson();
     }
 
     static string HandleLspChange(string payload) {
         JsonValue req = ParseJsonObj(payload);
         string reqPath = req.Str("path", "");
-        string full = ResolveSafeProjectFile(reqPath);
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        string full = ResolveProjectFileAt(root, reqPath);
         if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
 
-        LspClient lsp = EnsureLspInstance();
-        if (!lsp.IsWarmed()) return MakeWarmingJson();
-        string text = req.Str("content", "");
-        JsonValue editRange = req.Get("range");
-        int version = lsp.ChangeVersion(full, text, editRange, req.Int("baseVersion", 0));
+        LspClient lsp = null;
+        int seq = 0;
+        string blocked = RouteDocument(root, full, req, ref lsp, ref seq);
+        if (blocked != "") return blocked;
+        int version = lsp.ChangeVersion(full, req, seq);
+        blocked = lsp.CheckReply(full, seq, version);
+        if (blocked != "") return blocked;
+        if (version <= 0) return LspClient.StaleDocument();
         JsonValue doc = JsonValue.NewObject();
-        doc.PutBool("ok", version > 0);
+        lsp.Stamp(doc, seq);
+        doc.PutBool("ok", true);
         doc.PutInt("version", version);
         return doc.ToJson();
     }
 
     internal static string AgentActiveReply() {
-        return "{\"ok\":false,\"agentActive\":true,\"error\":\"Agent 正在临时验证工程文件，请稍后重试\"}";
+        return "{\"ok\":false,\"agentActive\":true,\"error\":\"工程文件暂时被占用，请稍后重试\"}";
     }
 
-    static void RequireEditorWrite(string root) {
-        string blocked = EditorDiskBlock(root);
-        if (blocked.Length > 0) throw new IOException(ParseJsonObj(blocked).Str("error", "无法写入工程"));
-    }
-
-    // Handle owns Gate. An interrupted Agent plan protects its targets, including
-    // deleted paths. Other files can still be opened to review the interruption.
-    static bool PendingFileAllowed(string root, string full, bool allowEditorJournal) {
-        if (EditorSaveBatch.AgentActive(root) || !EditorSaveBatch.Pending(root)) return false;
-        JsonValue inspect = JsonValue.NewObject();
-        inspect.PutStr("op", "inspect");
-        inspect.PutStr("expectedRoot", root);
-        JsonValue plan = ParseJsonObj(EditorSaveBatch.Handle(inspect));
-        if (!plan.Bool("ok", false) || !plan.Bool("pending", false) || full.Length == 0) return false;
-        if (allowEditorJournal && plan.Str("kind", "") == "editor") return true;
-        JsonValue items = plan.Get("items");
-        if (items == null || !items.IsArray() || items.Count() == 0) return false;
-        string path = LspClient.NormalizePath(Path.GetFullPath(full)).ToLower();
-        for (int i = 0; i < items.Count(); i++) {
-            string target = root + "/" + items.At(i).Str("path", "");
-            if (path == LspClient.NormalizePath(Path.GetFullPath(target)).ToLower()) return false;
-        }
-        return true;
+    static void RequireActiveRoot(string root) {
+        if (root != GetActiveProjectRoot()) throw new IOException("工程已切换");
     }
 
     // A live probe must never look like a missing file or an overwrite conflict.
     internal static string SourceBlock(string root, bool allowed = false) {
-        if (EditorSaveBatch.AgentActive(root)) return AgentActiveReply();
-        if (allowed || !EditorSaveBatch.Pending(root)) return "";
+        int state = EditorSaveBatch.Status(root, allowed);
+        if (state == EditorSaveBatch.Idle) return "";
+        if (state == EditorSaveBatch.Occupied) return AgentActiveReply();
+        if (state == EditorSaveBatch.Recorded) return PendingSaveReply();
+        return SourceRetry();
+    }
+
+    internal static string PendingSaveReply() {
         return "{\"ok\":false,\"pendingSave\":true,\"error\":\"工程有未完成的保存，请按 Ctrl+Q 查找“处理未完成的保存”\"}";
     }
 
@@ -1448,30 +1714,39 @@ public class WorkbenchRouter {
         return SourceBlock(root, allowed);
     }
 
-    static string HandleSaveBatch(string payload) {
+    internal static string HandleSaveBatch(string payload) {
         JsonValue req = ParseJsonObj(payload);
         string expected = req.Str("expectedRoot", "");
         if (expected != GetActiveProjectRoot()) return "{\"ok\":false,\"error\":\"工程已切换\"}";
-        if (EditorSaveBatch.AgentActive(expected)) return AgentActiveReply();
         string op = req.Str("op", "");
+        string blocked = SourceBlock(expected, op != "save");
+        if (blocked != "") return blocked;
         if (op == "restore" && IsWorkspaceBusy()) return "{\"ok\":false,\"error\":\"请先停止任务或调试，再还原文件\"}";
-        if (op == "save") {
-            string blocked = SourceBlock(expected);
-            if (blocked.Length > 0) return blocked;
-        }
         string result = EditorSaveBatch.Handle(req);
-        if (op == "inspect" && EditorSaveBatch.AgentActive(expected)) return AgentActiveReply();
-        if (op != "save" || !ParseJsonObj(result).Bool("ok", false)) return result;
+        if (op == "inspect") {
+            blocked = SourceBlock(expected, true);
+            if (blocked != "") return blocked;
+            return result;
+        }
+        if (!ParseJsonObj(result).Bool("ok", false)) return result;
+        if (op == "restore" || op == "keep") RefreshLspBoundaries(expected);
+        if (op != "save") return result;
         // The files are committed. A language-service failure cannot undo that fact.
         try {
-            LspClient lsp = lspClient;
             JsonValue files = req.Get("files");
-            string root = req.Str("expectedRoot", "");
-            if (lsp != null && lsp.IsWarmed() && req.Bool("editor", false)) {
+            string root = expected;
+            HashSet<string> affected = new HashSet<string>();
+            for (int i = 0; i < files.Count(); i++) {
+                string path = files.At(i).Str("path", "");
+                if (BoundaryFile(path)) affected.Add(Path.GetDirectoryName(ResolveProjectFileAt(root, path)));
+            }
+            if (affected.Count() > 0) RefreshLspBoundaries(root, affected);
+            LspClient lsp = EnsureLspInstance();
+            if (lsp.GetWorkspaceRoot() == root && lsp.IsWarmed() && req.Bool("editor", false)) {
                 for (int i = 0; i < files.Count() && GetActiveProjectRoot() == root; i++) {
                     JsonValue entry = files.At(i);
                     string full = ResolveProjectFileAt(root, entry.Str("path", ""));
-                    if (full.ToLower().EndsWith(".zan") && lsp.DocumentVersion(full) == entry.Int("baseVersion", -1)) lsp.DidSave(full);
+                    if (full.ToLower().EndsWith(".zan")) lsp.TargetFor(full).Saved(full, entry.Int("baseVersion", -1), entry, true);
                 }
             }
         } catch (Exception ex) { AppendLogLine("文件已保存，语言服务同步失败 " + ex.Message); }
@@ -1479,52 +1754,71 @@ public class WorkbenchRouter {
     }
 
     // Stage beside the target. Recheck the original snapshot immediately before replacement.
-    static string SaveEditorText(string root, string full, JsonValue req, string content, ref long newMtime, bool allowEditorJournal) {
+    static string SaveEditorText(string root, string full, JsonValue req, JsonValue doc, bool allowEditorJournal) {
         string expected = req.Str("expectedDigest", "");
         string time = req.Str("expectedMtime", "");
         bool force = req.Bool("force", false);
-        string temp = full + "." + WebSecurity.GenerateToken() + ".tmp";
+        bool checkTime = expected.Length == 0 && !req.Has("expectedRaw") && time.Length > 0;
+        string path = req.Str("path", "");
+        string temp = "";
+        EditorFileSnapshot saved = null;
+        bool staging = false;
+        EditorSaveBatch scope = new EditorSaveBatch();
         try {
-            bool allowed = PendingFileAllowed(root, full, allowEditorJournal);
             lock (EditorSaveBatch.Gate) {
-                string blocked = EditorDiskBlock(root, allowed);
+                RequireActiveRoot(root);
+                string blocked = scope.OpenFile(root, full, true, allowEditorJournal);
                 if (blocked.Length > 0) return blocked;
-                if (expected.Length == 0 || expected == "missing") {
-                    string parent = Path.GetDirectoryName(full);
-                    if (parent != null && parent.Length > 0 && !Directory.ExistsOnDisk(parent)) Directory.CreateDirectory(parent);
+            }
+            // Ownership spans the off-Gate read and staging. Validate even a
+            // legacy unconditional write before it can replace binary data.
+            JsonValue content = req.Get("content");
+            if (content == null || !content.IsString()) throw new IOException("缺少文件内容 " + path);
+            temp = EditorSaveBatch.SingleStage(full);
+            EditorFileSnapshot disk = scope.ReadProjectFile(full);
+            string actual = disk.Digest();
+            RequireActiveRoot(root);
+            if ((expected.Length > 0 && actual != expected) || !disk.MatchesRaw(req))
+                return disk.Conflict(path, full);
+            string before = disk.rawDigest;
+            bool bom = disk.bom;
+            disk = null;
+            saved = EditorFileSnapshot.Encode(content.AsString(""), bom);
+            if (before == "missing") {
+                lock (EditorSaveBatch.Gate) {
+                    RequireActiveRoot(root);
+                    string blocked = scope.Cover(full);
+                    if (blocked != "") return blocked;
+                    EditorSaveBatch.EnsureSaveDirectory(Path.GetDirectoryName(full));
                 }
             }
-            File.WriteAllText(temp, content);
-            if (!File.Exists(temp) || File.ReadAllText(temp) != content) throw new IOException("写入未完成");
-            if (allowed) allowed = PendingFileAllowed(root, full, allowEditorJournal);
+            EditorSaveBatch.WriteNew(temp, saved.bytes);
+            staging = true;
+            if (!EditorSaveBatch.MatchesStage(temp, saved, true)) throw new IOException("写入未完成");
             lock (EditorSaveBatch.Gate) {
-                string blocked = EditorDiskBlock(root, allowed);
-                if (blocked.Length > 0) return blocked;
-                bool exists = File.Exists(full);
-                long mtime = exists ? FileInfo.GetLastWriteTime(full) : 0;
-                string actual = exists && (expected.Length > 0 || time.Length > 0) ? Hex.Encode(Sha256.Hash(File.ReadAllText(full))) : "missing";
-                if ((expected.Length > 0 && actual != expected) ||
-                    (expected.Length == 0 && time.Length > 0 && (force || time != "" + mtime))) {
-                    JsonValue conflict = JsonValue.NewObject();
-                    conflict.PutBool("ok", false);
-                    conflict.PutBool("conflict", true);
-                    conflict.PutBool("missing", !exists);
-                    conflict.PutStr("diskMtime", "" + mtime);
-                    conflict.PutStr("diskDigest", actual);
-                    conflict.PutStr("error", exists ? "文件已被外部修改" : "文件已被外部删除");
-                    return conflict.ToJson();
-                }
+                if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+                string blocked = scope.Cover(full);
+                if (blocked != "") return blocked;
+                if (!EditorSaveBatch.MatchesStage(temp, saved, false)) throw new IOException("暂存文件已变化");
+                EditorFileSnapshot current = scope.ReadProjectFile(full);
+                bool exists = current.rawDigest != "missing";
+                if (current.rawDigest != before ||
+                    (checkTime && (force || time != (exists ? "" + FileInfo.GetLastWriteTime(full) : "0"))))
+                    return current.Conflict(path, full);
                 if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
                 File.Move(temp, full, exists);
-                newMtime = FileInfo.GetLastWriteTime(full);
+                staging = false;
+                doc.PutStr("mtime", "" + FileInfo.GetLastWriteTime(full));
+                saved.PutVersion(doc);
             }
             return "";
         } finally {
-            if (File.Exists(temp)) File.Delete(temp);
+            try { if (staging && EditorSaveBatch.MatchesStage(temp, saved, true)) File.Delete(temp); }
+            finally { lock (EditorSaveBatch.Gate) { scope.Close(); } }
         }
     }
 
-    static string HandleLspSave(string payload) {
+    internal static string HandleLspSave(string payload) {
         JsonValue req = ParseJsonObj(payload);
         string root = GetActiveProjectRoot();
         string expectedRoot = req.Str("expectedRoot", "");
@@ -1533,10 +1827,10 @@ public class WorkbenchRouter {
         string full = ResolveProjectFileAt(root, reqPath);
         if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
 
-        long newMtime = 0;
+        JsonValue doc = JsonValue.NewObject();
         if (req.Has("content")) {
             try {
-                string error = SaveEditorText(root, full, req, req.Str("content", ""), ref newMtime, false);
+                string error = SaveEditorText(root, full, req, doc, false);
                 if (error.Length > 0) return error;
             } catch (Exception ex) {
                 JsonValue err = JsonValue.NewObject();
@@ -1546,35 +1840,44 @@ public class WorkbenchRouter {
             }
         } else {
             lock (EditorSaveBatch.Gate) {
-                string blocked = EditorDiskBlock(root);
-                if (blocked.Length > 0) return blocked;
-                newMtime = File.Exists(full) ? FileInfo.GetLastWriteTime(full) : 0;
+                EditorSaveBatch scope = new EditorSaveBatch();
+                try {
+                    string blocked = GuardPath(scope, root, full, false);
+                    if (blocked.Length > 0) return blocked;
+                    EditorFileSnapshot disk = scope.ReadProjectFile(full);
+                    disk.PutVersion(doc);
+                    doc.PutStr("mtime", disk.rawDigest == "missing" ? "0" : "" + FileInfo.GetLastWriteTime(full));
+                    if (!scope.Unchanged()) return SourceRetry();
+                } catch (Exception ex) { return SourceRetry(); }
+                finally { scope.Close(); }
             }
         }
 
-        LspClient lsp = EnsureLspInstance();
-        if (lsp.IsWarmed() && full.ToLower().EndsWith(".zan")) {
-            int baseVersion = req.Int("baseVersion", 0);
-            if (req.Has("content") && (baseVersion == 0 || baseVersion != lsp.DocumentVersion(full))) {
-                lsp.DidChange(full, req.Str("content", ""));
+        try {
+            if (BoundaryFile(full)) RefreshLspPath(root, Path.GetDirectoryName(full));
+            LspClient lsp = EnsureLspInstance();
+            if (lsp.GetWorkspaceRoot() == root && full.ToLower().EndsWith(".zan")) {
+                lsp.TargetFor(full).Saved(full, req.Int("baseVersion", 0), req, false);
             }
-            lsp.DidSave(full);
-        }
-        JsonValue doc = JsonValue.NewObject();
+        } catch (Exception ex) { AppendLogLine("文件已保存，语言服务同步失败 " + ex.Message); }
         doc.PutBool("ok", true);
         doc.PutStr("path", reqPath);
         doc.PutStr("fullPath", full);
-        doc.PutStr("mtime", "" + newMtime);
-        if (req.Has("content")) doc.PutStr("digest", Hex.Encode(Sha256.Hash(req.Str("content", ""))));
         return doc.ToJson();
     }
 
     static string HandleLspClose(string payload) {
         JsonValue req = ParseJsonObj(payload);
         string reqPath = req.Str("path", "");
-        string full = ResolveSafeProjectFile(reqPath);
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        string full = ResolveProjectFileAt(root, reqPath);
         if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
-        bool sent = EnsureLspInstance().DidClose(full);
+        LspClient lsp = EnsureLspInstance();
+        if (lsp.GetWorkspaceRoot() != root) return SourceRetry();
+        bool sent = false;
+        string error = lsp.TargetFor(full).CloseRequest(full, req, ref sent);
+        if (error != "") return error;
         JsonValue doc = JsonValue.NewObject();
         doc.PutBool("ok", true);
         doc.PutBool("sent", sent);
@@ -1583,23 +1886,37 @@ public class WorkbenchRouter {
 
     // Every position-based query is bound to the version the editor sent.
     // Check again after the stdio round trip, without blocking edits on analysis.
-    static string QueryDocument(string payload, LspDocumentQuery query) {
+    internal static string QueryDocument(string payload, LspDocumentQuery query, LspHttpQuery pending = null) {
         JsonValue req = ParseJsonObj(payload);
-        string full = ResolveSafeProjectFile(req.Str("path", ""));
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        string full = ResolveProjectFileAt(root, req.Str("path", ""));
         if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
-        LspClient lsp = EnsureLspInstance();
-        if (!lsp.IsWarmed()) return MakeWarmingJson();
+        LspClient lsp = null;
+        int seq = 0;
+        string blocked = RouteDocument(root, full, req, ref lsp, ref seq);
+        if (blocked != "") return blocked;
+        int revision = lsp.BoundaryRevision();
         int version = req.Int("documentVersion", 0);
-        string stale = "{\"ok\":false,\"staleDocument\":true}";
+        string stale = LspClient.StaleDocument();
         if (version > 0) {
             if (lsp.DocumentVersion(full) != version) return stale;
         } else if (req.Has("content")) {
             // Legacy clients can still submit a full document with a query.
-            if (!lsp.DidChange(full, req.Str("content", ""))) return stale;
+            version = lsp.ChangeVersion(full, req, seq, true, pending);
+            if (version <= 0) {
+                blocked = lsp.CheckRequest(full, req, ref seq);
+                return blocked != "" ? blocked : stale;
+            }
+        } else {
+            version = lsp.DocumentVersion(full);
         }
-        string answer = query(lsp, full, req);
-        if (version > 0 && (!lsp.IsWarmed() || lsp.DocumentVersion(full) != version)) return stale;
-        return answer;
+        if (!lsp.BeginQuery(full, seq)) return LspClient.StaleTarget();
+        try {
+            string answer = query(lsp, full, req);
+            blocked = lsp.CheckReply(full, seq, version, revision);
+            return blocked != "" ? blocked : answer;
+        } finally { lsp.EndQuery(); }
     }
 
     static string HandleLspComplete(LspClient lsp, string full, JsonValue req) {
@@ -1651,15 +1968,16 @@ public class WorkbenchRouter {
         JsonValue resp = lsp.Definition(full, req.Int("line", 0), req.Int("character", 0));
         if (resp == null) return "{\"ok\":false,\"error\":\"definition 请求超时\"}";
 
+        Dictionary<string, int> batch = new Dictionary<string, int>();
         JsonValue locations = JsonValue.NewArray();
         JsonValue result = resp.Get("result");
         if (result != null) {
             if (result.IsArray()) {
                 for (int i = 0; i < result.Count(); i++) {
-                    AppendNormalizedLocation(locations, result.At(i));
+                    if (!AppendNormalizedLocation(lsp, batch, locations, result.At(i))) return SourceRetry();
                 }
             } else if (result.IsObject()) {
-                AppendNormalizedLocation(locations, result);
+                if (!AppendNormalizedLocation(lsp, batch, locations, result)) return SourceRetry();
             }
         }
 
@@ -1673,11 +1991,12 @@ public class WorkbenchRouter {
         JsonValue resp = lsp.References(full, req.Int("line", 0), req.Int("character", 0), req.Bool("includeDeclaration", true));
         if (resp == null) return "{\"ok\":false,\"error\":\"references 请求超时\"}";
 
+        Dictionary<string, int> batch = new Dictionary<string, int>();
         JsonValue locations = JsonValue.NewArray();
         JsonValue result = resp.Get("result");
         if (result != null && result.IsArray()) {
             for (int i = 0; i < result.Count(); i++) {
-                AppendNormalizedLocation(locations, result.At(i));
+                if (!AppendNormalizedLocation(lsp, batch, locations, result.At(i))) return SourceRetry();
             }
         }
 
@@ -1687,11 +2006,13 @@ public class WorkbenchRouter {
         return outObj.ToJson();
     }
 
-    static void AppendNormalizedLocation(JsonValue outArr, JsonValue loc) {
-        if (loc == null || !loc.IsObject()) return;
+    static bool AppendNormalizedLocation(LspClient lsp, Dictionary<string, int> batch, JsonValue outArr, JsonValue loc) {
+        if (loc == null || !loc.IsObject()) return true;
         string uri = loc.Str("uri", "");
         if (uri.Length == 0) uri = loc.Str("targetUri", "");
-        string fPath = LspClient.UriToPath(uri);
+        string fPath = lsp.LocationPath(uri);
+        int state = lsp.LocationState(fPath, batch, true);
+        if (state != LspClient.Local) return state == LspClient.Foreign;
         JsonValue range = loc.Get("range");
         if (range == null) range = loc.Get("targetSelectionRange");
         if (range == null) range = loc.Get("targetRange");
@@ -1701,6 +2022,7 @@ public class WorkbenchRouter {
         item.PutStr("path", ToRelativeProjectPath(fPath));
         item.Put("range", range != null ? range : JsonValue.NewObject());
         outArr.Append(item);
+        return true;
     }
 
     static string HandleLspSymbols(LspClient lsp, string full, JsonValue req) {
@@ -1710,6 +2032,19 @@ public class WorkbenchRouter {
         JsonValue result = resp.Get("result");
         JsonValue outObj = JsonValue.NewObject();
         outObj.PutBool("ok", true);
+        Dictionary<string, int> batch = new Dictionary<string, int>();
+        // SymbolInformation carries a location, DocumentSymbol has only local ranges.
+        if (result != null && result.IsArray()) {
+            for (int i = result.Count() - 1; i >= 0; i--) {
+                JsonValue loc = result.At(i).Get("location");
+                if (loc == null) continue;
+                string path = lsp.LocationPath(loc.Str("uri", ""));
+                int state = lsp.LocationState(path, batch, false);
+                if (state == LspClient.Unknown) return SourceRetry();
+                if (state == LspClient.Foreign) result.RemoveAt(i);
+                else loc.Set("uri", JsonValue.NewStr(LspClient.PathToUri(path)));
+            }
+        }
         outObj.Put("symbols", (result != null && result.IsArray()) ? result : JsonValue.NewArray());
         return outObj.ToJson();
     }
@@ -1725,17 +2060,25 @@ public class WorkbenchRouter {
         return outObj.ToJson();
     }
 
-    static JsonValue NormalizeWorkspaceChanges(JsonValue changesObj) {
+    // Never expose a partial rename or fix. The client advertises only changes,
+    // without versioned documentChanges or file-system operations.
+    static JsonValue NormalizeWorkspaceChanges(LspClient lsp, JsonValue edit, Dictionary<string, int> batch, ref bool retry) {
         JsonValue outArr = JsonValue.NewArray();
-        if (changesObj == null || !changesObj.IsObject() || changesObj.keys == null) return outArr;
-        List<string> keys = changesObj.keys;
-        for (int i = 0; i < keys.Count; i++) {
-            string uri = keys[i];
-            JsonValue arr = changesObj.Get(uri);
-            if (arr == null || !arr.IsArray()) continue;
-            string fPath = LspClient.UriToPath(uri);
+        if (edit == null || !edit.IsObject()) return outArr;
+        if (edit.Has("documentChanges")) return null;
+        JsonValue changesObj = edit.Get("changes");
+        if (changesObj == null) return outArr;
+        if (!changesObj.IsObject() || changesObj.keys == null) return null;
+        for (int i = 0; i < changesObj.Count(); i++) {
+            string uri = changesObj.KeyAt(i);
+            JsonValue arr = changesObj.ValAt(i);
+            string fPath = lsp.LocationPath(uri);
+            if (arr == null || !arr.IsArray()) return null;
+            int state = lsp.LocationState(fPath, batch, false);
+            if (state == LspClient.Unknown) retry = true;
+            if (state != LspClient.Local) return null;
             JsonValue item = JsonValue.NewObject();
-            item.PutStr("uri", uri);
+            item.PutStr("uri", LspClient.PathToUri(fPath));
             item.PutStr("fullPath", fPath);
             item.PutStr("path", ToRelativeProjectPath(fPath));
             item.Put("edits", arr);
@@ -1769,8 +2112,25 @@ public class WorkbenchRouter {
             req.Int("endCharacter", 0)
         );
         if (resp == null) return "{\"ok\":false,\"error\":\"inlayHint 请求超时\"}";
+        Dictionary<string, int> batch = new Dictionary<string, int>();
 
         JsonValue result = resp.Get("result");
+        if (result != null && result.IsArray()) {
+            for (int i = 0; i < result.Count(); i++) {
+                JsonValue label = result.At(i).Get("label");
+                if (label == null || !label.IsArray()) continue;
+                for (int j = 0; j < label.Count(); j++) {
+                    JsonValue part = label.At(j);
+                    JsonValue loc = part.Get("location");
+                    if (loc == null) continue;
+                    string path = lsp.LocationPath(loc.Str("uri", ""));
+                    int state = lsp.LocationState(path, batch, true);
+                    if (state == LspClient.Unknown) return SourceRetry();
+                    if (state == LspClient.Foreign) part.Remove("location");
+                    else loc.Set("uri", JsonValue.NewStr(LspClient.PathToUri(path)));
+                }
+            }
+        }
         JsonValue outObj = JsonValue.NewObject();
         outObj.PutBool("ok", true);
         outObj.Put("hints", (result != null && result.IsArray()) ? result : JsonValue.NewArray());
@@ -1801,10 +2161,14 @@ public class WorkbenchRouter {
         }
 
         JsonValue result = resp.Get("result");
-        JsonValue changes = (result != null && result.IsObject()) ? result.Get("changes") : null;
+        bool retry = false;
+        Dictionary<string, int> batch = new Dictionary<string, int>();
+        JsonValue changes = NormalizeWorkspaceChanges(lsp, result, batch, ref retry);
+        if (retry) return SourceRetry();
+        if (changes == null) return OutsideProject();
         JsonValue outObj = JsonValue.NewObject();
         outObj.PutBool("ok", true);
-        outObj.Put("files", NormalizeWorkspaceChanges(changes));
+        outObj.Put("files", changes);
         return outObj.ToJson();
     }
 
@@ -1825,6 +2189,8 @@ public class WorkbenchRouter {
 
         JsonValue result = resp.Get("result");
         JsonValue actionsOut = JsonValue.NewArray();
+        Dictionary<string, int> batch = new Dictionary<string, int>();
+        bool retry = false;
         if (result != null && result.IsArray()) {
             for (int i = 0; i < result.Count(); i++) {
                 JsonValue act = result.At(i);
@@ -1833,9 +2199,10 @@ public class WorkbenchRouter {
                 normAct.PutStr("title", act.Str("title", ""));
                 normAct.PutStr("kind", act.Str("kind", "quickfix"));
                 normAct.PutBool("isPreferred", act.Bool("isPreferred", false));
-                JsonValue editObj = act.Get("edit");
-                JsonValue changes = (editObj != null && editObj.IsObject()) ? editObj.Get("changes") : null;
-                normAct.Put("files", NormalizeWorkspaceChanges(changes));
+                JsonValue changes = NormalizeWorkspaceChanges(lsp, act.Get("edit"), batch, ref retry);
+                if (retry) return SourceRetry();
+                if (changes == null) continue;
+                normAct.Put("files", changes);
                 actionsOut.Append(normAct);
             }
         }
@@ -1871,12 +2238,21 @@ public class WorkbenchRouter {
     static string HandleLspDiagnostics(string payload) {
         JsonValue req = ParseJsonObj(payload);
         string reqPath = req.Str("path", "");
-        string full = ResolveSafeProjectFile(reqPath);
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        string full = ResolveProjectFileAt(root, reqPath);
         if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
-        LspClient lsp = EnsureLspInstance();
+        LspClient lsp = null;
+        int seq = 0;
+        string blocked = RouteDocument(root, full, req, ref lsp, ref seq);
+        if (blocked != "") return blocked;
+        int version = lsp.DocumentVersion(full);
+        if (req.Has("documentVersion") && req.Int("documentVersion", -1) != version) return LspClient.StaleDocument();
+        int revision = lsp.BoundaryRevision();
         JsonValue outObj = JsonValue.NewObject();
         outObj.PutBool("ok", true);
         outObj.PutStr("path", reqPath);
+        lsp.Stamp(outObj, seq);
         JsonValue snapshot = lsp.DiagnosticSnapshot(full);
         outObj.PutBool("pending", snapshot == null);
         if (snapshot != null) {
@@ -1884,7 +2260,8 @@ public class WorkbenchRouter {
             outObj.PutInt("sequence", snapshot.Int("sequence", 0));
             outObj.Put("diagnostics", snapshot.Get("diagnostics"));
         }
-        return outObj.ToJson();
+        blocked = lsp.CheckReply(full, seq, version, revision);
+        return blocked != "" ? blocked : outObj.ToJson();
     }
 
     // Logpoints run unattended. Accept only local names inside placeholders.
@@ -1928,11 +2305,13 @@ public class WorkbenchRouter {
     }
 
     internal static string HandleDapStart(string payload, bool grouped = false) {
-        if (EditorSaveBatch.Pending(GetActiveProjectRoot())) return EditorSaveBatch.PendingReply();
+        string root = GetActiveProjectRoot();
+        string blocked = EditorSaveBatch.LaunchBlock(root);
+        if (blocked != "") return blocked;
         if (Rechecking()) return TaskRecheck.BusyReply();
         if (!grouped && SolutionLaunch.Busy() && ParseJsonObj(payload).Int("restartStop", -1) < 0) return "{\"error\":\"请先停止联合启动\"}";
         JsonValue req = ParseJsonObj(payload);
-        string root = GetActiveProjectRoot();
+        if (root != GetActiveProjectRoot()) return SourceRetry();
         string entry = req.Str("entry", "");
         if (entry.Length > 0) entry = ResolveSafeProjectFile(entry);
         string progArgs = req.Str("args", "");
@@ -1997,7 +2376,8 @@ public class WorkbenchRouter {
         if (SolutionLaunch.Busy()) return "{\"ok\":false,\"error\":\"请先停止联合启动\"}";
         JsonValue req = ParseJsonObj(payload);
         string root = GetActiveProjectRoot();
-        if (EditorSaveBatch.Pending(root)) return EditorSaveBatch.PendingReply();
+        string blocked = EditorSaveBatch.LaunchBlock(root);
+        if (blocked != "") return blocked;
         string expected = req.Str("expectedRoot", "");
         if (expected.Length > 0 && expected != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
         string entry = ResolveProjectFileAt(root, req.Str("entry", ""));
@@ -2068,15 +2448,18 @@ public class WorkbenchRouter {
         string selection = req.Str("selection", "");
         int cursorLine = req.Int("line", 1);
 
-        string fullPath = reqPath.Length > 0 ? ResolveSafeProjectFile(reqPath) : "";
+        string root = GetActiveProjectRoot();
+        string fullPath = reqPath.Length > 0 ? ResolveProjectFileAt(root, reqPath) : "";
         string content = req.Has("content") ? req.Str("content", "") : "";
-        if (content.Length == 0 && fullPath.Length > 0 && File.Exists(fullPath)) {
-            try { content = File.ReadAllText(fullPath); } catch (Exception ex) {}
+        if (content.Length == 0 && fullPath.Length > 0) {
+            string blocked = EditorSaveBatch.ReadText(root, fullPath, ref content);
+            if (blocked != "") return blocked;
         }
+        if (root != GetActiveProjectRoot()) return SourceRetry();
 
         JsonValue diags = JsonValue.NewArray();
         if (fullPath.Length > 0) {
-            diags = EnsureLspInstance().GetDiagnostics(fullPath);
+            diags = EnsureLspInstance().TargetFor(fullPath).GetDiagnostics(fullPath);
         }
 
         return EnsureAiInstance().StartAssist(

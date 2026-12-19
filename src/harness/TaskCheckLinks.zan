@@ -29,7 +29,12 @@ internal sealed class TaskCheckLinks {
         string body = text.Substring("// zan-check:".Length).Trim();
         int space = body.IndexOf(' ');
         string key = space < 0 ? body : body.Substring(0, space);
-        if (!key.StartsWith("T-") || TaskScheduler.ParseTaskId(key) != task) return;
+        if (!key.StartsWith("T-")) return;
+        int owner = TaskScheduler.ParseTaskId(key);
+        if (owner != task) {
+            if (owner > 0) otherLine = at + 1;
+            return;
+        }
         string rest = space < 0 ? "" : body.Substring(space + 1).Trim();
         space = rest.IndexOf(' ');
         if (space < 1 || space > 32) { Fail(at, "请在 zan-check 任务号后填写短名和单行需求原文。"); return; }
@@ -52,7 +57,14 @@ internal sealed class TaskCheckLinks {
     internal Dictionary<int, int> starts = new Dictionary<int, int>();
     internal Dictionary<int, int> ends = new Dictionary<int, int>();
     internal Dictionary<int, bool> guards = new Dictionary<int, bool>();
+    internal Dictionary<string, int> observed;
+    internal string priorEntry = "";
+    internal bool otherHeader = false;
+    private int otherLine = 0;
     internal void Condition(int at, string hash, bool leading, int start, int end, bool guard) {
+        // Observe unmarked conditions too. Do not instrument them or count them as hits.
+        if (observed != null && !observed.ContainsKey(hash) &&
+            (otherLine != at || priorEntry.Length > 0) && !Retained(at, hash)) observed.Add(hash, at);
         if (!names.ContainsKey(at)) return;
         if (!leading || conditions.ContainsKey(at)) { Fail(at, "请将 zan-check 对应的断言单独放在下一行。"); return; }
         conditions.Add(at, hash);
@@ -76,7 +88,18 @@ internal sealed class TaskCheckLinks {
         return result.ToString();
     }
 
-    internal void Compare(string prior, int fallback) {
+    // A second, still valid check may legitimately use exactly the same expression.
+    // Only exempt its own line and only if its entire previous binding survived.
+    private bool Retained(int at, string condition) {
+        if (priorEntry.Length == 0 || !names.ContainsKey(at)) return false;
+        string pair = Hex.Encode(Sha256.Hash(names[at])) + Hex.Encode(Sha256.Hash(requirements[at])) + condition;
+        for (int i = 0; i < priorEntry.Length; i += 192) {
+            if (priorEntry.Substring(i, 192) == pair) return true;
+        }
+        return false;
+    }
+
+    internal void Compare(string prior, int fallback, bool sharedOnly = false) {
         if (errorLine != 0) return;
         int unchanged = 0;
         int swapped = 0;
@@ -84,6 +107,9 @@ internal sealed class TaskCheckLinks {
         for (int i = 0; i < prior.Length; i += 192) {
             string key = prior.Substring(i, 64);
             if (!byName.ContainsKey(key)) {
+                // A full retry may follow a reviewed migration. Only a surviving
+                // name identifies the same check across two separate deliveries.
+                if (sharedOnly) continue;
                 Fail(fallback, "原有的 zan-check 已删除或改名，请恢复原短名并核对相应断言。迁移入口需重新完整验收。");
                 return;
             }
@@ -93,7 +119,9 @@ internal sealed class TaskCheckLinks {
         // Reordering named checks is harmless. Swapping just the conditions can
         // hide a stale assertion even if a third check changed in the same file.
         for (int i = 0; i < prior.Length; i += 192) {
-            int at = byName[prior.Substring(i, 64)];
+            string key = prior.Substring(i, 64);
+            if (!byName.ContainsKey(key)) continue;
+            int at = byName[key];
             if (Hex.Encode(Sha256.Hash(requirements[at])) == prior.Substring(i + 64, 64)) continue;
             if (conditions[at] == old[at]) unchanged = at;
             else foreach (int other in old.Keys) {

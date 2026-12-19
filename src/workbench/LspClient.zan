@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 using System.Collections.Generic;
 using System.Threading;
 using Zan.Json;
@@ -7,6 +8,7 @@ using Zan.Json;
 public delegate void LspDiagnosticsCallback(string filePath, JsonValue snapshot);
 public delegate void LspStatusCallback(string statusJson);
 
+[ThreadSafe]
 public class LspClient {
     RpcStdioTransport rpc;
     string workspaceRoot;
@@ -15,49 +17,72 @@ public class LspClient {
     JsonValue semanticTokenTypes;
     bool warming;
     bool warmed;
-    string pendingWarmFile;
+    bool awaitingSource;
+    bool retired;
+    // A workspace owns at most two transports. Without an owned src/ the
+    // original transport itself is the reusable single-document slot.
+    static int nextSession;
+    int session;
+    bool single;
+    bool auxiliary;
+    LspClient singleClient;
+    string singleFile = "";
+    string singleUri = "";
+    int activeReads;
+    int targetSeq;
+    int closedThrough;
+    bool tagged;
+    int launchSeq;
+    int boundaryRevision;
+    internal const int Unknown = 0;
+    internal const int Local = 1;
+    internal const int Foreign = 2;
+    Dictionary<string, int> ownership = new Dictionary<string, int>();
+    // Last observed direct boundaries are evidence for invalidation only.
+    // They never grant access to an unchecked file.
+    Dictionary<string, bool> boundaries = new Dictionary<string, bool>();
+    bool listed;
+    int probeEpoch;
+    HashSet<string> suspended = new HashSet<string>();
+    List<string> searchRoots = new List<string>();
     List<string> packageNames = new List<string>();
     string lastError;
     Dictionary<string, int> docVersions;
+    // Versions increase across all opens. A close acknowledged before an
+    // in-flight change still belongs to this open, never to a later reopen.
+    Dictionary<string, int> openedVersions = new Dictionary<string, int>();
+    HashSet<string> scopedPaths = new HashSet<string>();
     Dictionary<string, JsonValue> latestDiagnostics;
     // Do not reuse a version when a tab is closed and reopened during analysis.
-    int nextDocumentVersion;
-    int diagnosticSequence;
-    object docLock;
+    static int nextDocumentVersion;
+    static long nextClose;
+    long lastClose;
+    static int diagnosticSequence;
+    static object docLock = new object();
     object updateLock = new object();
-    object lifecycleLock;
+    // Process creation and teardown are serialized across workspace generations.
+    // Pending work is detached under docLock, never stopped under that lock.
+    static object lifecycleLock = new object();
+    static List<LspClient> retiring = new List<LspClient>();
 
     public LspDiagnosticsCallback OnDiagnostics;
     public LspStatusCallback OnStatusChanged;
-    static LspClient activeInstance;
 
     public LspClient() {
-        activeInstance = this;
         this.rpc = new RpcStdioTransport();
         this.workspaceRoot = "";
         this.initialized = false;
         this.warming = false;
         this.warmed = false;
-        this.pendingWarmFile = "";
         this.lastError = "";
         this.docVersions = new Dictionary<string, int>();
         this.latestDiagnostics = new Dictionary<string, JsonValue>();
-        this.docLock = new object();
-        this.lifecycleLock = new object();
 
-        this.rpc.OnMessage = DispatchActiveMessage;
-    }
-
-    static void DispatchActiveMessage(JsonValue msg) {
-        if (activeInstance != null) activeInstance.HandleServerMessage(msg);
-    }
-
-    static void WarmWorkerProc() {
-        if (activeInstance != null) activeInstance.RunWarmWorker();
+        this.rpc.OnMessage = (JsonValue msg) => { HandleServerMessage(msg); };
     }
 
     public bool IsReady() {
-        return this.initialized && this.rpc.IsRunning();
+        return !this.retired && this.initialized && this.rpc.IsRunning();
     }
 
     public bool IsWarming() {
@@ -65,15 +90,299 @@ public class LspClient {
     }
 
     public bool IsWarmed() {
-        return this.warmed;
+        return !this.retired && this.warmed;
     }
 
     public string GetWorkspaceRoot() {
         return this.workspaceRoot;
     }
 
+    internal static string Key(string path) {
+        #if WINDOWS
+        return path.ToLower();
+        #else
+        return path;
+        #endif
+    }
+
+    static bool Under(string root, string path) {
+        return root.Length > 0 && Key(path).StartsWith(Key(root.EndsWith("/") ? root : root + "/"));
+    }
+
+    // One result or refresh can inspect many siblings. Only reuse directory
+    // enumeration, never a file's validation, read watch or reparse checks.
+    int ProbeLocked(string full, bool folder, Dictionary<string, int> batch, bool requireDirectory = false) {
+        string root = this.workspaceRoot;
+        if (this.retired || root != WorkbenchRouter.GetActiveProjectRoot()) return Unknown;
+        if (!Under(root, full) || (!folder && !full.ToLower().EndsWith(".zan"))) return Foreign;
+        string prefix = root.EndsWith("/") ? root : root + "/";
+        string rel = full.Substring(prefix.Length);
+        EditorSaveBatch scope = new EditorSaveBatch();
+        try {
+            WorkbenchRouter.ValidateProjectItemPath(root, rel, folder);
+            if (scope.Begin(root, false) != "" || scope.Cover(full, folder) != "") return Unknown;
+            if (requireDirectory && !Directory.ExistsOnDisk(full)) return scope.Unchanged() ? Foreign : Unknown;
+            // A concurrent refresh invalidates this batch's directory proofs,
+            // even when the semantic revision is unchanged.
+            if (batch != null && (!batch.ContainsKey("") || batch[""] != this.probeEpoch)) {
+                batch.Clear();
+                batch[""] = this.probeEpoch;
+            }
+            List<string> parts = rel.Split('/');
+            string dir = prefix;
+            List<string> checkedDirs = new List<string>();
+            int state = Local;
+            for (int i = 0; i < parts.Count - (folder ? 0 : 1); i++) {
+                dir = dir + (i == 0 ? "" : "/") + parts[i];
+                string key = Key(dir);
+                if (batch != null && batch.ContainsKey(key)) {
+                    state = batch[key];
+                } else {
+                    checkedDirs.Add(key);
+                    if (ProjectManager.Manifest(Directory.GetFileNames(dir)) != "" ||
+                        (i == 1 && Key(parts[0]) == "packages" && ZanPackageCatalog.PackageSourceDir(dir) != "")) state = Foreign;
+                }
+                if (state == Foreign) break;
+            }
+            if (!scope.Unchanged() || this.retired || root != WorkbenchRouter.GetActiveProjectRoot()) return Unknown;
+            for (int i = 0; i < checkedDirs.Count; i++) {
+                string key = checkedDirs[i];
+                bool excluded = state == Foreign && key == Key(dir);
+                bool known = this.boundaries.ContainsKey(key);
+                if ((known && this.boundaries[key] != excluded) || (!known && this.listed && excluded)) {
+                    this.boundaryRevision++;
+                }
+                this.boundaries[key] = excluded;
+                if (batch != null) batch[key] = excluded ? Foreign : Local;
+            }
+            return state;
+        } catch (Exception ex) { return Unknown; }
+        finally { scope.Close(); }
+    }
+
+    int OwnershipLocked(string full, Dictionary<string, int> batch = null, bool force = false) {
+        if (this.retired || this.workspaceRoot != WorkbenchRouter.GetActiveProjectRoot()) return Unknown;
+        if (!force && this.ownership.ContainsKey(full)) return this.ownership[full];
+        int before = this.boundaryRevision;
+        int state = ProbeLocked(full, false, batch);
+        if (before != this.boundaryRevision) {
+            // A direct reopen/save may discover a change before the tree does.
+            // Siblings must prove ownership again before accepting more input.
+            this.probeEpoch++;
+            this.ownership.Clear();
+        }
+        string uri = PathToUri(full);
+        if (state == Unknown) {
+            this.ownership.Remove(full);
+            lock (docLock) {
+                if (this.docVersions.ContainsKey(uri)) this.suspended.Add(uri);
+            }
+            return Unknown;
+        }
+        this.ownership[full] = state;
+        if (state == Foreign) SendClose(full);
+        else {
+            lock (docLock) { this.suspended.Remove(uri); }
+        }
+        return state;
+    }
+
+    internal int Ownership(string full) {
+        lock (this.updateLock) { return OwnershipLocked(full); }
+    }
+
+    string SourceDirectory() {
+        return (this.workspaceRoot.EndsWith("/") ? this.workspaceRoot : this.workspaceRoot + "/") + "src";
+    }
+
+    bool InTarget(string full) {
+        return this.single ? full == this.singleFile : Under(SourceDirectory(), full);
+    }
+
+    bool Owns(string full) {
+        lock (this.updateLock) { return InTarget(full) && OwnershipLocked(full) == Local; }
+    }
+
+    // This only selects a slot. Queries, background restores and saves never
+    // launch its process or displace the current document.
+    internal LspClient TargetFor(string full) {
+        lock (docLock) {
+            if (this.retired || !this.warmed || this.single || Under(SourceDirectory(), full)) return this;
+            if (this.singleClient == null) {
+                LspClient slot = new LspClient();
+                slot.workspaceRoot = this.workspaceRoot;
+                slot.session = this.session;
+                slot.packageNames = this.packageNames;
+                slot.OnDiagnostics = this.OnDiagnostics;
+                slot.single = true;
+                slot.auxiliary = true;
+                this.singleClient = slot;
+            }
+            return this.singleClient;
+        }
+    }
+
+    internal bool CurrentSession(int value) {
+        lock (docLock) { return !this.retired && this.session > 0 && value == this.session; }
+    }
+
+    internal string CheckReply(string full, int seq, int version, int revision = -1) {
+        lock (this.updateLock) {
+            if (!AcceptsLocked(full, seq)) return StaleTarget();
+            string blocked = CheckOwnershipLocked(full, false);
+            if (blocked != "") return blocked;
+            if (DocumentVersion(full) != version || (revision >= 0 && revision != this.boundaryRevision)) return StaleDocument();
+            return "";
+        }
+    }
+
+    // A dispatched read may still be preparing its stdio frame. Keep a new
+    // single-file didOpen behind those reads without holding a mutex across
+    // the server round trip. Closing and retiring remain immediate.
+    internal bool BeginQuery(string full, int seq) {
+        if (!this.single) return true;
+        lock (this.updateLock) {
+            if (!AcceptsLocked(full, seq)) return false;
+            this.activeReads++;
+            return true;
+        }
+    }
+
+    internal void EndQuery() {
+        if (!this.single) return;
+        lock (this.updateLock) { this.activeReads--; }
+    }
+
+    internal void Stamp(JsonValue result, int seq) {
+        result.PutInt("lspSession", this.session);
+        result.PutInt("targetSeq", seq);
+    }
+
+    // Read-only navigation may also target the SDK or an imported package.
+    // Workspace edits always require a locally owned document.
+    internal int LocationState(string full, Dictionary<string, int> batch, bool navigation) {
+        if (full == "") return Foreign;
+        if (navigation && !full.Contains("/../") && !full.Contains("/./") && !full.Contains("//")) {
+            foreach (string source in this.searchRoots) {
+                if (!Under(source, full)) continue;
+                if (!Under(this.workspaceRoot, full)) return Local;
+                // Imported sources can live in .zan-packages. Validate relative
+                // to the actual search root, but watch the entire workspace path.
+                EditorSaveBatch scope = new EditorSaveBatch();
+                try {
+                    WorkbenchRouter.ValidateProjectItemPath(source, full.Substring(source.Length + 1), false);
+                    if (scope.Begin(this.workspaceRoot, false) != "" || scope.Cover(full) != "") return Unknown;
+                    return scope.Unchanged() ? Local : Unknown;
+                } catch (Exception ex) { return Unknown; }
+                finally { scope.Close(); }
+            }
+        }
+        lock (this.updateLock) {
+            if (!InTarget(full)) return Foreign;
+            return OwnershipLocked(full, batch);
+        }
+    }
+
+    internal string LocationPath(string uri) {
+        if (this.single) {
+            lock (docLock) {
+                if (uri != "" && uri == this.singleUri && !this.retired) return this.singleFile;
+            }
+            // No decoding, basename or path fallback for expired virtual URIs.
+            // File URIs are only valid for explicitly imported read-only roots.
+            if (!uri.StartsWith("file://")) return "";
+        }
+        if (uri.StartsWith("file://") && uri.Contains("%")) {
+            // PathToUri sends literal names. An echo of an open file named
+            // e.g. A%20B.zan must not redirect edits to a different A B.zan.
+            lock (docLock) {
+                if (!this.single && this.docVersions.ContainsKey(uri)) return UriToPath(uri);
+            }
+            if (uri.Contains("%00")) return "";
+            uri = Encoding.UrlDecode(uri.Replace("+", "%2B"));
+        }
+        string path = UriToPath(uri);
+        if (this.single) {
+            foreach (string source in this.searchRoots) if (Under(source, path)) return path;
+            return "";
+        }
+        return path;
+    }
+
+    internal int BoundaryRevision() {
+        lock (this.updateLock) { return this.boundaryRevision; }
+    }
+
+    internal bool RefreshTargets(string root, HashSet<string> projects, bool complete) {
+        RefreshBoundaries(root, projects, complete);
+        if (this.awaitingSource) {
+            FinishWarm(true, true);
+            return false;
+        }
+        LspClient slot;
+        lock (docLock) { slot = this.singleClient; }
+        if (slot != null) slot.RefreshBoundaries(root, projects, complete);
+        lock (this.updateLock) {
+            if (!IsWarmed() || root != this.workspaceRoot || root != WorkbenchRouter.GetActiveProjectRoot()) return false;
+            int state = SourceStateLocked();
+            return state != Unknown && (state == Local) == this.single;
+        }
+    }
+
+    int SourceStateLocked() {
+        return ProbeLocked(SourceDirectory(), true, null, true);
+    }
+
+    void RefreshBoundaries(string root, HashSet<string> projects, bool complete) {
+        lock (this.updateLock) {
+            if (this.retired || root != this.workspaceRoot || root != WorkbenchRouter.GetActiveProjectRoot()) return;
+            this.probeEpoch++;
+            Dictionary<string, int> batch = new Dictionary<string, int>();
+            HashSet<string> changed = new HashSet<string>();
+            if (complete) {
+                // The tree already visited unopened folders. Verify only changed
+                // boundaries under a read watch, never trust a staged listing.
+                foreach (string dir in projects) {
+                    if (!this.boundaries.ContainsKey(dir) && !this.listed) this.boundaries[dir] = true;
+                    else if (!this.boundaries.ContainsKey(dir) || !this.boundaries[dir]) changed.Add(dir);
+                }
+                foreach (string dir in this.boundaries.Keys) {
+                    if (this.boundaries[dir] && !projects.Contains(dir)) changed.Add(dir);
+                }
+                this.listed = true;
+            } else if (projects != null) {
+                // A manifest write can introduce a previously unseen project.
+                foreach (string dir in projects) if (Under(root, dir)) changed.Add(dir);
+            } else {
+                // Recovery and directory moves have no tree snapshot. Include directories
+                // seen only in previous query output, without walking the root.
+                foreach (string file in this.ownership.Keys) {
+                    string parent = Path.GetDirectoryName(file);
+                    if (Under(root, parent)) changed.Add(parent);
+                }
+            }
+            this.ownership = new Dictionary<string, int>();
+            foreach (string dir in changed) ProbeLocked(dir, true, batch);
+            List<string> open = new List<string>();
+            lock (docLock) {
+                foreach (string uri in this.docVersions.Keys) open.Add(UriToPath(uri));
+            }
+            foreach (string path in open) OwnershipLocked(path, batch);
+            if (this.singleFile != "" && open.Count == 0) OwnershipLocked(this.singleFile, batch);
+        }
+    }
+
     public string GetStatusJson() {
+        if (this.awaitingSource) FinishWarm(true, true);
+        lock (docLock) { return StatusLocked(); }
+    }
+
+    string StatusLocked() {
         JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("targetIsolation", true);
+        doc.PutStr("mainTarget", this.single ? "" : "src/");
+        LspClient slot = this.singleClient != null ? this.singleClient : this;
+        Stamp(doc, slot.closedThrough > slot.targetSeq ? slot.closedThrough : slot.targetSeq);
         doc.PutBool("running", this.rpc.IsRunning());
         doc.PutBool("initialized", this.initialized);
         doc.PutBool("warming", this.warming);
@@ -87,101 +396,168 @@ public class LspClient {
     }
 
     void NotifyStatusChanged() {
-        if (this.OnStatusChanged != null) {
-            try { this.OnStatusChanged(GetStatusJson()); } catch (Exception ex) {}
+        lock (docLock) {
+            if (!this.retired && this.OnStatusChanged != null && this.workspaceRoot == WorkbenchRouter.GetActiveProjectRoot()) {
+                try { this.OnStatusChanged(StatusLocked()); } catch (Exception ex) {}
+            }
         }
     }
 
-    public bool StartAsync(string root, string warmFile) {
-        return StartAsync(root, warmFile, null);
-    }
-
-    public bool StartAsync(string root, string warmFile, JsonValue packages) {
-        string normRoot = NormalizePath(root);
-        lock (this.lifecycleLock) {
-            if (this.warming && normRoot.ToLower() == this.workspaceRoot.ToLower()) {
-                return true;
-            }
-            bool sameRoot = normRoot.ToLower() == this.workspaceRoot.ToLower();
-            if (!sameRoot) this.packageNames = new List<string>();
-            bool changed = false;
-            if (packages != null && packages.IsArray()) {
-                List<string> next = new List<string>();
-                for (int i = 0; i < packages.Count(); i++) {
-                    string name = packages.At(i).AsString("");
-                    if (name.Length > 0 && !next.Contains(name)) next.Add(name);
-                }
-                changed = this.packageNames.Count != next.Count;
-                for (int i = 0; !changed && i < next.Count; i++) changed = !this.packageNames.Contains(next[i]);
-                if (changed) this.packageNames = next;
-            }
-            if (!changed && this.initialized && this.warmed && this.rpc.IsRunning() && sameRoot) {
-                NotifyStatusChanged();
-                return true;
-            }
-            this.workspaceRoot = normRoot;
-            this.pendingWarmFile = warmFile != null ? NormalizePath(warmFile) : "";
-            this.warming = true;
-            this.warmed = false;
-            this.lastError = "";
+    internal bool CanReuse(string root, List<string> imports) {
+        lock (docLock) {
+            if (this.retired || root != this.workspaceRoot || (!this.warming && !(this.warmed && IsReady()))) return false;
         }
-        NotifyStatusChanged();
-        Thread.Start(WarmWorkerProc);
+        if (imports == null) return true;
+        if (imports.Count != this.packageNames.Count) return false;
+        foreach (string name in imports) if (!this.packageNames.Contains(name)) return false;
         return true;
     }
 
-    void RunWarmWorker() {
-        string targetRoot = "";
-        string targetWarmFile = "";
-        lock (this.lifecycleLock) {
-            targetRoot = this.workspaceRoot;
-            targetWarmFile = this.pendingWarmFile;
+    // Each launch owns a distinct transport. Neither a pending request nor a
+    // delayed warm worker can follow a root switch into the replacement server.
+    internal void Retire() {
+        // Never wait for a writer blocked on the retiring transport.
+        lock (docLock) {
+            RetireLocked();
+            if (this.singleClient != null) this.singleClient.RetireLocked();
         }
+    }
 
-        bool ok = Start(targetRoot);
-        if (!ok) {
-            lock (this.lifecycleLock) {
-                this.warming = false;
-                this.warmed = false;
-            }
-            NotifyStatusChanged();
-            return;
-        }
+    void RetireLocked() {
+        this.retired = true;
+        this.warmed = false;
+        this.warming = false;
+    }
 
-        // 首次 didOpen / symbol 查询会触发 zan-lsp 的同步包索引 (ensure_packages_indexed)，
-        // 在后台线程提前预热，避免 UI 交互首次触发时阻塞卡顿。
-        bool warmBarrierOk = false;
-        if (targetWarmFile.Length == 0 || !File.Exists(targetWarmFile)) {
-            targetWarmFile = FindWarmupZanFile(targetRoot);
+    internal void StartAsync(string root, string warmFile, List<string> imports, LspClient previous) {
+        this.workspaceRoot = root;
+        if (imports != null) this.packageNames = imports;
+        else if (previous != null && previous.workspaceRoot == root) this.packageNames = previous.packageNames;
+        // The initial start reply and the warm notification must agree on
+        // the target. An unconfirmed src/ never grants document ownership.
+        this.single = SourceStateLocked() != Local;
+        lock (docLock) {
+            nextSession++;
+            this.session = nextSession;
+            if (previous != null) retiring.Add(previous);
         }
-        if (targetWarmFile.Length > 0 && File.Exists(targetWarmFile)) {
-            try {
-                string text = File.ReadAllText(targetWarmFile);
-                if (text == null) text = "";
-                OpenVersion(targetWarmFile, text);
-                JsonValue symResp = RequestDocumentSymbols(targetWarmFile, 120000);
-                warmBarrierOk = symResp != null;
-            } catch (Exception ex) {}
-        } else {
-            warmBarrierOk = true;
-        }
-
-        lock (this.lifecycleLock) {
+        this.warming = true;
+        NotifyStatusChanged();
+        if (!Thread.Start(() => { RunWarmWorker(warmFile); })) {
+            lock (lifecycleLock) { StopPrevious(); }
             this.warming = false;
-            this.warmed = warmBarrierOk && this.initialized && this.rpc.IsRunning();
-            if (!warmBarrierOk && this.lastError.Length == 0) {
-                this.lastError = "zan-lsp 工作区索引预热超时";
+            this.lastError = "无法启动 zan-lsp 预热线程";
+            NotifyStatusChanged();
+        }
+    }
+
+    // Drain even a superseded launch that has not yet entered its worker.
+    static void StopPrevious() {
+        List<LspClient> pending;
+        lock (docLock) {
+            pending = retiring;
+            retiring = new List<LspClient>();
+        }
+        foreach (LspClient previous in pending) previous.StopPair();
+    }
+
+    void RunWarmWorker(string warmFile) {
+        bool ok = false;
+        try {
+            lock (lifecycleLock) {
+                StopPrevious();
+                if (this.retired) return;
+                this.initialized = false;
+                ok = StartServer();
             }
+            // Never hold the process lifecycle mutex across an LSP write or
+            // reply. A replacement can interrupt even a stalled initialize.
+            if (ok) {
+                ok = false;
+                try { ok = !this.retired && InitializeServer(); }
+                finally {
+                    if (!ok) {
+                        lock (lifecycleLock) { this.rpc.Stop(); }
+                    }
+                }
+            }
+            // The auxiliary client must wait for the activating editor's
+            // snapshot. Never preload the project entry into that transport.
+            if (ok && !this.retired && !this.auxiliary) ok = WarmDocument(warmFile);
+        } catch (Exception ex) {
+            this.lastError = ex.Message;
+            ok = false;
+        }
+        FinishWarm(ok);
+    }
+
+    void FinishWarm(bool ok, bool retry = false) {
+        // A refresh racing initialization either precedes this final probe
+        // or sees warmed and performs its own probe. Restart outside both
+        // locks and only if the router still owns this generation.
+        bool replace = false;
+        lock (this.updateLock) {
+            if (this.retired || (retry && !this.awaitingSource)) return;
+            if (!this.auxiliary) {
+                int state = SourceStateLocked();
+                // Transactions can obscure src/ temporarily. Let the existing
+                // status poll or tree refresh retry without a new process.
+                this.awaitingSource = ok && state == Unknown;
+                if (this.awaitingSource) return;
+                replace = state != Unknown && (state == Local) == this.single;
+            }
+            if (!replace) {
+                lock (docLock) {
+                    if (this.retired) return;
+                    this.warming = false;
+                    this.warmed = ok && IsReady();
+                    if (!this.warmed && this.lastError.Length == 0) this.lastError = "zan-lsp 工作区索引预热超时";
+                }
+            }
+        }
+        if (replace) {
+            WorkbenchRouter.RestartLanguageService(this);
+            return;
         }
         NotifyStatusChanged();
     }
 
+    bool WarmDocument(string file) {
+        string root = this.workspaceRoot;
+        if (!WarmCandidate(file)) file = FindWarmupZanFile(root);
+        if (!WarmCandidate(file)) return true;
+        string text = "";
+        // Never upload a temporary copy. The next real open can warm the server.
+        if (EditorSaveBatch.ReadText(root, file, ref text) != "") return true;
+        lock (this.updateLock) {
+            if (OwnershipLocked(file, null, true) != Local) return true;
+            if (this.single) {
+                lock (docLock) {
+                    this.singleFile = file;
+                    this.targetSeq = 1;
+                }
+            }
+            if (SendOpen(file, text) == 0) return false;
+        }
+        return RequestDocumentSymbols(file, 120000) != null || !Owns(file);
+    }
+
+    bool WarmCandidate(string file) {
+        return file != "" && (this.single || InTarget(file)) && Ownership(file) == Local && File.Exists(file);
+    }
+
     public static string ReadZanProjField(string root, string key) {
+        return ReadZanProjField(root, key, "");
+    }
+
+    internal static string ReadZanProjField(string root, string key, string workspace) {
         if (root == null || root.Length == 0 || key == null || key.Length == 0) return "";
         string projFile = NormalizePath(root) + "/zan.proj";
         if (!File.Exists(projFile)) return "";
         try {
-            string text = File.ReadAllText(projFile);
+            string text = "";
+            if (workspace == "") text = File.ReadAllText(projFile);
+            else if (EditorSaveBatch.ReadText(workspace, projFile, ref text) != "") return "";
             if (text == null || text.Length == 0) return "";
             string trimmed = text.Trim();
             if (trimmed.StartsWith("{")) {
@@ -212,12 +588,13 @@ public class LspClient {
         return "";
     }
 
-    static string FindWarmupZanFile(string root) {
+    string FindWarmupZanFile(string root) {
         if (root == null || root.Length == 0 || !Directory.ExistsOnDisk(root)) return "";
-        string projEntry = ReadZanProjField(root, "entry");
+        string projEntry = ReadZanProjField(root, "entry", root);
         if (projEntry.Length > 0) {
+            while (projEntry.StartsWith("./")) projEntry = projEntry.Substring(2);
             string candidate = NormalizePath(root) + "/" + projEntry;
-            if (File.Exists(candidate) && candidate.EndsWith(".zan")) return candidate;
+            if (WarmCandidate(candidate)) return candidate;
         }
         string[] preferred = new string[] {
             root + "/src/App.zan",
@@ -226,11 +603,11 @@ public class LspClient {
             root + "/App.zan"
         };
         for (int i = 0; i < preferred.Length; i++) {
-            if (File.Exists(preferred[i])) return preferred[i];
+            if (File.Exists(preferred[i]) && WarmCandidate(preferred[i])) return preferred[i];
         }
         try {
             string srcDir = root + "/src";
-            if (Directory.ExistsOnDisk(srcDir)) {
+            if (!this.single && Directory.ExistsOnDisk(srcDir) && Ownership(srcDir + "/App.zan") == Local) {
                 List<string> files = Directory.GetFileNames(srcDir);
                 if (files != null) {
                     for (int i = 0; i < files.Count; i++) {
@@ -238,6 +615,7 @@ public class LspClient {
                     }
                 }
             }
+            if (!this.single) return "";
             List<string> topFiles = Directory.GetFileNames(root);
             if (topFiles != null) {
                 for (int i = 0; i < topFiles.Count; i++) {
@@ -248,30 +626,32 @@ public class LspClient {
         return "";
     }
 
-    public bool EnsureStarted(string root) {
-        string normRoot = NormalizePath(root);
-        if (this.initialized && this.rpc.IsRunning() && normRoot.ToLower() == this.workspaceRoot.ToLower()) {
-            return true;
-        }
-        return Start(normRoot);
-    }
-
-    public bool Start(string root) {
-        Stop();
-        this.workspaceRoot = NormalizePath(root);
-        this.lastError = "";
-        this.docVersions = new Dictionary<string, int>();
-        this.latestDiagnostics = new Dictionary<string, JsonValue>();
-
+    bool StartServer() {
         string lspExe = ZanSdkLocator.ResolveLspPath();
         if (lspExe == null || lspExe.Length == 0) {
             this.lastError = "未找到 zan-lsp 可执行文件";
             return false;
         }
 
+        // SDK 0.2.22 discovers src/ from *either* the workspace or a physical
+        // document URI. Provide neither to the standalone server. The test
+        // profile may place TEMP under the project too. Never stage sources.
+        string cwd = this.workspaceRoot;
+        if (this.single) {
+            cwd = NormalizePath(Path.GetTempPath());
+            if (Under(this.workspaceRoot, cwd) || Key(cwd) == Key(this.workspaceRoot)) {
+                cwd = Path.GetDirectoryName(this.workspaceRoot);
+            }
+            if (cwd == "" || !Path.IsPathRooted(cwd) || !Directory.ExistsOnDisk(cwd) ||
+                Key(cwd) == Key(this.workspaceRoot) || Under(this.workspaceRoot, cwd)) {
+                this.lastError = "无法确定工程外的语言服务工作目录";
+                return false;
+            }
+        }
+        this.searchRoots = new List<string>();
         List<string> args = new List<string>();
         args.Add("--stdio");
-        if (this.workspaceRoot != null && this.workspaceRoot.Length > 0) {
+        if (!this.single && this.workspaceRoot.Length > 0) {
             args.Add("--root");
             args.Add(this.workspaceRoot);
         }
@@ -279,6 +659,7 @@ public class LspClient {
         if (stdlibDir.Length > 0 && Directory.ExistsOnDisk(stdlibDir)) {
             args.Add("--search-root");
             args.Add(stdlibDir);
+            this.searchRoots.Add(NormalizePath(stdlibDir));
         }
         // zan-lsp rereads each extra search root on every analysis. Reuse the editor's
         // import set instead of sending the entire installed package catalog.
@@ -288,13 +669,17 @@ public class LspClient {
             if (source.Length > 0) {
                 args.Add("--search-root");
                 args.Add(source);
+                this.searchRoots.Add(NormalizePath(source));
             }
         }
-        if (!this.rpc.Start(lspExe, args, this.workspaceRoot)) {
+        if (!this.rpc.Start(lspExe, args, cwd)) {
             this.lastError = "启动 zan-lsp --stdio 失败: " + lspExe;
             return false;
         }
+        return true;
+    }
 
+    bool InitializeServer() {
         int id = this.rpc.NextId();
         JsonValue req = JsonValue.NewObject();
         req.PutStr("jsonrpc", "2.0");
@@ -303,8 +688,14 @@ public class LspClient {
 
         JsonValue p = JsonValue.NewObject();
         p.PutNull("processId");
-        p.PutStr("rootUri", PathToUri(this.workspaceRoot));
-        p.PutStr("rootPath", this.workspaceRoot);
+        if (this.single) {
+            p.PutNull("rootUri");
+            p.PutNull("rootPath");
+            p.Put("workspaceFolders", JsonValue.NewArray());
+        } else {
+            p.PutStr("rootUri", PathToUri(this.workspaceRoot));
+            p.PutStr("rootPath", this.workspaceRoot);
+        }
 
         JsonValue caps = JsonValue.NewObject();
         JsonValue tdCaps = JsonValue.NewObject();
@@ -338,7 +729,6 @@ public class LspClient {
             this.lastError = errObj != null
                 ? errObj.Str("message", "initialize 失败")
                 : "zan-lsp initialize 超时";
-            Stop();
             return false;
         }
 
@@ -354,56 +744,183 @@ public class LspClient {
         notif.PutStr("jsonrpc", "2.0");
         notif.PutStr("method", "initialized");
         notif.Put("params", JsonValue.NewObject());
-        this.rpc.SendJson(notif);
+        if (!this.rpc.SendJson(notif) || this.retired) return false;
 
         this.initialized = true;
         return true;
     }
 
     public void Stop() {
-        if (this.initialized && this.rpc.IsRunning()) {
-            try {
-                int id = this.rpc.NextId();
-                JsonValue req = JsonValue.NewObject();
-                req.PutStr("jsonrpc", "2.0");
-                req.PutInt("id", id);
-                req.PutStr("method", "shutdown");
-                req.PutNull("params");
-                this.rpc.Request("lsp:" + id, req, 1000);
-
-                JsonValue exitMsg = JsonValue.NewObject();
-                exitMsg.PutStr("jsonrpc", "2.0");
-                exitMsg.PutStr("method", "exit");
-                exitMsg.PutNull("params");
-                this.rpc.SendJson(exitMsg);
-            } catch (Exception ex) {}
+        Retire();
+        lock (lifecycleLock) {
+            StopPrevious();
+            StopPair();
         }
+    }
+
+    void StopPair() {
+        if (this.singleClient != null) this.singleClient.StopServer();
+        StopServer();
+    }
+
+    void StopServer() {
+        this.rpc.OnMessage = null;
+        // Request timeouts exclude synchronous pipe writes. Stop detaches
+        // and terminates the child before waiting for a blocked writer.
+        this.rpc.Stop();
         this.initialized = false;
         this.warmed = false;
         this.semanticTokenTypes = null;
-        this.rpc.Stop();
+    }
+
+    internal static string StaleTarget() { return "{\"ok\":false,\"staleTarget\":true}"; }
+    internal static string StaleDocument() { return "{\"ok\":false,\"staleDocument\":true}"; }
+
+    // -1 is the old untagged protocol. A partial or malformed tag must never
+    // fall back to legacy activation, especially after a workspace round trip.
+    int RequestSeq(JsonValue req) {
+        if (!req.Has("lspSession") && !req.Has("targetSeq")) return req.Has("openVersion") ? -2 : -1;
+        JsonValue generation = req.Get("lspSession");
+        JsonValue ticket = req.Get("targetSeq");
+        int seq = req.Int("targetSeq", -1);
+        if (generation == null || !generation.IsNumber() || generation.ToJson() != this.session.ToString() ||
+            ticket == null || !ticket.IsNumber() || ticket.ToJson() != seq.ToString() ||
+            seq < 0 || (seq > 0) != this.single) return -2;
+        return seq;
+    }
+
+    bool AcceptsLocked(string full, int seq) {
+        if (this.retired || this.workspaceRoot != WorkbenchRouter.GetActiveProjectRoot() || !InTarget(full)) return false;
+        return seq == this.targetSeq || (seq == -1 && !this.tagged && !this.scopedPaths.Contains(Key(full)));
+    }
+
+    bool SameOpenLocked(string full, JsonValue req) {
+        if (!req.Has("openVersion")) return true;
+        string uri = PathToUri(full);
+        return this.openedVersions.ContainsKey(uri) && req.Int("openVersion", 0) == this.openedVersions[uri];
+    }
+
+    string CheckOwnershipLocked(string full, bool force) {
+        int state = OwnershipLocked(full, null, force);
+        if (state == Unknown) return WorkbenchRouter.SourceRetry();
+        return state == Local ? "" : WorkbenchRouter.OutsideProject();
+    }
+
+    internal string CheckRequest(string full, JsonValue req, ref int seq) {
+        lock (this.updateLock) {
+            int requested = RequestSeq(req);
+            if (requested != -1 && !AcceptsLocked(full, requested)) return StaleTarget();
+            string blocked = CheckOwnershipLocked(full, false);
+            if (blocked != "") return blocked;
+            if (!AcceptsLocked(full, requested)) return requested == -1 && !this.tagged && !InTarget(full) ? StaleDocument() : StaleTarget();
+            seq = this.targetSeq;
+            if (!this.warmed) return SlotStatusLocked();
+            if (!SameOpenLocked(full, req)) return StaleTarget();
+            if ((this.single || requested >= 0) && DocumentVersion(full) <= 0) return StaleTarget();
+            return "";
+        }
+    }
+
+    string SlotStatusLocked(bool draining = false) {
+        JsonValue reply = JsonValue.NewObject();
+        reply.PutBool("ok", false);
+        reply.PutBool("warming", draining || this.warming);
+        Stamp(reply, this.targetSeq);
+        if (!draining && !this.warming) reply.PutStr("error", this.lastError != "" ? this.lastError : "语言服务不可用");
+        return reply.ToJson();
+    }
+
+    // Only an open can reserve the single-file transport. A retry while it
+    // initializes may repeat the ticket, never after a successful didOpen.
+    string ActivateLocked(string full, JsonValue req, int requested) {
+        if (requested == -1) {
+            if (this.tagged || (req.Has("active") && !req.Bool("active", false))) return StaleTarget();
+            requested = this.singleFile == full && DocumentVersion(full) == 0 ? this.targetSeq : this.targetSeq + 1;
+        } else {
+            JsonValue active = req.Get("active");
+            if (active == null || !active.IsBool() || !req.Bool("active", false)) return StaleTarget();
+            if (requested == this.targetSeq && (!this.tagged || DocumentVersion(full) > 0)) return StaleTarget();
+        }
+        if (requested <= this.closedThrough || requested < this.targetSeq ||
+            (requested == this.targetSeq && full != this.singleFile)) return StaleTarget();
+        if (requested > this.targetSeq) {
+            if (this.singleFile != "") SendClose(this.singleFile);
+            lock (docLock) {
+                if (this.retired) return StaleTarget();
+                this.singleFile = full;
+                this.targetSeq = requested;
+                this.tagged = req.Has("targetSeq");
+            }
+        }
+        if (this.activeReads > 0) return SlotStatusLocked(true);
+        if (this.auxiliary) {
+            bool launch = false;
+            lock (docLock) {
+                if (this.retired) return StaleTarget();
+                if (!this.warming && !IsReady() && this.launchSeq != requested) {
+                    this.warming = true;
+                    this.warmed = false;
+                    this.launchSeq = requested;
+                    this.lastError = "";
+                    launch = true;
+                }
+            }
+            if (launch && !Thread.Start(() => { RunWarmWorker(""); })) {
+                lock (docLock) {
+                    this.warming = false;
+                    this.lastError = "无法启动单文件语言服务";
+                }
+            }
+        }
+        lock (docLock) {
+            if (this.retired) return StaleTarget();
+            return this.warmed && IsReady() ? "" : SlotStatusLocked();
+        }
     }
 
     // Serialize version allocation with writes, but keep the diagnostics reader
     // free to acquire docLock while a large document is being sent.
-    public int OpenVersion(string filePath, string text) {
+    internal string OpenRequest(string full, string text, JsonValue req, ref int seq, ref int version) {
         lock (this.updateLock) {
-            return SendOpen(filePath, text);
+            int requested = RequestSeq(req);
+            if (requested == -2 || this.retired) return StaleTarget();
+            if (requested == -1 && this.scopedPaths.Contains(Key(full))) return StaleTarget();
+            string blocked = CheckOwnershipLocked(full, true);
+            if (blocked != "") return blocked;
+            if (this.single) {
+                blocked = ActivateLocked(full, req, requested);
+                if (blocked != "") return blocked;
+            }
+            if (!InTarget(full)) return StaleTarget();
+            seq = this.targetSeq;
+            version = SendOpen(full, text, requested >= 0);
+            return version > 0 ? "" : WorkbenchRouter.SourceRetry();
         }
     }
 
-    int SendOpen(string filePath, string text) {
-        if (!IsReady()) return 0;
+    int SendOpen(string filePath, string text, bool scoped = false) {
+        if (!IsReady() || !InTarget(filePath) || OwnershipLocked(filePath) != Local) return 0;
         string uri = PathToUri(filePath);
+        string wire = uri;
         int ver = 0;
-        lock (this.docLock) {
-            this.nextDocumentVersion = this.nextDocumentVersion + 1;
-            ver = this.nextDocumentVersion;
+        lock (docLock) {
+            if (this.retired) return 0;
+            if (this.single) {
+                if (this.singleUri != "") return 0;
+                wire = "untitled:Single-" + this.session.ToString() + "-" + this.targetSeq.ToString() + ".zan";
+                this.singleUri = wire;
+            }
+            nextDocumentVersion = nextDocumentVersion + 1;
+            ver = nextDocumentVersion;
             this.docVersions[uri] = ver;
+            this.openedVersions[uri] = ver;
+            // Keep the fence after close as well. A delayed legacy full write
+            // can otherwise implicitly reopen this path through SendChange.
+            if (scoped && !this.single) this.scopedPaths.Add(Key(filePath));
             this.latestDiagnostics.Remove(uri.ToLower());
         }
         JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", uri);
+        td.PutStr("uri", wire);
         td.PutStr("languageId", "zan");
         td.PutInt("version", ver);
         td.PutStr("text", text != null ? text : "");
@@ -415,38 +932,78 @@ public class LspClient {
         msg.PutStr("jsonrpc", "2.0");
         msg.PutStr("method", "textDocument/didOpen");
         msg.Put("params", p);
-        return this.rpc.SendJson(msg) ? ver : 0;
+        if (this.rpc.SendJson(msg)) return ver;
+        SendClose(filePath);
+        return 0;
     }
 
     public int DocumentVersion(string filePath) {
         string uri = PathToUri(filePath);
-        lock (this.docLock) {
+        lock (docLock) {
             if (this.docVersions.ContainsKey(uri)) return this.docVersions[uri];
         }
         return 0;
     }
 
-    public bool DidChange(string filePath, string text) {
-        return ChangeVersion(filePath, text, null, 0) > 0;
+    // docVersions and the editor always use the real project file. Only the
+    // stdio boundary knows about the opaque, non-reusable standalone URI.
+    JsonValue DocumentId(string filePath) {
+        JsonValue td = JsonValue.NewObject();
+        if (!this.single) {
+            td.PutStr("uri", PathToUri(filePath));
+            return td;
+        }
+        lock (docLock) {
+            if (this.retired || filePath != this.singleFile || this.singleUri == "") return null;
+            td.PutStr("uri", this.singleUri);
+        }
+        return td;
+    }
+
+    // Snapshot before queuing, without acquiring updateLock (possibly held
+    // across a pipe write), starting a slot or probing the filesystem.
+    internal static void CaptureLegacyQuery(LspHttpQuery job) {
+        lock (docLock) {
+            job.session = nextSession;
+            job.versionCeiling = nextDocumentVersion;
+            job.closeCeiling = nextClose;
+        }
     }
 
     // A range is valid only against the exact snapshot acknowledged by the client.
-    public int ChangeVersion(string filePath, string text, JsonValue editRange, int baseVersion) {
+    internal int ChangeVersion(string filePath, JsonValue req, int seq, bool legacyQuery = false, LspHttpQuery pending = null) {
         lock (this.updateLock) {
-            return SendChange(filePath, text, editRange, baseVersion);
+            // Recheck the original ticket here, not just the resolved seq.
+            // A tagged open can run between routing and acquiring this lock.
+            int requested = RequestSeq(req);
+            if (seq != this.targetSeq || !AcceptsLocked(filePath, requested)) return 0;
+            if (legacyQuery && requested != -1) return 0;
+            int current = DocumentVersion(filePath);
+            // Every open/change allocates a fresh process-wide version. A
+            // missing model has no version, so refuse implicit reopen after
+            // any intervening close on this slot, including open-close ABA.
+            if (pending != null && (pending.session != this.session || current > pending.versionCeiling ||
+                (current == 0 && this.lastClose > pending.closeCeiling) || !pending.CanRun())) return 0;
+            int baseVersion = legacyQuery ? 0 : req.Int("baseVersion", 0);
+            if (baseVersion > 0 && current != baseVersion) return 0;
+            if (requested >= 0) {
+                if (current <= 0 || !SameOpenLocked(filePath, req)) return 0;
+                if (!this.single) this.scopedPaths.Add(Key(filePath));
+            }
+            return SendChange(filePath, req.Str("content", ""), legacyQuery ? null : req.Get("range"), baseVersion);
         }
     }
 
     int SendChange(string filePath, string text, JsonValue editRange, int baseVersion) {
-        if (!IsReady()) return 0;
+        if (!IsReady() || !InTarget(filePath) || OwnershipLocked(filePath) != Local) return 0;
         string uri = PathToUri(filePath);
         int ver = 0;
-        lock (this.docLock) {
+        lock (docLock) {
             if (this.docVersions.ContainsKey(uri)) {
                 int current = this.docVersions[uri];
                 if (editRange != null && (!this.incrementalSync || current != baseVersion)) return 0;
-                this.nextDocumentVersion = this.nextDocumentVersion + 1;
-                ver = this.nextDocumentVersion;
+                nextDocumentVersion = nextDocumentVersion + 1;
+                ver = nextDocumentVersion;
                 this.docVersions[uri] = ver;
             }
         }
@@ -455,8 +1012,8 @@ public class LspClient {
             return SendOpen(filePath, text);
         }
 
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", uri);
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return 0;
         td.PutInt("version", ver);
 
         JsonValue ch = JsonValue.NewObject();
@@ -476,10 +1033,24 @@ public class LspClient {
         return this.rpc.SendJson(msg) ? ver : 0;
     }
 
-    public bool DidSave(string filePath) {
+    internal void Saved(string filePath, int baseVersion, JsonValue entry, bool batch) {
+        lock (this.updateLock) {
+            int seq = RequestSeq(entry);
+            if (!IsWarmed() || !AcceptsLocked(filePath, seq) || !SameOpenLocked(filePath, entry)) return;
+            int current = DocumentVersion(filePath);
+            if ((batch || seq >= 0 || this.single) && (current <= 0 || current != baseVersion)) return;
+            if (OwnershipLocked(filePath, null, true) != Local) return;
+            if (!batch && entry.Has("content") && (baseVersion == 0 || current != baseVersion)) {
+                if (SendChange(filePath, entry.Str("content", ""), null, 0) <= 0) return;
+            }
+            DidSave(filePath);
+        }
+    }
+
+    bool DidSave(string filePath) {
         if (!IsReady()) return false;
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return false;
         JsonValue p = JsonValue.NewObject();
         p.Put("textDocument", td);
         JsonValue msg = JsonValue.NewObject();
@@ -495,30 +1066,73 @@ public class LspClient {
         }
     }
 
+    internal string CloseRequest(string full, JsonValue req, ref bool sent) {
+        lock (this.updateLock) {
+            int seq = RequestSeq(req);
+            // A close may overtake the first open on the HTTP bridge. Fence
+            // that ticket without evicting a different, still-live document.
+            if (this.single && seq > this.targetSeq && !this.retired) {
+                lock (docLock) {
+                    if (seq > this.closedThrough) this.closedThrough = seq;
+                }
+                return "";
+            }
+            if (!AcceptsLocked(full, seq)) return seq == -1 && !this.tagged && !InTarget(full) ? "" : StaleTarget();
+            int version = req.Int("documentVersion", 0);
+            int current = DocumentVersion(full);
+            if (current > 0) {
+                int first = this.openedVersions[PathToUri(full)];
+                if (!SameOpenLocked(full, req)) return StaleDocument();
+                if (version > 0 && (version < first || version > current)) return StaleDocument();
+                if (seq == 0 && version <= 0 && !req.Has("openVersion")) return StaleDocument();
+            }
+            sent = SendClose(full);
+            return "";
+        }
+    }
+
     bool SendClose(string filePath) {
         string uri = PathToUri(filePath);
-        lock (this.docLock) {
-            if (this.docVersions.ContainsKey(uri)) this.docVersions.Remove(uri);
+        string wire = uri;
+        lock (docLock) {
+            if (this.single) {
+                if (this.singleFile != filePath) return false;
+                wire = this.singleUri;
+                this.singleFile = "";
+                this.singleUri = "";
+            }
+            if (!this.docVersions.ContainsKey(uri)) return false;
+            this.docVersions.Remove(uri);
+            nextClose++;
+            this.lastClose = nextClose;
+            this.openedVersions.Remove(uri);
+            this.suspended.Remove(uri);
             string dkey = uri.ToLower();
             if (this.latestDiagnostics.ContainsKey(dkey)) this.latestDiagnostics.Remove(dkey);
         }
         if (!IsReady()) return false;
         JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", uri);
+        td.PutStr("uri", wire);
         JsonValue p = JsonValue.NewObject();
         p.Put("textDocument", td);
         JsonValue msg = JsonValue.NewObject();
         msg.PutStr("jsonrpc", "2.0");
         msg.PutStr("method", "textDocument/didClose");
         msg.Put("params", p);
-        return this.rpc.SendJson(msg);
+        bool sent = this.rpc.SendJson(msg);
+        if (!sent && this.single) {
+            // Never reuse a server that might still contain the old fragment.
+            this.warmed = false;
+            this.rpc.Stop();
+        }
+        return sent;
     }
 
     public JsonValue RequestAtPosition(string method, string filePath, int line, int character, int timeoutMs) {
-        if (!IsReady()) return null;
+        if (!IsReady() || !Owns(filePath)) return null;
         int id = this.rpc.NextId();
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
         JsonValue pos = JsonValue.NewObject();
         pos.PutInt("line", line);
         pos.PutInt("character", character);
@@ -555,10 +1169,10 @@ public class LspClient {
     }
 
     public JsonValue References(string filePath, int line, int character, bool includeDeclaration) {
-        if (!IsReady()) return null;
+        if (!IsReady() || !Owns(filePath)) return null;
         int id = this.rpc.NextId();
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
         JsonValue pos = JsonValue.NewObject();
         pos.PutInt("line", line);
         pos.PutInt("character", character);
@@ -582,10 +1196,10 @@ public class LspClient {
     }
 
     JsonValue RequestDocumentSymbols(string filePath, int timeoutMs) {
-        if (!IsReady()) return null;
+        if (!IsReady() || !Owns(filePath)) return null;
         int id = this.rpc.NextId();
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
         JsonValue p = JsonValue.NewObject();
         p.Put("textDocument", td);
         JsonValue req = JsonValue.NewObject();
@@ -597,10 +1211,10 @@ public class LspClient {
     }
 
     public JsonValue Format(string filePath) {
-        if (!IsReady()) return null;
+        if (!IsReady() || !Owns(filePath)) return null;
         int id = this.rpc.NextId();
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
         JsonValue opts = JsonValue.NewObject();
         opts.PutInt("tabSize", 4);
         opts.PutBool("insertSpaces", true);
@@ -620,10 +1234,10 @@ public class LspClient {
     }
 
     public JsonValue SemanticTokensFull(string filePath) {
-        if (!IsReady()) return null;
+        if (!IsReady() || !Owns(filePath)) return null;
         int id = this.rpc.NextId();
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
         JsonValue p = JsonValue.NewObject();
         p.Put("textDocument", td);
         JsonValue req = JsonValue.NewObject();
@@ -635,10 +1249,10 @@ public class LspClient {
     }
 
     public JsonValue InlayHint(string filePath, int startLine, int startChar, int endLine, int endChar) {
-        if (!IsReady()) return null;
+        if (!IsReady() || !Owns(filePath)) return null;
         int id = this.rpc.NextId();
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
         JsonValue st = JsonValue.NewObject();
         st.PutInt("line", startLine);
         st.PutInt("character", startChar);
@@ -664,10 +1278,10 @@ public class LspClient {
     }
 
     public JsonValue Rename(string filePath, int line, int character, string newName) {
-        if (!IsReady()) return null;
+        if (!IsReady() || !Owns(filePath)) return null;
         int id = this.rpc.NextId();
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
         JsonValue pos = JsonValue.NewObject();
         pos.PutInt("line", line);
         pos.PutInt("character", character);
@@ -684,10 +1298,10 @@ public class LspClient {
     }
 
     public JsonValue CodeAction(string filePath, int startLine, int startChar, int endLine, int endChar, JsonValue diagnostics) {
-        if (!IsReady()) return null;
+        if (!IsReady() || !Owns(filePath)) return null;
         int id = this.rpc.NextId();
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
         JsonValue st = JsonValue.NewObject();
         st.PutInt("line", startLine);
         st.PutInt("character", startChar);
@@ -698,6 +1312,12 @@ public class LspClient {
         range.Put("start", st);
         range.Put("end", ed);
         JsonValue ctx = JsonValue.NewObject();
+        if (this.single && diagnostics != null && diagnostics.IsArray() && diagnostics.Count() > 0) {
+            // The client may be reusing the published snapshot. Do not mutate
+            // that snapshot or send its real related-location URI on the wire.
+            diagnostics = JsonValue.Parse(diagnostics.ToJson());
+            MapRelated(diagnostics, PathToUri(filePath), td.Str("uri", ""));
+        }
         ctx.Put("diagnostics", (diagnostics != null && diagnostics.IsArray()) ? diagnostics : JsonValue.NewArray());
         JsonValue p = JsonValue.NewObject();
         p.Put("textDocument", td);
@@ -716,10 +1336,10 @@ public class LspClient {
     }
 
     public JsonValue FoldingRange(string filePath) {
-        if (!IsReady()) return null;
+        if (!IsReady() || !Owns(filePath)) return null;
         int id = this.rpc.NextId();
-        JsonValue td = JsonValue.NewObject();
-        td.PutStr("uri", PathToUri(filePath));
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
         JsonValue p = JsonValue.NewObject();
         p.Put("textDocument", td);
         JsonValue req = JsonValue.NewObject();
@@ -733,10 +1353,11 @@ public class LspClient {
     // The array and its version are published together. An absent snapshot
     // means analysis is pending, not that a document is free of diagnostics.
     public JsonValue DiagnosticSnapshot(string filePath) {
+        if (!Owns(filePath)) return null;
         string uri = PathToUri(filePath);
         string key = uri.ToLower();
-        lock (this.docLock) {
-            if (this.latestDiagnostics.ContainsKey(key) && this.docVersions.ContainsKey(uri)) {
+        lock (docLock) {
+            if (!this.retired && !this.suspended.Contains(uri) && this.latestDiagnostics.ContainsKey(key) && this.docVersions.ContainsKey(uri)) {
                 JsonValue snapshot = this.latestDiagnostics[key];
                 if (snapshot.Int("version", 0) == this.docVersions[uri]) return snapshot;
             }
@@ -750,27 +1371,52 @@ public class LspClient {
         return JsonValue.NewArray();
     }
 
+    static void MapRelated(JsonValue diags, string fromUri, string toUri) {
+        for (int i = 0; i < diags.Count(); i++) {
+            JsonValue related = diags.At(i).Get("relatedInformation");
+            if (related == null || !related.IsArray()) continue;
+            for (int j = related.Count() - 1; j >= 0; j--) {
+                JsonValue loc = related.At(j).Get("location");
+                if (loc == null || loc.Str("uri", "") != fromUri) related.RemoveAt(j);
+                else if (fromUri != toUri) loc.Set("uri", JsonValue.NewStr(toUri));
+            }
+        }
+    }
+
     void HandleServerMessage(JsonValue msg) {
         string method = msg.Str("method", "");
         if (method == "textDocument/publishDiagnostics") {
             JsonValue p = msg.Get("params");
             if (p == null || !p.IsObject()) return;
-            string uri = p.Str("uri", "");
+            string wire = p.Str("uri", "");
+            string uri = wire;
+            if (this.single) {
+                lock (docLock) {
+                    if (this.retired || wire == "" || wire != this.singleUri) return;
+                    uri = PathToUri(this.singleFile);
+                }
+            }
             JsonValue diags = p.Get("diagnostics");
             if (diags == null || !diags.IsArray()) diags = JsonValue.NewArray();
 
+            // The transport reader cannot wait on updateLock while a writer
+            // may be filling the pipe. Keep related positions in this document.
+            MapRelated(diags, wire, uri);
             int version = p.Int("version", 0);
             JsonValue snapshot = JsonValue.NewObject();
             snapshot.PutInt("version", version);
             snapshot.Put("diagnostics", diags);
-            lock (this.docLock) {
-                if (!this.docVersions.ContainsKey(uri) || version != this.docVersions[uri]) return;
-                this.diagnosticSequence = this.diagnosticSequence + 1;
-                snapshot.PutInt("sequence", this.diagnosticSequence);
+            lock (docLock) {
+                if (this.retired || (this.single && wire != this.singleUri) ||
+                    this.workspaceRoot != WorkbenchRouter.GetActiveProjectRoot() ||
+                    !this.docVersions.ContainsKey(uri) || version != this.docVersions[uri]) return;
+                Stamp(snapshot, this.targetSeq);
+                diagnosticSequence = diagnosticSequence + 1;
+                snapshot.PutInt("sequence", diagnosticSequence);
                 this.latestDiagnostics[uri.ToLower()] = snapshot;
-            }
-            if (this.OnDiagnostics != null) {
-                this.OnDiagnostics(UriToPath(uri), snapshot);
+                // Preserve the versioned snapshot for a retry. A confirmed
+                // boundary closes the document and discards it instead.
+                if (!this.suspended.Contains(uri) && this.OnDiagnostics != null) this.OnDiagnostics(UriToPath(uri), snapshot);
             }
         }
     }

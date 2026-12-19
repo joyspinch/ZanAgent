@@ -24,10 +24,12 @@ async function parse(project,file) {
         });
         entry.sites=[];entry.models=[];entry.database=[];
       }
-      if (entry.sites.length || entry.models.length || entry.database.length || entry.links.length) {
-        const digest=await fingerprint(source);
-        for (const s of [...entry.sites,...entry.models,...entry.database,...entry.links]) { s.digest=digest; if (dirty) s.dirty=true; }
-      }
+      // A previously unrelated file can acquire a caller without changing its stamp.
+      // Never offer an editor buffer's digest as a disk cache hit.
+      const digest=await fingerprint(source);
+      if (!dirty && file.digest!==undefined && digest!==file.digest) throw Error('source digest');
+      entry.digest=dirty?'':digest;
+      for (const s of [...entry.sites,...entry.models,...entry.database,...entry.links]) { s.digest=digest; if (dirty) s.dirty=true; }
       return entry;
     } catch {incomplete.add(project);return null;}
 }

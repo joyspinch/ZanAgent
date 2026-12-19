@@ -1,5 +1,5 @@
 // Executed only inside the isolated WebView2 exit fixture. All disk reads and writes use the app bridge.
-async function verifyDesigner({root, rpc, el, until, click, check, ed}) {
+async function verifyDesigner({root, rpc, el, until, click, check, ed, waitPreview}) {
   const html = 'src/OrderForm.html', zanPath = 'src/OrderForm.zan';
   const layout = '<body><button id="submit" data-on-click="OnSubmit">提交订单</button></body>';
   const business = 'class OrderForm {\n    public int KeepBusiness() { return 7; }\n}\n';
@@ -123,23 +123,58 @@ async function verifyDesigner({root, rpc, el, until, click, check, ed}) {
   const status = () => rpc('wb_designer_preview_status',{});
   const start = params => rpc('wb_designer_preview',{...ZanDesigner.getGeneratedCode(),expectedRoot:root,...params});
   const stop = ticket => rpc('wb_designer_preview_stop',{ticket,expectedRoot:root});
-  const waitPhase = async phase => {
-    let s;
-    await until(async () => {
-      s = await status();
-      if (s.phase==='error' && phase!=='error') throw Error(s.message+' '+s.output);
-      return s.phase===phase && (!['building','running'].includes(phase) || s.pid>0);
-    });
-    return s;
-  };
+  // Hold a successful loopback reply inside the real bridge, before it frees the run lane.
+  async function withRunHeld(exercise) {
+    const fetch = window.fetch, sent = [];
+    let release, held = false, failure;
+    const gate = new Promise(resolve=>{release=resolve});
+    window.fetch = async function(url, init) {
+      let method;
+      if (typeof init?.body==='string' && String(url).endsWith('/api/rpc')) method=JSON.parse(init.body).method;
+      if (method?.startsWith('wb_designer_preview')) sent.push(method);
+      const reply = await fetch.apply(this,arguments);
+      if (method==='wb_run_status' && !held) {
+        const value = await reply.clone().json();
+        check(reply.ok && Number.isInteger(value.session) && typeof value.running==='boolean','invalid run status reply');
+        held=true;
+        await gate;
+      }
+      return reply;
+    };
+    const pending = rpc('wb_run_status',{}).catch(error=>{failure=error});
+    try {
+      await until(()=>held || failure);
+      if (failure) throw failure;
+      await exercise(sent);
+      release();
+      await pending;
+      if (failure) throw failure;
+      return {sent, snapshot:await status()};
+    } finally {
+      release();
+      window.fetch=fetch;
+    }
+  }
   const confirmProcess = async (kind, pid) => {
     await write('phase.txt',kind+' '+pid);
     await until(async () => (await read('confirmed.txt')).content===kind+' '+pid);
   };
   check(!(await start({expectedRoot:root+'/other'})).ok, 'wrong preview project');
+  const beforeCancel=canvas();
+  let readyBeforeRelease=false;
+  const {sent,snapshot:afterCancel}=await withRunHeld(async ()=>{
+    click('dsBtnRunPreview');
+    check(el('dsBtnRunPreview').disabled,'queued start not guarded');
+    click('dsBtnStopPreview');
+    await new Promise(resolve=>setTimeout(resolve,0));
+    readyBeforeRelease=!el('dsBtnRunPreview').disabled && pill().includes('取消');
+  });
+  check(!sent.includes('wb_designer_preview') && !sent.includes('wb_designer_preview_stop') &&
+    afterCancel.phase==='idle' && readyBeforeRelease && canvas()===beforeCancel,
+    `late preview after queue cancellation phase=${afterCancel.phase} ready=${readyBeforeRelease} calls=${sent.join(',')}`);
   click('dsBtnRunPreview');
   check(el('dsBtnRunPreview').disabled, 'preview not guarded');
-  const build = await waitPhase('building');
+  const build = await waitPreview('initial','building');
   await confirmProcess('compiler',build.pid);
   check(!(await start({})).ok && !(await stop('old')).ok, 'duplicate or stale stop accepted');
   window.__zan_event_dispatch('designer_preview_status',{ticket:'old',root,phase:'error',message:'stale'});
@@ -147,25 +182,33 @@ async function verifyDesigner({root, rpc, el, until, click, check, ed}) {
   await save();
   fail('已存在');
   check(el('dsBtnStopPreview').style.display!=='none','save hid preview stop');
-  click('dsBtnStopPreview');
-  check(el('dsBtnStopPreview').disabled,'duplicate stop enabled');
-  await waitPhase('cancelled');
+  await withRunHeld(async sent=>{
+    click('dsBtnStopPreview');
+    check(el('dsBtnStopPreview').disabled,'duplicate stop enabled');
+    let observed, failure;
+    status().then(value=>{observed=value},error=>{failure=error});
+    await until(()=>observed || failure);
+    if (failure) throw failure;
+    check(sent.includes('wb_designer_preview_stop') && observed.ticket===build.ticket &&
+      ['stopping','cancelled'].includes(observed.phase),'preview stop/status did not pass the held run reply');
+  });
+  await waitPreview('initial','cancelled');
   await until(()=>!el('dsBtnRunPreview').disabled);
   await confirmProcess('released',build.pid);
   const retry = await start({className:'Retry',zan:'using System.Threading; class Retry { static void Main() { Thread.Sleep(60000); } }'});
   check(retry.ok && retry.ticket!==build.ticket,'preview retry rejected');
-  const running = await waitPhase('running');
+  const running = await waitPreview('retry','running');
   await confirmProcess('window',running.pid);
   check(!(await stop(build.ticket)).ok && (await stop(running.ticket)).ok, 'retry cancellation');
-  await waitPhase('cancelled');
+  await waitPreview('retry','cancelled');
   await confirmProcess('released',running.pid);
   check((await start({zan:'class Broken {'})).ok, 'compile error fixture');
-  const failed = await waitPhase('error');
+  const failed = await waitPreview('broken','error');
   check(failed.message.includes('编译失败') && failed.output && failed.exitCode!==0, 'missing diagnostics '+JSON.stringify(failed));
   check((await start({zan:'class Done { static void Main() {} }'})).ok, 'normal exit fixture');
-  check((await waitPhase('exited')).exitCode===0,'normal exit not acknowledged');
+  check((await waitPreview('normal','exited')).exitCode===0,'normal exit not acknowledged');
   check((await start({zan:'using System; class Failed { static void Main() { Console.WriteLine("tail"); Environment.Exit(7); } }'})).ok,'failed process fixture');
-  const crashed = await waitPhase('error');
+  const crashed = await waitPreview('abnormal','error');
   check(crashed.exitCode===7 && crashed.message.includes('异常退出') && crashed.output.includes('tail'),
     'wrong runtime result '+JSON.stringify(crashed));
   const currentRoot = ZanEditor.workspaceRoot;

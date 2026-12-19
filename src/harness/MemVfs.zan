@@ -111,8 +111,8 @@ public class MemVfs {
         return this.rootPath + "/" + norm;
     }
 
-    // Workers pin the read set. A long-lived project pins only draft targets,
-    // from the first mutation through commit/discard or snapshot restoration.
+    // Workers pin the read set. Shared drafts keep only the last clean read's
+    // raw digest until the first edit. Only edited paths enter the save plan.
     internal TaskEvidence testInputs;
     internal TaskAcceptance acceptance;
     public bool trackOriginals = false;
@@ -120,6 +120,7 @@ public class MemVfs {
     private Dictionary<string, string> originals = new Dictionary<string, string>();
     private Dictionary<string, string> originalDigests = new Dictionary<string, string>();
     private List<string> missing = new List<string>();
+    private Dictionary<string, string> readVersions = new Dictionary<string, string>();
 
     private void RememberOriginal(string path) {
         if ((!this.trackOriginals && !this.trackDrafts) || this.originals.ContainsKey(path) || this.missing.Contains(path)) return;
@@ -127,7 +128,7 @@ public class MemVfs {
             lock (SafeExec.vfsProbeLock) { CaptureOriginal(path); }
         } else {
             lock (EditorSaveBatch.Gate) {
-                if (EditorSaveBatch.AgentActive(this.rootPath)) throw new IOException("正在验证临时文件，请稍后重试");
+                if (EditorSaveBatch.AgentActive(this.rootPath)) throw new IOException("工程文件暂时被占用，请稍后重试");
                 CaptureOriginal(path);
             }
         }
@@ -137,15 +138,44 @@ public class MemVfs {
         if (this.originals.ContainsKey(path) || this.missing.Contains(path)) return;
         string phys = this.trackDrafts ? EditorSaveBatch.Target(this.rootPath, path) : ResolvePhysicalPath(path);
         if (this.trackDrafts && Directory.ExistsOnDisk(phys)) throw new IOException("文件或目录无效 " + path);
-        if (!File.Exists(phys)) {
-            this.missing.Add(path);
-            return;
+        ReadVersioned(path, phys, true);
+    }
+
+    // Decode and hash the same bytes, including the BOM in the digest only.
+    private string ReadVersioned(string path, string phys, bool pin) {
+        string text = null;
+        string digest = "missing";
+        if (File.Exists(phys)) {
+            byte[] bytes = File.ReadAllBytes(phys);
+            if (bytes.Length != FileInfo.GetLength(phys)) throw new IOException("文件读取不完整 " + path);
+            int offset = bytes.Length >= 3 && (bytes[0] & 255) == 239 && (bytes[1] & 255) == 187 && (bytes[2] & 255) == 191 ? 3 : 0;
+            text = bytes.Length == offset ? "" : bytes.ToStr(offset, bytes.Length - offset);
+            digest = Hex.Encode(Sha256.Hash(bytes));
         }
-        byte[] bytes = File.ReadAllBytes(phys);
-        if (bytes.Length != FileInfo.GetLength(phys)) throw new IOException("文件读取不完整 " + path);
-        int offset = bytes.Length >= 3 && (bytes[0] & 255) == 239 && (bytes[1] & 255) == 187 && (bytes[2] & 255) == 191 ? 3 : 0;
-        this.originals.Add(path, bytes.Length == offset ? "" : bytes.ToStr(offset, bytes.Length - offset));
-        this.originalDigests.Add(path, Hex.Encode(Sha256.Hash(bytes)));
+        if (this.trackDrafts) {
+            string key = Path.GetFullPath(phys);
+            #if WINDOWS
+            key = key.ToLower();
+            #endif
+            // Preview may hold its own lock. Never acquire Gate or vfsProbeLock
+            // from this leaf lock. A failed edit must not refresh the version.
+            lock (this.readVersions) {
+                if (!pin) {
+                    this.readVersions[key] = digest;
+                    return text;
+                }
+                if (this.readVersions.ContainsKey(key) && this.readVersions[key] != digest) {
+                    throw new IOException(path + " 已被外部修改，请重新读取后再编辑");
+                }
+                this.readVersions.Remove(key);
+            }
+        }
+        if (digest == "missing") this.missing.Add(path);
+        else {
+            this.originals.Add(path, text);
+            this.originalDigests.Add(path, digest);
+        }
+        return text;
     }
 
     private void ForgetOriginal(string path) {
@@ -247,6 +277,7 @@ public class MemVfs {
             return this.originals.ContainsKey(norm) ? this.originals[norm] : null;
         }
         string phys = ResolvePhysicalPath(norm);
+        if (this.trackDrafts && phys.Length > 0) return ReadVersioned(norm, phys, false);
         if (File.Exists(phys)) {
             return File.ReadAllText(phys);
         }
@@ -321,13 +352,17 @@ public class MemVfs {
     // 与探针共用备份及失败恢复流程。只有所有写入完成后才清空待提交内容。
     public int CommitToDisk() {
         VfsStagedBackup backup = WriteBatch(null, false);
+        DiscardAllDrafts();
+        return backup == null ? 0 : backup.count;
+    }
+
+    // A confirmed reset ends the entire undo history, unlike a failed step.
+    internal void DiscardAllDrafts() {
         this.draftRevision++;
-        int committed = backup == null ? 0 : backup.count;
         this.dirtyFiles.Clear();
         this.deletedFiles.Clear();
         this.snapshots.Clear();
         ClearOriginals();
-        return committed;
     }
 
     // 获取所有当前脏文件列表
@@ -715,6 +750,13 @@ public class MemVfs {
         foreach (string path in selected) {
             DiscardDirtyFile(path);
             if (this.trackOriginals) ForgetOriginal(path);
+            // A successful commit ends undo history for this path only.
+            foreach (VfsSnapshot snap in this.snapshots) {
+                snap.dirtyFiles.Remove(path);
+                snap.deletedFiles.Remove(path);
+                snap.originals.Remove(path);
+                snap.originalDigests.Remove(path);
+            }
         }
         return backup.count;
     }

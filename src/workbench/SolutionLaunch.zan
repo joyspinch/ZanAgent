@@ -64,7 +64,9 @@ public class SolutionLaunch {
         string baseDir = req.Str("root", "");
         string current = WorkbenchRouter.GetActiveProjectRoot();
         if (req.Str("expectedRoot", "") != current || !SolutionProjects.AcceptRoot(baseDir, current)) return "{\"ok\":false,\"error\":\"工程已变化，请刷新\"}";
-        if (EditorSaveBatch.Pending(current) || EditorSaveBatch.Pending(baseDir)) return EditorSaveBatch.PendingReply();
+        string blocked = EditorSaveBatch.LaunchBlock(current);
+        if (blocked == "" && baseDir != current) blocked = EditorSaveBatch.LaunchBlock(baseDir);
+        if (blocked != "") return blocked;
         JsonValue items = req.Get("items");
         if (items == null || !items.IsArray() || items.Count() < 1 || items.Count() > 8) return "{\"ok\":false,\"error\":\"请选择 1 到 8 个启动项目\"}";
         List<SolutionTarget> plan = new List<SolutionTarget>();
@@ -76,7 +78,8 @@ public class SolutionLaunch {
             SolutionTarget t = new SolutionTarget();
             if (!t.Configure(row)) return "{\"ok\":false,\"error\":\"启动条件无效，请检查运行方式、端口和超时秒数\"}";
             if (seen.Contains(t.path) || !SolutionProjects.CanRun(baseDir, t.path)) return "{\"ok\":false,\"error\":\"项目重复、入口无效或不属于当前 Zan 项目组，请刷新后重试\"}";
-            if (EditorSaveBatch.Pending(baseDir + "/" + t.path)) return EditorSaveBatch.PendingReply();
+            blocked = EditorSaveBatch.LaunchBlock(baseDir + "/" + t.path);
+            if (blocked != "") return blocked;
             seen.Add(t.path);
             if (t.debug) {
                 if (baseDir + "/" + t.path != current) return "{\"ok\":false,\"error\":\"只能调试活动项目\"}";

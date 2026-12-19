@@ -11,12 +11,14 @@ internal class TaskDocument {
     private string root;
     private string path;
     private object guard = new object();
+    // Leaf lock for the dashboard cache. Never do I/O or hash under it.
+    private object snapshotLock = new object();
     private string baseline = "";
+    private long generation = 0;
+    private bool writing = false;
+    private string baselineDigest = "";
     private string notice = "";
-    private long nextCheck = 0;
-    private long stamp = 0;
-    private bool recentWrite = false;
-    private long size = 0;
+    private string bom = "";
     private List<string> lines;
     private Dictionary<int, TaskRecord> entries;
     private Dictionary<int, int> starts;
@@ -26,6 +28,7 @@ internal class TaskDocument {
     private string planToken = "";
     private int planRevision;
     private int planSequence;
+    private EditorSaveOwner planWriter;
 
     internal TaskDocument(string root) {
         this.root = root;
@@ -33,17 +36,29 @@ internal class TaskDocument {
         if (!File.Exists(path) && File.Exists(root + "/tasks.md")) path = root + "/tasks.md";
     }
 
-    private string Read() {
-        if (Pal.FileSystem.IsReparsePoint(path)) throw new IOException("不支持链接形式的任务清单");
-        if (!File.Exists(path)) return "";
-        if (File.GetSize(path) > 2097152) throw new IOException("TASKS.md 超过 2 MiB，请分拆后同步");
-        string text = File.ReadAllText(path);
-        if (text == null || text.Trim().Length == 0) throw new IOException("TASKS.md 为空或读取失败，请恢复文件后同步");
+    // Baselines, preview signatures and temporary-file checks all include the BOM.
+    private byte[] ReadBytes(string file) {
+        if (Pal.FileSystem.IsReparsePoint(file)) throw new IOException("不支持链接形式的任务清单");
+        if (!File.Exists(file)) return null;
+        long length = File.GetSize(file);
+        if (length > 2097152) throw new IOException("TASKS.md 超过 2 MiB，请分拆后同步");
+        byte[] bytes = File.ReadAllBytes(file);
+        if (bytes.Length != length) throw new IOException(conflict);
+        return bytes;
+    }
+
+    private string Read(string file = null) {
+        byte[] bytes = ReadBytes(file == null ? path : file);
+        if (bytes == null) return "";
+        string text = bytes.Length == 0 ? "" : bytes.ToStr(0, bytes.Length);
+        if (File.StripBom(text).Trim().Length == 0) throw new IOException("TASKS.md 为空或读取失败，请恢复文件后同步");
         return text;
     }
 
     private void Parse(string text) {
-        lines = text.Split('\n');
+        string content = File.StripBom(text);
+        bom = text.Substring(0, text.Length - content.Length);
+        lines = content.Split('\n');
         starts = new Dictionary<int, int>();
         ends = new Dictionary<int, int>();
         entries = new Dictionary<int, TaskRecord>();
@@ -180,31 +195,69 @@ internal class TaskDocument {
     }
 
     private void Accept(string text) {
-        baseline = text;
-        notice = "";
-        stamp = File.Exists(path) ? FileInfo.GetLastWriteTime(path) : 0;
-        size = File.Exists(path) ? File.GetSize(path) : 0;
-        recentWrite = stamp >= DateTime.UtcNow().epochMs / 1000 - 2;
-        nextCheck = 0;
+        if (text != baseline) {
+            pendingPlan = null;
+            planToken = "";
+        }
+        lock (snapshotLock) {
+            baseline = text;
+            generation++;
+            baselineDigest = "";
+            notice = "";
+        }
+    }
+
+    private void SetNotice(string message) {
+        lock (snapshotLock) { notice = message; }
     }
 
     internal string Status(bool verify = false) {
-        lock (guard) { return Check(verify); }
+        if (verify) {
+            lock (guard) { return Check(); }
+        }
+        lock (snapshotLock) { return notice; }
     }
 
-    private string Check(bool verify) {
-        long now = DateTime.UtcNow().epochMs;
-        if ((verify || now >= nextCheck) && notice.Length == 0) {
-            nextCheck = now + 1200;
-            try {
-                bool exists = File.Exists(path);
-                if (verify || exists != (baseline.Length > 0) || (exists && (File.GetSize(path) != size || FileInfo.GetLastWriteTime(path) != stamp || recentWrite))) {
-                    if (Read() != baseline) notice = conflict;
-                    recentWrite = stamp >= now / 1000 - 2;
-                }
-            } catch (Exception ex) { notice = ex.Message; }
+    // Strong admission checks keep the original byte comparison under guard.
+    private string Check() {
+        lock (snapshotLock) { if (notice.Length > 0) return notice; }
+        try { if (Read() != baseline) SetNotice(conflict); }
+        catch (Exception ex) { SetNotice(ex.Message); }
+        lock (snapshotLock) { return notice; }
+    }
+
+    // The monitor is single-flight. Keep even a same-text Accept from inheriting
+    // a stale read, and never publish a temporary staged image as an edit.
+    internal bool Poll(ProjectInstance project) {
+        string expected;
+        string digest;
+        long version;
+        lock (snapshotLock) {
+            if (writing || notice.Length > 0) return false;
+            expected = baseline;
+            digest = baselineDigest;
+            version = generation;
         }
-        return notice;
+        if (expected.Length == 0 && !File.Exists(path) && !Pal.FileSystem.IsReparsePoint(path)) return false;
+        if (digest == "" && expected.Length > 0) digest = Hex.Encode(Sha256.Hash(expected));
+        string problem = "";
+        EditorSaveBatch scope = new EditorSaveBatch();
+        try {
+            if (scope.Begin(root, false) != "") return false;
+            try {
+                byte[] bytes = ReadBytes(path);
+                string current = bytes == null ? "" : Hex.Encode(Sha256.Hash(bytes));
+                if (current != digest) problem = conflict;
+            } catch (Exception ex) { problem = "无法核对 TASKS.md。" + ex.Message; }
+            if (!scope.Unchanged() || EditorSaveBatch.Pending(root)) return false;
+        } finally { scope.Close(); }
+        if (AgentEngine.projectMgr.GetActiveProject() != project) return false;
+        lock (snapshotLock) {
+            if (writing || generation != version || notice.Length > 0) return false;
+            baselineDigest = digest;
+            notice = problem;
+            return problem.Length > 0;
+        }
     }
 
     private string Mark(TaskRecord task) {
@@ -221,13 +274,14 @@ internal class TaskDocument {
         if (t.probeCommand.Length > 0 && !t.probeCommand.StartsWith("echo ")) md += " (probe: " + t.probeCommand + ")";
         if (t.writeFiles.Length > 0) md += "\n  @writes " + t.writeFiles;
         if (t.requirements.Length > 0) md += "\n  > " + t.requirements.Replace("\n", "\n  > ");
-        return md + "\n";
+        return md;
     }
 
     // Only change status characters in existing entries. Keep notes, original commands and line endings.
     private string Render(List<TaskRecord> tasks, string text, bool replace) {
-        string newline = text.Contains("\r\n") ? "\r\n" : "\n";
-        StringBuilder tail = new StringBuilder();
+        int lastBreak = text.LastIndexOf("\n");
+        string newline = lastBreak > 0 && text[lastBreak - 1] == '\r' ? "\r\n" : "\n";
+        List<string> tail = new List<string>();
         if (replace) {
             foreach (int key in starts.Keys) {
                 for (int j = starts[key]; j <= ends[key]; j++) lines[j] = null;
@@ -239,38 +293,69 @@ internal class TaskDocument {
                 string original = lines[at];
                 int offset = original.IndexOf("- [") + 3;
                 lines[at] = original.Substring(0, offset) + Mark(t) + original.Substring(offset + 1);
-            } else tail.Append(Format(t).Replace("\n", newline));
+            } else tail.Add(Format(t).Replace("\n", newline));
         }
-        List<string> kept = new List<string>();
-        foreach (string line in lines) if (line != null) kept.Add(line);
-        string body = string.Join("\n", kept);
-        if (text.Length == 0) body = "# 任务清单与交付台账 (TASKS.md)\n\n> [x] 完成 · [?] 待复核 · [!] 失败 · [/] 执行中\n\n";
-        string extra = tail.ToString();
-        if (extra.Length > 0 && !body.EndsWith("\n")) body += newline;
-        return body + extra;
+        StringBuilder body = new StringBuilder();
+        body.Append(bom);
+        if (text.Length == 0) body.Append("# 任务清单与交付台账 (TASKS.md)\n\n> [x] 完成 · [?] 待复核 · [!] 失败 · [/] 执行中\n\n");
+        for (int i = 0; i < lines.Count; i++) {
+            if (lines[i] == null) continue;
+            body.Append(lines[i]);
+            // CR, if present, belongs to this row. Keep its LF even when the
+            // following task is removed during plan replacement.
+            if (i + 1 < lines.Count) body.Append("\n");
+            else if (tail.Count > 0 && lines[i].Length > 0) body.Append(newline);
+        }
+        if (tail.Count > 0) {
+            body.Append(string.Join(newline, tail));
+            if (text.Length == 0 || text.EndsWith("\n")) body.Append(newline);
+        }
+        return body.ToString();
     }
 
-    private void Write(string before, string after) {
-        if (after.Length > 2097152) throw new IOException("任务清单超过 2 MiB");
-        if (after != before) {
-            string temp = path + "." + DateTime.UtcNow().epochMs + ".tmp";
-            if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("任务清单正在写入，请重试");
-            try {
-                File.WriteAllText(temp, after);
-                if (File.ReadAllText(temp) != after) throw new IOException("写入内容不完整，已保留原文件");
-                if (Read() != before) throw new IOException(conflict);
-                File.Move(temp, path, before.Length > 0);
-            } finally { if (File.Exists(temp)) File.Delete(temp); }
+    // File events have no Gate or ledger callbacks. Acquire before changing a
+    // plan or applying a sync, then reuse that same handle through verification.
+    private EditorSaveOwner BeginWrite() {
+        EditorSaveOwner owner = EditorSaveOwner.ClaimCommit(EditorSaveBatch.FileKey(path));
+        try {
+            owner.RequireUnedited("TASKS.md");
+            return owner;
+        } catch (Exception ex) {
+            owner.Release();
+            throw new IOException(ex.Message);
         }
-        if (Read() != after) throw new IOException("TASKS.md 写入后校验失败，请重新同步");
-        Accept(after);
+    }
+
+    private void Write(string before, string after, EditorSaveOwner writer = null) {
+        if (after.Length > 2097152) throw new IOException("任务清单超过 2 MiB");
+        EditorSaveOwner local = null;
+        if (after != before && writer == null) local = BeginWrite();
+        // A poll may see the rename before the verification read and Accept.
+        lock (snapshotLock) { writing = true; }
+        try {
+            if (after != before) {
+                string temp = path + "." + DateTime.UtcNow().epochMs + ".tmp";
+                if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("任务清单正在写入，请重试");
+                try {
+                    File.WriteAllText(temp, after);
+                    if (Read(temp) != after) throw new IOException("写入内容不完整，已保留原文件");
+                    if (Read() != before) throw new IOException(conflict);
+                    File.Move(temp, path, before.Length > 0);
+                } finally { if (File.Exists(temp)) File.Delete(temp); }
+            }
+            if (Read() != after) throw new IOException("TASKS.md 写入后校验失败，请重新同步");
+            Accept(after);
+        } finally {
+            lock (snapshotLock) { writing = false; }
+            if (local != null) local.Release();
+        }
     }
 
     // Keep only the latest preview in this workspace. The client can confirm
     // its token but cannot supply replacement task records or commands.
     internal string PreviewPlan(ProjectInstance project, List<TaskRecord> tasks, int revision) {
         lock (guard) {
-            if (project.ledger.Revision() != revision || Check(true).Length > 0)
+            if (project.ledger.Revision() != revision || Check().Length > 0)
                 throw new IOException("规划期间任务已变化，请重新规划");
             JsonValue result = JsonValue.NewObject();
             JsonValue rows = JsonValue.NewArray();
@@ -303,20 +388,29 @@ internal class TaskDocument {
             List<TaskRecord> tasks = pendingPlan;
             pendingPlan = null;
             planToken = "";
-            if (Check(true).Length > 0) throw new IOException(conflict);
+            if (Check().Length > 0) throw new IOException(conflict);
             Parse(baseline);
             string next = Render(tasks, baseline, true);
             if (next.Length > 2097152) throw new IOException("任务清单超过 2 MiB");
             Parse(next);
             if (entries.Keys.Count != tasks.Count || Changes(tasks).Keys.Count > 0)
                 throw new IOException("新清单无法按原样读回，请核对任务格式");
-            project.ledger.ReplacePlan(tasks, planRevision, this, next);
-            return tasks.Count;
+            // ReplacePlan swaps the WAL before calling InstallPlan. Refuse a
+            // conflicting editor before it creates the WAL temporary or backup.
+            EditorSaveOwner owner = BeginWrite();
+            try {
+                planWriter = owner;
+                project.ledger.ReplacePlan(tasks, planRevision, this, next);
+                return tasks.Count;
+            } finally {
+                planWriter = null;
+                owner.Release();
+            }
         }
     }
 
     // CommitPlan holds the document guard throughout the ledger replacement.
-    internal void InstallPlan(string markdown) { Write(baseline, markdown); }
+    internal void InstallPlan(string markdown) { Write(baseline, markdown, planWriter); }
 
     internal void Publish(ZanLedger ledger, bool replace = false) {
         lock (guard) {
@@ -325,12 +419,12 @@ internal class TaskDocument {
                 if (tasks.Count == 0) return;
                 ledger.EnsureSaved();
                 string text = Read();
-                if (notice.Length > 0) return;
-                if (text != baseline) { notice = conflict; return; }
+                if (Status().Length > 0) return;
+                if (text != baseline) { SetNotice(conflict); return; }
                 Parse(text);
                 Write(text, Render(tasks, text, replace || ledger.replacingPlan));
                 ledger.replacingPlan = false;
-            } catch (Exception ex) { notice = "任务清单未同步。" + ex.Message; }
+            } catch (Exception ex) { SetNotice("任务清单未同步。" + ex.Message); }
         }
     }
 
@@ -354,9 +448,9 @@ internal class TaskDocument {
                 tasks = ledger.GetAllTasks();
             }
             ledger.EnsureSaved();
-            if (Changes(tasks).Keys.Count > 0 || Render(tasks, text, false) != text) notice = conflict;
+            if (Changes(tasks).Keys.Count > 0 || Render(tasks, text, false) != text) SetNotice(conflict);
             else Accept(text);
-        } catch (Exception ex) { notice = ex.Message; }
+        } catch (Exception ex) { SetNotice(ex.Message); }
         return true;
     }
 
@@ -459,6 +553,7 @@ internal class TaskDocument {
         project.verification.Check();
         lock (guard) {
             JsonValue reply = JsonValue.NewObject();
+            EditorSaveOwner writer = null;
             try {
                 ZanLedger ledger = project.ledger;
                 string text = Read();
@@ -491,13 +586,14 @@ internal class TaskDocument {
                     rows.Append(row);
                 }
                 if (mode == "preview" && rows.Count() > 0) {
-                    notice = conflict;
+                    SetNotice(conflict);
                     reply.PutBool("ok", true);
                     reply.PutStr("token", token);
                     reply.Put("rows", rows);
                     return reply.ToJson();
                 }
                 if (mode == "apply" && req.Str("token", "") != token) throw new IOException("预览后任务或文件又有变化，请重新同步");
+                if (mode == "confirm" || mode == "retry" || mode == "apply") writer = BeginWrite();
                 if (Read() != text) throw new IOException(conflict);
                 if (mode == "confirm" || mode == "retry") {
                     if (rows.Count() > 0 || text != baseline) throw new IOException(conflict);
@@ -530,13 +626,15 @@ internal class TaskDocument {
                 } else if (mode != "preview") throw new IOException("无效的同步方式");
                 project.scheduler.RefreshDag();
                 ledger.EnsureSaved();
-                Write(text, Render(tasks, text, false));
+                Write(text, Render(tasks, text, false), writer);
                 reply.PutBool("ok", true);
                 reply.PutStr("msg", reasons.Keys.Count > 0 ? "已同步，" + reasons.Keys.Count + " 项需复核" : "任务进度与 TASKS.md 已同步");
             } catch (Exception ex) {
-                notice = ex.Message;
+                SetNotice(ex.Message);
                 reply.PutBool("ok", false);
-                reply.PutStr("error", notice);
+                reply.PutStr("error", ex.Message);
+            } finally {
+                if (writer != null) writer.Release();
             }
             return reply.ToJson();
         }

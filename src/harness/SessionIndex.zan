@@ -1,0 +1,173 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+
+// One short, non-waiting writer per project. Always edit the current disk rows,
+// never publish the session list cached by one window over another window's list.
+internal sealed class SessionIndex {
+    private long handle;
+    private string path;
+    private bool present;
+    private string original = "";
+    private string published = "";
+    private string bom = "";
+    private string ending = "";
+    private List<string> rows;
+    private int target = -1;
+    private int active = -1;
+    internal string line = "";
+    internal string failure = "无法保存会话索引，请检查工程目录权限";
+
+    private static bool Exists(string file) {
+        if (Pal.FileSystem.IsReparsePoint(file) || Directory.ExistsOnDisk(file))
+            throw new IOException("会话索引路径不可用");
+        return File.Exists(file);
+    }
+
+    internal static string Read(string file) {
+        if (!Exists(file)) throw new IOException("会话索引不存在");
+        long length = FileInfo.GetLength(file);
+        byte[] bytes = File.ReadAllBytes(file);
+        if (bytes.Length != length || FileInfo.GetLength(file) != length)
+            throw new IOException("会话索引读取不完整");
+        if (bytes.Length == 0) return "";
+        for (int i = 0; i < bytes.Length; i++) {
+            if (bytes[i] == 0) throw new IOException("会话索引包含无效内容");
+        }
+        return bytes.ToStr(0, bytes.Length);
+    }
+
+    // The caller closes this scope in finally, including failed admissions.
+    internal bool Begin(string file, SessionRecord rec) {
+        this.path = file;
+        string dir = Path.GetDirectoryName(file);
+        if (Pal.FileSystem.IsReparsePoint(dir)) return false;
+        if (!Directory.ExistsOnDisk(dir)) Directory.CreateDirectory(dir);
+        string guard = dir + "/sessions.lock";
+        if (Pal.FileSystem.IsReparsePoint(guard) || Directory.ExistsOnDisk(guard)) return false;
+        this.handle = File.TryLock(guard);
+        if (this.handle == 0) {
+            this.failure = "会话索引被占用或不可写，请稍后重试";
+            return false;
+        }
+        // Do not touch a legacy writer's staging file or append a message
+        // when its staging path is already known to be invalid.
+        if (Directory.ExistsOnDisk(file + ".tmp") || Pal.FileSystem.IsReparsePoint(file + ".tmp")) return false;
+        return Inspect(file, rec);
+    }
+
+    // Task navigation and temporary-session removal only need a snapshot.
+    // Never create the project directory, lock or WAL for these reads.
+    internal bool Inspect(string file, SessionRecord rec) {
+        if (Pal.FileSystem.IsReparsePoint(Path.GetDirectoryName(file))) return false;
+        this.present = Exists(file);
+        this.original = this.present ? Read(file) : "";
+        string body = File.StripBom(this.original);
+        this.bom = this.original.Substring(0, this.original.Length - body.Length);
+        if (body.Length == 0 || body.EndsWith("\n")) this.ending = "\n";
+        if (body.EndsWith("\n")) body = body.Substring(0, body.Length - 1);
+        this.rows = body.Length == 0 ? new List<string>() : body.Split('\n');
+        this.failure = "会话索引已变化，请保留输入并重新打开工程核对";
+        for (int i = 0; i < this.rows.Count; i++) {
+            string row = this.rows[i].Trim();
+            if (row.StartsWith("ACTIVE|")) {
+                if (this.active >= 0) return false;
+                this.active = i;
+            } else if (row.StartsWith(rec.id + "|")) {
+                if (this.target >= 0) return false;
+                this.target = i;
+                this.line = this.rows[i];
+            }
+        }
+        // A deleted row must stay deleted. An existing row cannot be adopted
+        // by a newly created session which happened to receive the same id.
+        return this.line == rec.indexLine;
+    }
+
+    internal void Close() {
+        if (this.handle != 0) File.Unlock(this.handle);
+        this.handle = 0;
+    }
+
+    // Only delete into a known surviving row. A stale local list may include
+    // sessions deleted by another window. Never adopt or resurrect their ids.
+    internal string Replacement(List<SessionRecord> sessions, string current) {
+        Dictionary<string, string> remaining = new Dictionary<string, string>();
+        for (int i = 0; i < this.rows.Count; i++) {
+            if (i == this.target) continue;
+            string row = this.rows[i].Trim();
+            int pipe = row.IndexOf('|');
+            if (pipe < 0 || !row.StartsWith("sess_")) continue;
+            string id = row.Substring(0, pipe);
+            if (remaining.ContainsKey(id)) remaining[id] = "";
+            else remaining.Add(id, this.rows[i]);
+        }
+        string first = "";
+        for (int i = 0; i < sessions.Count; i++) {
+            SessionRecord rec = sessions[i];
+            if (rec.temporary || rec.indexLine == "" || !remaining.ContainsKey(rec.id) || remaining[rec.id] != rec.indexLine) continue;
+            if (rec.id == current) return current;
+            if (first == "") first = rec.id;
+        }
+        return first;
+    }
+
+    private bool Replace(string expected, bool exists, string content) {
+        string temp = this.path + "." + Guid.New() + ".tmp";
+        if (Exists(temp)) return false;
+        bool moved = false;
+        File.WriteAllText(temp, content);
+        try {
+            if (Exists(this.path) != exists || (exists && Read(this.path) != expected)) return false;
+            File.Move(temp, this.path, exists);
+            moved = true;
+            return true;
+        } finally {
+            if (!moved && Exists(temp) && Read(temp) == content) File.Delete(temp);
+        }
+    }
+
+    internal bool Publish(SessionRecord rec, string op, string replacement = "") {
+        this.failure = "会话索引保存失败，请检查文件状态";
+        bool remove = op == "delete";
+        string selected = "";
+        if (op == "select" || op == "create") selected = rec.id;
+        bool replaceActive = remove && this.active >= 0 && this.rows[this.active].Trim() == "ACTIVE|" + rec.id;
+        // A locally created session may never have reached the WAL. Removing
+        // it must not publish a temporary or unindexed replacement as ACTIVE.
+        if (remove && this.target < 0) {
+            this.published = this.original;
+            return !replaceActive;
+        }
+        if (remove && replacement == "") return false;
+        if (replaceActive) selected = replacement;
+        if (selected != "" && this.active >= 0)
+            this.rows[this.active] = "ACTIVE|" + selected + (this.rows[this.active].EndsWith("\r") ? "\r" : "");
+        if (remove) {
+            if (this.target >= 0) this.rows.RemoveAt(this.target);
+            this.line = "";
+        } else if (op != "select" || this.target < 0) {
+            this.line = rec.ToWalLine(op == "clear") + (this.line.EndsWith("\r") ? "\r" : "");
+            if (this.target >= 0) this.rows[this.target] = this.line;
+            else this.rows.Add(this.line);
+        }
+        if (this.active < 0) this.rows.Insert(0, "ACTIVE|" + (remove ? replacement : selected));
+        this.published = this.bom + string.Join("\n", this.rows) + this.ending;
+        if (this.present && this.published == this.original) return StillPublished();
+        return Replace(this.original, this.present, this.published);
+    }
+
+    internal bool StillPublished() {
+        if (!this.present && this.published == this.original) return !Exists(this.path);
+        return Read(this.path) == this.published;
+    }
+
+    // Never compensate with a reconstructed index or overwrite a newer writer.
+    internal bool Restore() {
+        if (this.published == this.original) return true;
+        if (!this.present) return false;
+        try { return Replace(this.published, true, this.original); }
+        catch (Exception ex) { return false; }
+    }
+}

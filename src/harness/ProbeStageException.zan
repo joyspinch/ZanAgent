@@ -1,0 +1,9 @@
+using System;
+
+// Only SafeExec.StageProbe raises this signal. Let it unwind through tool
+// checks: no command result exists and a failed check must not be inferred.
+internal sealed class ProbeStageException : Exception {
+    internal ProbeStageException(string reason) {
+        Message = "临时验证未启动，无法暂存草稿。" + reason;
+    }
+}

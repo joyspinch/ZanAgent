@@ -14,6 +14,21 @@ public class WebSecurity {
             Environment.SetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-devtools --disable-features=DevTools");
         } else {
             Environment.SetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", null);
+            #if !PUBLISH
+            // Development fixtures only. Never append caller flags or read project settings.
+            // These browser switches do not isolate native traffic or enforce a firewall.
+            if (Environment.GetEnvironmentVariable("ZAN_DEV_WEBVIEW_POLICY") == "offline-v1") {
+                string policy = "--disable-background-networking --disable-component-update --disable-sync " +
+                    "--disable-domain-reliability --dns-prefetch-disable --no-pings --no-first-run --disable-quic " +
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp " +
+                    "--host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE 127.0.0.1\" " +
+                    "--proxy-server=http://127.0.0.1:1 --proxy-bypass-list=<-loopback>;127.0.0.1";
+                Environment.SetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", policy);
+                if (Environment.GetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") != policy) {
+                    throw new Exception("Cannot apply offline WebView policy");
+                }
+            }
+            #endif
         }
         #endif
     }

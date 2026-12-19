@@ -1,9 +1,10 @@
 // Executed only in the isolated -SaveBatch WebView2 fixture.
 (async()=>{
+  const longPath=document.currentScript?.dataset?.longPath==='1';
   const rpc=(method,params)=>zan.invoke(method,params);
   const root=(await rpc('wb_workspace_info',{})).rootPath;
-  const fixture=root.replaceAll('\\','/').match(/^(.*\/zan-project-check-[a-f\d]{32})\/(editor|peer|LegacyEditor|probe|commit)$/i);
-  if (!fixture) return;
+  const fixture=root.replaceAll('\\','/').match(/^(.*\/zan-project-check-[a-f\d]{32})\/(shortcut|editor|peer|LegacyEditor|probe|commit)$/i);
+  if (!fixture || (fixture[2]==='shortcut' && !longPath)) return;
   const read=path=>rpc('wb_read_file',{path,withDigest:true,expectedRoot:root});
   const write=(path,content)=>rpc('wb_write_file',{path,content,expectedRoot:root});
   const send=(op,args={})=>rpc('wb_lsp_save_batch',{op,expectedRoot:root,...args});
@@ -13,18 +14,45 @@
   // Signal from the isolated local profile until PowerShell restores valid bytes.
   const signal=(op,args)=>rpc('wb_editor_recovery',{op,expectedRoot:root,id:'b'.repeat(32),...args});
   const phase=async content=>{
+    if (longPath) {
+      const result=await write('phase.txt',content);
+      check(result.ok,'long-path phase signal failed');
+      return;
+    }
     if (content!=='rejected' && !(fixture[2]==='peer' && content==='done') && (await write('phase.txt',content)).ok) return;
     const result=await signal('put',{path:'FixtureSignal.zan',base:'0'.repeat(64),content});
     check(result.ok,'profile signal failed');
     return result.version;
   };
   const checkpoint=async(name,blockedBy)=>{
+    // With the long profile even the signal draft's .part would exceed MAX_PATH.
+    if (longPath && name==='rejected') {
+      const mark=disabled=>rpc('wb_editor_recovery',{op:'configure',expectedRoot:root,disabled});
+      try {
+        const on=await mark(true);
+        check(on.ok && on.disabled,'long-path recovery signal missing');
+        await until(async()=>(await read('ready.txt')).content===name);
+      } finally {
+        const off=await mark(false);
+        check(off.ok && off.disabled===false,'long-path recovery signal cleanup failed');
+      }
+      return;
+    }
     const version=await phase(name);
     if (blockedBy) await until(async()=>(await send('inspect')).error?.includes(blockedBy));
     else await until(async()=>(await read('ready.txt')).content===name);
     if (version) check((await signal('drop',{version})).ok,'profile signal cleanup');
   };
   const first='src/A.txt', second='src/B.txt';
+  const sha=async text=>{
+    const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
+  };
+  const checkEncoding=async(row,path,text,bom)=>{
+    const digest=await sha(text), raw=bom?await sha('\uFEFF'+text):digest;
+    check(row?.path===path && row.bom===bom && row.digest?.toLowerCase()===digest &&
+      row.rawDigest?.toLowerCase()===raw,'wrong text or byte version for '+path);
+  };
   const restore='处理未完成的保存 · 还原整组文件', keep='保留磁盘版本并清除保存记录';
   const selectRecovery=(command,search=command)=>{
     document.getElementById('ideLauncher').click();
@@ -62,6 +90,114 @@
       check(reply.ok===false && reply.error?.includes(reason) && !reply.items && !reply.resolved,
         op+' expected '+reason+' '+JSON.stringify(reply).slice(0,180));
     }
+  };
+  // The bridge has separate files and LSP lanes. Launch both requests in one
+  // turn, reversing the order for the write. Never poll or fall back to a draft.
+  const checkConcurrentInspect=async(step,plan)=>{
+    const verify=(label,current,file)=>{
+      const report=JSON.stringify({inspect:current.ok ? {version:current.version,count:current.items?.length} : current,file});
+      check(current.ok && !current.agentActive && current.pending && current.kind==='editor' &&
+        current.version===plan.version && current.conflict===plan.conflict &&
+        JSON.stringify(current.items)===JSON.stringify(plan.items) && file.ok && !file.agentActive,
+        label+' '+report.slice(0,600));
+    };
+    const [source,duringRead]=await Promise.all([read(first),send('inspect')]);
+    verify('read + inspect',duringRead,source);
+    check(source.content===(step==='keep'?'external 修改\r\n':'新文本'),'concurrent source read '+JSON.stringify(source.content));
+    const [duringWrite,progress]=await Promise.all([
+      send('inspect'),write('inspect-progress.txt',step+' '+plan.version)
+    ]);
+    verify('inspect + progress write',duringWrite,progress);
+  };
+  // Run in the clean peer before the foreign journal is installed. Change the
+  // real files through the host without notifying the editor's tree handlers.
+  const checkFilePresence=async()=>{
+    const folder='src/ReadGuard', target=folder+'/Buffer.txt', other='src/ReadGone.txt';
+    const original='原稿\r\n', input='未保存输入\r\n', active='src/App.zan';
+    const editor=monaco.editor.getEditors()[0], app=editor.getModel(), appVersion=app.getVersionId();
+    const tab=path=>document.querySelector(`#editorTabsBar .editor-tab[data-path="${path}"]`);
+    const intact=()=>check(ZanEditor.getActivePath()===active && editor.getModel()===app &&
+      app.getVersionId()===appVersion && !ZanEditor.isFileDirty(active),'unrelated active tab changed');
+    const create=async(path,kind='file',content=original)=>{
+      check((await rpc('wb_create_item',{rootPath:root,path,kind,content})).ok,'create '+kind+' '+path);
+    };
+    const remove=async path=>check((await rpc('wb_delete_file',{rootPath:root,path})).ok,'remove '+path);
+    const empty=async oldPath=>check((await rpc('wb_directory_action',
+      {rootPath:root,action:'deleteEmpty',oldPath})).ok,'remove empty '+oldPath);
+    const verify=async(path,state,text=original)=>{
+      const stat=await rpc('wb_stat_file',{expectedRoot:root,path}), file=await read(path);
+      for(const [name,r] of [['stat',stat],['read',file]]) {
+        const detail=`${state} ${path} ${name} ok=${r?.ok} retry=${r?.retry} exists=${r?.exists} missing=${r?.missing}`;
+        check(r && !r.agentActive && !r.pendingSave,detail);
+        if(state==='directory' || state==='parent-file') {
+          check(r.ok===false && r.retry===true && r.missing!==true && r.exists===undefined &&
+            r.content===undefined && r.rawDigest===undefined,detail);
+        } else {
+          check(!r.retry && r.path===path,detail);
+          if(state==='missing') {
+            check(name==='stat' ? r.ok===true && r.exists===false :
+              r.ok===false && r.missing===true && r.content===undefined,detail);
+          } else check(r.ok===true && !r.missing && Number(r.size)===new TextEncoder().encode(text).length &&
+            (name==='stat' ? r.exists===true : r.content===text),detail);
+        }
+      }
+      if(state==='file') await checkEncoding(file,path,text,false);
+    };
+    await verify(target,'missing'); // missing parent
+    await create(folder,'folder');
+    await verify(target,'missing'); // missing leaf
+    await create(target);await create(other);
+    await verify(target,'file');
+    check(await ZanEditor.openFile(target),'open read guard');
+    const model=editor.getModel(),version=model.getVersionId();
+    check(await ZanEditor.openFile(other),'open deletion control');
+    const gone=editor.getModel();
+    check(await ZanEditor.openFile(active),'return to active tab');
+    const clean=()=>check(tab(target) && !model.isDisposed() && model.getVersionId()===version &&
+      model.getValue()===original && !ZanEditor.isFileDirty(target),'retry lost or changed clean tab');
+
+    await remove(target);await create(target,'folder');
+    await verify(target,'directory');
+    await ZanEditor.checkExternalChanges([target]);
+    clean();intact();
+    // Exercise the actual lost-receipt read path. No Agent action is dispatched.
+    const plan=ZanEditor.prepareAgentCommit(root,[target,other]);
+    check(plan.ok && plan.ticket,'readback preflight');
+    await remove(other);await verify(other,'missing');
+    const result=await ZanEditor.finishAgentCommit(plan.ticket,'unknown');
+    check(result.skipped.length===1 && result.skipped[0]===target && result.deleted.length===1 &&
+      result.deleted[0]===other && !result.updated.length && !result.conflicts.length &&
+      !tab(other) && gone.isDisposed(),'directory retry and real deletion were not distinguished');
+    clean();intact();
+
+    // A regular file replacing the parent can make Windows report PATH_NOT_FOUND
+    // for the child. No ACL changes, links or injected RPC results are required.
+    await empty(target);await empty(folder);await create(folder);
+    await verify(folder,'file');await verify(target,'parent-file');
+    await ZanEditor.checkExternalChanges([target]);
+    clean();intact();
+    const next=ZanEditor.prepareAgentCommit(root,[target]);
+    check(next.ok && next.ticket,'retry still owns file');
+    model.setValue(input);
+    const edited=await ZanEditor.finishAgentCommit(next.ticket,'unknown');
+    check(edited.skipped.length===1 && edited.skipped[0]===target && edited.conflicts.length===1 &&
+      edited.conflicts[0].path===target && !edited.deleted.length && !edited.updated.length,'retry lost new edit conflict');
+    await ZanEditor.checkExternalChanges([target]);
+    check(tab(target) && !model.isDisposed() && model.getValue()===input && ZanEditor.isFileDirty(target),'retry lost input');
+    intact();
+    await remove(folder);await create(folder,'folder');await create(target);
+    await verify(target,'file');await ZanEditor.checkExternalChanges([target]);
+    check(model.getValue()===input && ZanEditor.isFileDirty(target),'recovery overwrote input');
+    model.setValue(original);
+    check(!ZanEditor.isFileDirty(target),'original baseline not recovered');
+    const updated='恢复可读\r\n';
+    check((await write(target,updated)).ok,'update restored file');
+    await verify(target,'file',updated);await ZanEditor.checkExternalChanges([target]);
+    check(tab(target) && model.getValue()===updated && !ZanEditor.isFileDirty(target),'clean tab did not refresh');
+    await remove(target);await verify(target,'missing');await ZanEditor.checkExternalChanges([target]);
+    check(!tab(target) && model.isDisposed(),'confirmed missing did not close clean tab');
+    await empty(folder);
+    intact();
   };
   // UI coverage with a synthetic local journal. The worker tests own actual Agent interruptions.
   const verifyAgentPreview=async kind=>{
@@ -122,13 +258,74 @@
   };
   try {
     const step=(await read('step.txt')).content;
-    const project={crash:'editor',reopen:'editor',keep:'editor',legacy:'LegacyEditor',peer:'peer',probe:'probe',commit:'commit'};
+    const project={shortcut:'shortcut',crash:'editor',reopen:'editor',keep:'editor',legacy:'LegacyEditor',peer:'peer',probe:'probe',commit:'commit'};
     check(fixture[2]===project[step],'wrong project for '+step);
     await until(()=>window.ZanEditor?.getActivePath() && (step==='keep' || ZanEditor.getActivePath()==='src/App.zan'));
+    if (longPath && step==='shortcut') {
+      const editor=monaco.editor.getEditors()[0];
+      const a=await read(first), b=await read(second);
+      const firstText='快捷保存 A', secondText='快捷保存 B';
+      check(a.ok && b.ok && a.rawDigest && b.rawDigest,'missing shortcut baselines');
+      await ZanEditor.openFile(first);
+      editor.setValue(firstText);
+      await ZanEditor.openFile(second);
+      editor.setValue(secondText);
+      check(ZanEditor.isFileDirty(first) && ZanEditor.isFileDirty(second),'shortcut edits were not dirty');
+      const invoke=zan.invoke, saves=[], receipts=[];
+      zan.invoke=async(method,args)=>{
+        if (method==='wb_lsp_save_batch' && args.op==='save') saves.push(args);
+        const result=await invoke(method,args);
+        if (method==='wb_lsp_save_batch' && args.op==='save') receipts.push(result);
+        return result;
+      };
+      try {
+        editor.focus();
+        const input=document.activeElement;
+        check(editor.getDomNode().contains(input),'Monaco input did not receive page focus');
+        const keydown=new KeyboardEvent('keydown',{
+          key:'S',code:'KeyS',keyCode:83,which:83,ctrlKey:true,shiftKey:true,
+          bubbles:true,cancelable:true,composed:true
+        });
+        const dispatched=input.dispatchEvent(keydown);
+        input.dispatchEvent(new KeyboardEvent('keyup',{
+          key:'S',code:'KeyS',keyCode:83,which:83,ctrlKey:true,shiftKey:true,
+          bubbles:true,cancelable:true,composed:true
+        }));
+        await until(()=>saves.length===1 && receipts.length===1);
+        const submitted=saves[0], receipt=receipts[0];
+        check(!dispatched && keydown.defaultPrevented,
+          'Ctrl+Shift+S page event was not handled');
+        check(submitted.editor===true && submitted.expectedRoot===root && submitted.files?.length===2,
+          'shortcut did not use editor batch save');
+        check(submitted.files.some(file=>file.path===first && file.expectedDigest===a.digest &&
+          file.expectedRaw===a.rawDigest && file.content===firstText) &&
+          submitted.files.some(file=>file.path===second && file.expectedDigest===b.digest &&
+          file.expectedRaw===b.rawDigest && file.content===secondText),
+          'shortcut did not bind both original byte versions');
+        check(receipt?.ok && receipt.items?.length===2,'shortcut missing real save receipt');
+        await until(()=>!ZanEditor.isFileDirty(first) && !ZanEditor.isFileDirty(second));
+        const afterA=await read(first), afterB=await read(second);
+        check(afterA.ok && afterB.ok && afterA.content===firstText && afterB.content===secondText &&
+          afterA.rawDigest===receipt.items.find(item=>item.path===first)?.rawDigest &&
+          afterB.rawDigest===receipt.items.find(item=>item.path===second)?.rawDigest &&
+          !ZanEditor.isFileDirty(first) && !ZanEditor.isFileDirty(second),
+          'shortcut did not persist both files or left dirty input');
+        const evidence=JSON.stringify({
+          mechanism:'page KeyboardEvent, no system keyboard',
+          key:'Ctrl+Shift+S',dispatchReturned:dispatched,defaultPrevented:keydown.defaultPrevented,
+          saveCalls:saves.length,receiptOk:receipt.ok,files:submitted.files.map(file=>file.path)
+        });
+        check((await write('shortcut-evidence.json',evidence)).ok,'shortcut evidence write failed');
+      } finally { zan.invoke=invoke; }
+      await phase('done');
+      document.getElementById('btnClose').click();
+      return;
+    }
     if (step==='probe' || step==='commit') return await verifyAgentPreview(step);
     if (step==='peer') {
       const ops=['inspect','restore','keep'];
       check((await send('inspect')).pending===false && await pending()===false,'foreign pending flag');
+      await checkFilePresence();
       await rejected(ops,{expectedRoot:fixture[1]+'/editor'},'工程已切换');
       const file={path:first,content:'peer saved',expectedDigest:(await read(first)).digest};
       check((await send('save',{files:[file]})).ok && (await read(first)).content===file.content,'peer blocked');
@@ -160,6 +357,7 @@
     check(plan.ok && plan.pending && plan.kind==='editor' && plan.version && plan.items.length===181 && plan.items[0].path===first &&
       plan.items[1].state==='saved' && plan.items[180].state==='original','missing partial journal '+JSON.stringify(plan).slice(0,200));
     check(await pending()===true,'startup flag absent');
+    if (step==='reopen' || step==='keep') await checkConcurrentInspect(step,plan);
     if (step==='legacy') {
       check(!plan.conflict && plan.items[0].state==='saved','legacy conflict');
       await promptRecovery(restore,false);
@@ -225,22 +423,41 @@
     const ed=monaco.editor.getEditors()[0];
     await ZanEditor.openFile(first);ed.setValue('界面保存');
     await ZanEditor.openFile(second);ed.setValue('第二份');
+    const baseline=[await read(first),await read(second)];
+    await checkEncoding(baseline[0],first,'原文本',true);
+    await checkEncoding(baseline[1],second,'old',false);
     await write(second,'other');
     check(!await ZanEditor.saveAllFiles() && ZanEditor.isFileDirty(first) && ZanEditor.isFileDirty(second) &&
       (await read(first)).content==='原文本' && (await read(second)).content==='other','partial save');
     await write(second,'old');
     const invoke=zan.invoke;
-    let count=0;
+    let count=0, submitted, receipt;
+    const readback=new Set();
     zan.invoke=async(method,params)=>{
+      const saving=method==='wb_lsp_save_batch' && params.op==='save';
+      if (saving || method==='wb_lsp_save' || method==='wb_write_file') count++;
       const result=await invoke(method,params);
-      if (method==='wb_lsp_save_batch' && params.op==='save' && result.ok) {
-        count++;ed.setValue('继续输入');throw Error('lost reply');
+      if (saving && result.ok && !receipt) {
+        submitted=params;receipt=result;
+        ed.setValue('继续输入');throw Error('lost reply');
       }
+      if (receipt && method==='wb_read_file' && params.withDigest && result.ok) readback.add(params.path);
       return result;
     };
-    check(!await ZanEditor.saveAllFiles() && count===1 && !ZanEditor.isFileDirty(first) && ZanEditor.isFileDirty(second) &&
+    try {
+      check(!await ZanEditor.saveAllFiles() && count===1 && !ZanEditor.isFileDirty(first) && ZanEditor.isFileDirty(second) &&
+        readback.has(first) && readback.has(second),'readback/new edit '+count);
+    } finally {zan.invoke=invoke;}
+    check(submitted?.editor===true && submitted.expectedRoot===root && submitted.files.length===2 &&
+      submitted.files.every((file,i)=>file.path===baseline[i].path && file.expectedDigest===baseline[i].digest &&
+        file.expectedRaw===baseline[i].rawDigest),'batch did not bind both original byte versions');
+    check(receipt.items?.length===2,'missing real batch receipt');
+    for (const [i,path,text,bom] of [[0,first,'界面保存',true],[1,second,'第二份',false]]) {
+      await checkEncoding(receipt.items[i],path,text,bom);
+      await checkEncoding(await read(path),path,text,bom);
+    }
+    check(count===1 && !ZanEditor.isFileDirty(first) && ZanEditor.isFileDirty(second) &&
       (await read(first)).content==='界面保存' && (await read(second)).content==='第二份' && ed.getValue()==='继续输入','readback/new edit '+count);
-    zan.invoke=invoke;
     await ZanEditor.openFile(first);ed.setValue('退出保存');
     document.getElementById('btnClose').click();
     await until(()=>document.getElementById('tabCloseDialog').open);

@@ -8,28 +8,34 @@ using Zan.Json;
 
 public delegate void RpcMessageHandler(JsonValue msg);
 public delegate void RpcLogHandler(string line);
+internal delegate void RpcExitHandler(RpcStdioTransport source, bool cleaned);
 
 [ThreadSafe]
 public class RpcStdioTransport {
     ProcessSpawn proc;
     bool running;
     bool exited;
-    string rxBuf;
+    object readLock;
     object writeLock;
     object stateLock;
-    Dictionary<string, JsonValue> responses;
+    // Only live Request calls own keys. Null means waiting, then the first
+    // reply is paired with its monotonic arrival time. One-way sends never
+    // reserve a key, including DAP stepping.
+    Dictionary<string, KeyValuePair<long, JsonValue>> responses;
     int nextSeq;
+    int generation = 0;
 
     public RpcMessageHandler OnMessage;
     public RpcLogHandler OnLog;
+    internal RpcExitHandler OnExit;
 
     public RpcStdioTransport() {
         this.running = false;
         this.exited = false;
-        this.rxBuf = "";
+        this.readLock = new object();
         this.writeLock = new object();
         this.stateLock = new object();
-        this.responses = new Dictionary<string, JsonValue>();
+        this.responses = new Dictionary<string, KeyValuePair<long, JsonValue>>();
         this.nextSeq = 1;
     }
 
@@ -53,14 +59,24 @@ public class RpcStdioTransport {
         ProcessSpawn child = ProcessSpawn.SpawnManaged(exe, args, cwd != null ? cwd : "");
         if (child == null) return false;
 
+        int session = 0;
         lock (this.stateLock) {
+            this.generation++;
+            session = this.generation;
             this.proc = child;
             this.running = true;
             this.exited = false;
-            this.rxBuf = "";
-            this.responses = new Dictionary<string, JsonValue>();
+            this.responses = new Dictionary<string, KeyValuePair<long, JsonValue>>();
         }
-        Thread.Start(ReaderLoop);
+        if (!Thread.Start(() => { ReaderLoop(session); })) {
+            lock (this.stateLock) {
+                if (this.proc != child) return false;
+                this.running = false;
+                this.proc = null;
+            }
+            CloseChild(child);
+            return false;
+        }
         return true;
     }
 
@@ -70,114 +86,159 @@ public class RpcStdioTransport {
             this.running = false;
             p = this.proc;
             this.proc = null;
+            this.responses.Clear();
         }
-        if (p != null) {
-            try { p.Kill(); } catch (Exception ex) {}
-            try { p.WaitExitCode(400); } catch (Exception ex) {}
-            try { p.Close(); } catch (Exception ex) {}
-        }
+        if (p != null) CloseChild(p);
     }
 
-    public bool SendJson(JsonValue msg) {
-        if (msg == null) return false;
-        return SendRaw(msg.ToJson());
+    // Only the thread that detached proc owns its pipes and managed job.
+    // Stop the job before waiting for a writer blocked on a full pipe.
+    bool CloseChild(ProcessSpawn p) {
+        lock (this.readLock) {
+            if (!p.HasExitCode()) {
+                try { p.Kill(); } catch (Exception ex) {}
+                try { p.WaitExitCode(400); } catch (Exception ex) {}
+            }
+        }
+        try {
+            if (!p.HasExitCode()) return p.Close();
+            lock (this.writeLock) { return p.Close(); }
+        } catch (Exception ex) { return false; }
     }
 
-    public bool SendRaw(string jsonBody) {
-        if (jsonBody == null || jsonBody.Length == 0) return false;
-        ProcessSpawn p = null;
-        lock (this.stateLock) {
-            if (!this.running || this.proc == null) return false;
-            p = this.proc;
-        }
-        if (p == null) return false;
+    ProcessSpawn CurrentChild() {
+        lock (this.stateLock) { return this.running ? this.proc : null; }
+    }
+
+    static string Frame(string jsonBody) {
         int bodyBytes = Encoding.UTF8.GetByteCount(jsonBody);
         // ProcessSpawn.WriteLine appends a single '\n'; counting +1 includes it inside
         // the framed JSON body where common/json.c jp_skip_ws consumes it cleanly.
         int frameBytes = bodyBytes + 1;
-        string packet = "Content-Length: " + frameBytes + "\r\n\r\n" + jsonBody;
+        return "Content-Length: " + frameBytes + "\r\n\r\n" + jsonBody;
+    }
+
+    public bool SendJson(JsonValue msg) {
+        ProcessSpawn p = CurrentChild();
+        return p != null && msg != null && SendOneWay(p, msg.ToJson());
+    }
+
+    public bool SendRaw(string jsonBody) {
+        ProcessSpawn p = CurrentChild();
+        return p != null && SendOneWay(p, jsonBody);
+    }
+
+    bool SendOneWay(ProcessSpawn p, string jsonBody) {
+        if (jsonBody == null || jsonBody.Length == 0) return false;
+        string packet = Frame(jsonBody);
         lock (this.writeLock) {
+            lock (this.stateLock) { if (this.proc != p) return false; }
             return p.WriteLine(packet);
         }
     }
 
     public JsonValue Request(string responseKey, JsonValue payload, int timeoutMs) {
-        if (!SendJson(payload)) return null;
-        long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
-        while (Stopwatch.GetMilliseconds() < deadline) {
-            lock (this.stateLock) {
-                if (this.responses.ContainsKey(responseKey)) {
-                    JsonValue res = this.responses[responseKey];
-                    this.responses.Remove(responseKey);
-                    return res;
+        ProcessSpawn p = CurrentChild();
+        if (p == null || payload == null || responseKey == null || responseKey.Length == 0) return null;
+        string packet = Frame(payload.ToJson());
+        int session = 0;
+        bool registered = false;
+        try {
+            lock (this.writeLock) {
+                // Register before WriteLine can trigger a reply. Never hold
+                // stateLock during a pipe write: Stop must be able to kill p.
+                lock (this.stateLock) {
+                    if (this.proc != p || this.responses.ContainsKey(responseKey)) return null;
+                    session = this.generation;
+                    this.responses[responseKey] = null;
+                    registered = true;
                 }
-                if (!this.running || this.exited) return null;
+                if (!p.WriteLine(packet)) return null;
             }
-            Thread.Sleep(5);
+            long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
+            while (true) {
+                lock (this.stateLock) {
+                    if (session != this.generation || !this.responses.ContainsKey(responseKey)) return null;
+                    // A timely final frame survives EOF and a late polling
+                    // wakeup. A frame delivered after the deadline does not.
+                    KeyValuePair<long, JsonValue> reply = this.responses[responseKey];
+                    if (reply != null) return reply.Key < deadline ? reply.Value : null;
+                    if (!this.running || this.exited || Stopwatch.GetMilliseconds() >= deadline) return null;
+                }
+                Thread.Sleep(5);
+            }
+        } finally {
+            if (registered) {
+                lock (this.stateLock) {
+                    if (session == this.generation) this.responses.Remove(responseKey);
+                }
+            }
         }
-        return null;
     }
 
-    void ReaderLoop() {
-        while (true) {
-            ProcessSpawn p = null;
-            lock (this.stateLock) {
-                if (!this.running || this.proc == null) break;
-                p = this.proc;
-            }
+    void ReaderLoop(int session) {
+        ProcessSpawn p = null;
+        lock (this.stateLock) {
+            if (session != this.generation || this.proc == null) return;
+            p = this.proc;
+        }
+        try {
+            ReadFrames(p);
+        } catch (Exception ex) {
+            // A broken reader cannot service requests. Retire the same child
+            // below, including when failure occurred while decoding a frame.
+        }
+        // Explicit Stop already detached its process and must not signal a loss.
+        RpcExitHandler notify = null;
+        lock (this.stateLock) {
+            if (this.proc != p) return;
+            this.exited = true;
+            this.running = false;
+            this.proc = null;
+            notify = this.OnExit;
+        }
+        bool cleaned = CloseChild(p);
+        if (notify != null) notify(this, cleaned);
+    }
 
-            if (p == null) break;
+    void ReadFrames(ProcessSpawn p) {
+        // An LSP restart can reuse this transport. Never follow a replacement
+        // process or combine its frames with the previous reader's partial input.
+        string rxBuf = "";
+        bool dead = false;
+        while (true) {
             string chunk = "";
-            try {
+            lock (this.readLock) {
+                lock (this.stateLock) { if (this.proc != p) return; }
                 chunk = p.ReadAvailable(65536);
-            } catch (Exception ex) {
-                chunk = "";
-            }
-
-            if (chunk != null && chunk.Length > 0) {
-                this.rxBuf = this.rxBuf + chunk;
-                DrainFrames();
-            } else {
-                bool dead = false;
-                try {
+                if (chunk == null || chunk.Length == 0) {
+                    // Drain buffered responses and terminal events before notifying.
+                    if (dead) return;
+                    int code = p.WaitExitCode(5);
                     if (p.HasExitCode()) dead = true;
-                    else {
-                        // WaitExitCode(timeoutMs <= 0) waits infinitely; pass 5ms for non-blocking poll
-                        int code = p.WaitExitCode(5);
-                        if (code != (0 - 258)) dead = true;
-                    }
-                } catch (Exception ex) {}
-                if (dead) {
-                    // Drain any final buffered output before marking exited
-                    try {
-                        string tail = p.ReadAvailable(65536);
-                        if (tail != null && tail.Length > 0) {
-                            this.rxBuf = this.rxBuf + tail;
-                            DrainFrames();
-                        }
-                    } catch (Exception ex) {}
-                    lock (this.stateLock) {
-                        this.exited = true;
-                        this.running = false;
-                    }
-                    break;
+                    else if (code != (0 - 258)) return;
                 }
+            }
+            if (chunk != null && chunk.Length > 0) {
+                rxBuf = rxBuf + chunk;
+                DrainFrames(p, ref rxBuf);
             }
         }
     }
 
-    void DrainFrames() {
+    void DrainFrames(ProcessSpawn p, ref string rxBuf) {
         while (true) {
-            if (this.rxBuf.Length == 0) break;
+            if (rxBuf.Length == 0) break;
+            lock (this.stateLock) { if (this.proc != p) return; }
 
             // Skip any non-header stderr preamble lines (ProcessSpawn merges stderr into stdout)
-            int clIdx = FindContentLengthOffset(this.rxBuf);
+            int clIdx = FindContentLengthOffset(rxBuf);
             if (clIdx < 0) {
                 // Keep incomplete header prefix; discard complete noise lines
-                int nl = this.rxBuf.IndexOf('\n');
+                int nl = rxBuf.IndexOf('\n');
                 if (nl >= 0) {
-                    string line = this.rxBuf.Substring(0, nl).Trim();
-                    this.rxBuf = this.rxBuf.Substring(nl + 1);
+                    string line = rxBuf.Substring(0, nl).Trim();
+                    rxBuf = rxBuf.Substring(nl + 1);
                     RpcLogHandler log = this.OnLog;
                     if (line.Length > 0 && log != null) log(line);
                     continue;
@@ -185,38 +246,46 @@ public class RpcStdioTransport {
                 break;
             }
             if (clIdx > 0) {
-                string skipped = this.rxBuf.Substring(0, clIdx).Trim();
-                this.rxBuf = this.rxBuf.Substring(clIdx);
+                string skipped = rxBuf.Substring(0, clIdx).Trim();
+                rxBuf = rxBuf.Substring(clIdx);
                 RpcLogHandler log = this.OnLog;
                 if (skipped.Length > 0 && log != null) log(skipped);
             }
 
-            int hdrEnd = this.rxBuf.IndexOf("\r\n\r\n");
+            int hdrEnd = rxBuf.IndexOf("\r\n\r\n");
             int sepLen = 4;
             if (hdrEnd < 0) {
-                hdrEnd = this.rxBuf.IndexOf("\n\n");
+                hdrEnd = rxBuf.IndexOf("\n\n");
                 sepLen = 2;
             }
             if (hdrEnd < 0) break;
 
-            string headers = this.rxBuf.Substring(0, hdrEnd);
+            string headers = rxBuf.Substring(0, hdrEnd);
             int contentLen = ParseContentLength(headers);
             if (contentLen <= 0) {
-                this.rxBuf = this.rxBuf.Substring(hdrEnd + sepLen);
+                rxBuf = rxBuf.Substring(hdrEnd + sepLen);
                 continue;
             }
 
             int bodyStart = hdrEnd + sepLen;
-            if (this.rxBuf.Length < bodyStart + contentLen) break;
+            if (rxBuf.Length < bodyStart + contentLen) break;
 
-            string body = this.rxBuf.Substring(bodyStart, contentLen);
-            this.rxBuf = this.rxBuf.Substring(bodyStart + contentLen);
+            string body = rxBuf.Substring(bodyStart, contentLen);
+            rxBuf = rxBuf.Substring(bodyStart + contentLen);
 
-            DispatchPayload(body);
+            DispatchPayload(p, body);
         }
     }
 
-    void DispatchPayload(string body) {
+    void Deliver(ProcessSpawn p, string key, JsonValue msg) {
+        lock (this.stateLock) {
+            if (this.proc == p && this.responses.ContainsKey(key) && this.responses[key] == null) {
+                this.responses[key] = new KeyValuePair<long, JsonValue>(Stopwatch.GetMilliseconds(), msg);
+            }
+        }
+    }
+
+    void DispatchPayload(ProcessSpawn p, string body) {
         if (body == null || body.Trim().Length == 0) return;
         JsonValue msg = null;
         try {
@@ -230,24 +299,22 @@ public class RpcStdioTransport {
 
         // DAP response: {"type":"response","request_seq":N,...}
         if (msg.Has("request_seq") && msg.Str("type", "") == "response") {
-            string key = "dap:" + msg.Int("request_seq", -1);
-            lock (this.stateLock) {
-                this.responses[key] = msg;
-            }
+            Deliver(p, "dap:" + msg.Int("request_seq", -1), msg);
             return;
         }
 
         // LSP response: {"id":N,"result":...} or {"id":N,"error":...} without "method"
         if (msg.Has("id") && !msg.Has("method")) {
             JsonValue idVal = msg.Get("id");
-            string key = "lsp:" + (idVal != null ? idVal.AsString("") : "");
-            lock (this.stateLock) {
-                this.responses[key] = msg;
-            }
+            Deliver(p, "lsp:" + (idVal != null ? idVal.AsString("") : ""), msg);
             return;
         }
 
-        RpcMessageHandler receive = this.OnMessage;
+        RpcMessageHandler receive;
+        lock (this.stateLock) {
+            if (this.proc != p) return;
+            receive = this.OnMessage;
+        }
         if (receive != null) {
             try { receive(msg); } catch (Exception ex) {}
         }

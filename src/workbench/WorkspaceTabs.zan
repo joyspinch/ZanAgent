@@ -1,0 +1,214 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// Port-independent preferences. A saved path grants no permission to open it.
+internal class WorkspaceTabs {
+    const int MaxRoots = 20;
+    const int MaxTabs = 256;
+    const int MaxEntry = 131072;
+    const string Busy = "{\"ok\":false,\"retry\":true,\"error\":\"标签设置正在更新，请稍后重试\"}";
+    const string Changed = "{\"ok\":false,\"changed\":true,\"error\":\"标签设置已变化，请重新加载后再保存\"}";
+    const string Invalid = "{\"ok\":false,\"error\":\"标签设置无效或工程已切换\"}";
+    static object gate = new object();
+    // Legacy requests without a page version use the last observation in this host.
+    static string observedKey = "";
+    static string observedVersion = "";
+
+    static string Digest(string text) { return Hex.Encode(Sha256.Hash(text)); }
+
+    static bool ValidVersion(JsonValue value) {
+        if (value == null || !value.IsString()) return false;
+        string version = value.AsString("");
+        if (version == "") return true;
+        if (version.Length != 64) return false;
+        for (int i = 0; i < version.Length; i++) {
+            char c = version[i];
+            if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return false;
+        }
+        return true;
+    }
+
+    static string Location(string rootKey) {
+        string settings = ProjectLocations.SettingsFile().Replace("\\", "/");
+        if (!Path.IsPathRooted(settings)) throw new IOException("用户目录不可用");
+        #if WINDOWS
+        if (settings.Length < 3 || settings[1] != ':' || settings[2] != '/') throw new IOException("用户目录不可用");
+        #endif
+        string dir = Path.GetDirectoryName(Path.GetFullPath(settings).Replace("\\", "/"));
+        string file = dir + "/workspace-tabs.json";
+        if (EditorSaveBatch.FileKey(file).StartsWith(rootKey.EndsWith("/") ? rootKey : rootKey + "/"))
+            throw new IOException("不能在工程内保存标签设置");
+        // Stop before a Windows drive root (C:/ or C:) or the POSIX root.
+        for (string parent = dir; parent.Length > 1; parent = Path.GetDirectoryName(parent)) {
+            #if WINDOWS
+            if (parent.Length <= 3 && parent[1] == ':') break;
+            #endif
+            if (Pal.FileSystem.IsReparsePoint(parent)) throw new IOException("用户目录无效");
+        }
+        return file;
+    }
+
+    static bool Exists(string file) {
+        #if WINDOWS
+        return EditorSaveBatch.CheckWindowsPath(file, false, "标签设置");
+        #else
+        if (Pal.FileSystem.IsReparsePoint(file) || Directory.ExistsOnDisk(file)) throw new IOException("标签设置路径无效");
+        return File.Exists(file);
+        #endif
+    }
+
+    // A deleted, renamed or redirected file must not poison a prior snapshot.
+    // Inspect the filesystem only for a new save. Restore still uses wb_read_file.
+    static bool ValidTabs(JsonValue row, string root) {
+        JsonValue tabs = row.Get("tabs");
+        JsonValue pins = row.Get("pinned");
+        JsonValue active = row.Get("activePath");
+        if (tabs == null || !tabs.IsArray() || tabs.Count() > MaxTabs || pins == null ||
+            !pins.IsArray() || pins.Count() > tabs.Count() || active == null || !active.IsString()) return false;
+        HashSet<string> paths = new HashSet<string>();
+        for (int i = 0; i < tabs.Count(); i++) {
+            JsonValue item = tabs.At(i);
+            if (item == null || !item.IsString()) return false;
+            string path = item.AsString("");
+            if (path == "" || path.Length > 1024 || path.StartsWith("/") || path.Contains("\\") ||
+                path.Contains(":") || path.Contains("..") || path.Contains("//") || path.EndsWith("/") ||
+                !paths.Add(path.ToLower())) return false;
+            #if WINDOWS
+            if (path.Contains("*") || path.Contains("?") || path.Contains("\"") || path.Contains("<") ||
+                path.Contains(">") || path.Contains("|")) return false;
+            #endif
+            for (int j = 0; j < path.Length; j++) {
+                if ((path[j] & 255) < 32) return false;
+            }
+            if (root != "") WorkbenchRouter.ValidateProjectItemPath(root, path, false);
+            else {
+                List<string> parts = path.Split('/');
+                if (parts.Count > 33) return false;
+                for (int j = 0; j < parts.Count; j++) {
+                    string part = parts[j];
+                    if (part.Trim() != part || part.EndsWith(".") ||
+                        (j + 1 < parts.Count && WorkbenchRouter.ShouldIgnoreDir(part.ToLower()))) return false;
+                }
+            }
+        }
+        string selected = active.AsString("");
+        if (selected != "" && !paths.Contains(selected.ToLower())) return false;
+        for (int i = 0; i < pins.Count(); i++) {
+            JsonValue pin = pins.At(i);
+            if (pin == null || !pin.IsString() || !paths.Remove(pin.AsString("").ToLower())) return false;
+        }
+        return true;
+    }
+
+    static JsonValue Read(string file) {
+        if (!Exists(file)) return JsonValue.NewArray();
+        long size = FileInfo.GetLength(file);
+        if (size < 2 || size > (MaxEntry + 1) * MaxRoots + 1) throw new IOException("标签设置大小无效");
+        string raw = File.ReadAllText(file);
+        if (raw.Length != size) throw new IOException("标签设置读取不完整");
+        JsonValue rows = JsonValue.Parse(raw);
+        if (rows == null || !rows.IsArray() || rows.Count() > MaxRoots) throw new IOException("标签设置格式无效");
+        return rows;
+    }
+
+    static void Publish(string file, string root, string text) {
+        string temp = Path.GetDirectoryName(file) + "/" + WebSecurity.GenerateToken() + ".part";
+        EditorSaveBatch.WriteNew(temp, text.ToBytes());
+        try {
+            if (WorkbenchRouter.GetActiveProjectRoot() != root) throw new IOException("工程已切换");
+            File.Move(temp, file, true);
+        } catch (Exception ex) {
+            try { File.Delete(temp); } catch (Exception ignored) {}
+            throw ex;
+        }
+    }
+
+    static string Access(string file, string root, string key, JsonValue save) {
+        JsonValue rows = Read(file);
+        JsonValue current = null;
+        HashSet<string> keys = new HashSet<string>();
+        for (int i = 0; i < rows.Count(); i++) {
+            JsonValue row = rows.At(i);
+            if (row == null || !row.IsObject() || row.Count() != 4) return Invalid;
+            string id = row.Str("key", "");
+            if (id.Length != 64 || !keys.Add(id) || !ValidTabs(row, "") ||
+                row.ToJson().Length > MaxEntry) return Invalid;
+            if (id == key) current = row;
+        }
+        if (root != WorkbenchRouter.GetActiveProjectRoot()) return Invalid;
+        string version = current == null ? "" : Digest(current.ToJson());
+        if (save == null) {
+            JsonValue reply = JsonValue.NewObject();
+            reply.PutBool("ok", true);
+            reply.PutBool("found", current != null);
+            reply.PutStr("version", version);
+            reply.Put("tabs", current == null ? JsonValue.NewArray() : current.Get("tabs"));
+            reply.Put("pinned", current == null ? JsonValue.NewArray() : current.Get("pinned"));
+            reply.PutStr("activePath", current == null ? "" : current.Str("activePath", ""));
+            observedKey = key;
+            observedVersion = version;
+            return reply.ToJson();
+        }
+
+        JsonValue entry = JsonValue.NewObject();
+        entry.PutStr("key", key);
+        entry.Put("tabs", save.Get("tabs"));
+        entry.Put("pinned", save.Get("pinned"));
+        entry.PutStr("activePath", save.Str("activePath", ""));
+        string body = entry.ToJson();
+        if (body.Length > MaxEntry) return Invalid;
+        string next = Digest(body);
+        if (next != version) {
+            // Compare this page's observation with this root's row under the
+            // writer lock. A replay of the current content needs no rewrite.
+            string expected = save.Has("expectedVersion") ? save.Str("expectedVersion", "") :
+                (observedKey == key ? observedVersion : "");
+            if (version != expected) return Changed;
+            JsonValue updated = JsonValue.NewArray();
+            updated.Append(entry);
+            for (int i = 0; i < rows.Count() && updated.Count() < MaxRoots; i++) {
+                if (rows.At(i).Str("key", "") != key) updated.Append(rows.At(i));
+            }
+            Publish(file, root, updated.ToJson());
+        }
+        observedKey = key;
+        observedVersion = next;
+        return "{\"ok\":true,\"version\":\"" + next + "\"}";
+    }
+
+    internal static string Handle(string payload) {
+        try {
+            if (payload == null || payload.Length > MaxEntry + 4096) return Invalid;
+            JsonValue req = JsonValue.Parse(payload);
+            if (req == null || !req.IsObject()) return Invalid;
+            string root = WorkbenchRouter.GetActiveProjectRoot();
+            string action = req.Str("action", "");
+            bool guarded = req.Has("expectedVersion");
+            if (root != req.Str("expectedRoot", "") || (action != "load" && action != "save") ||
+                req.Count() != (action == "load" ? 2 : (guarded ? 6 : 5)) ||
+                (guarded && (action != "save" || !ValidVersion(req.Get("expectedVersion"))))) return Invalid;
+            string rootKey = EditorEditLease.CanonicalRoot(root);
+            string file = Location(rootKey);
+            string key = Digest(rootKey);
+            if (action == "save" && !ValidTabs(req, root)) return Invalid;
+            lock (gate) {
+                if (root != WorkbenchRouter.GetActiveProjectRoot()) return Invalid;
+                if (action == "load") return Access(file, root, key, null);
+                Directory.CreateDirectoryRecursive(Path.GetDirectoryName(file));
+                // The guard is separate from the file being atomically replaced.
+                string guard = file + ".lock";
+                Exists(guard);
+                long handle = File.TryLock(guard);
+                if (handle == 0) return Busy;
+                try { return Access(file, root, key, req); }
+                finally { File.Unlock(handle); }
+            }
+        } catch (Exception ex) {
+            return "{\"ok\":false,\"error\":\"无法读取或保存本地标签设置，请检查路径和用户目录\"}";
+        }
+    }
+}

@@ -602,7 +602,7 @@ public class LlmDriver {
                 if (content == null || content.Length > 1048576) { skipped++; continue; }
                 bytes += content.Length;
                 if (!content.ToLower().Contains(qLower)) continue;
-                List<string> lines = content.Split('\n');
+                List<string> lines = ChunkPatch.SplitLines(content);
                 int inFile = 0;
                 for (int li = 0; li < lines.Count && hitCount < maxHits; li++) {
                     string line = lines[li];
@@ -641,7 +641,7 @@ public class LlmDriver {
             if (first > 0 || limit > 0) {
                 if (first <= 0) first = 1;
                 if (limit <= 0 || limit > 200) limit = 100;
-                List<string> lines = content.Replace("\r\n", "\n").Split('\n');
+                List<string> lines = ChunkPatch.SplitLines(content);
                 if (first > lines.Count) return "ERROR: 文件共 " + lines.Count + " 行";
                 StringBuilder excerpt = new StringBuilder();
                 for (int i = first - 1; i < lines.Count && i - first + 1 < limit; i++) {
@@ -748,20 +748,20 @@ public class LlmDriver {
             if (!res.success) {
                 string hint = "";
                 if (search != null && source != null) {
-                    List<string> sLines = search.Split("\n");
+                    List<string> sLines = ChunkPatch.SplitLines(search);
                     string probeKey = "";
                     for (int si = 0; si < sLines.Count; si++) {
                         string tr = sLines[si].Trim();
                         if (tr.Length >= 8) { probeKey = tr; break; }
                     }
                     if (probeKey.Length > 0) {
-                        List<string> srcLines = source.Split("\n");
+                        List<string> srcLines = ChunkPatch.SplitLines(source);
                         for (int li = 0; li < srcLines.Count; li++) {
                             if (srcLines[li].Contains(probeKey)) {
                                 int from = li > 2 ? li - 2 : 0;
                                 int to = li + 3 < srcLines.Count ? li + 3 : srcLines.Count - 1;
                                 StringBuilder sbH = new StringBuilder();
-                                sbH.Append("\n[定位提示] 在第 ").Append((li + 1).ToString()).Append(" 行附近发现相近代码（可改用 startLine/endLine 或复制以下精确内容作为 search）:\n");
+                                sbH.Append("\n[定位提示] 在第 ").Append((li + 1).ToString()).Append(" 行附近发现相近代码（请核对后用唯一内容作为 search）:\n");
                                 for (int k = from; k <= to; k++) {
                                     sbH.Append((k + 1).ToString()).Append(": ").Append(srcLines[k]).Append("\n");
                                 }
@@ -991,7 +991,7 @@ public class LlmDriver {
             if (this.vfs != null) {
                 string vfsSrc = this.vfs.ReadText(relFile);
                 if (vfsSrc != null && sym.Length > 0) {
-                    List<string> lines = vfsSrc.Replace("\r\n", "\n").Split('\n');
+                    List<string> lines = ChunkPatch.SplitLines(vfsSrc);
                     for (int i = 0; i < lines.Count; i++) {
                         string l = lines[i];
                         string decl = " " + l.Trim() + " ";
@@ -2370,6 +2370,11 @@ public class LlmDriver {
                 int before = this.vfs != null ? this.vfs.interceptedWriteCount : 0;
                 string toolOutput = DispatchTool(req.toolName, req.argumentPayload, trace);
                 if (toolOutput == null) toolOutput = "ERROR: 工具未返回结果";
+                // Context JSON drops CR. Preserve logical lines in model feedback
+                // without changing the VFS text, full read result or its fingerprint.
+                if (req.toolName == "mem_read" && toolOutput.Contains("\r")) {
+                    toolOutput = toolOutput.Replace("\r\n", "\n").Replace("\r", "\n");
+                }
                 if (edit) {
                     if (!editedThisTurn) patchFailed = false;
                     editedThisTurn = true;
@@ -2546,10 +2551,7 @@ public class LlmDriver {
 
         // 针对 mem_read：提炼为精炼摘要，避免整文件代码污染后续每轮上下文
         if (toolName == "mem_read" && rawOutput.Length > 200) {
-            int lineCount = 0;
-            for (int k = 0; k < rawOutput.Length; k++) {
-                if (rawOutput.Substring(k, 1) == "\n") lineCount++;
-            }
+            int lineCount = ChunkPatch.CountLines(rawOutput, rawOutput.Length);
             string head = rawOutput.Length > 100 ? rawOutput.Substring(0, 100) : rawOutput;
             return "[COMPACTED_READ]: 成功读取 " + (lineCount + 1).ToString() + " 行源码。概要: " + head.Replace("\n", " ").Replace("\r", "") + "... [这里只显示开头，需要时请重新按行读取]";
         }

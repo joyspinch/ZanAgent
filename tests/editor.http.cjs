@@ -1,8 +1,65 @@
 // Same deterministic pages, source bytes, query sequence and result checks on each run.
-const {chromium}=require('playwright-core');
-const {loadEditor}=require('./editor.browser.cjs');
 const assert=require('node:assert/strict');
+// Node-only checks use the same analyzer as the HTTP worker, without a browser.
+function documentTables(){
+  const fs=require('node:fs'),vm=require('node:vm');
+  const {ZanHttpReferences:http}=vm.runInNewContext(
+    fs.readFileSync(require.resolve('../web/zan-http-references.js'),'utf8')+'\nwindow;', {window:{}});
+  const scan=lines=>http.analyze('server','docs/Guide.MARKDOWN',lines.join('\r\n'));
+  const keys=lines=>Array.from(scan(lines).links.filter(s=>s.field),s=>[s.verb,s.url,s.field,s.line,s.column]);
+  const heading='## GET /api/points', header='| 说明 | 字段 |', separator='| :--- | ---: |';
+  const row='| 😀 `data.legacy_points` PRIVATE_GUIDE | `data.legacy_points` |';
+  const table=[header,separator,row];
+  const lines=[heading,...table,'| `data.private` | `data.amount` |',
+    '## POST /api/points', ...table,'## GET /api/orders','Field | Description','--- | ---','`data.other` | PRIVATE_ORDER'];
+  assert.deepEqual(keys(lines),[
+    ['GET','/api/points','data.legacy_points',4,row.lastIndexOf('data.')+1],
+    ['GET','/api/points','data.amount',5,21],
+    ['POST','/api/points','data.legacy_points',9,row.lastIndexOf('data.')+1],
+    ['GET','/api/orders','data.other',13,2]
+  ]);
+  assert.doesNotMatch(JSON.stringify(scan(lines)),/PRIVATE_|data\.private/);
+  assert.deepEqual(keys(['### `GET /api/points`','',...table]),
+    [['GET','/api/points','data.legacy_points',5,row.lastIndexOf('data.')+1]]);
+  for(const marker of ['-','  +','*','1.','   23)']){
+    const inline=marker+' `GET /api/orders` 返回 `data.amount`';
+    assert.deepEqual(keys([heading,header,separator,marker+' 叙述 | `data.wrong`',row,inline]),
+      [['GET','/api/orders','data.amount',6,inline.indexOf('data.')+1]]);
+  }
+  const inline='说明 | `GET /api/orders` 返回 `data.amount` | `data.wrong`';
+  assert.deepEqual(keys([inline]),[['GET','/api/orders','data.amount',1,inline.indexOf('data.')+1]]);
+  for(const prefix of ['### 其他接口','参见 `GET /api/orders`','> 引用','    代码','```md','~~~','x'.repeat(4097)])
+    assert.deepEqual(keys([heading,prefix,...table]),[],prefix.slice(0,30));
+  for(const title of ['GET /api/points','> '+heading,'    '+heading,'## GET /api/points 示例',
+    '## GET /api/points?token=PRIVATE','## PATCH /a/../b','## GET /a `POST /b`','使用 `GET /api/points`'])
+    assert.deepEqual(keys([title,...table]),[],title);
+  for(const body of [
+    ['| 字段 | 字段 |',separator,row],['| 参数 | 说明 |',separator,row],
+    [header,'| --- |',row],[header,'| --- | note |',row],[header,row],
+    [header,separator,'| `data.private` | 参见 `data.wrong` |'],
+    [header,separator,'| `GET /api/orders` | `data.wrong` |',row],
+    [header,separator,'| `GET /api/orders` | `data.wrong` | extra |',row],
+    ['说明 | 字段 | 示例','--- | --- | ---','`data.wrong` | `GET /api/orders`',row],
+    [header,separator,'| 示例 | 说明 |',separator,row],
+    [header,separator,'| `data.private` | `data.wrong` `data.second` |'],
+    [header,separator,'| 说明 | `data.bad?token=PRIVATE` |'],
+    [header,separator,'| 说明 | `data.wrong` | extra |'],
+    [header,separator,'| 说明 \\| `data.wrong` |'],
+    [header,separator,'',row],[header,separator,'> '+row],[header,separator,'    '+row],
+    [header,separator,'说明',row],[header,separator,'### GET /api/orders',row]
+  ]) assert.deepEqual(keys([heading,...body]),[],body.join('\n'));
+  for(const marker of ['```','~~~~'])assert.deepEqual(keys([marker,'    '+marker,heading,...table,marker]),[]);
+  const capped=scan([heading,header,separator,...Array(140).fill(row)]);
+  assert.equal(capped.limited,true);
+  assert.equal(capped.links.length,128);
+  assert.equal(capped.links.at(-1).line,130);
+  console.log('PASS HTTP Markdown field tables, endpoint isolation, positions, privacy and cap');
+}
 async function main(){
+  documentTables();
+  if(process.argv.includes('--docs-only'))return;
+  const {chromium}=require('playwright-core');
+  const {loadEditor}=require('./editor.browser.cjs');
   const browser=await chromium.launch({executablePath:process.env.CHROME_PATH,headless:true});
   try {
     const page=await browser.newPage();

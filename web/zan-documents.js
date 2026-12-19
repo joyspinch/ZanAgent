@@ -27,10 +27,12 @@
   }
 
   class DocumentSync {
-    constructor(path, invoke) {
+    constructor(path, invoke, target = null) {
       this.path = path;
       this.invoke = invoke;
+      this.target = target;
       this.closed = false;
+      this.openVersion = 0;
       this.version = 0;
       this.text = null;
       this.pending = null;
@@ -38,11 +40,46 @@
       this.needsFull = false;
     }
 
+    close(notify = false) {
+      if (this.closed) return;
+      this.closed = true;
+      this.cancelWait?.();
+      if (!notify || !this.target) return;
+      // An unacknowledged standalone open can be fenced by its ticket alone.
+      // A src document shares ticket zero, so wait for its own didOpen receipt.
+      if (this.openVersion || this.target.targetSeq) this.sendClose();
+      else this.closeOnOpen = true;
+    }
+
+    sendClose() {
+      this.invoke("wb_lsp_close", {path:this.path, ...this.target,
+        ...(this.openVersion && {openVersion:this.openVersion, documentVersion:this.version || this.openVersion})});
+    }
+
+    matches(packet) {
+      return !this.target || (packet?.lspSession === this.target.lspSession &&
+        packet.targetSeq === this.target.targetSeq);
+    }
+
+    // A lost slot is not a stale text snapshot. Only a fresh activation can
+    // acquire another ticket. Never replay a failed delta into a new owner.
+    expired(reply) {
+      if (!this.closed && (reply?.staleTarget || (this.target && reply && typeof reply === 'object' &&
+          ('lspSession' in reply || 'targetSeq' in reply) && !this.matches(reply)))) {
+        this.close();
+        this.onExpired?.();
+      }
+      return this.closed;
+    }
+
     async ensure(text, incremental) {
       // Readers share a single write. A newer edit supersedes queued intermediate versions.
       this.latest = text;
       while (!this.closed && text === this.latest) {
-        if (this.pending) { await this.pending; continue; }
+        if (this.pending) {
+          if (!await this.pending && text === this.latest) return false;
+          continue;
+        }
         if (!this.needsFull && text === this.text) return true;
         this.pending = this.send(text, incremental);
         let ok;
@@ -59,8 +96,8 @@
         if (!current() || !await this.ensure(text, incremental)) return null;
         if (!current() || this.closed || this.text !== text || this.pending) return null;
         const revision = this.revision, documentVersion = this.version;
-        const result = await this.invoke(method, {...params, documentVersion});
-        if (!current() || this.closed || this.latest !== text) return null;
+        const result = await this.invoke(method, {...params, ...this.target, documentVersion});
+        if (this.expired(result) || !current() || this.latest !== text) return null;
         if (this.revision !== revision || this.pending) {
           if (result?.staleDocument && !attempt) continue;
           return null;
@@ -73,17 +110,44 @@
 
     async send(text, incremental) {
       const path = this.path;
+      const target = this.target;
       let res;
       if (this.text === null) {
-        res = await this.invoke("wb_lsp_open", { path, content: text });
+        const active = target?.targetSeq > 0;
+        // The auxiliary transport warms independently of the main service.
+        // Concurrent readers share this bounded wait and the original ticket.
+        const waits = [80, 160, 320, 640, 1000, 1500, 2500, 4000];
+        for (let i=0; ; i++) {
+          text = this.latest;
+          res = await this.invoke("wb_lsp_open", { path, content: text, ...target, ...(active && {active:true}) });
+          if (target && res?.ok && this.matches(res) && Number.isInteger(res.version) && res.version > 0) {
+            if (res.openVersion !== undefined && res.openVersion !== res.version) {
+              this.close();
+              return false;
+            }
+            this.openVersion = res.version;
+            if (this.closeOnOpen) this.sendClose();
+          }
+          if (this.expired(res)) return false;
+          if (!active || !res?.warming || !this.matches(res) || i === waits.length) break;
+          await new Promise(resolve => {
+            const timer = setTimeout(resolve, waits[i]);
+            this.cancelWait = () => { clearTimeout(timer); resolve(); };
+          });
+          this.cancelWait = null;
+          if (this.closed) return false;
+        }
       } else {
+        const scope = target && {...target, openVersion:this.openVersion};
         if (!this.needsFull && incremental && this.version) {
           const edit = editBetween(this.text, text);
-          res = await this.invoke("wb_lsp_change", { path, baseVersion: this.version, ...edit });
+          res = await this.invoke("wb_lsp_change", { path, ...scope, baseVersion: this.version, ...edit });
+          if (this.expired(res)) return false;
         }
-        if (!this.closed && !res?.ok) res = await this.invoke("wb_lsp_change", { path, content: text });
+        if (!this.closed && !res?.ok) res = await this.invoke("wb_lsp_change", { path, ...scope, content: text });
       }
-      if (this.closed || !res?.ok) {
+      if (this.expired(res) || !res?.ok || !this.matches(res) ||
+          (target && (!Number.isInteger(res.version) || res.version <= 0))) {
         this.needsFull = true;
         return false;
       }

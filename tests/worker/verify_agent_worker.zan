@@ -5,7 +5,7 @@ using System.Collections.Generic;
 using Zan.Json;
 
 // Run only through tests/agent.worker.cjs in a disposable project.
-public class WorkerIntegration {
+public partial class WorkerIntegration {
     private static void Require(bool ok, string label) {
         if (!ok) {
             Console.WriteLine("[FAIL] " + label);
@@ -170,6 +170,96 @@ public class WorkerIntegration {
         File.Delete("web/log.ts");
     }
 
+    private static void VerifyPatchLineEndings() {
+        string mark = System.Text.Encoding.Utf8FromCodePoint(0xFEFF);
+        string prefix = "中文🙂\r\n\n\r\n";
+        string suffix = "\n尾" + mark + "声🙂\r\n\r\n";
+        PatchResult exact = ChunkPatch.ApplyPatch(prefix + "旧\r\n后" + suffix, "旧", "新\n\n加");
+        Require(exact.success && !exact.wasFuzzyMatched && exact.matchedLine == 4 &&
+            exact.patchedSource == prefix + "新\r\n\r\n加\r\n后" + suffix, "exact patch extends local CRLF without touching blank rows or embedded FEFF");
+        Require(ChunkPatch.ApplyPatch("前\r\n一\n二\r\n三", "一\n二\r\n三", "甲\n乙\n丙\n").patchedSource ==
+            "前\r\n甲\n乙\r\n丙", "exact patch keeps mixed breaks and an unterminated last row");
+        Require(ChunkPatch.ApplyPatch("前\n旧\r\n", "旧\r\n", "新\n加").patchedSource == "前\n新\r\n加\r\n",
+            "exact match through EOF retains the final CRLF");
+        Require(ChunkPatch.ApplyPatch("旧\r\n后\n", "旧\r\n", "甲\n乙\n").patchedSource == "甲\r\n乙\r\n后\n",
+            "exact match ending at a break does not borrow the next untouched row's LF");
+        string boundary = "前🙂\r\n目标\r\n尾";
+        PatchResult left = ChunkPatch.ApplyPatch(boundary, "\n目标", "新");
+        PatchResult right = ChunkPatch.ApplyPatch(boundary, "目标\r", "新\n");
+        Require(!left.success && left.patchedSource == boundary && !right.success && right.patchedSource == boundary,
+            "exact matches cannot split either side of CRLF");
+        Require(ChunkPatch.ApplyPatch("前\r\n末", "末", "").patchedSource == "前\r\n" &&
+            ChunkPatch.ApplyPatch("前\r\n末\n", "末", "").patchedSource == "前\r\n\n" &&
+            ChunkPatch.ApplyPatch("前\r\n末\n", "末\n", "").patchedSource == "前\r\n",
+            "exact deletion removes only selected bytes, including a final break only if selected");
+        PatchResult fuzzy = ChunkPatch.ApplyPatch(prefix + "  甲\n  乙" + suffix, "甲\n乙", "丙\r\n\r\n  丁\r\n");
+        Require(fuzzy.success && fuzzy.wasFuzzyMatched && fuzzy.matchedLine == 4 &&
+            fuzzy.patchedSource == prefix + "  丙\n\n    丁" + suffix, "fuzzy patch keeps indentation and local LF");
+        Require(ChunkPatch.ApplyPatch("  旧\r\n\n\r\n尾", "旧\n\n", "新\n\n加").patchedSource == "  新\r\n\n  加\n\r\n尾" &&
+            !ChunkPatch.ApplyPatch("  旧\r\n\n尾\n  旧\n尾", "旧\n\n", "新").success,
+            "explicit blank rows inherit their own breaks without resolving an ambiguous fuzzy match");
+        PatchResult block = ChunkPatch.ApplyBlockPatch(prefix + "class A {\r\n  f() {}\n}" + suffix, "class A",
+            "class B {\n  g() {}\n  h() {}\n}\n");
+        Require(block.success && block.matchedLine == 4 &&
+            block.patchedSource == prefix + "class B {\r\n  g() {}\n  h() {}\n}" + suffix, "anchor follows each local break and keeps the closing boundary");
+        Require(ChunkPatch.ApplyLineRangePatch(prefix + "旧", 4, 4, "新\n行\n").patchedSource == prefix + "新\r\n行" &&
+            ChunkPatch.ApplyLineRangePatch("头\n\n旧\r\n尾", 2, 3, "甲\r\n乙\n").patchedSource == "头\n甲\n乙\r\n尾",
+            "line ranges keep surrounding bytes, blank row positions and final newline state");
+        Require(ChunkPatch.ApplyLineRangePatch("头\n末\r\n", 3, 3, "甲\n乙").patchedSource == "头\n末\r\n甲\r\n乙\r\n" &&
+            ChunkPatch.ApplyLineRangePatch("头\n末\r\n", 2, 99, "新").patchedSource == "头\n新\r\n",
+            "appending at EOF and clamping the last range keep the terminal CRLF");
+        Require(ChunkPatch.ApplyLineRangePatch("头\n末\r\n", 2, 2, "").patchedSource == "头\n\r\n" &&
+            ChunkPatch.ApplyLineRangePatch("头\n末", 2, 2, "").patchedSource == "头\n" &&
+            ChunkPatch.ApplyPatch("头\n  末\r\n", "末  ", "").patchedSource == "头\n" &&
+            ChunkPatch.ApplyPatch("头\n  末", "末  ", "").patchedSource == "头\n",
+            "empty range clears last row content, fuzzy deletion removes its row, neither consumes the prefix");
+        Require(!ChunkPatch.ApplyPatch("  甲\r\n  乙\n  甲\n  乙", "甲\n乙", "新").success &&
+            !ChunkPatch.ApplyBlockPatch("f() {}\r\nf() {}\n", "f()", "新").success, "ambiguous fuzzy and anchor matches rejected");
+
+        MemVfs vfs = new MemVfs(".");
+        string path = "src/LineEndings.zan";
+        vfs.WriteText(path, prefix + "旧\r\n尾");
+        List<FilePatchItem> batch = new List<FilePatchItem>();
+        batch.Add(new FilePatchItem(path, "旧", "甲\n乙", "", 0, 0, false));
+        batch.Add(new FilePatchItem(path, "乙", "丙", "", 0, 0, false));
+        batch.Add(new FilePatchItem(path, "不存在", "错误", "", 0, 0, false));
+        BatchPatchResult failed = ChunkPatch.ApplyBatchPatch(vfs, batch);
+        Require(!failed.success && failed.appliedCount == 2 && vfs.ReadText(path) == prefix + "旧\r\n尾",
+            "failed batch preserves a preexisting draft byte for byte");
+        batch.RemoveAt(2);
+        BatchPatchResult applied = ChunkPatch.ApplyBatchPatch(vfs, batch);
+        Require(applied.success && applied.appliedCount == 2 && applied.modifiedFiles.Count == 1 &&
+            vfs.ReadText(path) == prefix + "甲\r\n丙\r\n尾", "same-file batch sees staged lines and reports one file");
+    }
+
+    private static void VerifyPatchLocations() {
+        MemVfs vfs = new MemVfs(".");
+        LlmDriver driver = new LlmDriver(vfs, ".");
+        string path = "src/LineNumbers.txt";
+        string target = "class LocalLineTarget {}";
+        string text = "前🙂\r\n\n" + target + "\r\n尾";
+        string read = "{\"path\":\"src/LineNumbers.txt\",\"fromLine\":3,\"maxLines\":1}";
+        string patch = "{\"path\":\"src/LineNumbers.txt\",\"startLine\":3,\"endLine\":3,\"replace\":\"甲\\n乙\"}";
+        string query = "{\"dir\":\"src\",\"query\":\"LocalLineTarget\"}";
+        vfs.WriteText(path, text);
+        Require(driver.DispatchTool("mem_read", path) == text && driver.DispatchTool("mem_read", read) == "3: " + target + "\n" &&
+            driver.DispatchTool("search_code", query).Contains(path + ":3: " + target) &&
+            driver.DispatchTool("chunk_patch", patch).StartsWith("PATCH SUCCESS at line 3") &&
+            vfs.ReadText(path) == "前🙂\r\n\n甲\r\n乙\r\n尾", "whole read, range, search and patch select the same mixed-EOL row");
+
+        string isolated = "前🙂\r\n\r" + target + "\n尾";
+        vfs.WriteText(path, isolated);
+        Require(driver.DispatchTool("mem_read", path) == isolated && driver.DispatchTool("mem_read", read) == "3: " + target + "\n" &&
+            driver.DispatchTool("search_code", query).Contains(path + ":3: " + target) &&
+            driver.DispatchTool("zan_lsp_hover", "{\"file\":\"src/LineNumbers.txt\",\"symbol\":\"LocalLineTarget\"}").Contains("\"line\":3") &&
+            driver.DispatchTool("chunk_patch", "{\"path\":\"src/LineNumbers.txt\",\"search\":\"LocalLineTarget\\nmissing\",\"replace\":\"X\"}").Contains("3: " + target),
+            "standalone CR is counted once by range read, search, live hover and failed patch hint");
+        Require(driver.DispatchTool("chunk_patch", patch).Contains("Standalone CR") && vfs.ReadText(path) == isolated &&
+            ChunkPatch.ApplyPatch(isolated, target, "新").matchedLine == 3 &&
+            ChunkPatch.ApplyBlockPatch(isolated, "LocalLineTarget", "新").patchedSource == "前🙂\r\n\r新\n尾",
+            "refuse unsafe line numbers with standalone CR while unique matches remain available");
+    }
+
     private static void VerifyLinkedTests() {
         MemVfs linked = new MemVfs(".");
         linked.trackOriginals = true;
@@ -195,6 +285,8 @@ public class WorkerIntegration {
         SafeExec.ReleaseToolDirectory(dir);
         Require(!Directory.ExistsOnDisk(dir) && Directory.ExistsOnDisk(other), "tool cleanup is scoped to one invocation");
         SafeExec.ReleaseToolDirectory(other);
+        VerifyPatchLineEndings();
+        VerifyPatchLocations();
         Require(!ChunkPatch.ApplyPatch("aaa", "aa", "X").success, "reject overlapping matches");
         string first = "{\"patches\":[{\"path\":\"src/New.zan\",\"replace\":\"class New {}\"},";
         Require(driver.DispatchTool("batch_patch", first + "{\"path\":\"src/Bad.zan\"}]}").StartsWith("[BATCH ABORTED]") &&
@@ -1094,7 +1186,73 @@ public class WorkerIntegration {
         Require(!File.ReadAllText(".zan/tasks.wal").Contains("class PriceTests"), "no code bodies persisted");
     }
 
+    private static string TaskDocumentBytes(string path) {
+        byte[] bytes = File.ReadAllBytes(path);
+        return bytes.ToStr(0, bytes.Length);
+    }
+
+    private static void VerifyTaskDocumentLineEndings() {
+        string root = "task-line-endings";
+        Directory.CreateDirectory(root);
+        string path = root + "/TASKS.md";
+        string bom = System.Text.Encoding.Utf8FromCodePoint(0xFEFF);
+        string notes = "\r\n\n\n备注" + bom + "🙂\r\n末行";
+        string original = "- [ ] T-01: 计价" + notes;
+        File.WriteAllText(path, bom + original);
+        ProjectInstance p = new ProjectInstance("endings", "Endings", root);
+        Require(p.document.Status(true) == "" && State(p, 1) == 1, "BOM directly before first task parses");
+        p.ledger.UpdateTaskState(1, 3, 100, 0);
+        p.SyncTasksToMarkdown(root);
+        string done = original.Replace("[ ]", "[x]");
+        Require(p.document.Status(true) == "" && TaskDocumentBytes(path) == bom + done,
+            "status changes one byte and retains BOM, embedded FEFF, mixed endings and no final newline");
+        p.ledger.RegisterTask(2, 1, "追加", "", "", "甲\n乙", "src/App.zan");
+        p.SyncTasksToMarkdown(root);
+        string appended = done + "\r\n- [ ] T-02: 追加 (P1)\r\n  @writes src/App.zan\r\n  > 甲\r\n  > 乙";
+        Require(TaskDocumentBytes(path) == bom + appended, "appended task and metadata use local CRLF without adding a final break");
+
+        List<TaskRecord> plan = new List<TaskRecord>();
+        plan.Add(new TaskRecord(3, 1, 0, 0, 0, "新计划", "", ""));
+        JsonValue preview = JsonValue.Parse(p.document.PreviewPlan(p, plan, p.ledger.Revision()));
+        string wal = File.ReadAllText(root + "/.zan/tasks.wal");
+        File.WriteAllText(path, appended);
+        bool blocked = false;
+        try { p.document.CommitPlan(p, preview.Str("token", "")); }
+        catch (Exception ex) { blocked = ex.Message.Contains("外部修改"); }
+        p.SyncTasksToMarkdown(root);
+        Require(blocked && p.document.Status(true).Length > 0 && TaskDocumentBytes(path) == appended &&
+            File.ReadAllText(root + "/.zan/tasks.wal") == wal, "BOM removal blocks plan and publish without replacing the ledger");
+
+        string changed = appended.Replace("计价", "新计价");
+        File.WriteAllText(path, changed);
+        JsonValue sync = JsonValue.Parse(p.document.Sync(p, JsonValue.NewObject()));
+        JsonValue apply = JsonValue.NewObject();
+        apply.PutStr("mode", "apply");
+        apply.PutStr("token", sync.Str("token", ""));
+        File.WriteAllText(path, bom + changed);
+        Require(sync.Str("token", "").Length > 0 && p.document.Sync(p, apply).Contains("预览后") &&
+            p.ledger.GetTask(1)?.title == "计价" && TaskDocumentBytes(path) == bom + changed,
+            "adding only a BOM invalidates a sync preview before ledger edits");
+
+        File.WriteAllText(path, bom + appended + "\n");
+        ProjectInstance again = new ProjectInstance("endings", "Endings", root);
+        JsonValue fresh = JsonValue.Parse(again.document.PreviewPlan(again, plan, again.ledger.Revision()));
+        Require(again.document.CommitPlan(again, fresh.Str("token", "")) == 1 &&
+            TaskDocumentBytes(path) == bom + "\n\n备注" + bom + "🙂\r\n末行\r\n- [ ] T-03: 新计划 (P1)\n" &&
+            again.document.Status(true) == "", "plan replacement preserves BOM and notes, follows final LF and reloads its baseline");
+
+        File.WriteAllText(path, bom + "- [ ] T-03: 新计划 (P1)");
+        ProjectInstance single = new ProjectInstance("endings", "Endings", root);
+        List<TaskRecord> next = new List<TaskRecord>();
+        next.Add(new TaskRecord(4, 1, 0, 0, 0, "下一项", "", ""));
+        JsonValue only = JsonValue.Parse(single.document.PreviewPlan(single, next, single.ledger.Revision()));
+        Require(single.document.CommitPlan(single, only.Str("token", "")) == 1 &&
+            TaskDocumentBytes(path) == bom + "- [ ] T-04: 下一项 (P1)",
+            "replacing the only task adds no blank line after BOM or break at EOF");
+    }
+
     private static void VerifySync() {
+        VerifyTaskDocumentLineEndings();
         ProjectInstance untouched = new ProjectInstance("sync", "Sync", ".");
         Require(untouched.ledger.GetAllTasks().Count == 0 && untouched.GetActiveSession()?.taskId == 0 &&
             !File.Exists("TASKS.md") && !File.Exists(".zan/tasks.wal"), "opening a project keeps its task list empty");
@@ -1183,6 +1341,7 @@ public class WorkerIntegration {
         string server = Environment.GetEnvironmentVariable("LLM_BASE_URL");
         Require(server != null && server.StartsWith("http://127.0.0.1:") && File.Exists(".worker-fixture"), "isolated fixture");
         if (File.ReadAllText(".worker-fixture") == "recovery") { WorkerRecovery.Run(); return; }
+        if (File.ReadAllText(".worker-fixture") == "solutionpoints") { VerifySolutionPoints(); return; }
         if (File.ReadAllText(".worker-fixture") == "fields") { VerifyFields(); return; }
         if (File.ReadAllText(".worker-fixture") == "process") { VerifyCommandLifetime(); return; }
         if (File.ReadAllText(".worker-fixture") == "publish") {

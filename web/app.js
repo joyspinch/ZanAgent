@@ -23,7 +23,7 @@ document.addEventListener("DOMContentLoaded", function () {
   let dashboardFlight, pendingRefresh, dashboardEpoch=0;
   const stagedAttachments = []; // Keep File handles until the user sends.
   let stagedPause = null;
-  let attachmentReader = null;
+  let attachmentReader = null, sendingMessage = false;
   let cachedProjects = [];
   let activeProjectId = "";
   let lastActiveProjectRoot = "";
@@ -64,6 +64,7 @@ document.addEventListener("DOMContentLoaded", function () {
   const btnCloseTopoOverlay = document.getElementById("btnCloseTopoOverlay");
   const projectFilesList = document.getElementById("projectFilesList");
   const fileTreeSearch = document.getElementById("fileTreeSearch");
+  let openFilesView=null, openFilesQuery='', treeQuery='', treeScrollTop=0;
   const btnRefreshFiles = document.getElementById("btnRefreshFiles");
   const filterChips = document.querySelectorAll(".filter-chip");
   const taskListContainer = document.getElementById("taskListContainer");
@@ -79,6 +80,7 @@ document.addEventListener("DOMContentLoaded", function () {
   const activeTaskStateBadge = document.getElementById("activeTaskStateBadge");
   const activeTaskProbeCmd = document.getElementById("activeTaskProbeCmd");
   const btnRunProbe = document.getElementById("btnRunProbe");
+  const btnFinalizeTask = document.getElementById("btnFinalizeTask");
   const btnAbortTask = document.getElementById("btnAbortTask");
   const tokenUsageBadge = document.getElementById("tokenUsageBadge");
   const contextMessagesList = document.getElementById("contextMessagesList");
@@ -179,9 +181,26 @@ document.addEventListener("DOMContentLoaded", function () {
       !taskMessageInput?.value && !stagedAttachments.length && !stagedPause && !document.querySelector('dialog[open]');
   }
 
+  // Session selection can also come from a task or a project switch. Invalidate
+  // outstanding confirmations even if the user switches away and back.
+  let scopeGeneration = 0, switchingScope = 0;
+  function callNative(action, payload = "") {
+    // manageHistory owns its scoped lock. Only a rendered session change advances
+    // its generation, so an orphaned delete/temporary receipt cannot lock a new scope.
+    const changesScope = action === "dispatchAction" &&
+      /^(?:select_task|select_session|create_session|fork_session|remove_project):/.test(payload);
+    if (!changesScope) return invokeNative(action, payload);
+    ++switchingScope;
+    const request = invokeNative(action, payload);
+    return (payload.startsWith('select_session:') ? waitHistory(request, '切换会话') : request).finally(() => {
+      --switchingScope;
+      ++scopeGeneration;
+    });
+  }
+
   // The bridge owns title-bar gestures and chooses the transport before sending.
   // An error may arrive after a write succeeded. Never submit it a second time.
-  async function callNative(action, payload = "") {
+  async function invokeNative(action, payload) {
     if (typeof window.zan?.invoke === "function") {
       try {
         const res = await window.zan.invoke(action, payload);
@@ -191,7 +210,7 @@ document.addEventListener("DOMContentLoaded", function () {
         return res;
       } catch (err) {
         console.error("RPC error for action:", action, err);
-        return {ok:false,error:err.message || String(err)};
+        return {ok:false,unknown:true,error:err.message || String(err)};
       }
     }
 
@@ -303,7 +322,7 @@ document.addEventListener("DOMContentLoaded", function () {
   if (btnModeTopology) btnModeTopology.addEventListener("click", () => switchMainMode("topology"));
 
   // --- Left Sidebar Tab Switching (Tasks / Files / Sessions) ---
-  function switchSidebarTab(tab) {
+  function switchSidebarTab(tab,initial=false) {
     if (tabNavTasks) tabNavTasks.classList.toggle("active", tab === "tasks");
     if (tabNavFiles) tabNavFiles.classList.toggle("active", tab === "files");
     if (tabNavSessions) tabNavSessions.classList.toggle("active", tab === "sessions");
@@ -312,7 +331,10 @@ document.addEventListener("DOMContentLoaded", function () {
     if (viewFiles) viewFiles.style.display = tab === "files" ? "flex" : "none";
     if (viewSessions) viewSessions.style.display = tab === "sessions" ? "flex" : "none";
 
-    if (tab === "files") return fetchProjectFiles().then(()=>trackTreeFile(window.ZanEditor?.getActivePath()));
+    if (tab === "files") {
+      if (openFilesView || (initial && window.ZanEditor)) return; // The editor supplies the initial listing.
+      return fetchProjectFiles({follow:true});
+    }
   }
 
   if (tabNavTasks) tabNavTasks.addEventListener("click", () => switchSidebarTab("tasks"));
@@ -343,12 +365,13 @@ document.addEventListener("DOMContentLoaded", function () {
       renderTopology({error:'未能读取当前项目，请刷新图谱'});
       return;
     }
-    renderTopology(data);
+    renderTopology(taskDisplay(data));
   }
 
   let topoCanvasAnimId = null;
   let cachedDirtyFiles = [], draftProject = "", draftRevision = -1;
-  let diffTicket = 0, reviewTicket = 0, reviewing = false, needsReview = false;
+  let draftView = null, renderedHistory = null, discardFlight = null, composerRevision = 0;
+  let diffTicket = 0, reviewTicket = 0, draftFlight = null, needsReview = false;
   const draftReview = document.getElementById("draftReview");
   let cachedDashboardData = null, deferredDiff = null;
   window.taskRecheckRunning=()=>cachedDashboardData?.taskRecheck?.state==='running';
@@ -384,12 +407,23 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   }
 
-  const taskStates=['PENDING','READY','RUNNING','COMPLETED','BLOCKED','FAILED'];
-  const taskStateLabels=['排队等待','就绪','执行中','已完成','依赖阻塞','失败'];
+  // View only. Keep the ledger states and evidence intact for synchronization previews.
+  function taskDisplay(data) {
+    if (!data.taskSyncNotice) return data;
+    const pending=t=>t && formatTaskState(t.state)==='COMPLETED'
+      ? {...t,state:'待同步',phase:'',coverage:'',progress:0,steps:[],impactRows:[]} : t;
+    return {...data,tasks:data.tasks?.map(pending),activeTask:pending(data.activeTask)};
+  }
+  const taskStates=['PENDING','READY','RUNNING','COMPLETED','BLOCKED','FAILED','待同步'];
+  const taskStateLabels=['排队等待','就绪','执行中','已完成','依赖阻塞','失败','待同步'];
   function renderTopology(data) {
     if (!data) return;
-    const rows=data.tasks;
     if(topoGraphState.viewMode==='tasks') topologyTasks=taskGraphKey(data);
+    renderTopologyMetrics(data.tasks);
+    initInteractiveTopologyGraph(data);
+  }
+
+  function renderTopologyMetrics(rows) {
     const tTot = document.getElementById("topoMetricTotalTasks");
     const tCom = document.getElementById("topoMetricCompleted");
     const tRun = document.getElementById("topoMetricRunning");
@@ -398,8 +432,6 @@ document.addEventListener("DOMContentLoaded", function () {
     if (tCom) tCom.textContent = rows?.filter(t=>!t.review && formatTaskState(t.state)==='COMPLETED').length ?? '—';
     if (tRun) tRun.textContent = rows?.filter(t=>!t.review && formatTaskState(t.state)==='RUNNING').length ?? '—';
     if (tBlk) tBlk.textContent = rows?.filter(t=>t.review || formatTaskState(t.state)==='BLOCKED').length ?? '—';
-
-    initInteractiveTopologyGraph(data);
   }
 
   function initInteractiveTopologyGraph(data) {
@@ -1697,46 +1729,83 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   // --- State Fetching & Rendering ---
-  let isWorkerTickInFlight = false;
+  // An independent loopback page cannot receive the host WebView's broadcasts.
+  // Delay once outside the queue, then read the cache without starting another scan.
+  let documentRead, lastDocumentRead;
+  function cancelDocumentRead() {
+    if(documentRead)clearTimeout(documentRead.timer);
+    documentRead=null;
+  }
+  function currentDocumentRead(job,data) {
+    return documentRead===job && data && !document.hidden && job.epoch===dashboardEpoch &&
+      job.task===activeTaskId && job.task===data.activeTaskId &&
+      job.project===activeProjectId && job.project===data.activeProjectId &&
+      job.root===data.activeProjectRoot && job.workspace===data.taskWorkspace &&
+      job.workspace===window.ZanEditor?.workspaceRoot() &&
+      job.session===currentActiveSessionId && job.session===data.activeSessionId;
+  }
+  function scheduleDocumentRead(data,epoch) {
+    const id=data.taskDocumentPending;
+    if(!Number.isSafeInteger(id) || id<=0 || data.taskSyncNotice || document.hidden || location.hostname!=='127.0.0.1' ||
+       window.chrome?.webview || window.webkit?.messageHandlers?.zan || window.zanNative) {
+      if(documentRead)cancelDocumentRead();
+      return;
+    }
+    if(documentRead?.id===id && currentDocumentRead(documentRead,data))return;
+    cancelDocumentRead();
+    if(lastDocumentRead?.id===id && lastDocumentRead.project===data.activeProjectId &&
+       lastDocumentRead.workspace===data.taskWorkspace)return;
+    const job=documentRead={id,epoch,project:data.activeProjectId,root:data.activeProjectRoot,
+      workspace:data.taskWorkspace,session:data.activeSessionId,task:data.activeTaskId};
+    job.timer=setTimeout(()=>{
+      if(documentRead!==job)return;
+      // A newer request already covers this snapshot. Let its response decide.
+      if(dashboardFlight || !currentDocumentRead(job,cachedDashboardData)){cancelDocumentRead();return;}
+      lastDocumentRead=job;
+      fetchState('poll',job);
+    },180);
+  }
   // Coalesce concurrent refreshes without dropping a session switch or a page request.
-  function fetchState(mode='') {
-    if(!pendingRefresh || mode)pendingRefresh={mode,epoch:dashboardEpoch};
+  function fetchState(mode='',followup=null) {
+    if(!pendingRefresh || mode)pendingRefresh={mode,epoch:dashboardEpoch,followup};
     if(!dashboardFlight)dashboardFlight=drainDashboard();
     return dashboardFlight;
   }
   async function drainDashboard(){
     try{
       while(pendingRefresh){
-        const {mode,epoch}=pendingRefresh;
+        const {mode,epoch,followup}=pendingRefresh;
         pendingRefresh=null;
-        if(epoch===dashboardEpoch)await readDashboard(mode,epoch);
+        if(epoch===dashboardEpoch)await readDashboard(mode,epoch,followup);
       }
     }finally{dashboardFlight=null;}
   }
-  async function readDashboard(mode,epoch){
-    if (!mode && autoWorkerActive && !(cachedDashboardData && cachedDashboardData.autopilotDaemonRunning) && !isWorkerTickInFlight && !(cachedDashboardData && cachedDashboardData.isTaskRunning)) {
-      isWorkerTickInFlight = true;
-      try {
-        const tickRes = await callNative("dispatchAction", "tick_worker_pool");
-        if (tickRes && tickRes.reason === "NO_API_KEY") {
-          updateWorkerButton(false);
-          if (window.showToast) window.showToast("未配置大模型 API Key，后台托管已自动暂停");
-        } else if (tickRes && tickRes.autoWorkerEnabled === false && autoWorkerActive) {
-          updateWorkerButton(false);
-        }
-      } catch (e) {} finally {
-        isWorkerTickInFlight = false;
-      }
-    }
+  async function readDashboard(mode,epoch,followup){
+    // Scheduling belongs to the explicitly started native daemon. A refresh only reads.
     if(epoch!==dashboardEpoch)return;
-    const cursor={...transcript.cursor(mode),project:activeProjectId,session:currentActiveSessionId};
+    const cursor=followup ? {mode,project:followup.project,session:followup.session,taskDocumentFollowup:followup.id}
+      : {...transcript.cursor(mode),project:activeProjectId,session:currentActiveSessionId};
     const data=await callNative('getDashboardState',cursor);
     if(epoch!==dashboardEpoch)return;
-    if(!data || data.error || !data.context){
+    if(followup) {
+      const current=currentDocumentRead(followup,data);
+      if(documentRead===followup)cancelDocumentRead();
+      if(!current || !data.taskSyncNotice || !Array.isArray(data.tasks))return;
+      // Only the task views need the notice. Leave the composer and history untouched.
+      const updated=taskDisplay(data);
+      cachedDashboardData={...cachedDashboardData,taskDocumentPending:undefined,taskSyncNotice:data.taskSyncNotice,
+        tasks:updated.tasks,activeTask:updated.activeTask,taskRecheck:data.taskRecheck,
+        system:{...cachedDashboardData.system,...updated.system}};
+      renderTaskProgress(data,updated,false);
+      return;
+    }
+    if(!data || data.error || !Array.isArray(data.context?.entries)){
+      historyView = renderedHistory = null;
       if(mode)window.showToast?.('读取消息失败，请重试','warning');
       return;
     }
     renderDashboard(data);
+    if(data.taskDocumentPending || documentRead)scheduleDocumentRead(data,epoch);
     if(typeof renderLiveFlowBar==='function')renderLiveFlowBar(data.liveFlow,data.teamRoles,data.isTaskRunning);
   }
 
@@ -1745,7 +1814,8 @@ document.addEventListener("DOMContentLoaded", function () {
     const res = await callNative("dispatchAction", "get_diff:" + targetFile);
     if (ticket !== diffTicket || project !== activeProjectId) return false;
     deferredDiff=res?.busy?{project,targetFile,ticket}:null;
-    if (res?.busy && targetFile) showToast('正在复测，结束后自动刷新差异','warning');
+    if (res?.busy && targetFile) showToast(res.agentActive ?
+      '工程文件暂时被占用，稍后自动刷新差异' : '正在复测，结束后自动刷新差异','warning');
     if (res?.diff === undefined) return false;
     if ((res.projectId && res.projectId !== project) || (res.revision != null && res.revision !== draftRevision)) return false;
     renderDiff(res.diff, targetFile);
@@ -1764,7 +1834,25 @@ document.addEventListener("DOMContentLoaded", function () {
     return true;
   };
 
-  function renderDashboard(data) {
+  function renderTaskProgress(snapshot,data,changedProject) {
+    renderTracking(snapshot);
+    renderTaskList(data.tasks || []);
+    if (topologyWorkbenchStage?.style.display==='flex') {
+      if (changedProject) {
+        topoGraphState.viewMode='tasks';
+        fetchTopology();
+      } else if (topoGraphState.viewMode==='tasks') {
+        if (topologyTasks!==taskGraphKey(data)) fetchTopology();
+      } else {
+        renderTopologyMetrics(data.tasks);
+      }
+    }
+    renderActiveTask(data.activeTask, data.activeSession);
+  }
+
+  function renderDashboard(snapshot) {
+    historyView = null;
+    const data=taskDisplay(snapshot);
     const changedProject=activeProjectId!==data.activeProjectId;
     const becameBusy=(data.isTaskRunning&&!cachedDashboardData?.isTaskRunning)||
       (data.taskRecheck?.state==='running'&&cachedDashboardData?.taskRecheck?.state!=='running');
@@ -1827,56 +1915,49 @@ document.addEventListener("DOMContentLoaded", function () {
     if (topIoSaved) topIoSaved.textContent = data.vfs?.diskIoSaved || "0 MB";
     if (data.activeProjectRoot) {
       const normRoot = data.activeProjectRoot.replace(/\\/g, "/");
-      if (lastActiveProjectRoot && lastActiveProjectRoot.toLowerCase() !== normRoot.toLowerCase()) {
+      const previous=lastActiveProjectRoot;
+      lastActiveProjectRoot = normRoot;
+      if (previous && previous.toLowerCase() !== normRoot.toLowerCase()) {
         if (window.ZanEditor && typeof window.ZanEditor.onWorkspaceChanged === "function") {
           window.ZanEditor.onWorkspaceChanged(normRoot);
         }
-        if (projectFilesList) fetchProjectFiles();
-      }
-      lastActiveProjectRoot = normRoot;
-    }
-
-    // 3. Render Task List
-    renderTracking(data);
-    renderTaskList(data.tasks || []);
-    if (topologyWorkbenchStage?.style.display==='flex') {
-      if (changedProject) {
-        topoGraphState.viewMode='tasks';
-        fetchTopology();
-      } else if (topoGraphState.viewMode==='tasks' && topologyTasks!==taskGraphKey(data)) {
-        fetchTopology();
+        else fetchProjectFiles();
       }
     }
 
-    // 4. Render Active Task Header
-    renderActiveTask(data.activeTask, data.activeSession);
+    renderTaskProgress(snapshot,data,changedProject);
     if (!changingWorkers) renderWorkerBudget(data);
     if (data.autoWorkerEnabled !== undefined) {
       updateWorkerButton(data.autoWorkerEnabled);
-    }
-    if (btnAbortTask) {
-      if (data.isTaskRunning) {
-        btnAbortTask.style.display = "inline-flex";
-        btnRunProbe.disabled = true;
-      } else {
-        btnAbortTask.style.display = "none";
-        btnRunProbe.disabled = false;
-      }
     }
 
     // 5. Render Fluid Conversational Session Stream
     updateHistoryPanel(data);
     tokenUsageBadge.textContent='Tokens: '+(data.context?.tokensUsed || 0);
+    // A page can be ignored by the transcript if its cursor no longer matches.
+    // Never use such a page to authorize clearing the conversation.
+    const {historyVersion, total, mode, offset, entries} = data.context;
+    const boundary = transcript.cursor(mode).boundary;
+    renderedHistory = null;
     transcript.render(data.context);
+    if (typeof historyVersion === 'string' && historyVersion.trim() &&
+        historyVersion === transcript.cursor().historyVersion && Number.isSafeInteger(total) && total <= 2147483647 &&
+        Number.isSafeInteger(offset) && offset >= 0 && offset + entries.length <= total &&
+        (!mode || mode === 'latest' || boundary === (mode === 'older' ? offset + entries.length : offset))) {
+      renderedHistory = {historyVersion, total};
+    }
 
     // 6. Render VFS Changes Inspector
     renderVfsPanel(data.vfs);
+    updateTaskControls();
 
     // 7. Render Console Logs
     renderKernelLogs(data.logs || []);
 
     // 8. Render Sessions List
     renderSessionsList(data);
+    historyView = {projectId:data.activeProjectId, sessionId:data.activeSessionId, generation:scopeGeneration,
+      history:renderedHistory, title:data.activeSession?.title, storedBytes:data.activeSession?.storedBytes};
   }
 
   let cachedTasks = [];
@@ -1884,7 +1965,8 @@ document.addEventListener("DOMContentLoaded", function () {
   let cachedSessions = [];
   let sessionSearchQuery = "";
   let historyScope = "";
-  let reviewedQuote = null;
+  let historyView = null, historyFlight = null;
+  let reviewedQuote = null, quoteScope = '';
   const pauseQuestion = '请根据暂停现场分析可能的原因，指出还需要验证什么，并建议下一步断点或监视表达式。';
   function returnToDebug() {
     switchMainMode('editor');
@@ -1920,6 +2002,7 @@ document.addEventListener("DOMContentLoaded", function () {
   const historySize = (n=0) => n < 1024 ? `${n} B` : n < 1048576 ? `${+(n/1024).toFixed(1)} KiB` : `${+(n/1048576).toFixed(2)} MiB`;
   function useQuote(entry) {
     reviewedQuote = entry;
+    quoteScope = entry ? historyScope : '';
     document.getElementById('historyQuote').hidden = !entry;
     document.getElementById('historyQuoteText').textContent = entry?.content || '';
     document.getElementById('historyQuoteTitle').textContent = entry ? `仅本次引用 · ${new Date(entry.timestampMs).toLocaleString()}` : '';
@@ -1931,11 +2014,24 @@ document.addEventListener("DOMContentLoaded", function () {
     const s = data.activeSession;
     const scope = `${data.activeProjectId}|${data.activeSessionId}`;
     if (scope !== historyScope) {
+      const pending = historyBusy() ? historyFlight : null;
+      ++scopeGeneration;
+      // A poll may observe the automatic replacement of a deleted session before
+      // its RPC returns. Keep unsent material visible, but never send it across scopes.
+      const previous = currentActiveSessionId;
+      const sameProject = historyScope === `${data.activeProjectId}|${previous}`;
+      const removed = data.sessions?.length && !data.sessions.some(item => item.id === previous);
+      const keep = sameProject && (removed || (pending?.temporary && s?.temporary && !pending.unchanged()));
+      // A selected skill and its preview are always local to the old scope.
       composerMenu.reset();
       window.ZanLocalAgent?.resetContext();
-      if(historyScope)clearAttachments();
-      window.stagePauseAttachment(null);
-      useQuote(null);
+      if (!keep) {
+        if (historyScope) clearAttachments();
+        window.stagePauseAttachment(null);
+        useQuote(null);
+      } else if (reviewedQuote || stagedAttachments.length || stagedPause) {
+        showToast('会话已切换，原引用或附件已保留，请移除后重新选择', 'warning');
+      }
       transcript.reset();
       historyScope = scope;
     }
@@ -1947,25 +2043,125 @@ document.addEventListener("DOMContentLoaded", function () {
     meter.value = data.historyBytes || 0;
     document.getElementById('historyCurrent').textContent = s.temporary ? '当前会话仅保存在内存中' : `当前会话 ${historySize(s.storedBytes)} / ${historySize(data.sessionBudget)}`;
     const notice = document.getElementById('chatStorageNotice');
-    notice.textContent = s.storageNotice || (s.temporary ? '临时会话 · 对话不落盘，工具操作与使用统计仍按工程设置执行' : '');
+    notice.textContent = [s.temporary ? '临时会话 · 对话不落盘，工具操作与使用统计仍按工程设置执行' : '',
+      s.storageNotice].filter(Boolean).join('。');
     notice.hidden = !notice.textContent;
     notice.classList.toggle('warning', !!s.storageNotice);
   }
-  async function manageHistory(action) {
-    const s = cachedDashboardData?.activeSession;
-    if (!s) return;
-    if (action === 'clear_history' && !confirm(`清空「${s.title}」的全部对话和摘要？将释放 ${historySize(s.storedBytes)}。代码、任务和使用统计都会保留。此操作无法撤销。`)) return;
-    const res = await callNative('dispatchAction', `${action}:${historyScope}`);
-    if (!res?.ok) return showToast(res?.error || '会话操作失败', 'warning');
-    useQuote(null);
-    dashboardEpoch++;selectingSession='';
-    await fetchState('latest');
-    if (action === 'temporary_session') { switchMainMode('workbench'); taskMessageInput.focus(); }
-    else showToast(action === 'forget_history' ? '后续请求将忽略上文，记录仍可查看' : '当前会话记录已清空', 'info');
+
+  function historyBusy() {
+    return historyFlight?.generation === scopeGeneration && historyFlight.scope === historyScope;
   }
-  document.getElementById('btnTemporary').onclick = () => manageHistory('temporary_session');
-  document.getElementById('btnForget').onclick = () => manageHistory('forget_history');
-  document.getElementById('btnClearHistory').onclick = () => manageHistory('clear_history');
+
+  // Only bound the UI wait. Neither cancel nor retry a possibly committed write.
+  async function waitHistory(request, phase, limit = 15000) {
+    let timer;
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => resolve({ok:false, unknown:true, error:`${phase}超时，结果未知`}), limit);
+    });
+    try { return await Promise.race([request, timeout]); }
+    catch (err) { return {ok:false, unknown:true, error:err?.message || `${phase}异常`}; }
+    finally { clearTimeout(timer); }
+  }
+
+  async function refreshHistory(mode, failure = '') {
+    const generation = scopeGeneration;
+    if (failure) {
+      historyView = null;
+      showToast(`${failure}。正在刷新会话，请核对后再操作`, 'warning');
+    }
+    const result = await waitHistory(fetchState(mode), '刷新会话');
+    if (generation === scopeGeneration && (!historyView || result?.error)) {
+      showToast([failure, result?.error || '刷新会话失败', '请手动刷新核对'].filter(Boolean).join('。'), 'warning');
+      return false;
+    }
+    return !failure && !result?.error;
+  }
+
+  async function manageHistory(action, target, button) {
+    if (historyBusy() || discardFlight) return;
+    const view = historyView;
+    const deleting = action === 'delete_session', clearing = action === 'clear_history';
+    const temporary = action === 'temporary_session';
+    const valid = value => typeof value === 'string' && value.trim().length > 0;
+    function canConfirm() {
+      if (switchingScope || selectingSession) {
+        showToast('正在切换工程或会话，请稍后再确认', 'warning');
+        return false;
+      }
+      if (!currentDraftScope(view) || view !== historyView || !valid(view.projectId) || !valid(view.sessionId) ||
+          (clearing && (!view.history || view.history !== renderedHistory)) ||
+          (deleting && (!button?.isConnected || !sessionListContainer.contains(button) ||
+            !valid(target.id) || !valid(target.deleteVersion) || !cachedSessions.some(item =>
+              item.id === target.id && item.deleteVersion === target.deleteVersion)))) {
+        refreshHistory(transcript.cursor().mode, '工程、会话或记录版本未同步，请刷新后重新确认');
+        return false;
+      }
+      if (draftBusy() || attachmentReader || btnSendTaskMsg.disabled || cachedDashboardData.isTaskRunning || window.taskRecheckRunning()) {
+        showToast('请等待发送或任务结束后再操作会话', 'warning');
+        return false;
+      }
+      return true;
+    }
+    if (!canConfirm()) return;
+    const {projectId, sessionId, history} = view;
+    const payload = deleting ? JSON.stringify({projectId, sessionId:target.id, deleteVersion:target.deleteVersion})
+      : clearing ? JSON.stringify({projectId, sessionId, historyVersion:history.historyVersion, total:history.total})
+      : historyScope;
+    const question = deleting ? `永久删除会话「${target.title}」和 ${historySize(target.storedBytes)} 记录？`
+      : clearing ? `清空「${view.title}」的全部对话和摘要？将释放 ${historySize(view.storedBytes)}。代码、任务和使用统计都会保留。此操作无法撤销。` : '';
+    const revision = composerRevision, text = taskMessageInput.value, quote = reviewedQuote, pause = stagedPause;
+    const files = stagedAttachments.slice(), skill = composerMenu.selected(), focus = document.activeElement;
+    const unchanged = () => revision === composerRevision && text === taskMessageInput.value && quote === reviewedQuote &&
+      pause === stagedPause && skill === composerMenu.selected() && files.length === stagedAttachments.length &&
+      files.every((file, i) => file === stagedAttachments[i]);
+    const flight = historyFlight = {temporary, scope:historyScope, generation:scopeGeneration, unchanged};
+    try {
+      if (question && (!confirm(question) || !canConfirm())) return;
+      if (!unchanged()) return showToast('输入已变化，请核对后重新确认', 'warning');
+      const result = await waitHistory(callNative('dispatchAction', `${action}:${payload}`), '等待会话操作回执');
+      if (historyFlight !== flight || !currentDraftScope(view)) return;
+      const failed = result?.ok !== true || result.error || result.busy;
+      const detail = result?.error || (result?.busy ? '任务正在执行' : '未收到成功回执');
+      const before = historyView;
+      const mode = failed || deleting ? transcript.cursor().mode : 'latest';
+      if (!await refreshHistory(mode, failed ? `会话操作未确认，${detail}` : '')) return;
+      if (historyFlight !== flight || !currentDraftScope(historyView) || historyView.projectId !== projectId) return;
+      const active = cachedDashboardData.activeSession;
+      const moved = active.id !== sessionId;
+      if (scopeGeneration !== view.generation + Number(moved) || !unchanged()) return;
+      const unverified = () => showToast('已收到成功回执，但无法核对最新会话，请刷新检查', 'warning');
+      if (historyView === before) return unverified();
+      if (deleting) {
+        if (moved !== (target.id === sessionId) || !cachedSessions.length || cachedSessions.some(item => item.id === target.id))
+          unverified();
+        return;
+      }
+      if (temporary) {
+        if (!moved || active.temporary !== true) return unverified();
+        if (document.activeElement === focus && document.hasFocus()) {
+          switchMainMode('workbench');
+          taskMessageInput.focus({preventScroll:true});
+        }
+        return;
+      }
+      if (moved) return;
+      if (!renderedHistory || renderedHistory.historyVersion === history?.historyVersion) return unverified();
+      // An empty transcript may still have the initial system message.
+      const entries = cachedDashboardData.context.entries;
+      if (clearing && (active.messageCount !== 0 || active.storedBytes !== 0 || renderedHistory.total !== entries.length ||
+          entries.length > 1 || (entries.length && entries[0].role !== 'system'))) return unverified();
+      if (quote) useQuote(null);
+      showToast(clearing ? '当前会话记录已清空' : '后续请求将忽略上文，记录仍可查看', 'info');
+    } finally {
+      if (historyFlight === flight) historyFlight = null;
+    }
+  }
+  for (const [id, action] of [['btnTemporary','temporary_session'], ['btnForget','forget_history'], ['btnClearHistory','clear_history']]) {
+    const button = document.getElementById(id);
+    button.addEventListener('mousedown', keepComposerFocus);
+    button.onclick = () => manageHistory(action);
+  }
 
   const taskSearchInput = document.getElementById("taskSearchInput");
   if (taskSearchInput) {
@@ -2167,6 +2363,7 @@ document.addEventListener("DOMContentLoaded", function () {
       `;
 
       // 点击切入会话：切入工作台查看消息，停留在“会话历史”侧边栏，绝不跳去任务清单！
+      card.addEventListener('mousedown', keepComposerFocus);
       card.addEventListener("click", async (e) => {
         if (e.target.closest(".btn-delete-session") || e.target.closest(".btn-fork-session")) return;
         switchMainMode("workbench");
@@ -2175,8 +2372,9 @@ document.addEventListener("DOMContentLoaded", function () {
           const epoch=++dashboardEpoch;
           const result=await callNative('dispatchAction','select_session:'+s.id);
           if(epoch!==dashboardEpoch)return;
-          if(!result?.ok)window.showToast?.('会话切换失败，请重试','warning');
-          try {await fetchState('latest');}
+          const failure = result?.ok === true && !result.error && !result.busy ? '' :
+            `会话切换失败，${result?.error || (result?.busy ? '任务正在执行' : '未收到成功回执')}`;
+          try {await refreshHistory('latest', failure);}
           finally {if(epoch===dashboardEpoch)selectingSession='';}
         }
       });
@@ -2195,13 +2393,10 @@ document.addEventListener("DOMContentLoaded", function () {
 
       const btnDel = card.querySelector(".btn-delete-session");
       if (btnDel) {
-        btnDel.addEventListener("click", async (e) => {
+        const {id, title, storedBytes, deleteVersion} = s;
+        btnDel.addEventListener('click', e => {
           e.stopPropagation();
-          if (confirm(`永久删除会话「${s.title}」和 ${historySize(s.storedBytes)} 记录？`)) {
-            const result = await callNative("dispatchAction", "delete_session:" + s.id);
-            if (!result?.ok) showToast(result?.error || '删除失败，请保留至少一个会话并检查文件状态', 'warning');
-            fetchState();
-          }
+          return manageHistory('delete_session', {id, title, storedBytes, deleteVersion}, btnDel);
         });
       }
 
@@ -2213,7 +2408,8 @@ document.addEventListener("DOMContentLoaded", function () {
   function renderActiveTask(task, session) {
     renderTaskImpact(task, session, activeProjectId);
     const activeTaskProbeBadge = document.getElementById("activeTaskProbeBadge");
-    const btnRunProbe = document.getElementById("btnRunProbe");
+    btnFinalizeTask.style.display = task && session?.taskId === task.numericId && !task.review &&
+      formatTaskState(task.state) !== 'COMPLETED' ? 'flex' : 'none';
 
     if (session && session.taskId === 0) {
       activeTaskIdTag.textContent = "#FREE";
@@ -2267,7 +2463,7 @@ document.addEventListener("DOMContentLoaded", function () {
         activeTaskProbeBadge.title = "关联自动化测试命令:\n" + task.probeCommand;
         if (btnRunProbe) {
           btnRunProbe.style.display = "inline-flex";
-          btnRunProbe.title = "运行该任务关联的自动化测试:\n" + task.probeCommand;
+          btnRunProbe.title = "暂存全部 Agent 草稿进行测试，不提交、不改变任务状态\n" + task.probeCommand;
         }
       } else {
         activeTaskProbeBadge.style.display = "none";
@@ -2329,18 +2525,13 @@ document.addEventListener("DOMContentLoaded", function () {
     });
 
     stepper.innerHTML = html;
-    if (task.state==='RUNNING') return;
+    if (task.state==='RUNNING' || task.state==='COMPLETED') return;
 
-    stepper.querySelectorAll(".step-node-item").forEach(node => {
-      node.addEventListener("click", async () => {
-        const sid = node.getAttribute("data-step-id");
-        if (!sid) return;
-        node.classList.add("active");
-        appendConsoleLog(`[STEP EXEC] Initiating manual step-level dispatch: Step #${sid} for Task #${activeTaskId}`);
-        const res = await callNative("dispatchAction", `execute_task_step:${activeTaskId}|${sid}`);
-        appendConsoleLog(`[STEP RESULT] ${res}`);
-        fetchState();
-        fetchDiff();
+    stepper.querySelectorAll(".step-node-item").forEach((node, index) => {
+      node.addEventListener("mousedown", keepComposerFocus);
+      node.addEventListener("click", () => {
+        if (!node.isConnected || task.numericId !== activeTaskId) return;
+        return runDraftAction('step', {step:steps[index]});
       });
     });
   }
@@ -2863,14 +3054,110 @@ document.addEventListener("DOMContentLoaded", function () {
     return turnEl;
   }
 
+  function currentDraftScope(view) {
+    return view && !switchingScope && !selectingSession && view.generation === scopeGeneration &&
+      view.projectId && view.projectId === activeProjectId && view.projectId === cachedDashboardData?.activeProjectId &&
+      view.sessionId && view.sessionId === currentActiveSessionId && view.sessionId === cachedDashboardData?.activeSessionId &&
+      view.sessionId === cachedDashboardData.activeSession?.id;
+  }
+
+  function currentDraftView(view) {
+    const vfs = cachedDashboardData?.vfs;
+    return currentDraftScope(view) && view === draftView && Number.isSafeInteger(view.revision) &&
+      view.revision >= 0 && view.revision <= 2147483647 && view.revision === vfs?.revision && Array.isArray(vfs.dirtyFiles) &&
+      vfs.dirtyCount === vfs.dirtyFiles.length;
+  }
+
+  function keepComposerFocus(event) {
+    if (document.activeElement === taskMessageInput && event.button === 0) event.preventDefault();
+  }
+
+  // Capture the displayed list and transcript together, before the menu or
+  // confirmation can outlive them. Appending a turn does not change historyVersion.
+  function rollbackSnapshot() {
+    return {all: true, view: draftView, history: renderedHistory};
+  }
+
+  async function discardDrafts({all = false, view, history, button, path, command}) {
+    if (discardFlight || historyBusy()) return;
+    const inputRevision = composerRevision, quote = reviewedQuote;
+    const sameCommand = () => inputRevision === composerRevision && taskMessageInput.value === command;
+    function canDiscard() {
+      const matches = all
+        ? history && renderedHistory && history.historyVersion === renderedHistory.historyVersion && history.total === renderedHistory.total
+        : button?.isConnected && dirtyFilesList.contains(button) && cachedDirtyFiles.includes(path);
+      if (!matches || !currentDraftView(view)) {
+        showToast('工程、会话、消息或草稿版本未同步，请刷新后重新确认', 'warning');
+        return false;
+      }
+      if (draftBusy() || attachmentReader || btnSendTaskMsg.disabled || btnRunProbe.disabled ||
+          window.taskRecheckRunning() || cachedDashboardData.isTaskRunning || autoWorkerActive ||
+          cachedDashboardData.autopilotDaemonRunning) {
+        showToast('请先停止托管或等待当前操作结束，再放弃修改', 'warning');
+        return false;
+      }
+      if (command !== undefined && (!sameCommand() || stagedAttachments.length || stagedPause || reviewedQuote || composerMenu.selected())) {
+        showToast('输入已变化，请核对后重新确认', 'warning');
+        return false;
+      }
+      return true;
+    }
+    if (!canDiscard()) return;
+    const {projectId, sessionId, revision} = view;
+    const request = {projectId, sessionId, revision, ...(all ? history : {path})};
+    const question = all
+      ? `放弃当前工程全部 ${cachedDirtyFiles.length} 个文件的 Agent 草稿，并永久清空当前会话「${cachedDashboardData.activeSession.title}」？此操作无法撤销。`
+      : `确定放弃对文件 ${path} 的内存修改吗？`;
+    discardFlight = view;
+    try {
+      if (!confirm(question) || !canDiscard()) return;
+      updateReviewControls();
+      const action = all ? 'rollback_and_reset:' : 'discard_dirty_file:';
+      const result = await callNative('dispatchAction', action + JSON.stringify(request));
+      if (!currentDraftScope(view)) return;
+      if (result?.ok !== true || result.error || result.busy) {
+        const detail = result?.error || (result?.busy ? '任务正在执行' : '未收到成功回执');
+        return showToast(`未能确认放弃修改，${detail}。请刷新核对草稿和会话`, 'warning');
+      }
+      // A successful write can already have reached the dashboard via polling.
+      // Reconcile once, without replaying the action or replacing a newer diff.
+      await fetchState(all ? 'latest' : transcript.cursor().mode);
+      if (!currentDraftScope(view)) return;
+      const cleared = all
+        ? !cachedDirtyFiles.length && renderedHistory && renderedHistory.historyVersion !== history.historyVersion &&
+          cachedDashboardData.activeSession.messageCount === 0
+        : !cachedDirtyFiles.includes(path);
+      if (!cleared || !currentDraftView(draftView) || draftRevision <= revision) {
+        return showToast('已收到成功回执，但无法核对最新状态，请刷新检查草稿和会话', 'warning');
+      }
+      if (all) {
+        if (reviewedQuote === quote) useQuote(null);
+        if (command !== undefined && sameCommand()) {
+          taskMessageInput.value = '';
+          taskMessageInput.dispatchEvent(new Event('input'));
+        }
+        showToast('已放弃全部 Agent 草稿并清空当前会话', 'success');
+      } else showToast(`已放弃 ${path} 的 Agent 草稿`, 'success');
+    } finally {
+      if (discardFlight === view) {
+        discardFlight = null;
+        updateReviewControls();
+      }
+    }
+  }
+
   function renderVfsPanel(vfs) {
     if (!vfs) return;
+    if (discardFlight && discardFlight.generation !== scopeGeneration) discardFlight = null;
     vfsDirtyCount.textContent = vfs.dirtyCount || 0;
 
-    const files = vfs.dirtyFiles || [];
+    const files = Array.isArray(vfs.dirtyFiles) ? vfs.dirtyFiles : [];
+    const deleted = Array.isArray(vfs.deletedFiles) ? new Set(vfs.deletedFiles) : null;
     const sameProject = draftProject === activeProjectId;
     const revision = vfs.revision ?? -1;
-    if (sameProject && revision === draftRevision && files.length === cachedDirtyFiles.length &&
+    if (sameProject && draftView?.generation === scopeGeneration && draftView.sessionId === currentActiveSessionId &&
+        revision === draftRevision && files.length === cachedDirtyFiles.length &&
+        draftView.deleted?.size === deleted?.size && (!deleted || [...deleted].every(path => draftView.deleted.has(path))) &&
         files.every((file, i) => file === cachedDirtyFiles[i])) return;
     const previous = new Map();
     if (sameProject) {
@@ -2879,6 +3166,7 @@ document.addEventListener("DOMContentLoaded", function () {
     needsReview = sameProject && files.length > 0 && (needsReview || !draftReview.hidden);
     draftProject = activeProjectId;
     draftRevision = revision;
+    const view = draftView = {projectId: draftProject, sessionId: currentActiveSessionId, revision, deleted, generation: scopeGeneration};
     cachedDirtyFiles = files;
     dirtyFilesList.replaceChildren();
     if (files.length === 0) {
@@ -2894,6 +3182,7 @@ document.addEventListener("DOMContentLoaded", function () {
         li.innerHTML = `
           <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
             <input type="checkbox" class="vfs-dirty-checkbox" value="${escapeHtml(f)}" checked />
+            ${deleted?.has(f) ? '<span style="color:var(--red)">删除</span>' : ''}
             <span class="vfs-dirty-filename" title="点击在审查面板中聚焦此文件: ${escapeHtml(f)}" style="text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer;">${escapeHtml(f)}</span>
           </label>
           <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0;">
@@ -2920,14 +3209,11 @@ document.addEventListener("DOMContentLoaded", function () {
         }
         const btnDiscard = li.querySelector(".btn-discard-file");
         if (btnDiscard) {
+          btnDiscard.addEventListener("mousedown", keepComposerFocus);
           btnDiscard.addEventListener("click", async (e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (confirm("确定放弃对文件 " + f + " 的内存修改吗？")) {
-              await callNative("dispatchAction", "discard_dirty_file:" + f);
-              await fetchState();
-              await fetchDiff();
-            }
+            await discardDrafts({view, button: btnDiscard, path: f});
           });
         }
         dirtyFilesList.appendChild(li);
@@ -3187,7 +3473,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function processFiles(files,name) {
     const chips=document.createDocumentFragment();
     for (const file of files) {
-      const att={name:name||file.name,type:file.type.startsWith('image/')?'image':'file',file};
+      const att={scope:historyScope,name:name||file.name,type:file.type.startsWith('image/')?'image':'file',file};
       stagedAttachments.push(att);
       chips.append(attachmentChip(att));
     }
@@ -3327,7 +3613,7 @@ document.addEventListener("DOMContentLoaded", function () {
     mentionCursorStart = cursorStart;
 
     const candidates = [];
-    if (Array.isArray(cachedProjectFilesList)) {
+    if (currentTreeRoot()) {
       cachedProjectFilesList.forEach(f => {
         const p = f.path || "";
         candidates.push({
@@ -3415,6 +3701,7 @@ document.addEventListener("DOMContentLoaded", function () {
   // --- Composer Interactions (Auto-resizing, Mentions, Slash Commands, Pasting & Shortcuts) ---
   if (taskMessageInput) {
     taskMessageInput.addEventListener("input", function () {
+      ++composerRevision;
       this.style.height = "auto";
       this.style.height = Math.min(this.scrollHeight, 140) + "px";
 
@@ -3433,7 +3720,13 @@ document.addEventListener("DOMContentLoaded", function () {
     });
 
     taskMessageInput.addEventListener("keydown", function (e) {
-      if (e.isComposing || e.keyCode===229 || composerMenu.keydown(e)) return;
+      if (e.isComposing || e.keyCode===229) return;
+      if (e.key === "Enter" && !e.shiftKey && /^\/(?:rollback|commit|test|check)/i.test(this.value.trim())) {
+        e.preventDefault();
+        if (!e.repeat) submitTaskMessage();
+        return;
+      }
+      if (composerMenu.keydown(e)) return;
 
       // 2. 处理 Mention 浮层快捷导航
       if (mentionPopup && mentionPopup.style.display !== "none" && mentionFilteredItems.length > 0) {
@@ -3507,10 +3800,25 @@ document.addEventListener("DOMContentLoaded", function () {
   });
 
   async function submitTaskMessage() {
-    if(attachmentReader || btnSendTaskMsg.disabled)return;
-    if(window.taskRecheckRunning())return showToast('请先停止或等待任务复测结束','warning');
     const originalDraft = taskMessageInput.value;
     const val = originalDraft.trim();
+    if (val.startsWith('/rollback')) {
+      taskMessageInput.focus({preventScroll:true});
+      if (val !== '/rollback') return showToast('放弃全部草稿请单独输入 /rollback，不支持参数', 'warning');
+    }
+    if (historyBusy()) return showToast('正在核对会话操作，请稍后再发送', 'warning');
+    if (discardFlight) return showToast('正在核对放弃结果，请稍后再发送', 'warning');
+    if (draftBusy()) {
+      const operation = {
+        selected:'保存所选', commit:'保存全部草稿', review:'审查', test:'测试',
+        check:'检查', finalize:'验证并完成任务', step:'执行任务步骤'
+      }[draftFlight.kind] || '草稿操作';
+      return showToast(`正在核对${operation}结果，请稍后再发送`, 'warning');
+    }
+    if ((reviewedQuote && quoteScope !== historyScope) || stagedAttachments.some(file => file.scope && file.scope !== historyScope))
+      return showToast('请移除原会话的引用或附件，重新选择后再发送', 'warning');
+    if (attachmentReader || btnSendTaskMsg.disabled) return;
+    if(window.taskRecheckRunning())return showToast('请先停止或等待任务复测结束','warning');
     if (!val && stagedAttachments.length === 0) return;
 
     const skill = composerMenu.selected();
@@ -3524,13 +3832,31 @@ document.addEventListener("DOMContentLoaded", function () {
       if (!val || val.startsWith('/') || reviewedQuote || stagedAttachments.length)
         return showToast('暂停分析仅支持普通问题，请先移除其他附件或引用', 'warning');
     }
-    if (val.startsWith('/rollback') && !confirm('放弃未提交的 Agent 修改并清空当前会话？')) return;
     if (reviewedQuote && (val.startsWith('/') || !val)) return showToast('引用原话时请填写普通消息，或先取消引用', 'warning');
+    if (val === '/rollback') {
+      if (stagedAttachments.length) return showToast('回滚不能携带附件，请先移除附件', 'warning');
+      return discardDrafts({...rollbackSnapshot(), command: originalDraft});
+    }
     if (/^\/(?:plan|spec)(?:\s|$)/.test(val)) {
       if (stagedAttachments.length) return showToast('规划仅使用需求文字，请先移除附件','warning');
       return openTaskPlan(val.slice(5).trim(),originalDraft);
     }
-    const att=stagedAttachments[0], scope=historyScope;
+    const att=stagedAttachments[0], scope=historyScope, generation=scopeGeneration;
+    const quote=reviewedQuote, inputRevision=composerRevision;
+    const sameScope=()=>!switchingScope && !selectingSession && generation===scopeGeneration && scope===historyScope;
+    if (!sameScope()) return showToast('正在切换工程或会话，请稍后再发送','warning');
+    // Resolve commands before consuming any part of the composer.
+    const lower = skill || quote || pause || att ? '' : val.toLowerCase();
+    if (['运行测试','跑测试','测试一下','自动化测试'].includes(lower))
+      return runDraftAction('test', {command:originalDraft});
+    if (['保存所选','保存修改','保存代码','采纳修改','保存','落盘'].includes(lower))
+      return runDraftAction('selected', {command:originalDraft});
+    const slash = /^\/(?:commit|test|check)/i.test(val);
+    if (slash) {
+      if (!/^\/(?:commit|check|test(?: (?:ui|gui|web|webui))?)$/.test(val))
+        return showToast('请单独发送 /commit、/check 或 /test。/test 仅支持 ui、gui、web、webui','warning');
+      if (att) return showToast('保存或测试指令不能携带附件，请先移除附件','warning');
+    }
     let data='';
     if(att){
       const draft=taskMessageInput.value;
@@ -3538,36 +3864,16 @@ document.addEventListener("DOMContentLoaded", function () {
       try {data=await readAttachment(att)}
       catch {return showToast('附件读取失败，请重新选择文件','warning')}
       finally {attachmentReader=null;btnSendTaskMsg.disabled=false;btnSendTaskMsg.textContent='发送'}
-      if(data===null || scope!==historyScope || att!==stagedAttachments[0])return;
-      if(draft!==taskMessageInput.value || stagedPause!==pause || skill!==composerMenu.selected())return showToast('输入已变化，请核对后重新发送','warning');
+      if(data===null || !sameScope() || att!==stagedAttachments[0])return;
+      if(draft!==taskMessageInput.value || inputRevision!==composerRevision || quote!==reviewedQuote ||
+          stagedPause!==pause || skill!==composerMenu.selected())return showToast('输入已变化，请核对后重新发送','warning');
     }
     composerMenu.close();
-    taskMessageInput.value = "";
-    taskMessageInput.style.height = "auto";
-    btnSendTaskMsg.disabled = true;
-    btnSendTaskMsg.textContent = "AI 思考中...";
-
-    // 智能意图自动识别：自然语言免记命令与免找按钮
-    const lower = skill || reviewedQuote || pause || att ? '' : val.toLowerCase();
-    if (lower === "运行测试" || lower === "跑测试" || lower === "测试一下" || lower === "自动化测试") {
-      try {
-        if (window.showToast) window.showToast("智能体已自动触发项目全量自动化测试...");
-        await runTaskProbe();
-      } finally {
-        btnSendTaskMsg.disabled = false;
-        btnSendTaskMsg.textContent = "发送";
-      }
-      return;
-    }
-
-    if (lower === "保存修改" || lower === "保存代码" || lower === "采纳修改" || lower === "保存" || lower === "落盘") {
-      try {
-        await commitDirtyFilesToDisk();
-      } finally {
-        btnSendTaskMsg.disabled = false;
-        btnSendTaskMsg.textContent = "发送";
-      }
-      return;
+    if (!slash) {
+      taskMessageInput.value = "";
+      taskMessageInput.style.height = "auto";
+      btnSendTaskMsg.disabled = true;
+      btnSendTaskMsg.textContent = "AI 思考中...";
     }
 
     if (lower === "查看改动" || lower === "查看修改" || lower === "diff" || lower === "看代码") {
@@ -3613,10 +3919,13 @@ document.addEventListener("DOMContentLoaded", function () {
       ...(pause ? {debugSnapshot:pause.snapshot} : !val.startsWith('/') || /^\/code(?:\s|$)/.test(val) ? window.ZanEditor?.architectureAttachment?.('task',val) : {})
     };
 
+    if (slash) return runDraftAction(val.slice(1).split(' ')[0], {command:originalDraft, chat:payloadObj});
+    sendingMessage = true;
     try {
       const sendRes = await callNative("dispatchAction", "send_task_message:" + JSON.stringify(payloadObj));
+      if (!sameScope()) return;
       if (!sendRes?.ok || sendRes.error) {
-        if (scope===historyScope && !taskMessageInput.value) {
+        if (composerRevision===inputRevision && !taskMessageInput.value) {
           taskMessageInput.value = originalDraft;
           taskMessageInput.style.height = Math.min(taskMessageInput.scrollHeight,140)+'px';
         }
@@ -3624,23 +3933,26 @@ document.addEventListener("DOMContentLoaded", function () {
         showToast(sendRes?.error || '消息发送失败', 'warning');
         return;
       }
-      if(scope!==historyScope)return;
-      if (skill && skill===composerMenu.selected()) composerMenu.clearSkill();
-      if (pause && stagedPause === pause) window.stagePauseAttachment(null);
-      useQuote(null);
+      if (composerRevision===inputRevision) {
+        if (skill && skill===composerMenu.selected()) composerMenu.clearSkill();
+        if (pause && stagedPause === pause) window.stagePauseAttachment(null);
+        if (reviewedQuote===quote) useQuote(null);
+      }
       if (sendRes.status === "ASYNC_STARTED" && btnAbortTask) {
         btnAbortTask.style.display = "inline-flex";
       }
       await fetchState(transcript.cursor().mode==='poll'?'poll':'latest');
-      if (!sendRes || sendRes.status !== "ASYNC_STARTED") {
+      if (sameScope() && sendRes.status !== "ASYNC_STARTED") {
         await fetchDiff();
       }
     } finally {
+      sendingMessage = false;
       btnSendTaskMsg.disabled = false;
       btnSendTaskMsg.textContent = "发送";
     }
   }
 
+  btnSendTaskMsg.addEventListener("mousedown", keepComposerFocus);
   btnSendTaskMsg.addEventListener("click", submitTaskMessage);
 
   // --- Workspace Project Drawer Controller ---
@@ -3693,7 +4005,6 @@ document.addEventListener("DOMContentLoaded", function () {
             await fetchState();
             await fetchDiff();
             if (viewTopology && viewTopology.style.display !== "none") fetchTopology();
-            if (projectFilesList) fetchProjectFiles();
           }
         });
       }
@@ -4071,6 +4382,7 @@ document.addEventListener("DOMContentLoaded", function () {
   // --- File Tree Real-time Filter ---
   if (fileTreeSearch) {
     fileTreeSearch.addEventListener("input", () => {
+      if (openFilesView) return openFilesView.filter(fileTreeSearch.value);
       const q = fileTreeSearch.value.trim().toLowerCase();
       if (typeof window.filterProjectFileTree === "function") {
         window.filterProjectFileTree(q);
@@ -4078,33 +4390,28 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 
-  async function runTaskProbe() {
-    if (btnRunProbe) {
-      btnRunProbe.disabled = true;
-      btnRunProbe.textContent = "正在测试...";
-    }
-    try {
-      const project = activeProjectId, revision = draftRevision;
-      const result = await callNative("dispatchAction", "run_task_probe:" + activeTaskId);
-      await fetchState();
-      if (project !== activeProjectId) return;
-      if (result?.blocked && result.report && revision === draftRevision) {
-        if (sidebarRight.classList.contains("collapsed")) toggleRightSidebar();
-        document.querySelector('.inspector-tab[data-pane="diff"]')?.click();
-        showReview(result.report, ++reviewTicket, "全部草稿");
-      }
-      if (result?.ok) window.showToast("测试与验证通过");
-      else window.showToast(result?.error || (result?.busy ? "任务正在执行" : "测试未通过，请查看运行日志"), "error");
-    } finally {
-      if (btnRunProbe) {
-        btnRunProbe.disabled = false;
-        btnRunProbe.textContent = "运行测试";
-      }
-    }
+  function draftBusy() {
+    return draftFlight?.view.generation === scopeGeneration;
   }
 
-  // 自动化测试执行
-  btnRunProbe.addEventListener("click", runTaskProbe);
+  function taskBusy() {
+    return cachedDashboardData?.isTaskRunning || window.taskRecheckRunning() ||
+      autoWorkerActive || cachedDashboardData?.autopilotDaemonRunning;
+  }
+
+  function updateTaskControls() {
+    const flight = draftBusy() ? draftFlight : null;
+    btnSendTaskMsg.disabled = !!(flight || attachmentReader || sendingMessage);
+    btnRunProbe.disabled = !!(flight || discardFlight || taskBusy());
+    btnRunProbe.textContent = flight?.kind === 'test' ? '正在测试…' : '运行测试';
+    btnFinalizeTask.disabled = btnRunProbe.disabled || !!cachedDashboardData?.taskSyncNotice;
+    btnCommitSelected.disabled = btnRunProbe.disabled || !Number(selectedCount.textContent) || needsReview;
+    btnAbortTask.style.display = cachedDashboardData?.isTaskRunning || flight?.running ? 'inline-flex' : 'none';
+    if (btnToggleWorker) btnToggleWorker.disabled = !!flight && !autoWorkerActive;
+  }
+
+  btnRunProbe.addEventListener('mousedown', keepComposerFocus);
+  btnRunProbe.addEventListener('click', () => runDraftAction('test'));
 
   btnRefresh.addEventListener("click", () => {
     fetchState();
@@ -4129,7 +4436,7 @@ document.addEventListener("DOMContentLoaded", function () {
       } finally {
         btnAbortTask.textContent = "中止任务";
         btnAbortTask.disabled = false;
-        btnAbortTask.style.display = "none";
+        updateTaskControls();
       }
     });
   }
@@ -4138,12 +4445,23 @@ document.addEventListener("DOMContentLoaded", function () {
   window.ZanLocalAgent?.connect(()=>activeProjectId,localAgentCall,()=>currentActiveSessionId);
   const btnSessionMore = document.getElementById("btnSessionMore");
   const sessionMoreMenu = document.getElementById("sessionMoreMenu");
+  let menuRollback = null;
+  btnFinalizeTask.addEventListener('mousedown', keepComposerFocus);
+  btnFinalizeTask.addEventListener('click', () => {
+    const view = menuRollback?.view ?? null;
+    if (document.activeElement === btnFinalizeTask) btnSessionMore.focus({preventScroll:true});
+    sessionMoreMenu.style.display = 'none';
+    return runDraftAction('finalize', {view});
+  });
   if (btnSessionMore && sessionMoreMenu) {
+    btnSessionMore.addEventListener("mousedown", keepComposerFocus);
     btnSessionMore.addEventListener("click", (e) => {
       e.stopPropagation();
       sessionMoreMenu.style.display = sessionMoreMenu.style.display === "block" ? "none" : "block";
+      menuRollback = sessionMoreMenu.style.display === "block" ? rollbackSnapshot() : null;
     });
     document.addEventListener("click", () => {
+      menuRollback = null;
       if (sessionMoreMenu) sessionMoreMenu.style.display = "none";
     });
   }
@@ -4183,20 +4501,13 @@ document.addEventListener("DOMContentLoaded", function () {
 
   const btnRollbackReset = document.getElementById("btnRollbackReset");
   if (btnRollbackReset) {
+    btnRollbackReset.addEventListener("mousedown", keepComposerFocus);
     btnRollbackReset.addEventListener("click", async () => {
+      const snapshot = menuRollback;
+      menuRollback = null;
+      if (document.activeElement === btnRollbackReset) btnSessionMore.focus({preventScroll:true});
       if (sessionMoreMenu) sessionMoreMenu.style.display = "none";
-      btnRollbackReset.disabled = true;
-      try {
-        if (!confirm('放弃所有未提交的 Agent 修改，并永久清空当前会话？')) return;
-        const result = await callNative("dispatchAction", "rollback_and_reset:");
-        if (!result?.ok) return showToast(result?.error || '回滚失败', 'warning');
-        useQuote(null);
-        showToast("灾难回滚完成：已放弃所有脏页并复位上下文", "warning");
-        await fetchState();
-        await fetchDiff();
-      } finally {
-        btnRollbackReset.disabled = false;
-      }
+      if (snapshot) await discardDrafts(snapshot);
     });
   }
 
@@ -4279,6 +4590,7 @@ document.addEventListener("DOMContentLoaded", function () {
   const btnCreateCheckpoint = document.getElementById("btnCreateCheckpoint");
 
   const btnReviewSelected = document.getElementById("btnReviewSelected");
+  const saveLabel = btnCommitSelected.textContent, reviewLabel = btnReviewSelected.textContent;
   const selectedCount = document.getElementById("vfsSelectedCount");
   function selectedDrafts() {
     return Array.from(dirtyFilesList.querySelectorAll("input:checked"), box => box.value);
@@ -4286,12 +4598,16 @@ document.addEventListener("DOMContentLoaded", function () {
 
   function updateReviewControls() {
     const count = selectedDrafts().length;
+    const busy = draftBusy() || !!discardFlight;
     selectedCount.textContent = count;
     btnSelectAllDiff.textContent = count && count === cachedDirtyFiles.length ? "取消全选" : "全选";
-    btnSelectAllDiff.disabled = reviewing || !cachedDirtyFiles.length;
-    btnReviewSelected.disabled = reviewing || !count;
-    btnCommitSelected.disabled = reviewing || !count || needsReview;
-    dirtyFilesList.querySelectorAll("input,.btn-discard-file").forEach(control => control.disabled = reviewing);
+    btnSelectAllDiff.disabled = busy || !cachedDirtyFiles.length;
+    btnReviewSelected.disabled = busy || !count;
+    btnCommitSelected.textContent = draftBusy() && draftFlight.kind === 'selected' ? '保存中…' : saveLabel;
+    btnReviewSelected.textContent = draftBusy() && draftFlight.kind === 'review' ? '检查中…' : reviewLabel;
+    if (btnRollbackReset) btnRollbackReset.disabled = busy;
+    dirtyFilesList.querySelectorAll("input,.btn-discard-file").forEach(control => control.disabled = busy);
+    updateTaskControls();
   }
 
   function selectionChanged() {
@@ -4332,50 +4648,145 @@ document.addEventListener("DOMContentLoaded", function () {
     draftReview.scrollTop = 0;
   }
 
-  async function commitDirtyFilesToDisk(save = true) {
-    if (reviewing || draftProject !== activeProjectId) return;
-    const paths = selectedDrafts();
-    if (!paths.length) return window.showToast("请先勾选要保存的文件");
-    if (save && needsReview) return window.showToast("草稿已更新，请重新检查所选文件");
-    const request = {paths: paths.join("|"), projectId: draftProject, revision: draftRevision};
-    const ticket = ++reviewTicket;
-    reviewing = true;
-    updateReviewControls();
-    const button = save ? btnCommitSelected : btnReviewSelected;
-    const label = button.textContent;
-    button.textContent = save ? "保存中…" : "检查中…";
+  function draftConfirmation(paths, deleted, task) {
+    const files = paths.map(path => (deleted.has(path) ? '【删除】' : '【写入】') + path);
+    const action = task
+      ? `验证并完成任务 ${task.id}「${task.title}」？\n验证通过后保存全部草稿，将任务从${taskStateLabels[taskStates.indexOf(formatTaskState(task.state))] || task.state}改为已完成，并同步 TASKS.md。`
+      : '确认保存当前工程全部 Agent 草稿？不受勾选范围限制。';
+    return `${action}\n全部 ${paths.length} 项，其中删除 ${deleted.size} 项。\n${files.join('\n')}`;
+  }
+
+  function conflictText(conflicts) {
+    return conflicts?.map(({path, reason}) => `${path} ${reason}`).join('，');
+  }
+
+  // A ticket protects the original workspace even if the user leaves this conversation.
+  // Only its owner may change controls or consume the command on receipt.
+  async function runDraftAction(kind, {command, chat, step, view = draftView} = {}) {
+    const review = kind === 'review', selected = review || kind === 'selected';
+    const finalize = kind === 'finalize' || step?.actionType === 'commit';
+    const saves = finalize || kind === 'selected' || kind === 'commit';
+    const probe = kind === 'test' || kind === 'check' || finalize;
+    const warn = message => showToast(message, 'warning');
+    if (draftBusy() || discardFlight || historyBusy() || attachmentReader || btnSendTaskMsg.disabled ||
+        (!review && taskBusy())) return warn('请等待当前操作结束或先暂停托管');
+    if (!currentDraftView(view)) return warn('工程、会话或草稿版本未同步，请刷新后重新操作');
+    const {projectId, sessionId, revision} = view;
+    const {activeProjectRoot:root, activeTask:task, activeSession:session} = cachedDashboardData;
+    const taskId = activeTaskId, inputRevision = composerRevision;
+    const paths = selected ? selectedDrafts() : cachedDirtyFiles.slice();
+    if (selected && !paths.length) return warn('请先勾选文件');
+    if (kind === 'selected' && needsReview) return warn('草稿已更新，请重新检查所选文件');
+    if (kind === 'commit' && !paths.length) return warn('没有待保存的 Agent 草稿');
+    const known = new Set(cachedDirtyFiles);
+    if (selected && paths.some(path => !known.has(path))) return warn('所选文件已变化，请刷新后重新选择');
+    if ((step || finalize || (kind === 'test' && (!chat || chat.message === '/test'))) &&
+        (!task || task.numericId !== taskId || session.taskId !== taskId))
+      return warn('请先选择要验证的任务');
+    if (finalize && (task.review || cachedDashboardData.taskSyncNotice)) return warn('请先复核任务并同步 TASKS.md');
+    if (step && (!Number.isSafeInteger(step.stepId) || !['explore','verify','patch','commit'].includes(step.actionType)))
+      return warn('无法确认任务步骤，请刷新后重试');
+
+    const base = {projectId, sessionId, revision};
+    const action = review ? 'review_changes' : selected ? 'commit_selected_files' :
+      chat ? 'send_task_message' : step ? 'execute_task_step' : 'run_task_probe';
+    const request = selected ? {...base, paths:paths.join('|')} : chat ? {...chat, revision} :
+      step ? {...base, taskId, stepId:step.stepId} : {...base, taskId, finalize};
+    const sameCommand = () => inputRevision === composerRevision && taskMessageInput.value === command &&
+      !stagedAttachments.length && !stagedPause && !reviewedQuote && !composerMenu.selected();
+    const editor = window.ZanEditor;
+    let ticket, result, sync, outcome = 'rejected';
+    const flight = draftFlight = {view, kind, running:false};
+    const current = () => draftFlight === flight && currentDraftScope(view) &&
+      root === cachedDashboardData.activeProjectRoot && taskId === activeTaskId;
     try {
-      const action = save ? "commit_selected_files" : "review_changes";
-      const result = await callNative("dispatchAction", action + ":" + JSON.stringify(request));
-      if (request.projectId !== activeProjectId) return;
-      if (ticket === reviewTicket && result?.report) {
-        needsReview = false;
-        showReview(result.report, ticket);
+      try {
+        if (!review && step?.actionType !== 'explore') {
+          if (!editor?.prepareAgentCommit || !editor.finishAgentCommit) return warn('编辑器未就绪，无法核对手动修改');
+          const targets = finalize ? [...paths, 'TASKS.md'] : step?.actionType === 'patch'
+            ? [...paths, step.targetFile || 'src/App.zan'] : paths;
+          const prepared = editor.prepareAgentCommit(root, [...new Set(targets)]);
+          if (!prepared?.ok || !prepared.ticket)
+            return warn(conflictText(prepared?.conflicts) || prepared?.error || '无法核对手动修改');
+          ticket = prepared.ticket;
+        }
+        if (finalize || kind === 'commit') {
+          if (!view.deleted || [...view.deleted].some(path => !known.has(path)))
+            return warn('无法核对删除清单，请刷新后重新确认');
+          if (!confirm(draftConfirmation(paths, view.deleted, finalize && task))) return;
+        }
+        if (!current() || !currentDraftView(view) || (command !== undefined && !sameCommand()))
+          return warn('会话、草稿或输入已变化，请重新核对');
+        flight.running = probe || !!step;
+        updateReviewControls();
+        const reportTicket = ++reviewTicket;
+        outcome = 'unknown';
+        result = await waitHistory(callNative('dispatchAction', action + ':' + JSON.stringify(request)),
+          '等待操作回执', step?.actionType === 'patch' ? 600000 : 120000);
+        flight.running = false;
+        const ok = result?.ok === true && !result.error && !result.busy && !result.unknown;
+        if (result?.ok === false && !result.unknown && !result.committed && !result.finalized) outcome = 'rejected';
+        const optionalExit = chat?.message.startsWith('/test ') && result?.exitCode === undefined;
+        if (ok && (review || result.executed === true) && result.committed === (saves ? paths.length : 0) &&
+            (review ? !result.finalized : result.finalized === saves) &&
+            (!(probe || step?.actionType === 'verify') || result.exitCode === 0 || optionalExit)) {
+          // A successful temporary probe has already restored the original bytes.
+          outcome = saves ? 'committed' : 'rejected';
+        }
+        if (current() && reportTicket === reviewTicket && currentDraftView(view)) {
+          if (result?.report && (review || result.blocked)) {
+            if (selected) needsReview = false;
+            showReview(result.report, reportTicket, selected ? '所选文件' : '全部草稿');
+          } else if (outcome === 'committed') draftReview.hidden = true;
+        }
+      } finally {
+        if (ticket) {
+          try { sync = await editor.finishAgentCommit(ticket, outcome); }
+          catch { sync = null; }
+        }
       }
-      if (!result?.ok) {
-        window.showToast(result?.error || "操作未确认，请刷新后核对修改", "error");
-        if (result?.blocked) {
-          if (sidebarRight.classList.contains("collapsed")) toggleRightSidebar();
-          document.querySelector('.inspector-tab[data-pane="diff"]')?.click();
-        } else await fetchState();
+      if (!current()) return;
+      const conflict = conflictText(sync?.conflicts);
+      if (outcome === 'unknown' || result?.ok !== true) {
+        const detail = result?.error || (result?.busy ? '任务正在执行' : '操作未确认');
+        showToast([conflict, detail, result?.warning, outcome === 'unknown' && '结果待核对，请检查磁盘和草稿，勿重复提交']
+          .filter(Boolean).join('。'), 'error');
+        await waitHistory(fetchState('poll'), '刷新任务和草稿');
         return;
       }
-      if (save) {
-        const warnings = result.report?.warnCount;
-        window.showToast(`已保存 ${result.committed} 个文件` + (warnings ? `，有 ${warnings} 处提醒` : ""));
-        if (ticket === reviewTicket) draftReview.hidden = true;
-        await fetchState();
-        if (request.projectId === activeProjectId) window.ZanEditor?.checkExternalChanges?.();
+      if (review) {
+        if (result.warning) warn(result.warning);
+        return;
       }
+      if (command !== undefined && sameCommand()) {
+        taskMessageInput.value = '';
+        taskMessageInput.dispatchEvent(new Event('input'));
+      }
+      const refreshed = await waitHistory(fetchState('poll'), '刷新任务和草稿');
+      if (!current()) return;
+      const message = finalize ? `已保存 ${result.committed} 个文件并完成任务` :
+        saves ? `已保存 ${result.committed} 个文件` : step ? `步骤 ${step.stepId} 已执行` :
+        `${kind === 'check' ? '检查' : '测试'}通过，未提交，任务状态不变`;
+      const notice = refreshed?.error || !currentDraftView(draftView) || (saves && paths.length && draftRevision <= revision)
+        ? '请刷新核对最新状态' : '';
+      const warning = ticket && !sync ? '编辑器同步失败，请核对磁盘' :
+        outcome === 'committed' && sync?.skipped?.length ? `未同步 ${sync.skipped.join('、')}` : '';
+      showToast([conflict, result.warning, message, result.report?.warnCount && `有 ${result.report.warnCount} 处提醒`, warning, notice]
+        .filter(Boolean).join('，'), conflict || result.warning || warning || notice ? 'warning' : 'success');
+    } catch (err) {
+      if (current()) warn(err?.message || '操作未确认，请刷新核对');
     } finally {
-      reviewing = false;
-      button.textContent = label;
-      updateReviewControls();
+      if (draftFlight === flight) {
+        draftFlight = null;
+        updateReviewControls();
+      }
     }
   }
 
-  btnReviewSelected.addEventListener("click", () => commitDirtyFilesToDisk(false));
-  btnCommitSelected.addEventListener("click", () => commitDirtyFilesToDisk());
+  for (const [button, kind] of [[btnReviewSelected,'review'], [btnCommitSelected,'selected']]) {
+    button.addEventListener('mousedown', keepComposerFocus);
+    button.addEventListener('click', () => runDraftAction(kind));
+  }
 
   if (btnCreateCheckpoint) {
     btnCreateCheckpoint.addEventListener("click", async () => {
@@ -4403,6 +4814,11 @@ document.addEventListener("DOMContentLoaded", function () {
 
   window.ZanPackagePanel.mount(callNative, () => activeProjectId);
 
+  function showProbeNotStarted(name, reason) {
+    const detail = reason || '请核对工程状态后重试';
+    showToast(`${name}未启动。${detail.replace(/^临时验证未启动，/, '')}`, 'warning');
+  }
+
   // 语法快检 (包含结构化编译器报错诊断与精准行号高亮)
   if (btnZanCheck) {
     btnZanCheck.addEventListener("click", async () => {
@@ -4411,6 +4827,7 @@ document.addEventListener("DOMContentLoaded", function () {
       try {
         const raw = await callNative("dispatchAction", "zan_check");
         const res = typeof raw === "string" ? JSON.parse(raw) : raw;
+        if (res?.executed === false) return showProbeNotStarted('语法快检', res.error);
         if(res?.busy)return showToast(res.error,'warning');
         switchInspectorToConsole();
         if (res.ok) {
@@ -4463,6 +4880,7 @@ document.addEventListener("DOMContentLoaded", function () {
       try {
         const raw = await callNative("dispatchAction", "zan_test");
         const res = typeof raw === "string" ? JSON.parse(raw) : raw;
+        if (res?.executed === false) return showProbeNotStarted('单元测试', res.error);
         if(res?.busy)return showToast(res.error,'warning');
         switchInspectorToConsole();
         if (res.ok) {
@@ -4685,15 +5103,15 @@ document.addEventListener("DOMContentLoaded", function () {
     window.zan.on("task_aborted", () => {
       transcript.clearLive();
       if (btnAbortTask) btnAbortTask.style.display = "none";
-      if (btnRunProbe) btnRunProbe.disabled = false;
-      fetchState();
+      updateTaskControls();
+      fetchState('poll');
     });
 
     window.zan.on("task_finished", async (ev) => {
       transcript.clearLive();
       if (btnAbortTask) btnAbortTask.style.display = "none";
-      if (btnRunProbe) btnRunProbe.disabled = false;
-      await fetchState();
+      updateTaskControls();
+      await fetchState('poll');
       await fetchDiff();
       if (window.ZanEditor && typeof window.ZanEditor.checkExternalChanges === "function") {
         window.ZanEditor.checkExternalChanges();
@@ -4732,10 +5150,6 @@ document.addEventListener("DOMContentLoaded", function () {
           await mountProjectDirectly(p.path, p.name);
         }
       }
-      await fetchState();
-      await fetchDiff();
-      if (projectFilesList) fetchProjectFiles();
-      if (viewTopology && viewTopology.style.display !== "none") fetchTopology();
     });
   }
 
@@ -5428,7 +5842,6 @@ document.addEventListener("DOMContentLoaded", function () {
           modalCreateProj.style.display = "none";
           if (window.showToast) window.showToast("已按模板 [" + (res.templateId || selectedTemplateId) + "] 创建工程 " + res.projectName + " (" + (res.fileCount || 0) + " 个文件)");
           await fetchDiff();
-          if (projectFilesList) fetchProjectFiles();
         } else {
           if (createProjError) createProjError.textContent = (res && res.error) ? res.error : "创建工程失败";
         }
@@ -5442,7 +5855,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   // --- Project Files Listing (真正树形层级折叠展开与即时过滤) ---
-  let cachedDirectories = [], cachedProjectFilesList = [], treeRootPath = "", treeRequest = 0;
+  let cachedDirectories = [], cachedProjectFilesList = [], treeRootPath = "", treeFlight;
 
   const solutionTarget=document.getElementById('solutionTarget');
   // Retain just the ancestors of this workspace so siblings remain one selection away.
@@ -5479,16 +5892,41 @@ document.addEventListener("DOMContentLoaded", function () {
     return !!await editor.saveAllFiles() && !editor.hasPendingEdits();
   }
   async function requestProjectChange(method,payload) {
+    ++switchingScope;
+    try {
+      return await performProjectChange(method,payload);
+    } finally {
+      --switchingScope;
+    }
+  }
+  async function performProjectChange(method,payload) {
     if (!await canSwitchProject()) return false;
     const editor=window.ZanEditor;
     const switchRoot=async()=>{
+      cancelDocumentRead();
+      const previous=editor?.workspaceRoot();
       const result=await callNative(method,payload);
       if (!result?.ok) return result;
+      ++scopeGeneration;
       await fetchState();
-      if (result.rootPath && editor) {
-        await editor.onWorkspaceChanged(result.rootPath);
-        if (editor.workspaceRoot()!==result.rootPath) return false;
+      if (editor) {
+        // The native event or dashboard may already have started the restore.
+        let root=result.rootPath || editor.workspaceRoot();
+        if (!result.rootPath && root===previous) {
+          // add_project/switch_project do not return the root. A missed dashboard
+          // update and a delayed workspace_changed must not confirm the old root.
+          const info=await callNative('wb_workspace_info',{});
+          if (!info?.ok || !info.rootPath) {
+            changingTreeRoot();
+            projectFilesList.removeAttribute('aria-busy');
+            return {ok:false,error:'无法确认切换后的工程，请刷新工作区'};
+          }
+          root=info.rootPath;
+        }
+        await editor.onWorkspaceChanged(root);
+        if (editor.workspaceRoot()!==root) return false;
       }
+      if (!editor || previous===editor.workspaceRoot()) fetchProjectFiles({fresh:true});
       return result;
     };
     return editor ? editor.duringWorkspaceSwitch(switchRoot) : switchRoot();
@@ -5497,7 +5935,7 @@ document.addEventListener("DOMContentLoaded", function () {
     const result=await requestProjectChange(method,payload);
     if (result===false) return false;
     if (!result?.ok) { window.showToast?.(result?.error || '未能切换项目','warning'); return false; }
-    await Promise.all([fetchDiff(),fetchProjectFiles()]);
+    await Promise.all([fetchDiff(),treeFlight?.promise]);
     if (viewTopology && viewTopology.style.display!=='none') fetchTopology();
     return true;
   }
@@ -5508,43 +5946,92 @@ document.addEventListener("DOMContentLoaded", function () {
     finally { solutionTarget.disabled=false; solutionTarget.value=treeRootPath; }
   });
 
-  async function fetchProjectFiles() {
-    fileMenu.close();
-    const request = ++treeRequest;
-    const previousRoot=treeRootPath;
-    if (!projectFilesList) return;
+  const activeTreeRoot=()=>window.ZanEditor?.workspaceRoot() || lastActiveProjectRoot;
+  const currentTreeRoot=()=>!projectFilesList.inert && treeRootPath===activeTreeRoot() ? treeRootPath : '';
+  function changingTreeRoot() {
+    cancelDocumentRead();
+    setOpenFilesOnly(false);
+    fileTreeSearch.value=treeQuery=openFilesQuery='';
+    // Invalidate even an A -> B -> A round trip before the next listing starts.
+    treeFlight=null;
     projectFilesList.setAttribute('aria-busy','true');
-    if (!treeView.items.size) projectFilesList.innerHTML='<div class="drawer-empty">正在扫描工作区文件树…</div>';
+    projectFilesList.inert=true;
+    creatingItem?.abort();
+    newFileInlineBox.style.display='none';
+    fileMenu.reset();
+    hideMentionPopup();
+  }
+  function fetchProjectFiles({root=activeTreeRoot(),listing,fresh=false,index=false,follow=false}={}) {
+    if (!projectFilesList) return;
+    // A manual refresh or a completed mutation needs a scan *after* that event.
+    // Coalesce overlapping requests, never reuse a completed listing.
+    if (!listing && treeFlight && treeFlight.root===root) {
+      treeFlight.again ||= fresh;
+      treeFlight.index ||= index;
+      treeFlight.follow ||= follow;
+      return treeFlight.promise;
+    }
+    const job=treeFlight={root,index,follow};
+    job.promise=refreshTree(job,listing);
+    return job.promise;
+  }
+  async function refreshTree(job,listing) {
+    const current=()=>treeFlight===job && (!job.root || job.root===activeTreeRoot());
+    const previousRoot=treeRootPath;
+    projectFilesList.setAttribute('aria-busy','true');
+    if (!previousRoot) projectFilesList.innerHTML='<div class="drawer-empty">正在扫描工作区文件树…</div>';
+    // Never let a row left over from another project open a same-named file.
+    if (previousRoot && previousRoot!==job.root) projectFilesList.inert=true;
     try {
-      let res = await callNative('wb_list_files', {});
-      if (request!==treeRequest) return;
-      if (!res?.ok) res=await callNative('dispatchAction','get_project_files');
-      if (request!==treeRequest) return;
-      if (!Array.isArray(res?.files)) throw Error('无法读取工程');
-      const files=res.files, dirs=res.directories || [], root=res.rootPath || '';
-      const same=previousRoot===root && treeView.items.size && files.length===cachedProjectFilesList.length &&
-        dirs.length===cachedDirectories.length && dirs.every((path,i)=>path===cachedDirectories[i]) &&
-        files.every((f,i)=>f.path===cachedProjectFilesList[i].path && f.size===cachedProjectFilesList[i].size);
-      if (!same) {
-        const built=await window.ZanTreeView.build([...files,...dirs.map(path=>({path,directory:true}))],()=>request===treeRequest);
-        if (request!==treeRequest || !built) return;
-        if (previousRoot!==root) { newFileInlineBox.style.display='none';fileMenu.reset(); }
-        treeRootPath=root;
-        renderSolution(root,res.projects);
-        if(previousRoot!==root)treeProblems=new Map();
-        treeView.reset(built,previousRoot===root,fileTreeSearch.value.trim().toLowerCase(),
-          solutionTarget?.options.length>1?'从上方选择子项目，查看代码或启动调试':'工作区暂无文件');
-        window.ZanEditor?.refreshTreeDiagnostics();
-      } else renderSolution(root,res.projects);
-      cachedProjectFilesList=files;cachedDirectories=dirs;
-      trackTreeFile(window.ZanEditor?.getActivePath(),pendingTreeReveal || previousRoot!==treeRootPath);
-      return files;
+      do {
+        job.again=false;
+        const res=await (listing || callNative('wb_list_files',{})).catch(()=>null);
+        // The editor consumes its own opening promise. A later tree load can
+        // be the first usable listing, even when opened via the Files tab.
+        const updateEditor=!listing && (job.index || !currentTreeRoot());
+        listing=null;
+        if (!current()) return;
+        if (job.again) continue;
+        // get_project_files truncates at 200 and has no root. It cannot replace
+        // a real workspace tree or supply the editor's symbol index.
+        const {files,directories:dirs=[],rootPath:root,projects=[]}=res || {};
+        if (!res?.ok || !root || (activeTreeRoot() && root!==activeTreeRoot()) ||
+            !Array.isArray(files) || !Array.isArray(dirs) || !Array.isArray(projects)) throw Error('无法读取工程');
+        const sameRoot=previousRoot===root && !projectFilesList.inert;
+        const same=sameRoot && files.length===cachedProjectFilesList.length &&
+          dirs.length===cachedDirectories.length && dirs.every((path,i)=>path===cachedDirectories[i]) &&
+          files.every((f,i)=>f.path===cachedProjectFilesList[i].path && f.size===cachedProjectFilesList[i].size);
+        if (!same) {
+          const built=await window.ZanTreeView.build([...files,...dirs.map(path=>({path,directory:true}))],()=>current() && !job.again).catch(()=>null);
+          if (!current()) return;
+          if (job.again) continue;
+          if (!built) throw Error('无法构建工程文件树');
+          treeRootPath=root;
+          renderSolution(root,projects);
+          if(previousRoot!==root)treeProblems=new Map();
+          const search=openFilesView ? treeQuery : fileTreeSearch.value;
+          treeView.reset(built,sameRoot,search.trim().toLowerCase(),
+            solutionTarget?.options.length>1?'从上方选择子项目，查看代码或启动调试':'工作区暂无文件');
+          window.ZanEditor?.refreshTreeDiagnostics();
+        } else renderSolution(root,projects);
+        projectFilesList.inert=false;
+        cachedProjectFilesList=files;cachedDirectories=dirs;
+        const follow=job.follow && !projectFilesList.contains(document.activeElement);
+        trackTreeFile(window.ZanEditor?.getActivePath(),follow || pendingTreeReveal || previousRoot!==root);
+        if (updateEditor && root===window.ZanEditor?.workspaceRoot()) window.ZanEditor.applyWorkspaceListing(res);
+        return files;
+      } while (job.again);
     } catch (err) {
-      if(request===treeRequest) {
-        if(!treeView.items.size)projectFilesList.textContent='获取工作区文件失败';
-        else fileMenu.notice('刷新失败，请重试');
+      if(current()) {
+        if(!previousRoot)projectFilesList.textContent='获取工作区文件失败，请重试';
+        else fileMenu.notice(currentTreeRoot()?'刷新失败，请重试':'工程已切换，旧文件树不可用，请刷新重试');
       }
-    } finally {if(request===treeRequest)projectFilesList.removeAttribute('aria-busy')}
+    } finally {
+      if (treeFlight===job) {
+        treeFlight=null;
+        projectFilesList.removeAttribute('aria-busy');
+      }
+    }
   }
 
   function removeTreeFile(path){
@@ -5556,6 +6043,43 @@ document.addEventListener("DOMContentLoaded", function () {
   const treeView=window.ZanTreeView.create(projectFilesList,createTreeRow);
   let treeProblems=new Map();
   const locateFile=document.getElementById('btnLocateFile'), followFile=document.getElementById('btnFollowFile');
+  const onlyOpen=document.getElementById('btnOpenFilesOnly'), openList=document.getElementById('openFilesList');
+  const treePlaceholder=fileTreeSearch.placeholder, followTitle=followFile.title;
+  function setOpenFilesOnly(enabled) {
+    if (enabled===!!openFilesView) return;
+    if (enabled) {
+      fileMenu.close();
+      treeQuery=fileTreeSearch.value;
+      treeScrollTop=projectFilesList.scrollTop;
+    } else {
+      openFilesQuery=fileTreeSearch.value;
+      openFilesView.dispose();
+      openFilesView=null;
+    }
+    onlyOpen.setAttribute('aria-pressed',String(enabled));
+    onlyOpen.title=enabled?'返回工作区文件树':'仅看已打开文件';
+    viewFiles.querySelector('.view-title').textContent=enabled?'已打开文件':'工作区文件';
+    fileTreeSearch.value=enabled?openFilesQuery:treeQuery;
+    fileTreeSearch.placeholder=enabled?'筛选已打开文件或路径':treePlaceholder;
+    fileTreeSearch.setAttribute('aria-label',enabled?'筛选已打开文件':'筛选工作区文件');
+    fileTreeSearch.setAttribute('aria-controls',enabled?openList.id:projectFilesList.id);
+    followFile.disabled=enabled;
+    followFile.title=enabled?'返回文件树后恢复跟踪设置':followTitle;
+    projectFilesList.hidden=enabled;
+    openList.hidden=!enabled;
+    if (enabled) openFilesView=window.ZanEditor.mountOpenFiles(openList,openFilesQuery);
+    else projectFilesList.scrollTop=treeScrollTop;
+  }
+  onlyOpen.onclick=()=>setOpenFilesOnly(!openFilesView);
+  function showOpenFiles(query) {
+    if (sidebarLeft.classList.contains('collapsed')) btnToggleLeftSidebar.click();
+    // Make the tree measurable before saving its scroll position. Reuse its
+    // current listing and the sidebar's independent filter, even on re-entry.
+    switchSidebarTab('files',true);
+    setOpenFilesOnly(true);
+    if (query.trim() && query.trim()!==fileTreeSearch.value.trim())
+      window.showToast?.(fileTreeSearch.value.trim()?'已保留侧栏原有筛选':'侧栏显示全部已打开文件，未带入搜索条件');
+  }
   let trackedKey, pendingTreeReveal=false;
   try {followFile.setAttribute('aria-pressed',String(localStorage.getItem('zan.followActiveFile')!=='off'));} catch {}
   function markActive(row,active) {
@@ -5567,26 +6091,29 @@ document.addEventListener("DOMContentLoaded", function () {
     markActive(treeView.mounted.get(trackedKey),false);
     trackedKey=path?.toLowerCase();
     locateFile.disabled=!path;
-    pendingTreeReveal=!!path && !treeView.items.has(trackedKey);
+    pendingTreeReveal=!!path && (!currentTreeRoot() || !treeView.items.has(trackedKey));
     if(!path || pendingTreeReveal)return;
     markActive(treeView.mounted.get(trackedKey),true);
-    if(reveal && followFile.getAttribute('aria-pressed')==='true' &&
+    if(reveal && !openFilesView && followFile.getAttribute('aria-pressed')==='true' &&
         projectFilesList.getClientRects().length && !sidebarLeft?.classList.contains('collapsed'))treeView.reveal(trackedKey);
   }
   async function locateTreeFile(path) {
     if (!path) return;
-    const root=treeRootPath;
+    setOpenFilesOnly(false);
+    const root=activeTreeRoot(), intended=treeIntent();
     if (sidebarLeft?.classList.contains('collapsed')) btnToggleLeftSidebar.click();
-    if (!tabNavFiles.classList.contains('active')) await switchSidebarTab('files');
-    else if (!treeView.items.has(path.toLowerCase())) await fetchProjectFiles();
-    if (root && root!==treeRootPath) return;
     const key=path.toLowerCase();
+    const refresh=!tabNavFiles.classList.contains('active') ? switchSidebarTab('files') :
+      (!currentTreeRoot() || !treeView.items.has(key)) && fetchProjectFiles();
+    if (refresh && !await refresh) return;
+    if (root!==currentTreeRoot() || !intended()) return;
     if (!treeView.items.has(key)) return fileMenu.notice('当前文件未列在工程文件树中');
     if (!treeView.reveal(key,true) && fileTreeSearch.value) {
       fileTreeSearch.value='';treeView.filter('');treeView.reveal(key,true);
     }
   }
-  window.ZanFileTree={track:trackTreeFile,reveal:locateTreeFile};
+  window.ZanFileTree={track:trackTreeFile,reveal:locateTreeFile,showOpenFiles,changing:changingTreeRoot,
+    opening:(root,listing)=>fetchProjectFiles({root,listing,follow:true})};
   locateFile.onclick=()=>locateTreeFile(window.ZanEditor?.getActivePath());
   followFile.onclick=()=>{
     const follow=followFile.getAttribute('aria-pressed')!=='true';
@@ -5687,7 +6214,7 @@ document.addEventListener("DOMContentLoaded", function () {
       }
 
       row.addEventListener("click", () => {
-        openCodePreview(item.path);
+        if (currentTreeRoot()) openCodePreview(item.path);
       });
     }
     fileMenu.bind(row,item);
@@ -5699,10 +6226,7 @@ document.addEventListener("DOMContentLoaded", function () {
   window.filterProjectFileTree=query=>treeView.filter(query);
 
   if (btnRefreshFiles) {
-    btnRefreshFiles.addEventListener("click",async()=>{
-      const files=await fetchProjectFiles();
-      if(files && treeRootPath===window.ZanEditor?.workspaceRoot())window.ZanEditor.refreshWorkspaceSymbolIndex(files);
-    });
+    btnRefreshFiles.addEventListener("click",()=>fetchProjectFiles({fresh:true,index:true}));
   }
 
   const btnNewProjectFile = document.getElementById("btnNewProjectFile");
@@ -5770,7 +6294,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   const itemPreview = document.getElementById('newItemPreview');
-  let itemKind = 'class', creatingItem = false;
+  let itemKind = 'class', creatingItem = null;
   function describeNewItem() {
     const path = newFilePathInput.value.trim().replace(/\\/g,'/');
     const parts = path.split('/'), name = parts.pop(), dir = path.slice(0,path.length-name.length);
@@ -5810,14 +6334,27 @@ document.addEventListener("DOMContentLoaded", function () {
     newFilePathInput.value=folder ? folder+'/' : '';
     chooseItemKind(kind);
   }
+  // A rebuild may replace the focused row with a new node for the same path.
+  function treeIntent() {
+    const focus=document.activeElement, query=fileTreeSearch.value, view=openFilesView;
+    const rowPath=node=>node?.closest('.file-tree-node')?.dataset.path;
+    const path=rowPath(focus);
+    return ()=>tabNavFiles.classList.contains('active') && openFilesView===view && fileTreeSearch.value===query &&
+      (document.activeElement===focus || (path && (rowPath(document.activeElement)===path ||
+        (!focus.isConnected && document.activeElement===projectFilesList))));
+  }
   const fileMenu=window.ZanTreeMenu.create(projectFilesList,{
-    root:()=>treeRootPath, view:treeView, rpc:callNative, open:openCodePreview, add:openNewItem,
+    root:currentTreeRoot, view:treeView, rpc:callNative, open:openCodePreview, add:openNewItem,
     refresh:async(directory,removed)=>{
-      const workspace=treeRootPath;
-      if (fileTreeSearch?.value) {fileTreeSearch.value='';window.filterProjectFileTree('')}
-      if (removed && removeTreeFile(removed)) return;
-      await fetchProjectFiles();
-      if (directory && workspace===treeRootPath) await window.ZanEditor?.refreshWorkspaceSymbolIndex(cachedProjectFilesList,directory);
+      const workspace=currentTreeRoot(), intended=treeIntent();
+      if (!removed || !removeTreeFile(removed)) {
+        const files=await fetchProjectFiles({fresh:true});
+        if (!files || workspace!==currentTreeRoot()) throw Error('文件操作已完成，文件树刷新失败，请刷新重试');
+        if (directory) await window.ZanEditor?.refreshWorkspaceSymbolIndex(files,directory);
+      }
+      // The menu normally reveals and focuses the target after this callback.
+      if (openFilesView || !intended()) throw Error('文件操作已完成，已保留当前位置');
+      if (fileTreeSearch.value) {fileTreeSearch.value='';treeView.filter('');}
     }, refreshAll:()=>btnRefreshFiles.click(),
   });
   function addInCurrentFolder() {
@@ -5826,32 +6363,56 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   async function submitNewProjectFile() {
     if (creatingItem) return;
-    const rootPath=treeRootPath;
+    const rootPath=currentTreeRoot();
+    let intended;
     try {
       const item = describeNewItem();
       if (!rootPath) throw new Error('文件树尚未载入，请刷新后重试');
-      creatingItem=true;
+      // Chromium can defer blur until the next frame after disabling a control.
+      // Finish that transition before taking the focus snapshot.
+      if (newFileInlineBox.contains(document.activeElement)) document.activeElement.blur();
       newFileInlineBox.querySelectorAll('input,button').forEach(n=>n.disabled=true);
+      // Only cancel navigation, never the disk operation. A later click can
+      // leave focus on body again while another file is still opening.
+      const navigation=creatingItem=new AbortController();
+      const active=window.ZanEditor?.getActivePath();
+      const cancel=()=>navigation.abort();
+      for (const type of ['pointerdown','focusin']) {
+        document.addEventListener(type,cancel,{capture:true,signal:navigation.signal});
+      }
+      const stillHere=()=>!navigation.signal.aborted && currentTreeRoot()===rootPath &&
+        window.ZanEditor?.getActivePath()===active;
+      const origin=treeIntent();
+      intended=()=>stillHere() && origin();
       const result=await callNative('wb_create_item',{rootPath,...item});
-      if (treeRootPath!==rootPath) return;
+      if (currentTreeRoot()!==rootPath) return;
       if (!result?.ok) throw new Error(result?.error || '未能创建，请检查工程目录');
       newFileInlineBox.style.display='none';
-      if (fileTreeSearch.value) {fileTreeSearch.value='';treeView.filter('');}
-      await fetchProjectFiles();
-      if (rootPath!==treeRootPath) return;
-      treeView.reveal(item.path.toLowerCase(),item.kind==='folder');
-      if (item.kind!=='folder') {
-        await window.ZanEditor?.openFile(item.path,item.line || 1,item.column || 1);
-        window.ZanEditor?.refreshWorkspaceSymbolIndex(cachedProjectFilesList);
+      const files=await fetchProjectFiles({fresh:true});
+      if (rootPath!==currentTreeRoot()) return;
+      if (!files) return fileMenu.notice('已创建 '+item.path+'，文件树刷新失败，请刷新重试');
+      if (intended()) {
+        if (!openFilesView) {
+          if (fileTreeSearch.value) {fileTreeSearch.value='';treeView.filter('');}
+          treeView.reveal(item.path.toLowerCase(),item.kind==='folder');
+        }
+        if (item.kind!=='folder') {
+          const afterReveal=treeIntent();
+          await window.ZanEditor?.openFile(item.path,item.line || 1,item.column || 1,false,()=>stillHere() && afterReveal());
+        }
       }
+      if (rootPath!==currentTreeRoot()) return;
+      if (item.kind!=='folder' && files===cachedProjectFilesList) window.ZanEditor?.refreshWorkspaceSymbolIndex(files);
       fileMenu.notice('已创建 '+item.path+(item.view ? ' 和 '+item.view : ''));
     } catch(error) {
       itemPreview.textContent=error.message;
       itemPreview.classList.add('invalid');
     } finally {
-      creatingItem=false;
+      const refocus=newFileInlineBox.style.display!=='none' && (!intended || intended());
+      creatingItem?.abort();
+      creatingItem=null;
       newFileInlineBox.querySelectorAll('input,button').forEach(n=>n.disabled=false);
-      if (newFileInlineBox.style.display!=='none') newFilePathInput.focus();
+      if (refocus) newFilePathInput.focus();
     }
   }
   btnNewProjectFile.onclick=addInCurrentFolder;
@@ -6820,7 +7381,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
   // Auto polling every 1.5s
   switchMainMode("editor");
-  switchSidebarTab("files");
+  switchSidebarTab("files",true);
   if (sidebarRight && !sidebarRight.classList.contains("collapsed")) {
     toggleRightSidebar();
   }
@@ -6838,6 +7399,7 @@ document.addEventListener("DOMContentLoaded", function () {
     }, delay);
   }
   document.addEventListener('visibilitychange', () => {
+    cancelDocumentRead();
     if (!document.hidden) fetchState();
     scheduleDashboard();
   });

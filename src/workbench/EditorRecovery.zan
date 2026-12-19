@@ -8,6 +8,61 @@ using Zan.Security.Cryptography;
 // Local recovery copies only. No workspace writes and no history of saved versions.
 public class EditorRecovery {
     static object gate = new object();
+    // One host, one active workspace. A page reload must still see its own
+    // copies, including a put whose acknowledgement never reached the page.
+    static string activeDirKey = "";
+    static string activeRoot = "";
+    static Dictionary<string, EditorRecovery> held = new Dictionary<string, EditorRecovery>();
+    // A successful get issues one challenge for this host, id and version.
+    // Rotating the owner consumes it. No process-lifetime ticket history.
+    static Dictionary<string, string> previews = new Dictionary<string, string>();
+    const string Changed = "{\"ok\":false,\"error\":\"草稿已变化，请刷新后重试\"}";
+    const string Busy = "{\"ok\":false,\"retry\":true,\"error\":\"草稿目录正在更新，请稍后重试\"}";
+    const string Full = "{\"ok\":false,\"error\":\"当前工程已有 32 份草稿，请先处理旧草稿\"}";
+    const string InUse = "{\"ok\":false,\"error\":\"草稿正在使用，请刷新后重试\"}";
+
+    // A successful first put can leave two independently versioned files
+    // until the UI acknowledges the new copy and drops the original.
+    EditorSaveOwner owner;
+    string token = "";
+    string nonce = "";
+    string version = "";
+    long publishedMs;
+    bool original;
+    string destination = "";
+    string lastWrite = "";
+    // Only the latest successful publication on this lease can be queried.
+    // At capacity the requested id differs from the actual id in held.
+    string lastPutId = "";
+    string lastTargetId = "";
+    string lastOriginalId = "";
+    string lastPath = "";
+
+    static void ReleaseDirectory() {
+        foreach (string id in held.Keys) held[id].owner.Release();
+        held.Clear();
+        previews.Clear();
+        activeDirKey = "";
+        activeRoot = "";
+    }
+
+    // GetActiveProjectRoot reads only the selected project. No bridge, save,
+    // scheduler or language service locks are acquired under this leaf lock.
+    internal static void RootChanged() {
+        lock (gate) {
+            if (activeRoot != WorkbenchRouter.GetActiveProjectRoot()) ReleaseDirectory();
+        }
+    }
+
+    static void SelectDirectory(string dir, string root) {
+        string key = EditorSaveBatch.FileKey(dir);
+        if (key == activeDirKey && root == activeRoot) return;
+        // Switching projects retires handles only. On return the old copies
+        // remain available through the normal version-checked recovery path.
+        ReleaseDirectory();
+        activeDirKey = key;
+        activeRoot = root;
+    }
 
     static bool IsHex(string id, int length) {
         if (id.Length != length) return false;
@@ -24,6 +79,24 @@ public class EditorRecovery {
             !path.StartsWith("./") && !path.Contains("/./") && !path.Contains("//");
     }
 
+    static bool ValidBase(JsonValue doc) {
+        if (!IsHex(doc.Str("base", "").ToLower(), 64)) return false;
+        if (!doc.Has("rawBase")) return true;
+        JsonValue raw = doc.Get("rawBase");
+        return raw != null && raw.IsString() && IsHex(raw.AsString("").ToLower(), 64);
+    }
+
+    // Never retire ownership on an access error mistaken for a missing file.
+    static bool DraftExists(string file) {
+        #if WINDOWS
+        return EditorSaveBatch.CheckWindowsPath(file, false, "草稿");
+        #else
+        if (Pal.FileSystem.IsReparsePoint(file) || Directory.ExistsOnDisk(file))
+            throw new IOException("草稿路径无效");
+        return File.Exists(file);
+        #endif
+    }
+
     static JsonValue Read(string file, string root, string id) {
         if (!File.Exists(file) || Pal.FileSystem.IsReparsePoint(file) || FileInfo.GetLength(file) > 1048576) return null;
         string raw = File.ReadAllText(file);
@@ -31,8 +104,10 @@ public class EditorRecovery {
         string body = raw.Substring(65);
         if (Hex.Encode(Sha256.Hash(body)) != raw.Substring(0, 64)) return null;
         JsonValue doc = JsonValue.Parse(body);
-        if (doc == null || doc.Str("root", "") != root || doc.Str("id", "") != id ||
-            !ValidPath(doc.Str("path", "")) || !IsHex(doc.Str("base", "").ToLower(), 64)) return null;
+        // PutStr appends, and the first key wins. Only the verified header
+        // can supply a version, never an extra field inside the body.
+        if (doc == null || doc.Has("version") || doc.Str("root", "") != root || doc.Str("id", "") != id ||
+            !ValidPath(doc.Str("path", "")) || !ValidBase(doc)) return null;
         JsonValue content = doc.Get("content");
         if (content == null || !content.IsString()) return null;
         doc.PutStr("version", raw.Substring(0, 64));
@@ -49,13 +124,22 @@ public class EditorRecovery {
                 if (name.Length < 38) continue;
                 string id = name.Substring(0, 32);
                 if (!IsHex(id, 32)) continue;
-                if (name == id + ".draft.part" && !Pal.FileSystem.IsReparsePoint(file)) {
-                    long modified = FileInfo.GetLastWriteTime(file);
-                    if (modified > 0 && modified < cutoff) File.Delete(file);
+                bool own = held.ContainsKey(id);
+                if (name == id + ".draft.part" && !own) {
+                    EditorSaveOwner cleanup = EditorSaveOwner.TryClaimDraft(activeDirKey, id);
+                    if (cleanup == null) continue;
+                    try {
+                        if (Pal.FileSystem.IsReparsePoint(file)) continue;
+                        long modified = FileInfo.GetLastWriteTime(file);
+                        if (modified > 0 && modified < cutoff) File.Delete(file);
+                    } finally { cleanup.Release(); }
                 }
-                if (name != id + ".draft") continue;
+                if (name != id + ".draft" || (!own && EditorSaveOwner.DraftBusy(activeDirKey, id))) continue;
                 try {
                     JsonValue doc = Read(file, root, id);
+                    // A peer can retire an old id and publish a new copy
+                    // between enumeration and Read. Listing never claims it.
+                    if (!own && EditorSaveOwner.DraftBusy(activeDirKey, id)) continue;
                     if (doc == null) { damaged++; continue; }
                     JsonValue item = JsonValue.NewObject();
                     item.PutStr("id", id);
@@ -68,71 +152,323 @@ public class EditorRecovery {
         }
         JsonValue result = JsonValue.NewObject();
         result.PutBool("ok", true);
+        result.PutBool("claimSupported", true);
+        result.PutBool("checkPutSupported", true);
+        result.PutBool("putVersionSupported", true);
         result.PutBool("disabled", File.Exists(dir + "/disabled"));
         result.PutInt("damaged", damaged);
         result.Put("items", items);
         return result.ToJson();
     }
 
-    static string Store(string dir, string file, string root, string id, JsonValue req) {
+    static bool PreviewMatches(string id, string version, string nonce) {
+        return IsHex(nonce, 32) && previews.ContainsKey(id) && previews[id] == version + nonce;
+    }
+
+    static string Preview(string file, string root, string id, string version) {
+        bool own = held.ContainsKey(id);
+        if (!own && EditorSaveOwner.DraftBusy(activeDirKey, id)) return InUse;
+        JsonValue doc = Read(file, root, id);
+        if (doc == null || doc.Str("version", "") != version) return Changed;
+        if (!own && EditorSaveOwner.DraftBusy(activeDirKey, id)) return InUse;
+        // A legacy reader never takes a lease, even temporarily. If files
+        // were removed externally, evict a stale challenge at the quota.
+        string nonce = WebSecurity.GenerateToken();
+        if (!previews.ContainsKey(id)) {
+            List<string> keys = previews.Keys;
+            if (keys.Count >= 32) previews.Remove(keys[0]);
+        }
+        previews[id] = version + nonce;
+        doc.PutStr("claimNonce", nonce);
+        doc.PutBool("ok", true);
+        return doc.ToJson();
+    }
+
+    static string TicketReply(string id, string version, string token) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", true);
+        result.PutStr("id", id);
+        result.PutStr("version", version);
+        result.PutStr("claimToken", token);
+        return result.ToJson();
+    }
+
+    static string Access(string op, string file, string root, string id, JsonValue req) {
+        string version = req.Str("version", "");
+        if (op == "get") return Preview(file, root, id, version);
+        string token = req.Str("claimToken", "");
+        string nonce = req.Str("claimNonce", "");
+        if ((op != "drop" || req.Has("claimToken")) && !IsHex(token, 32)) return Changed;
+        if (op != "drop" && !IsHex(version, 64)) return Changed;
+        EditorRecovery current = held.ContainsKey(id) ? held[id] : null;
+        EditorSaveOwner claim = null;
+        if (current == null) {
+            claim = EditorSaveOwner.TryClaimDraft(activeDirKey, id);
+            if (claim == null) {
+                if (op == "claim" && PreviewMatches(id, version, nonce)) previews.Remove(id);
+                return InUse;
+            }
+        }
+        try {
+            bool exists = DraftExists(file);
+            if (!exists && current == null && op != "claim") {
+                previews.Remove(id);
+                return "{\"ok\":true}";
+            }
+            if (!IsHex(version, 64)) return Changed;
+            JsonValue doc = Read(file, root, id);
+            if (doc == null || doc.Str("version", "") != version || WorkbenchRouter.GetActiveProjectRoot() != root)
+                return Changed;
+            if (op == "claim") {
+                if (current != null && current.token == token) {
+                    if (!current.original || current.version != version || current.nonce != nonce) return Changed;
+                    return TicketReply(id, version, token);
+                }
+                if (!PreviewMatches(id, version, nonce)) return Changed;
+                if (current == null && held.Keys.Count >= 32) return Full;
+                EditorRecovery next = new EditorRecovery();
+                next.owner = current == null ? claim : current.owner;
+                next.original = true;
+                next.token = token;
+                next.version = version;
+                if (doc.Str("time", "").Length <= 15) next.publishedMs = doc.Long("time", 0);
+                next.nonce = nonce;
+                held[id] = next;
+                claim = null;
+                previews.Remove(id);
+                return TicketReply(id, version, token);
+            }
+            if (token != "") {
+                if (current == null || current.token != token || current.version != version) return Changed;
+            } else if (req.Has("claimNonce")) {
+                // Explicit deletion after a reload uses the latest preview.
+                if (!PreviewMatches(id, version, nonce)) return Changed;
+            } else if (current != null && current.token != "") return Changed;
+            if (op == "drop") {
+                File.Delete(file);
+                if (DraftExists(file)) return "{\"ok\":false,\"error\":\"未能清理本地草稿\"}";
+            }
+            previews.Remove(id);
+            if (current != null) {
+                held.Remove(id);
+                current.owner.Release();
+            }
+            if (token != "") return TicketReply(id, version, token);
+            return "{\"ok\":true}";
+        } finally {
+            if (claim != null) claim.Release();
+        }
+    }
+
+    static string Stored(string id, string version, bool replaced) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", true);
+        result.PutStr("id", id);
+        result.PutStr("version", version);
+        result.PutBool("replacedOriginal", replaced);
+        return result.ToJson();
+    }
+
+    // Only a definitive rejection of this put, before publication. A failed
+    // receipt lookup, replay check or exception cannot establish non-storage.
+    static string RejectedPut(string error, bool retry = false) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", false);
+        result.PutBool("stored", false);
+        result.PutStr("error", error);
+        if (retry) result.PutBool("retry", true);
+        return result.ToJson();
+    }
+
+    static bool Matches(string dir, string root, string id, string version, string path) {
+        JsonValue doc = Read(dir + "/" + id + ".draft", root, id);
+        return doc != null && doc.Str("version", "") == version && doc.Str("path", "") == path;
+    }
+
+    // A miss cannot distinguish an unprocessed request from a retired lease.
+    // Do not acquire anything, issue a preview nonce or run directory cleanup.
+    static string CheckPut(string dir, string root, JsonValue req) {
+        string id = req.Str("id", "");
+        string putId = req.Str("putId", "");
+        string token = req.Str("claimToken", "");
+        string originalId = req.Str("originalId", "");
+        int fields = 4; // op, expectedRoot, id, putId
+        if (req.Has("claimToken")) {
+            if (!IsHex(token, 32)) return Changed;
+            fields++;
+        }
+        if (req.Has("originalId")) {
+            if (token == "" || !IsHex(originalId, 32) || originalId == id) return Changed;
+            fields++;
+        }
+        if (req.Count() != fields || !IsHex(id, 32) || !IsHex(putId, 32)) return Changed;
+        if (activeRoot != root || activeDirKey != EditorSaveBatch.FileKey(dir)) return Changed;
+        for (int i = 0; i < 2; i++) {
+            string actual = i == 0 ? id : originalId;
+            if (actual == "" || !held.ContainsKey(actual)) continue;
+            EditorRecovery entry = held[actual];
+            if (entry.original || entry.token != token || entry.lastPutId != putId ||
+                entry.lastTargetId != id || entry.lastOriginalId != originalId) continue;
+            if (!Matches(dir, root, actual, entry.version, entry.lastPath)) return Changed;
+            return Stored(actual, entry.version, actual != id);
+        }
+        return Changed;
+    }
+
+    static string Publish(string dir, string root, string id, JsonValue req, EditorRecovery target,
+                          string sourceId, string requestKey, bool replace) {
+        string file = dir + "/" + id + ".draft";
         string path = req.Str("path", "");
-        JsonValue content = req.Get("content");
-        if (!ValidPath(path) || content == null || !content.IsString() || !IsHex(req.Str("base", "").ToLower(), 64)) return "{\"ok\":false}";
-        if (File.Exists(dir + "/disabled")) return "{\"ok\":false,\"error\":\"当前工程已关闭草稿保护\"}";
-        Directory.CreateDirectoryRecursive(dir);
-        if (!File.Exists(file) && Directory.GetFiles(dir, "*.draft").Count >= 32)
-            return "{\"ok\":false,\"error\":\"当前工程已有 32 份草稿，请先处理旧草稿\"}";
         JsonValue doc = JsonValue.NewObject();
         doc.PutStr("id", id);
         doc.PutStr("root", root);
         doc.PutStr("path", path);
         doc.PutStr("base", req.Str("base", ""));
+        // Include the optional byte baseline in the version checked by get/drop.
+        if (req.Has("rawBase")) doc.PutStr("rawBase", req.Str("rawBase", ""));
         doc.PutStr("content", req.Str("content", ""));
-        doc.PutStr("time", "" + DateTime.UtcNow().epochMs);
+        // The timestamp is part of the version. Even identical edits need a
+        // fresh version on a coarse or backwards clock, including at quota.
+        long stamp = DateTime.UtcNow().epochMs;
+        if (stamp <= target.publishedMs) stamp = target.publishedMs + 1;
+        doc.PutStr("time", "" + stamp);
         string body = doc.ToJson();
         string version = Hex.Encode(Sha256.Hash(body));
         string raw = version + "\n" + body;
         string stage = file + ".part";
-        if (Pal.FileSystem.IsReparsePoint(stage)) return "{\"ok\":false}";
+        if (Pal.FileSystem.IsReparsePoint(stage)) return RejectedPut("草稿暂存路径无效");
         try {
             File.WriteAllText(stage, raw);
-            if (File.GetSize(stage) > 1048576) return "{\"ok\":false,\"error\":\"单份草稿超过 1 MiB\"}";
-            if (File.ReadAllText(stage) != raw || WorkbenchRouter.GetActiveProjectRoot() != root) return "{\"ok\":false}";
-            File.Move(stage, file, true);
-            return "{\"ok\":true,\"version\":\"" + version + "\"}";
+            if (File.GetSize(stage) > 1048576) return RejectedPut("单份草稿超过 1 MiB");
+            if (File.ReadAllText(stage) != raw) return RejectedPut("无法校验本地草稿");
+            // Re-read the claimed original or ordinary destination after
+            // staging. The leases remain live across the atomic move.
+            if (sourceId != "" && !Matches(dir, root, sourceId, held[sourceId].version, path)) return Changed;
+            bool own = held.ContainsKey(id);
+            if (DraftExists(file) != own || WorkbenchRouter.GetActiveProjectRoot() != root) return Changed;
+            File.Move(stage, file, own);
+            target.version = version;
+            target.publishedMs = stamp;
+            target.token = req.Str("claimToken", "");
+            target.original = false;
+            target.nonce = "";
+            target.lastWrite = requestKey;
+            target.lastPutId = req.Str("putId", "");
+            target.lastTargetId = req.Str("id", "");
+            target.lastOriginalId = req.Str("originalId", "");
+            target.lastPath = path;
+            held[id] = target;
+            previews.Remove(id);
+            if (sourceId != "" && sourceId != id) {
+                EditorRecovery source = held[sourceId];
+                source.destination = id;
+            }
+            return Stored(id, version, replace);
         } finally {
             if (File.Exists(stage)) File.Delete(stage);
+        }
+    }
+
+    // A retry can only acknowledge the last identical write. It cannot use
+    // an older version to publish different bytes or a second destination.
+    static string Store(string dir, string root, string id, JsonValue req) {
+        string path = req.Str("path", "");
+        JsonValue content = req.Get("content");
+        if (!ValidPath(path) || content == null || !content.IsString() || !ValidBase(req))
+            return RejectedPut("草稿路径、内容或摘要无效");
+        string putId = req.Str("putId", "");
+        if (req.Has("putId") && !IsHex(putId, 32)) return RejectedPut("草稿写入标识无效");
+        bool first = req.Has("originalId") || req.Has("originalVersion");
+        string token = req.Str("claimToken", "");
+        string sourceId = "";
+        string requestKey = "";
+        EditorRecovery target = held.ContainsKey(id) ? held[id] : null;
+        if (first || req.Has("claimToken")) {
+            if (req.Has("expectedVersion")) return RejectedPut("认领草稿不能使用普通写入版本");
+            if (!IsHex(token, 32)) return RejectedPut("草稿认领标识无效");
+            sourceId = first ? req.Str("originalId", "") : id;
+            string expected = first ? req.Str("originalVersion", "") : req.Str("version", "");
+            if (!IsHex(sourceId, 32) || !IsHex(expected, 64) || (first && (sourceId == id || req.Has("version"))))
+                return RejectedPut("草稿原件标识或版本无效");
+            requestKey = Hex.Encode(Sha256.Hash(req.ToJson()));
+            EditorRecovery source = held.ContainsKey(sourceId) ? held[sourceId] : null;
+            // At capacity the original itself became the destination.
+            EditorRecovery retry = target;
+            if (first && source != null && source.lastWrite == requestKey) retry = source;
+            if (retry != null && retry.token == token && retry.lastWrite == requestKey) {
+                bool replaced = first && retry == source;
+                string actual = replaced ? sourceId : id;
+                if (!Matches(dir, root, actual, retry.version, path)) return Changed;
+                return Stored(actual, retry.version, replaced);
+            }
+            if (source == null || source.token != token || source.version != expected ||
+                source.original != first || source.destination != "" || (first && target != null)) return Changed;
+            if (putId != "" && source.lastPutId == putId) return Changed;
+        } else {
+            if (req.Has("version")) return RejectedPut("草稿版本需要认领标识");
+            if (target != null && target.token != "") return Changed;
+            bool guarded = req.Has("expectedVersion");
+            string expected = req.Str("expectedVersion", "");
+            if (guarded) {
+                JsonValue field = req.Get("expectedVersion");
+                if (field == null || !field.IsString() || (expected != "" && !IsHex(expected, 64)))
+                    return RejectedPut("草稿预期版本无效");
+            }
+            // The latest exact replay carries the pre-publication version.
+            // Acknowledge it before testing the precondition for a new write.
+            if (putId != "" || guarded) requestKey = Hex.Encode(Sha256.Hash(req.ToJson()));
+            if (target != null && requestKey != "" && target.lastWrite == requestKey) {
+                if (!Matches(dir, root, id, target.version, path)) return Changed;
+                return Stored(id, target.version, false);
+            }
+            if (target != null && putId != "" && target.lastPutId == putId) return Changed;
+            if (guarded && expected != (target == null ? "" : target.version)) return Changed;
+            if (target != null) sourceId = id;
+        }
+
+        if (DraftExists(dir + "/disabled")) return RejectedPut("当前工程已关闭草稿保护");
+        Directory.CreateDirectoryRecursive(dir);
+        if (target != null) return Publish(dir, root, id, req, target, sourceId, requestKey, false);
+        EditorSaveOwner claim = EditorSaveOwner.TryClaimDraft(activeDirKey, id);
+        if (claim == null) return RejectedPut("草稿正在使用，请刷新后重试");
+        try {
+            if (DraftExists(dir + "/" + id + ".draft")) return RejectedPut("草稿已存在，请刷新后重试");
+            if (Directory.GetFiles(dir, "*.draft").Count >= 32) {
+                if (!first) return RejectedPut("当前工程已有 32 份草稿，请先处理旧草稿");
+                return Publish(dir, root, sourceId, req, held[sourceId], sourceId, requestKey, true);
+            }
+            if (held.Keys.Count >= 32) return RejectedPut("当前工程已有 32 份草稿，请先处理旧草稿");
+            target = new EditorRecovery();
+            target.owner = claim;
+            return Publish(dir, root, id, req, target, sourceId, requestKey, false);
+        } finally {
+            if (!held.ContainsKey(id)) claim.Release();
         }
     }
 
     static string Run(JsonValue req, string root, string dir) {
         string op = req.Str("op", "");
         if (op == "list") return ListDrafts(dir, root);
-        if (op == "configure") {
+        string id = req.Str("id", "");
+        if (op != "configure" && !IsHex(id, 32))
+            return op == "put" ? RejectedPut("草稿标识无效") : "{\"ok\":false}";
+        if (op == "get" || op == "claim" || op == "drop" || op == "release")
+            return Access(op, dir + "/" + id + ".draft", root, id, req);
+        if (op != "configure" && op != "put") return "{\"ok\":false}";
+        EditorSaveOwner directory = EditorSaveOwner.TryClaimDraftDirectory(activeDirKey);
+        if (directory == null) return op == "put" ? RejectedPut("草稿目录正在更新，请稍后重试", true) : Busy;
+        try {
+            if (op == "put") return Store(dir, root, id, req);
             string setting = dir + "/disabled";
-            if (Pal.FileSystem.IsReparsePoint(setting)) return "{\"ok\":false}";
-            if (req.Bool("disabled", false)) {
+            bool exists = DraftExists(setting);
+            bool disable = req.Bool("disabled", false);
+            if (disable) {
                 Directory.CreateDirectoryRecursive(dir);
                 File.WriteAllText(setting, "1");
-            } else if (File.Exists(setting)) File.Delete(setting);
-            return ListDrafts(dir, root);
-        }
-        string id = req.Str("id", "");
-        if (!IsHex(id, 32)) return "{\"ok\":false}";
-        string file = dir + "/" + id + ".draft";
-        if (Pal.FileSystem.IsReparsePoint(file)) return "{\"ok\":false}";
-        if (op == "put") return Store(dir, file, root, id, req);
-        if (op == "drop" && !File.Exists(file)) return "{\"ok\":true}";
-        JsonValue doc = Read(file, root, id);
-        if (doc == null || doc.Str("version", "") != req.Str("version", ""))
-            return "{\"ok\":false,\"error\":\"草稿已变化，请刷新后重试\"}";
-        if (op == "drop") {
-            File.Delete(file);
-            return "{\"ok\":true}";
-        }
-        if (op != "get") return "{\"ok\":false}";
-        doc.PutBool("ok", true);
-        return doc.ToJson();
+            } else if (exists) File.Delete(setting);
+            if (DraftExists(setting) != disable) return "{\"ok\":false,\"error\":\"未能更新草稿保护设置\"}";
+        } finally { directory.Release(); }
+        return ListDrafts(dir, root);
     }
 
     internal static string Handle(JsonValue req) {
@@ -144,7 +480,12 @@ public class EditorRecovery {
                 string parent = Path.GetDirectoryName(settings) + "/recovery";
                 string dir = parent + "/" + Hex.Encode(Sha256.Hash(root));
                 if (Pal.FileSystem.IsReparsePoint(parent) || Pal.FileSystem.IsReparsePoint(dir)) return "{\"ok\":false}";
-                string result = Run(req, root, dir);
+                string result;
+                if (req.Str("op", "") == "check_put") result = CheckPut(dir, root, req);
+                else {
+                    SelectDirectory(dir, root);
+                    result = Run(req, root, dir);
+                }
                 if (WorkbenchRouter.GetActiveProjectRoot() == root) return result;
             }
         } catch (Exception ex) {}

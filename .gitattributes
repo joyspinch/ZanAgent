@@ -1,1 +1,5 @@
 *.sh text eol=lf
+/scripts/licenses/monaco.txt -text
+/web/assets/monaco/ThirdPartyNotices.txt -text
+/web/assets/monaco/vs/language/typescript/tsMode.js -text
+/web/assets/monaco/vs/language/typescript/tsWorker.js -text

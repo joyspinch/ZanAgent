@@ -86,7 +86,7 @@ public class SafeExec {
     private static object previewLock = new object();
     private static string probeRoot = "";
     private static long probeThread;
-    internal const string ProbeBusy = "{\"ok\":false,\"busy\":true,\"agentActive\":true,\"error\":\"Agent 正在临时验证本工程，请在验证结束后重试\"}";
+    internal const string ProbeBusy = "{\"ok\":false,\"busy\":true,\"agentActive\":true,\"error\":\"工程文件暂时被占用，请稍后重试\"}";
     internal const string RecoveryRequired = "{\"ok\":false,\"pendingSave\":true,\"error\":\"工程有未完成的保存，请先按 Ctrl+Q 处理未完成的保存\"}";
 
     private static string WorkspaceKey(string root) {
@@ -106,12 +106,20 @@ public class SafeExec {
     }
 
     private static string WorkspaceBlockLocked(string root, bool command) {
-        if (probeRoot.Length > 0 && probeRoot == WorkspaceKey(root)) {
-            if (command && probeThread == Thread.CurrentId()) return "";
-            return ProbeBusy;
+        if (probeRoot.Length > 0) {
+            string key;
+            try { key = WorkspaceKey(root); }
+            catch (Exception ex) { return ProbeBusy; }
+            if (probeRoot == key) {
+                if (command && probeThread == Thread.CurrentId()) return "";
+                return ProbeBusy;
+            }
         }
-        if (!EditorSaveBatch.Pending(root)) return "";
-        return EditorSaveBatch.AgentActive(root) ? ProbeBusy : RecoveryRequired;
+        int state = EditorSaveBatch.Status(root);
+        if (state == EditorSaveBatch.Idle) return "";
+        // Task dispatch recognizes exactly these two refusals. An unknown
+        // state must stay retryable and must never request journal recovery.
+        return state == EditorSaveBatch.Recorded ? RecoveryRequired : ProbeBusy;
     }
 
     internal static string Preview(MemVfs draft, string path, out string text) {
@@ -131,7 +139,7 @@ public class SafeExec {
     internal static VfsStagedBackup StageProbe(MemVfs vfs) {
         if (vfs == null || !vfs.HasPendingChanges()) return null;
         lock (previewLock) {
-            if (probeRoot.Length > 0) throw new IOException("已有临时验证正在运行");
+            if (probeRoot.Length > 0) throw new ProbeStageException("已有临时验证正在运行");
             probeRoot = WorkspaceKey(vfs.rootPath);
             probeThread = Thread.CurrentId();
         }
@@ -139,6 +147,8 @@ public class SafeExec {
         try {
             staged = vfs.StageToDiskForProbe();
             return staged;
+        } catch (Exception ex) {
+            throw new ProbeStageException(ex.Message);
         } finally {
             if (staged == null) { lock (previewLock) { probeRoot = ""; } }
         }

@@ -58,15 +58,29 @@
     return new Uint32Array(data);
   }
 
+  // Keep call identity for this one merge, without retaining the index on
+  // the hint objects Monaco keeps after the provider has returned.
+  const hintSources=new WeakMap();
   function hints(facts,model,range,options){
     const result=[];
     if(!facts) return result;
+    const sites=new Map();
+    let uncertain;
     if(options.types) for(const body of facts.file.bodies) for(const b of body.variables){
       if(!b.inferred || !visible(b.declaration,range)) continue;
       const type=intel.inferredType(model,b);
-      if(!type || ['var','void'].includes(type) || type.length>96) continue;
+      if(!type || type==='var'){
+        const evidence=b.type?.call!=null && facts.uncertainResult(b.type.call);
+        if(evidence){
+          const p=position(b.declaration,b.name.length);
+          (uncertain??=new Map()).set(p.lineNumber+':'+p.column+':1',evidence);
+        }
+        continue;
+      }
+      if(type==='void' || type.length>96) continue;
       result.push({position:position(b.declaration,b.name.length),kind:1,label:': '+type,
         tooltip:'推断类型 · Ctrl+. 可展开类型声明'});
+      if(b.type?.call!=null) sites.set(result.at(-1),{index:b.type.call});
     }
     if(options.parameters) for(const call of facts.file.calls){
       if(!call.argumentSites.some(p=>p && visible(p,range))) continue;
@@ -79,8 +93,11 @@
         if(!rel.literalType(p.name) && !['null','new','-','+'].includes(p.name)) return;
         result.push({position:position(p),kind:2,label:param.name+':',paddingRight:true,
           tooltip:method.owner+'.'+method.name+' · '+param.label});
+        sites.set(result.at(-1),{index:call.index,parameter:i});
       });
     }
+    if(sites.size || uncertain) hintSources.set(result,{facts,sites,revision:rel.revision,
+      uncertain,model,version:model.getVersionId()});
     return result;
   }
   // A match in a string, a comment or a longer name is never a symbol site.
@@ -121,12 +138,52 @@
     return result;
   }
 
+  // The SDK may choose the first List<T> overload even for a different T.
+  // Override only a conflicting label attributable to a known sibling.
+  function siblingHint(source,local,remote){
+    if(!source || source.revision!==rel.revision) return false;
+    const site=source.sites.get(local);
+    if(!site || local.label.trim()===remote.label.trim()) return false;
+    const {facts}=source, {meta,calls}=facts.file;
+    source.calls ??= new Map(calls.map(c=>[c.index,c]));
+    const call=source.calls.get(site.index);
+    if(!meta.valid || !meta.target || !call?.args.some(a=>a?.type?.includes('<'))) return false;
+    const method=facts.methodFor(call);
+    if(!method || method.sdk || method.specialized || method.parameters?.length) return false;
+    const owner=rel.generationType(method.owner,method);
+    if(!owner || owner.partialHeader || owner.parameters.length || owner.path!==method.path) return false;
+    const declaration=rel.facts(method.path,rel.sourceOf(method.path))?.file.meta;
+    const known=(t,scope)=>typeof t==='string' && rel.knownArgument(t,scope,intel,0,true,true);
+    if(declaration?.target!==meta.target || !call.args.every(a=>known(a?.type,meta)) ||
+        !method.params.every(p=>known(p.type,meta))) return false;
+    const matches=(m,label)=>{
+      if(site.parameter!=null) return label.trim()===m.params[site.parameter]?.name+':';
+      const type=rel.generationType(m.ret,m);
+      if(!type || type.partialHeader || type.parameters.length) return false;
+      const value=label.replace(/^:\s*/,'').trim();
+      return value===type.name || value===type.namespace+'.'+type.name;
+    };
+    return matches(method,local.label) && !matches(method,remote.label) && owner.methods.some(other=>
+      other.name===method.name && other.offset!==method.offset && !other.parameters?.length &&
+      other.modifiers.includes('static')===method.modifiers.includes('static') &&
+      other.params.length===call.args.length && other.params.every(p=>known(p.type,declaration)) &&
+      matches(other,remote.label));
+  }
   function mergeHints(local,remote,options){
     const merged=new Map();
+    const source=hintSources.get(local);
+    const uncertain=source?.uncertain && source.revision===rel.revision &&
+      !source.model.isDisposed?.() && source.version===source.model.getVersionId() && source.uncertain;
     for(const h of [...local,...remote]) {
       if(!h.label || !(h.kind===2?options.parameters:options.types)) continue;
       const {lineNumber,column}=h.position;
-      merged.set(lineNumber+':'+column+':'+h.kind,h);
+      const id=lineNumber+':'+column+':'+h.kind;
+      const evidence=uncertain && uncertain.get(id);
+      if(evidence && [...evidence.returns].some(t=>h.label.trim()===': '+t.name ||
+          h.label.trim()===': '+t.namespace+'.'+t.name)){
+        merged.set(id,{...h,label:h.label+'（类型未确认）',
+          tooltip:`多个导入命名空间都声明了 ${evidence.name}，不同重载的返回类型不同。请用命名空间限定该类型。`});
+      }else if(!merged.has(id) || !siblingHint(source,merged.get(id),h)) merged.set(id,h);
     }
     return [...merged.values()].sort((a,b)=>a.position.lineNumber-b.position.lineNumber || a.position.column-b.position.column);
   }
@@ -179,6 +236,8 @@
       for(const data of group){
         const member=data.symbol;
         if(data.ambiguous?.length) throw Error('存在未确定重载的调用，请先在引用面板核对，已停止重命名');
+        const pending=data.unconfirmedCalls?.find(site=>!rel.libraryAt(site));
+        if(pending) throw Error(`${pending.path} 第 ${pending.line} 行无法确认 ${name} 的调用归属，已停止重命名`);
         requireSite(member,'声明、调用或实现');
         for(const {site} of data.callbackRefs) requireSite(site,'事件或委托引用');
         for(const {site} of data.memberRefs || []) requireSite(site,'字段或属性引用');

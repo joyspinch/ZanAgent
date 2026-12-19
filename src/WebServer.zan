@@ -18,6 +18,7 @@ public class WebServer {
     static int reloadCountdown = 0;
 
     public static void Stop() {
+        LspHttpQuery.Stop();
         WebDevWatch.Stop();
         if (server != null) server.Stop();
     }
@@ -156,12 +157,17 @@ public class WebServer {
             string body = req.body != null ? req.body : "";
             string method = "";
             string paramPayload = "";
+            LspDocumentQuery query = null;
+            JsonValue queryParams = null;
             try {
                 JsonValue reqDoc = JsonValue.ParseLenient(body);
                 if (reqDoc != null && reqDoc.IsObject()) {
                     method = reqDoc.Str("method", "");
                     JsonValue pVal = reqDoc.Get("params");
-                    if (pVal != null && !pVal.IsNull()) {
+                    query = WorkbenchRouter.FindQuery(method);
+                    if (query != null) {
+                        queryParams = pVal;
+                    } else if (pVal != null && !pVal.IsNull()) {
                         paramPayload = pVal.IsString() ? pVal.AsString("") : pVal.ToJson();
                     }
                 }
@@ -175,6 +181,9 @@ public class WebServer {
                         resultJson = bridge.RequestPicker(method, paramPayload);
                     } else if (method == "__get_window_state") {
                         resultJson = bridge.LastWindowState();
+                    } else if (query != null) {
+                        LspHttpQuery job = new LspHttpQuery(query, queryParams);
+                        resultJson = await job.Dispatch();
                     } else {
                         resultJson = bridge.ExecuteHandler(method, paramPayload);
                     }

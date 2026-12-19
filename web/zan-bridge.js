@@ -49,8 +49,26 @@
     // Only window operations need the GUI thread. The loopback server owns disk,
     // compiler and Agent work. Reserve a connection for cancellation and approval.
     const uiMethods = new Set(['__get_window_state', 'browse_folder', 'wb_pick_project_file']);
+    const fileWrites = new Set([
+        'wb_write_file', 'wb_create_item', 'wb_delete_file', 'wb_rename_file', 'wb_copy_file', 'wb_directory_action'
+    ]);
+    // Batch inspect also checks ownership and must not mistake an in-flight
+    // save in this window for a writer in another process.
+    const sourceWrites = new Set([...fileWrites, 'wb_lsp_save', 'wb_lsp_save_batch', 'wb_publish_config_save']);
+    // WorkbenchRouter.QueryDocument checks the version before and after these
+    // reads. Keep edit-producing requests and legacy implicit didChange ordered.
+    const documentReads = new Set([
+        'wb_lsp_symbols', 'wb_lsp_complete', 'wb_lsp_hover', 'wb_lsp_signature', 'wb_lsp_definition',
+        'wb_lsp_references', 'wb_lsp_semantic_tokens', 'wb_lsp_inlay_hints', 'wb_lsp_highlight', 'wb_lsp_folding'
+    ]);
+    const readQueueLimit = 16; // Match LspHttpQuery's waiting limit, with one active read per window.
     const waiting = [], busy = new Set();
     let active = 0;
+    function scopedPreviewStop(method, params) {
+        return method === 'wb_designer_preview_stop' &&
+            typeof params?.ticket === 'string' && params.ticket.trim().length > 0 &&
+            typeof params.expectedRoot === 'string' && params.expectedRoot.trim().length > 0;
+    }
     function lane(method, params) {
         if (method === 'dispatchAction') {
             const action = typeof params === 'string' ? params.split(':', 1)[0] : '';
@@ -72,18 +90,19 @@
         if (method.startsWith('wb_dap_')) return 'dap';
         if (method === 'wb_solution_sources') return 'solution-index';
         if (method === 'wb_editor_recovery') return 'recovery';
+        if (method === 'wb_designer_preview_status' || scopedPreviewStop(method, params)) return 'preview';
         if (/^wb_(run_|solution_|designer_preview|publish_|build_|project_test)/.test(method)) return 'run';
         if (method.startsWith('wb_ai_assist')) return 'assist';
         if (method === 'wb_search_text' || method === 'wb_change_impact') return 'search';
-        if (/^wb_(read_file|index_sources|stat_file|list_files|write_file|create_item|delete_file|rename_file|copy_file|directory_action)$/.test(method)) return 'files';
+        if (fileWrites.has(method) || /^wb_(read_file|index_sources|stat_file|list_files)$/.test(method)) return 'files';
         return 'other';
     }
 
-    async function post(method, params) {
+    async function post(method, params, signal) {
         const base = global.location.pathname.replace(/\/index\.html.*$/, '').replace(/\/$/, '');
         const response = await fetch(base + '/api/rpc', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
-            signal: method==='wb_editor_recovery' && global.AbortSignal?.timeout ? global.AbortSignal.timeout(10000) : undefined,
+            signal: method==='wb_editor_recovery' && global.AbortSignal?.timeout ? global.AbortSignal.timeout(10000) : signal,
             body: JSON.stringify({method, params})
         });
         if (!response.ok) throw new Error(response.status === 413 ? '请求超过大小限制，请减小附件或文件' : `本地服务请求失败 (${response.status})`);
@@ -92,32 +111,89 @@
 
     function pump() {
         if (busy.has('project')) return;
+        // Reserve in arrival order even when an earlier job is waiting for
+        // another lane. Only running jobs hold lanes or consume a connection.
+        const reserved = new Set(busy);
         for (let i = 0; i < waiting.length && active < 4;) {
             const job = waiting[i];
             // A project switch is an ordering barrier for both old and new work.
             if (job.key === 'project' && (active || i)) break;
-            if (busy.has(job.key)) { i++; continue; }
+            // A read must observe earlier document operations, but its response
+            // body must never hold up a subsequent change, save or close.
+            const blocked = (job.key === 'lsp-read' && reserved.has('lsp')) ||
+                job.lanes.some(key => reserved.has(key));
+            for (const key of job.lanes) reserved.add(key);
+            if (blocked) { i++; continue; }
             waiting.splice(i, 1);
-            busy.add(job.key);
+            for (const key of job.lanes) busy.add(key);
             active++;
-            post(job.method, job.params).then(job.resolve, job.reject).finally(() => {
+            // An aborted read can still deliver a late body. It must never
+            // release a lane that has already passed to the next request.
+            const release = job.release = () => {
+                if (!job.release) return;
+                job.release = null;
+                job.signal?.removeEventListener('abort', job.cancel);
                 active--;
-                busy.delete(job.key);
+                for (const key of job.lanes) busy.delete(key);
                 pump();
-            });
+            };
+            post(job.method, job.params, job.signal).then(job.resolve, job.reject).finally(release);
             if (job.key === 'project') break;
         }
     }
 
-    let controls = Promise.resolve();
-    function background(method, params) {
-        const key = lane(method, params);
+    let controls = Promise.resolve(), symbolEpoch = 0;
+    function background(method, params, signal) {
+        let key = lane(method, params);
+        if (documentReads.has(method) && params && typeof params === 'object' && !Array.isArray(params) &&
+            !('content' in params) && !('toJSON' in params)) {
+            // Pin the fields we classify, even if a direct caller reuses its argument object.
+            params = {...params};
+            const version = params.documentVersion;
+            if (Object.hasOwn(params, 'documentVersion') && Number.isInteger(version) && version > 0 &&
+                version <= 0x7fffffff) key = 'lsp-read';
+        }
+        // A later write can finish while a symbol read is still waiting. Keep
+        // that boundary even after the writer has left the queue.
+        if (key === 'project' || sourceWrites.has(method) ||
+            (key === 'lsp' && method !== 'wb_lsp_diagnostics' && method !== 'wb_lsp_status')) symbolEpoch++;
+        if (key === 'lsp-read') {
+            const fields = method === 'wb_lsp_symbols' && Object.keys(params);
+            let queued = 0;
+            for (const prior of waiting) {
+                if (prior.key !== key) continue;
+                queued++;
+                if (fields && prior.method === method && prior.symbolEpoch === symbolEpoch &&
+                    fields.length === Object.keys(prior.params).length &&
+                    fields.every(k => Object.hasOwn(prior.params, k) && prior.params[k] === params[k])) {
+                    return prior.promise;
+                }
+            }
+            if (queued >= readQueueLimit) return Promise.resolve({ok:false, retry:true, error:'语言服务查询繁忙，请稍后重试'});
+        }
         if (key === 'control') {
             const result = controls.then(() => post(method, params));
             controls = result.catch(() => {});
             return result;
         }
-        return new Promise((resolve, reject) => {
+        const job = {method, params, key, signal, symbolEpoch};
+        job.promise = new Promise((resolve, reject) => {
+            // Only an unsent start in this project interval can be cancelled locally.
+            // Once pump removes it, even a lost reply must be followed by a real stop.
+            if (key === 'preview' && method === 'wb_designer_preview_stop') {
+                const {ticket, expectedRoot} = params;
+                for (let i = waiting.length - 1; i >= 0; i--) {
+                    const prior = waiting[i];
+                    if (prior.key === 'project') break;
+                    if (prior.method !== 'wb_designer_preview' || prior.params?.ticket !== ticket ||
+                        prior.params.expectedRoot !== expectedRoot) continue;
+                    waiting.splice(i, 1);
+                    prior.resolve({ok:false, started:false, cancelled:true, ticket});
+                    resolve({ok:true, cancelled:true, ticket});
+                    pump();
+                    return;
+                }
+            }
             // Only the interactive search box supersedes its own pending work.
             if (key === 'search' && params?.interactive) {
                 for (let i = waiting.length - 1; i >= 0; i--) {
@@ -130,29 +206,59 @@
                     }
                 }
             }
-            waiting.push({method, params, key, resolve, reject});
+            // Starts still wait for run work. Status and stop share their ordering
+            // through the response body, without consuming the control channel.
+            const lanes = [key];
+            if (sourceWrites.has(method)) lanes.push('source-write');
+            if (method === 'wb_designer_preview' || (key === 'run' && method === 'wb_designer_preview_stop')) {
+                lanes.push('preview');
+            }
+            Object.assign(job, {lanes, resolve, reject});
+            if (signal) {
+                job.cancel = () => {
+                    const index = waiting.indexOf(job);
+                    if (index >= 0) waiting.splice(index, 1);
+                    reject(signal.reason);
+                    job.release?.();
+                };
+                signal.addEventListener('abort', job.cancel, {once:true});
+            }
+            waiting.push(job);
             pump();
         });
+        return job.promise;
     }
 
     const zan = {
-        invoke: function (method, params = {}) {
+        invoke: function (method, params = {}, options) {
+            // Only explicit read-back cancellation is local to the bridge.
+            // A write always owns its lanes through its complete response.
+            const signal = method === 'wb_read_file' ? options?.signal : undefined;
+            if (signal?.aborted) return Promise.reject(signal.reason);
             if (global.location.hostname === '127.0.0.1' && !uiMethods.has(method)) {
-                return background(method, params);
+                return background(method, params, signal);
             }
-            return new Promise((resolve, reject) => {
+            let cancel;
+            const request = new Promise((resolve, reject) => {
                 const id = rpcSeq++;
                 pendingRequests.set(id, [resolve, reject]);
+                if (signal) {
+                    cancel = () => {
+                        if (pendingRequests.delete(id)) reject(signal.reason);
+                    };
+                    signal.addEventListener('abort', cancel, {once:true});
+                }
                 try {
                     sendNative({id, method, params}, () => {
                         pendingRequests.delete(id);
-                        background(method, params).then(resolve, reject);
+                        background(method, params, signal).then(resolve, reject);
                     });
                 } catch (err) {
                     pendingRequests.delete(id);
                     reject(err);
                 }
             });
+            return signal ? request.finally(() => signal.removeEventListener('abort', cancel)) : request;
         },
 
         // 事件监听
@@ -206,6 +312,88 @@
         windowClose: function () { this.window.close(); },
         startDrag: function () { this.window.startDrag(); }
     };
+
+    // Windows host only. The editor submits one complete relative-path snapshot
+    // at a time. A registered snapshot can still report an overlapping writer.
+    if (global === global.top && global.location.hostname === '127.0.0.1' &&
+        typeof global.chrome?.webview?.postMessage === 'function') {
+        // Never echoed by the host. A delayed EvalAsync cannot transfer this
+        // document's identity to a new document at the same URL.
+        const page = global.crypto?.randomUUID?.().replaceAll('-', '');
+        let binding, pending, previous = '', seq = 0, notified = false;
+        const failure = error => ({ok:false, registered:false, conflicts:[], error});
+        const postEdits = message => {
+            // Do not use invoke/sendNative: neither HTTP nor another host can own this lease.
+            const body = JSON.stringify({...message, page});
+            if (body.length > 1048576) throw new Error('未保存文件列表过大');
+            global.chrome.webview.postMessage('zan-edits\t' + body);
+        };
+        function requestBinding() {
+            if (!binding) return global.chrome.webview.postMessage('zan-edits\thello');
+            const {generation, ticket, root} = binding;
+            postEdits({type:'bind', generation, ticket, root, previous});
+        }
+        function finishEdits(result) {
+            if (!pending) return;
+            clearTimeout(pending.timer);
+            pending.resolve(result);
+            pending = null;
+        }
+        function publishEdits() {
+            if (!pending || pending.sent || !binding?.ready) return;
+            const {root, generation, ticket} = binding;
+            if (root !== pending.root) return finishEdits(failure('工程已切换，请核对未保存的文件'));
+            pending.sent = true;
+            try {
+                postEdits({type:'update', generation, ticket, root, seq:pending.seq, paths:pending.paths});
+            } catch (err) { finishEdits(failure(err.message)); }
+        }
+        global.__zan_editor_edits = message => {
+            const {type, generation} = message;
+            if (type === 'challenge') {
+                const {ticket, root} = message;
+                if (!Number.isSafeInteger(generation) || generation <= (binding?.generation || 0) ||
+                    !/^[a-f0-9]{32}$/.test(ticket) || typeof root !== 'string' || !root) return;
+                // Never re-sign an earlier generation's request, especially an empty set.
+                if (binding) finishEdits(failure('窗口或工程已变化，请重新核对编辑保护'));
+                binding = {generation, ticket, root, ready:false};
+                try { requestBinding(); }
+                catch (err) { finishEdits(failure(err.message)); }
+                return;
+            }
+            if (!binding || generation !== binding.generation) return;
+            if (type === 'ready') {
+                previous = binding.ticket;
+                binding.ready = true;
+                if (message.retained && !notified) {
+                    notified = true;
+                    global.showToast?.('无法确认重载前的未保存文件，旧编辑保护将保留到退出本窗口。请核对恢复内容。', 'warning');
+                }
+                publishEdits();
+            } else if (pending?.sent && message.seq === pending.seq) {
+                const {ok, registered, conflicts, error} = message;
+                finishEdits({ok, registered, conflicts, error});
+            }
+        };
+        zan.updateEditorEdits = async (root, paths) => {
+            if (pending) return failure('编辑保护正在更新');
+            if (typeof root !== 'string' || !root || !Array.isArray(paths) || paths.length > 4096 ||
+                paths.some(path => typeof path !== 'string' || !path)) return failure('未保存文件列表无效');
+            return new Promise(resolve => {
+                const timer = setTimeout(() => {
+                    const result = failure('未收到原生编辑保护回执，请核对未保存的文件');
+                    if (!binding) result.unsupported = true;
+                    finishEdits(result);
+                }, 5000);
+                pending = {resolve, timer, root, paths:paths.slice(), seq:++seq, sent:false};
+                if (binding?.ready) publishEdits();
+                else {
+                    try { requestBinding(); }
+                    catch (err) { finishEdits(failure(err.message)); }
+                }
+            });
+        };
+    }
 
     // 监听带有 data-zan-drag 属性的区域并实现原生零延迟拖拽
     document.addEventListener("mousedown", function (e) {

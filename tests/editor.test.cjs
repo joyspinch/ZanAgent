@@ -49,6 +49,7 @@ require('../web/zan-actions.js');
 require('../web/zan-refactor.js');
 require('../web/zan-builtins.js');
 require('../web/zan-intellisense.js');
+require('./editor.namespace-return.cjs');
 require('../web/zan-workspace.js');
 require('../web/zan-packages.js');
 const { ZanIntelliSense: intel, ZanDocumentSync: Sync } = window;
@@ -230,15 +231,68 @@ test('concurrent providers share writes, skip obsolete snapshots and recover a r
 });
 
 test('the generated resource index matches the editor sources byte for byte', () => {
-  const read = name => fs.readFileSync(path.join(__dirname, '..', name));
-  const index = read('src/WebAssets.zan').toString();
-  const blob = read('src/web_assets.bin').map(byte => byte ^ 0xA5);
-  const entries = new Map();
-  for (const [, name, start, size] of index.matchAll(/new WebAssetEntry\("\/([^"]+)", "[^"]+", (\d+), (\d+)\)/g)) {
-    entries.set(name, blob.subarray(+start, +start + +size));
+  const root = path.join(__dirname, '..'), web = path.join(root, 'web');
+  const index = fs.readFileSync(path.join(root, 'src/WebAssets.zan'), 'utf8');
+  const blob = fs.readFileSync(path.join(root, 'src/web_assets.bin'));
+  for (let i = 0; i < blob.length; i++) blob[i] ^= 0xA5;
+
+  // PackWeb.ScanDir("web", ..., true). Only open files discovered here, never
+  // paths supplied by the generated index. Skip links, including junctions.
+  const sources = new Map();
+  function scan(dir, prefix) {
+    for (const entry of fs.readdirSync(dir, {withFileTypes:true})) {
+      const name = prefix + entry.name;
+      if (entry.isSymbolicLink() || name.includes('node_modules')) continue;
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) scan(file, name + '/');
+      else if (entry.isFile() && !['package.json','package-lock.json','vite.config.js','.vue','.map'].some(ext=>name.endsWith(ext)) &&
+          (!name.endsWith('.ts') || name.endsWith('.d.ts'))) sources.set(name, file);
+    }
   }
-  for (const file of ['app.js', 'editor.js', 'zan-layout.js', 'zan-bridge.js', 'designer.js', 'zan-tabs.js', 'zan-history.js', 'zan-quick-open.js', 'zan-file-tree.js', 'zan-transcript.js', 'zan-composer-menu.js', 'zan-tree-menu.js', 'zan-debug.js', 'zan-project-map.js', 'zan-map-viewport.js', 'zan-map-export.js', 'zan-architecture.js', 'zan-references.js', 'zan-changes.js', 'zan-task-impact.js', 'zan-task-tracking.js', 'zan-documents.js', 'zan-diagnostics.js', 'zan-relations.js', 'zan-http-database.js', 'zan-http-models.js', 'zan-http-worker.js', 'zan-http-fields.js', 'zan-http-references.js', 'zan-http-review.js', 'zan-http-panel.js', 'zan-markdown.js', 'zan-markdown-worker.js', 'assets/markdown-it/markdown-it.min.js', 'assets/markdown-it/LICENSE.txt', 'zan-actions.js', 'zan-refactor.js', 'zan-builtins.js', 'zan-intellisense.js', 'zan-packages.js', 'zan-commands.js', 'zan-workspace.js', 'index.html', 'style.css']) {
-    assert.ok(entries.get(file)?.equals(read('web/' + file)), `Repack ${file}`);
+  assert.ok(fs.lstatSync(web).isDirectory(), 'Expected a real web directory');
+  scan(web, '');
+  assert.ok(sources.size, 'Empty web resource tree');
+
+  const seen = new Set(), differences = new Map();
+  function report(name, reason) {
+    if (!differences.has(name)) differences.set(name, new Set());
+    differences.get(name).add(reason);
+  }
+  // Offsets are contiguous in emission order, independent of filesystem order
+  // and of any edits to source lengths since the last pack.
+  const row = /^\s*(?:index|entries)\.Add\(("\/(?:[^"\\]|\\["\\])*"),\s*new WebAssetEntry\(("\/(?:[^"\\]|\\["\\])*"),\s*"[^"]+",\s*(-?\d+),\s*(-?\d+)\)\);\s*$/;
+  let end = 0;
+  for (const [i,line] of index.split(/\r?\n/).entries()) {
+    if (!line.includes('new WebAssetEntry') && !/^\s*(?:index|entries)\.Add\(/.test(line)) continue;
+    const match = row.exec(line);
+    if (!match) {
+      report(`src/WebAssets.zan:${i+1}`, 'malformed index entry');
+      continue;
+    }
+    const name = JSON.parse(match[1]).slice(1), target = JSON.parse(match[2]).slice(1);
+    const start = Number(match[3]), size = Number(match[4]);
+    if (name !== target) {
+      report(name, 'key differs from entry path');
+      report(target, 'entry path differs from key');
+    }
+    if (seen.has(name)) report(name, 'duplicate entry');
+    seen.add(name);
+    if (!sources.has(name)) report(name, 'stale or excluded entry');
+    if (start !== end) report(name, `offset ${start}, expected ${end}`);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) ||
+        start < 0 || size < 0 || start > blob.length || size > blob.length - start) {
+      report(name, 'out of bounds');
+      continue;
+    }
+    end = start + size;
+    if (sources.has(name) && !blob.subarray(start,end).equals(fs.readFileSync(sources.get(name)))) {
+      report(name, 'bytes differ');
+    }
+  }
+  for (const name of sources.keys()) if (!seen.has(name)) report(name, 'missing entry');
+  if (end !== blob.length) report('src/web_assets.bin', `indexed end ${end}, size ${blob.length}`);
+  if (differences.size) {
+    assert.fail([...differences.keys()].sort().map(name=>`Repack ${name} (${[...differences.get(name)].join(', ')})`).join('\n'));
   }
 });
 
@@ -502,7 +556,7 @@ test('member lists separate static and instance access, respecting private and i
 test('quick fixes implement only missing overloads across generic bases and diamond interfaces', () => {
   const rel = window.ZanRelations;
   rel.clear();
-  rel.update('Base.zan', `interface IStore<T> {
+  rel.update('src/Base.zan', `interface IStore<T> {
     T Read(int id);
     T Read(string key);
     void Save(T value);
@@ -519,8 +573,8 @@ test('quick fixes implement only missing overloads across generic bases and diam
   const source = ['// 😀', 'class Cache : Base<string>,', '\tIRight {', '\tpublic void Clear() {}',
     '\t// keep this }', '}', 'class Next {}'].join('\r\n');
   const fix = text => {
-    rel.update('Cache.zan', text);
-    return window.ZanActions.implement('Cache.zan', text, 3, 2);
+    rel.update('src/Cache.zan', text);
+    return window.ZanActions.implement('src/Cache.zan', text, 3, 2);
   };
   const edit = fix(source);
   assert.equal(edit.title, '实现接口和抽象方法（3 项）');
@@ -531,27 +585,27 @@ test('quick fixes implement only missing overloads across generic bases and diam
   const result = source.slice(0, edit.start) + edit.text + source.slice(edit.start);
   assert.ok(result.endsWith('}\r\nclass Next {}'));
   assert.equal(fix(result), null);
-  const save = rel.list('Base.zan').find(r => r.symbol.name === 'Save');
+  const save = rel.list('src/Base.zan').find(r => r.symbol.name === 'Save');
   assert.deepEqual(save.implementations.map(s => [s.owner, s.signature]), [['Cache', '(string)']]);
   assert.deepEqual(rel.at(save.implementations[0]).bases, [save.symbol]);
-  assert.deepEqual(rel.list('Base.zan')[0].implementations.map(s => s.name), ['Cache']);
+  assert.deepEqual(rel.list('src/Base.zan')[0].implementations.map(s => s.name), ['Cache']);
 });
 
 test('quick fixes preserve an inline class, accept qualified signatures and handle multiple interface instances', () => {
   const rel = window.ZanRelations;
   rel.clear();
-  rel.update('I.zan', `interface I<T> { System.Result<T> Map(Dictionary<string, T[]> data); }`);
+  rel.update('src/I.zan', `interface I<T> { System.Result<T> Map(Dictionary<string, T[]> data); }`);
   const source = '  class C : I<string>, I<int> {} // trailing';
-  rel.update('C.zan', source);
-  const edit = window.ZanActions.implement('C.zan', source, 1, 9, '  ');
+  rel.update('src/C.zan', source);
+  const edit = window.ZanActions.implement('src/C.zan', source, 1, 9, '  ');
   assert.equal(edit.title, '实现接口方法（2 项）');
   assert.ok(edit.text.startsWith('\n    public System.Result<string> Map(Dictionary<string,string[]> data)'));
   assert.match(edit.text, /System.Result<int> Map\(Dictionary<string,int\[\]> data\)/);
   const result = source.slice(0, edit.start) + edit.text + source.slice(edit.start);
   assert.ok(result.endsWith('\n  } // trailing'));
-  rel.update('C.zan', result);
-  assert.equal(window.ZanActions.implement('C.zan', result, 1, 9), null);
-  assert.equal(rel.list('I.zan')[1].implementations.length, 2);
+  rel.update('src/C.zan', result);
+  assert.equal(window.ZanActions.implement('src/C.zan', result, 1, 9), null);
+  assert.equal(rel.list('src/I.zan')[1].implementations.length, 2);
 });
 
 test('quick fixes refuse ambiguous or incomplete declarations, signature conflicts and stale offsets', () => {
@@ -572,17 +626,17 @@ test('quick fixes refuse ambiguous or incomplete declarations, signature conflic
     [contract, 'class C : I { public void Run() {} }']
   ]) {
     rel.clear();
-    rel.update('I.zan', types);
-    rel.update('C.zan', source);
-    assert.equal(window.ZanActions.implement('C.zan', source, 1, 8), null, types + source);
+    rel.update('src/I.zan', types);
+    rel.update('src/C.zan', source);
+    assert.equal(window.ZanActions.implement('src/C.zan', source, 1, 8), null, types + source);
   }
   rel.clear();
-  rel.update('I.zan', 'abstract class Base { public abstract void Run(); }');
+  rel.update('src/I.zan', 'abstract class Base { public abstract void Run(); }');
   const source = 'class C : Base {\n    // Run()\n}';
-  rel.update('C.zan', source);
-  assert.equal(window.ZanActions.implement('C.zan', source, 1, 8).title, '实现抽象方法（1 项）');
-  assert.equal(window.ZanActions.implement('C.zan', ' ' + source, 1, 8), null);
-  assert.equal(window.ZanActions.implement('C.zan', source, 2, 8), null);
+  rel.update('src/C.zan', source);
+  assert.equal(window.ZanActions.implement('src/C.zan', source, 1, 8).title, '实现抽象方法（1 项）');
+  assert.equal(window.ZanActions.implement('src/C.zan', ' ' + source, 1, 8), null);
+  assert.equal(window.ZanActions.implement('src/C.zan', source, 2, 8), null);
 });
 
 test('constructor edits preserve the default overload and use only uninitialized instance fields', () => {
@@ -592,17 +646,17 @@ test('constructor edits preserve the default overload and use only uninitialized
     '\tprivate string _name;', '\tprivate List<T[]> _items;', '\tprivate System.DateTime[] Dates;',
     '\tpublic static int Total;', '\tpublic const int Limit = 2;', '\tprivate int Stock = 3;',
     '\tpublic int Current { get; set; }', '\t// untouched', '}', 'class Other {}'].join('\r\n');
-  rel.update('Item.zan', source);
-  const fix = window.ZanActions.generateConstructor('Item.zan', source, 2, 8);
+  rel.update('src/Item.zan', source);
+  const fix = window.ZanActions.generateConstructor('src/Item.zan', source, 2, 8);
   assert.equal(fix.title, '生成构造函数（5 个字段）');
   assert.match(fix.text, /\tpublic Item\(\) \{\}\r\n\r\n\tpublic Item\(int id, string name, string name2, List<T\[\]> items, System.DateTime\[\] dates\)/);
   assert.match(fix.text, /\t\tthis\._name = name2;/);
   assert.doesNotMatch(fix.text, /(?<!\r)\n|Total|Stock|Limit|Current/);
   const result = source.slice(0, fix.start) + fix.text + source.slice(fix.start);
   assert.ok(result.endsWith('}\r\nclass Other {}'));
-  rel.update('Item.zan', result);
-  assert.equal(window.ZanActions.generateConstructor('Item.zan', result, 2, 8), null);
-  assert.equal(window.ZanActions.generateConstructor('Item.zan', source, 2, 8), null);
+  rel.update('src/Item.zan', result);
+  assert.equal(window.ZanActions.generateConstructor('src/Item.zan', result, 2, 8), null);
+  assert.equal(window.ZanActions.generateConstructor('src/Item.zan', source, 2, 8), null);
 });
 
 test('constructor edits honor selected fields, existing signatures and base constructor accessibility', () => {
@@ -615,29 +669,29 @@ test('constructor edits honor selected fields, existing signatures and base cons
     private bool Enabled;
     public Entry(bool state) : base() { this.Enabled = state; }
 }`;
-  rel.update('Entry.zan', source);
+  rel.update('src/Entry.zan', source);
   for (const decl of ['', 'class Base { private Base() {} }', 'class Base { public Base(int id) {} }', 'class Base : Entry {}']) {
-    rel.update('Base.zan', decl);
-    assert.equal(generate('Entry.zan', source, 1, 7), null);
+    rel.update('src/Base.zan', decl);
+    assert.equal(generate('src/Entry.zan', source, 1, 7), null);
   }
-  rel.update('Base.zan', 'class Base { protected Base() {} }');
+  rel.update('src/Base.zan', 'class Base { protected Base() {} }');
   const selection = { start: source.indexOf('private'), end: source.indexOf('private bool') };
-  const fix = generate('Entry.zan', source, 2, 1, '    ', selection);
+  const fix = generate('src/Entry.zan', source, 2, 1, '    ', selection);
   assert.match(fix.text, /public Entry\(string _class, int id\)/);
   assert.doesNotMatch(fix.text, /Enabled|public Entry\(\)/);
-  assert.equal(generate('Entry.zan', source, 4, 20), null);
-  assert.match(generate('Entry.zan', source, 3, 18).text, /Entry\(int id\)/);
+  assert.equal(generate('src/Entry.zan', source, 4, 20), null);
+  assert.match(generate('src/Entry.zan', source, 3, 18).text, /Entry\(int id\)/);
   for (const text of ['static class Entry { int id; }', 'class Entry { int id = 1; }', 'partial class Entry { int id; }',
     'class Entry { int id;', 'class Entry { static int id; }', 'class Entry { int id; } class Entry {}']) {
-    rel.update('Entry.zan', text);
-    assert.equal(generate('Entry.zan', text, 1, 10), null, text);
+    rel.update('src/Entry.zan', text);
+    assert.equal(generate('src/Entry.zan', text, 1, 10), null, text);
   }
 });
 
 test('property edits use only private fields, preserve readonly and avoid collisions with inherited members', () => {
   const rel = window.ZanRelations;
   intel.clearWorkspaceIndex();
-  intel.indexWorkspaceFile('Base.zan', 'class Base { public int Price { get; set; } }');
+  intel.indexWorkspaceFile('src/Base.zan', 'class Base { public int Price { get; set; } }');
   const source = `class Order : Base {
     private readonly int _id;
     private string name = "abc";
@@ -647,21 +701,21 @@ test('property edits use only private fields, preserve readonly and avoid collis
     public int Size;
     public int Count() { return 1; }
 }`;
-  intel.indexWorkspaceFile('Order.zan', source);
+  intel.indexWorkspaceFile('src/Order.zan', source);
   const range = { start: source.indexOf('private'), end: source.indexOf('public int Count') };
   const generate = window.ZanActions.generateProperties;
-  assert.equal(generate('Order.zan', source, 1, 8), null);
-  const single = generate('Order.zan', source, 2, 27);
+  assert.equal(generate('src/Order.zan', source, 1, 8), null);
+  const single = generate('src/Order.zan', source, 2, 27);
   assert.match(single.text, /public int Id/);
   assert.doesNotMatch(single.text, /set |Name/);
-  const fix = generate('Order.zan', source, 2, 1, '    ', range);
+  const fix = generate('src/Order.zan', source, 2, 1, '    ', range);
   assert.equal(fix.title, '生成公开属性（2 项）');
   assert.match(fix.text, /get \{ return this\._id; \}/);
   assert.match(fix.text, /set \{ this\.name = value; \}/);
   assert.doesNotMatch(fix.text, /Price|Count|Limit|Size|this\._id =/);
   const result = source.slice(0, fix.start) + fix.text + source.slice(fix.start);
-  intel.indexWorkspaceFile('Order.zan', result);
-  assert.equal(generate('Order.zan', result, 2, 1, '    ', range), null);
+  intel.indexWorkspaceFile('src/Order.zan', result);
+  assert.equal(generate('src/Order.zan', result, 2, 1, '    ', range), null);
   const suggestions = intel.provideCompletions(monaco, ...at('item.'), []).suggestions;
   assert.ok(suggestions.some(s => s.label === 'Name' && s.kind === monaco.languages.CompletionItemKind.Property));
   assert.ok(!suggestions.some(s => s.label === '_id' || s.label === 'name'));
@@ -701,7 +755,7 @@ test('new expressions navigate to distinct constructor overloads and keep ambigu
 test('method generation infers return contexts, receiver access, parameter types and names', () => {
   const rel = window.ZanRelations;
   rel.clear();
-  rel.update('Book.zan', 'class Book { public int Count; }');
+  rel.update('src/Book.zan', 'class Book { public int Count; }');
   const source = `class App {
     private int _total;
     private Book _book;
@@ -715,11 +769,11 @@ test('method generation infers return contexts, receiver access, parameter types
     }
     static void Main() { Check(new Book()); }
 }`;
-  rel.update('App.zan', source);
+  rel.update('src/App.zan', source);
   function signature(name) {
     const line = source.split('\n').findIndex(l => l.includes(name + '('));
     const column = source.split('\n')[line].indexOf(name + '(') + 1;
-    return window.ZanActions.generateMethod('App.zan', source, line + 1, column)?.signature;
+    return window.ZanActions.generateMethod('src/App.zan', source, line + 1, column)?.signature;
   }
   assert.equal(signature('Label'), 'public string Label(int units, string arg2, bool flag)');
   assert.equal(signature('Calculate'), 'public int Calculate(int units, int units2, int count)');
@@ -735,25 +789,25 @@ test('method generation uses live target offsets, nested returns, exact line end
   rel.clear();
   const caller = 'class Buyer { int Run(Book b) { return b.Total(b.Price(), 2); } }';
   const book = 'class Book {\r\n\tpublic int Price() { return 7; }\r\n}';
-  rel.update('Buyer.zan', caller);
-  rel.update('Book.zan', book);
+  rel.update('src/Buyer.zan', caller);
+  rel.update('src/Book.zan', book);
   const column = caller.indexOf('Total') + 1;
-  const get = () => window.ZanActions.generateMethod('Buyer.zan', caller, 1, column);
+  const get = () => window.ZanActions.generateMethod('src/Buyer.zan', caller, 1, column);
   const initial = get();
-  assert.equal(initial.path, 'Book.zan');
+  assert.equal(initial.path, 'src/Book.zan');
   assert.equal(initial.signature, 'public int Total(int arg1, int arg2)');
   const changed = '// 😀 unsaved\r\n' + book;
-  rel.update('Book.zan', changed);
+  rel.update('src/Book.zan', changed);
   const fix = get();
   assert.equal(fix.start, changed.lastIndexOf('}'));
   assert.match(fix.text, /\r\n\tpublic int Total.*\r\n\t\tthrow new System.Exception/);
   assert.doesNotMatch(fix.text, /(?<!\r)\n/);
-  rel.update('Book.zan', changed.slice(0, fix.start) + fix.text + changed.slice(fix.start));
+  rel.update('src/Book.zan', changed.slice(0, fix.start) + fix.text + changed.slice(fix.start));
   assert.equal(get(), null);
-  const linked = rel.at({ path: 'Buyer.zan', line: 1, column });
+  const linked = rel.at({ path: 'src/Buyer.zan', line: 1, column });
   assert.equal(linked.symbol.owner, 'Book');
   assert.equal(linked.incoming.length, 1);
-  rel.remove('Book.zan');
+  rel.remove('src/Book.zan');
   assert.equal(get(), null);
 });
 
@@ -762,9 +816,9 @@ test('method generation rejects ambiguous, indirect, incomplete and already decl
   rel.clear();
   const propose = (body, target = 'class Book {}') => {
     const src = `class App { int Run(Book b) { ${body} return 0; } }`;
-    rel.update('Book.zan', target);
-    rel.update('App.zan', src);
-    return window.ZanActions.generateMethod('App.zan', src, 1, src.indexOf('Missing') + 1);
+    rel.update('src/Book.zan', target);
+    rel.update('src/App.zan', src);
+    return window.ZanActions.generateMethod('src/App.zan', src, 1, src.indexOf('Missing') + 1);
   };
   for (const body of ['var n = b.Missing();', 'b.Missing(null);', 'b.Missing(unknown);', 'b.Missing(1,);',
     'int n = b.Missing() + 1;', 'int n = Wrap(b.Missing());', 'b?.Missing();', 'new Missing();',
@@ -777,7 +831,7 @@ test('method generation rejects ambiguous, indirect, incomplete and already decl
     assert.equal(propose('b.Missing(1);', target), null, target);
   }
   assert.ok(propose('b.Missing(1);'));
-  assert.equal(window.ZanActions.generateMethod('App.zan', 'out of date', 1, 1), null);
+  assert.equal(window.ZanActions.generateMethod('src/App.zan', 'out of date', 1, 1), null);
 });
 
 function selections(source, part, indent) {
@@ -1743,12 +1797,20 @@ test('HtmlView follows its declaring directory and navigates to the exact contro
   assert.equal(hit.path,view);assert.equal(hit.line,3);assert.equal(hit.column,markup.split('\n')[2].indexOf('acceptOrder')+1);
   assert.match(intel.provideHover(monaco,model,pos).contents[1].value,/src\/A\/ui\/Card.html/);
   const [other,cursor]=at('new View().');
+  intel.bindModelPath(other,'src/A/Caller.zan');
+  const [standalone,testCursor]=at('new View().');
+  intel.bindModelPath(standalone,'tests/Caller.zan');
+  const isolated=()=>intel.provideCompletions(monaco,standalone,testCursor,[]).suggestions
+    .every(m=>!['acceptOrder','updatedOrder','cancelOrder'].includes(m.label));
   const otherLabels=()=>intel.provideCompletions(monaco,other,cursor,[]).suggestions.map(x=>x.label);
   assert.ok(otherLabels().includes('acceptOrder'));
+  assert.ok(isolated());
   intel.indexWorkspaceFile(view,'<button id="updatedOrder">');
   for(const list of [labels(),otherLabels()]){assert.ok(!list.includes('acceptOrder'));assert.ok(list.includes('updatedOrder'));}
+  assert.ok(isolated());
   intel.removeWorkspaceFile(view);
   for(const list of [labels(),otherLabels()])assert.ok(!list.includes('updatedOrder') && !list.includes('cancelOrder'));
+  assert.ok(isolated());
 });
 
 test('this outside a method does not collect members of unrelated classes',()=>{
@@ -3331,6 +3393,876 @@ test('tab menu targets the clicked tab and protects pinned files in group comman
   assert.deepEqual(targets(tabs,{},'all'),[]);
 });
 
+test('tab menu tracks both scroll axes and keyboard focus follows the target across wrapped rows',()=>{
+  const win={addEventListener(){}}, events={}, tabs=['a','b','c'].map(path=>({path}));
+  let focused;
+  const element=()=>({dataset:{},classList:{add(){},remove(){}},setAttribute(){},append(){},
+    focus(){focused=this;}});
+  const menu={...element(),style:{},offsetWidth:120,offsetHeight:200,replaceChildren(){},
+    querySelector:element,querySelectorAll:()=>[]};
+  const document={getElementById:id=>id==='tabMenu'?menu:element(),createElement:element,addEventListener(){}};
+  require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname,'../web/zan-tabs.js'),'utf8'),
+    {window:win,document,innerWidth:800,innerHeight:600});
+  const bar={scrollLeft:0,scrollTop:0,addEventListener(key,fn){events[key]=fn;}};
+  const row=i=>({...element(),dataset:{path:tabs[i].path},closest(){return this;},
+    getBoundingClientRect(){return {left:10,bottom:30*(i+1)-bar.scrollTop};},
+    scrollIntoView({block,inline}){
+      assert.equal(block,'nearest');assert.equal(inline,'nearest');
+      bar.scrollTop=Math.max(30*i-30,Math.min(30*i,bar.scrollTop));
+    }});
+  const [a,b,c]=bar.children=tabs.map((_,i)=>row(i));
+  b.nextElementSibling=c;b.previousElementSibling=a;
+  const actions=win.ZanTabs.create({bar,tabs:()=>tabs,active:()=>tabs[0]});
+  const key=(target,key)=>({target,key,preventDefault(){},stopPropagation(){}});
+  bar.scrollTop=30;
+  events.contextmenu(key(c));events.scroll();
+  assert.equal(menu.hidden,false,'queued scroll before opening');
+  bar.scrollTop=0;events.scroll();
+  assert.equal(menu.hidden,true,'vertical movement dismisses the menu');
+  events.contextmenu(key(b));bar.scrollLeft=10;events.scroll();
+  assert.equal(menu.hidden,true,'horizontal movement still dismisses the menu');
+  bar.scrollLeft=0;
+  events.keydown(key(b,'ArrowRight'));
+  assert.equal(focused,c);assert.equal(bar.scrollTop,30);
+  bar.scrollTop=0;
+  events.keydown(key(c,'ContextMenu'));events.scroll();
+  assert.equal(menu.hidden,false);assert.equal(menu.style.top,'60px');
+  const replacement=bar.children[2]=row(2);
+  bar.scrollTop=0; // Redraw moved the target outside the two visible rows.
+  actions.rendered();
+  menu.onkeydown(key(focused,'Escape'));
+  assert.equal(menu.hidden,true);assert.equal(focused,replacement);assert.equal(bar.scrollTop,30);
+  events.keydown(key(b,'ArrowLeft'));
+  assert.equal(focused,a);assert.equal(bar.scrollTop,0);
+  events.keydown({...key(b,'F10'),shiftKey:true});
+  tabs[1]={path:'b'};
+  menu.onkeydown(key(focused,'Escape'));
+  assert.notEqual(focused,b,'a reopened file is a different tab');
+});
+
+test('pinning a background document keeps the visible active title in view after reordering',async()=>{
+  const handlers={}, win={addEventListener(){}}, tabs=['first','middle','background','active'].map(path=>({path}));
+  const active=tabs[3],reveals=[],actions={};
+  const element=()=>({dataset:{},style:{},classList:{add(){},remove(){}},focus(){},setAttribute(){},append(){}});
+  const menu={...element(),querySelector:element,replaceChildren(){},append(node){actions[node.dataset.action]=node;}};
+  const document={getElementById:id=>id==='tabMenu'?menu:element(),addEventListener(){},createElement:element};
+  const bar={addEventListener(k,handler){handlers[k]=handler;}};
+  const redraw=()=>{bar.children=tabs.map(t=>({...element(),dataset:{path:t.path},closest(){return this;},
+    scrollIntoView(){reveals.push(t.path);}}));};
+  redraw();
+  require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname,'../web/zan-tabs.js'),'utf8'),
+    {window:win,document,innerWidth:800,innerHeight:600});
+  win.ZanTabs.create({bar,tabs:()=>tabs,active:()=>active,redraw,inView:(_,row)=>row.dataset.path===active.path});
+  for(const index of [2,0]){
+    handlers.contextmenu({target:bar.children[index],preventDefault(){},clientX:50,clientY:70});
+    await actions.pin.onclick();
+    assert.equal(tabs[0].path,'background');
+    assert.equal(tabs[0].pinned,index===2);
+    assert.deepEqual(reveals.splice(0),['active']);
+  }
+});
+
+test('tab focus follows visual rows, keeps one Tab stop and only translates vertical wheel in single-row overflow',()=>{
+  const handlers={}, win={addEventListener(){}}, document={getElementById:()=>({}),addEventListener(){}};
+  const bar={scrollLeft:0,clientWidth:300,scrollWidth:900,flexWrap:'wrap',
+    addEventListener(k,fn){handlers[k]=fn;},querySelector:q=>rows.find(r=>q.includes('active')?r===rows[0]:r.tabIndex===0)};
+  let focused, revealed;
+  const rows=bar.children=[[0,0,80],[0,80,300],[28,0,90],[28,90,150],[28,150,300],[56,0,90]].map(([top,left,right],i)=>({
+    tabIndex:i?-1:0,closest(){return this;},matches:q=>q==='.editor-tab',
+    getBoundingClientRect:()=>({top,left,right}),scrollIntoView(){revealed=this;},
+    focus(){focused=this;handlers.focusin({target:this});}
+  }));
+  for (const [i,row] of rows.entries()) {
+    row.previousElementSibling=rows[i-1];row.nextElementSibling=rows[i+1];
+  }
+  bar.firstElementChild=rows[0];bar.lastElementChild=rows.at(-1);
+  require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname,'../web/zan-tabs.js'),'utf8'),
+    {window:win,document,getComputedStyle:node=>node});
+  win.ZanTabs.create({bar,activate(){assert.fail('moving focus activated a document');}});
+  const press=(key,index,extra={})=>{
+    handlers.keydown({target:focused,key,preventDefault(){},stopPropagation(){},...extra});
+    assert.equal(focused,rows[index]);assert.equal(revealed,focused);
+    assert.deepEqual(rows.filter(r=>r.tabIndex===0),[focused]);
+  };
+  rows[1].focus();
+  press('ArrowDown',4);press('ArrowDown',5);press('ArrowUp',2);
+  press('End',5);press('Home',0);press('End',0,{keyCode:229});press('ArrowDown',0,{ctrlKey:true,altKey:true});
+  press('ArrowRight',1);handlers.focusout({target:focused});
+  assert.deepEqual(rows.filter(r=>r.tabIndex===0),[rows[0]]);
+  const wheel=extra=>{
+    let prevented=false;
+    handlers.wheel({deltaY:45,preventDefault(){prevented=true;},...extra});
+    return prevented;
+  };
+  assert.equal(wheel(),false);bar.flexWrap='nowrap';
+  assert.equal(wheel(),true);assert.equal(bar.scrollLeft,45);
+  for(const extra of [{deltaX:10},{ctrlKey:true},{shiftKey:true},{deltaY:0}])assert.equal(wheel(extra),false);
+  bar.scrollWidth=bar.clientWidth;assert.equal(wheel(),false);assert.equal(bar.scrollLeft,45);
+});
+
+// Exercise editor.js in its own window without starting Monaco, the host or DOMContentLoaded.
+function tabWindow(clock={}) {
+  const nodes={}, events={}, document={getElementById:id=>nodes[id],addEventListener(k,fn){events[k]=fn;},
+    querySelector:()=>null,querySelectorAll:()=>[]};
+  const element=()=>({value:'',style:{},hidden:false,isConnected:true,attrs:{},classList:{add(){},remove(){}},
+    setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];},focus(){document.activeElement=this;},
+    closest:()=>null,getClientRects(){return this.hidden?[]:[{}];},getBoundingClientRect:()=>({bottom:20,right:600}),
+    addEventListener(k,fn){this[k]=fn;},scrollIntoView(){},replaceChildren(){},querySelector:()=>null});
+  document.body=element();
+  for(const id of ['editorTabsBar','btnOpenTabs','openTabsCount','openTabsMenu','openTabsSearch','openTabsList',
+    'openTabsPath','ideHub','ideLauncher','quickOpenModal']) nodes[id]=element();
+  const {editorTabsBar:bar,openTabsList:list}=nodes;
+  nodes.openTabsMenu.hidden=nodes.quickOpenModal.hidden=true;
+  list.children=Array.from({length:6},element);
+  bar.contains=node=>bar.children?.includes(node);
+  bar.querySelector=q=>q==='.editor-tab.active'?bar.children[0]:null;
+  Object.defineProperty(bar,'innerHTML',{set(markup){
+    if(bar.contains(document.activeElement))document.activeElement=document.body;
+    this.markup=markup;
+    this.children=Array.from(markup.matchAll(/data-path="([^"]+)"/g),([,path])=>({
+      ...element(),dataset:{path},matches:()=>false,closest(selector){return selector.includes('.editor-tab')?this:null;}
+    }));
+  }});
+  const win={location:{href:'https://fixture.invalid/'},addEventListener(){},ZanWorkspace:{setup:opts=>opts.commands},
+    ZanMarkdown:{create:()=>({changed(){},activate(){}})},ZanHistory:{create:()=>({bind(){},detach(){},removeIf(){}})}};
+  const js=fs.readFileSync(path.join(__dirname,'../web/editor.js'),'utf8');
+  require('node:vm').runInNewContext(js.replace('global.ZanEditor = {',
+    `global.mount=()=>{openTabs=bindOpenTabs();renderTabs();return setupCommands(state.editor);};
+     global.bindModel=getOrCreateModel;global.discard=tab=>disposeTabs([tab],false);global.useBatch=()=>{saveMode='batch';};
+     global.state=state;global.bumpWorkspace=()=>++workspaceRevision;global.ZanEditor = {`),
+    {window:win,document,URL,clearTimeout,setTimeout,performance,AbortController,...clock,
+      requestAnimationFrame:queueMicrotask,innerWidth:1000,innerHeight:700});
+  const state=win.state;
+  state.editor={hasTextFocus:()=>true,getPosition:()=>({lineNumber:1,column:1})};
+  state.tabs=['release-module-2026-east/shared','release-module-2026-west/shared','north','east/core','west/core']
+    .map(dir=>({path:dir+'/Order.txt',name:'Order.txt',fullPath:'X:/fixture/'+dir+'/Order.txt'}));
+  state.activePath=state.tabs[0].path;
+  const commands=win.mount();
+  return {win,document,nodes,events,commands,element};
+}
+
+test('Ctrl+Alt+T and the command hub share the open files list, leave Monaco multi-cursor, IME, AltGr and dialogs alone',()=>{
+  const {win,document,nodes,events,commands,element}=tabWindow();
+  const {openTabsMenu:menu,openTabsSearch:input,openTabsPath:detail,btnOpenTabs:toggle,ideHub:hub}=nodes;
+  const editor={...element(),closest:q=>q.includes('#editorWorkbenchStage')||q.includes('textarea')||q==='#monacoEditorContainer'};
+  const field={...element(),closest:q=>q.includes('#editorWorkbenchStage')||q.includes('input')};
+  const press=extra=>{
+    let prevented=false,stopped=false;
+    events.keydown({target:editor,ctrlKey:true,altKey:true,key:'t',code:'KeyT',
+      preventDefault(){prevented=true;},stopPropagation(){stopped=true;},...extra});
+    assert.equal(stopped,prevented);assert.equal(menu.hidden,!prevented);
+    return prevented;
+  };
+  editor.focus();
+  for (const extra of [{key:'ArrowDown',code:'ArrowDown'},{key:'Process'},{key:'ŧ'},{isComposing:true},{keyCode:229},
+    {getModifierState:key=>key==='AltGraph'},{repeat:true},{shiftKey:true},{altKey:false},{target:field}])
+    assert.equal(press(extra),false);
+  document.querySelector=()=>hub;assert.equal(press(),false);document.querySelector=()=>null;
+  document.querySelectorAll=()=>[hub];assert.equal(press(),false);document.querySelectorAll=()=>[];
+  nodes.quickOpenModal.hidden=false;assert.equal(press(),false);nodes.quickOpenModal.hidden=true;
+  assert.equal(document.activeElement,editor);
+  assert.equal(press(),true);assert.equal(document.activeElement,input);
+  assert.equal(detail.textContent,win.state.tabs[0].fullPath);
+  const escape={key:'Escape',preventDefault(){},stopPropagation(){}};
+  input.onkeydown({...escape,isComposing:true});assert.equal(menu.hidden,false);
+  input.onkeydown(escape);assert.equal(document.activeElement,editor);
+  const command=commands.find(([,label])=>label==='所有打开的文件');
+  assert.equal(command[2],'Ctrl+Alt+T');
+  toggle.focus();hub.beforetoggle({newState:'open'});editor.focus();command[3]();hub.close();
+  assert.equal(document.activeElement,input);input.onkeydown(escape);assert.equal(document.activeElement,toggle);
+});
+
+test('long duplicate tab hints keep their difference and full paths, closing a focused background tab recovers focus',()=>{
+  const {win,document,nodes,element}=tabWindow();
+  const {editorTabsBar:bar,btnOpenTabs:toggle,openTabsList:list}=nodes;
+  toggle.onclick();
+  for(const markup of [bar.markup,list.innerHTML]){
+    for(const hint of ['…east/…','…west/…','north','east/core','west/core'])assert.ok(markup.includes(`>${hint}</small>`),hint);
+    for(const tab of win.state.tabs)assert.ok(markup.includes(`title="${tab.fullPath}"`));
+  }
+  assert.equal((bar.markup.match(/tabindex="0"/g)||[]).length,1);
+  assert.equal((bar.markup.match(/class="editor-tab-close" tabindex="-1"/g)||[]).length,5);
+  toggle.onclick();
+  const active=win.state.tabs[0];active.dirty=true;active.content='unsaved';
+  bar.children[1].focus();win.ZanEditor.closeTab(win.state.tabs[1].path);
+  assert.equal(document.activeElement,bar.children[0]);assert.equal(win.state.activePath,active.path);
+  assert.equal(active.content,'unsaved');assert.equal(active.dirty,true);
+  const elsewhere=element();elsewhere.focus();win.ZanEditor.closeTab(win.state.tabs[1].path);
+  assert.equal(document.activeElement,elsewhere);
+});
+
+// Keep the real model callback, save/close code and registration scheduler.
+// Only the model, native acknowledgements, file transport and timers are fixtures.
+function editWindow() {
+  const timers=new Map(),reports=[],reads=[],warnings=[];
+  const {win,nodes,commands}=tabWindow({setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);}});
+  const {state,ZanEditor:ed}=win,root=state.workspaceRoot='X:/fixture',digest='a'.repeat(64);
+  const disk=path=>({ok:true,path,content:'A',digest,rawDigest:digest,bom:false,mtime:'7'});
+  for(const t of state.tabs) Object.assign(t,disk(t.path),{savedContent:'A',dirty:false});
+  win.top=win;win.chrome={webview:{postMessage(){}}};win.location.hostname='127.0.0.1';
+  win.showToast=message=>warnings.push(message);
+  win.zan={
+    updateEditorEdits:(root,paths)=>new Promise((finish,reject)=>reports.push({root,paths:Array.from(paths),finish,reject})),
+    invoke:async(method,p)=>{reads.push([method,p.path,p.expectedRoot,p.withDigest]);return disk(p.path);}
+  };
+  win.ZanWorkspace.indent=()=>({});
+  win.ZanIntelliSense={bindModelPath(){},removeWorkspaceFile(){}};
+  Object.assign(state.editor,{getModel:()=>null,getRawOptions:()=>({}),updateOptions(){}});
+  state.monaco={Uri:{file:p=>p},editor:{getModel:()=>null,setModelMarkers(){},createModel(value){
+    let change;
+    return {getValue:()=>value,onDidChangeContent(fn){change=fn;},updateOptions(){},deltaDecorations:()=>[],
+      isDisposed:()=>false,dispose(){},type(text){value=text;change({isFlush:true,changes:[]});}};
+  }}};
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  const ack=async(i,reply={ok:true,registered:true,conflicts:[]})=>{reports[i].finish(reply);await flush();};
+  async function advance() {
+    const next=[...timers].sort((a,b)=>a[1]-b[1])[0];
+    assert.ok(next,'expected a deferred disk check without a focus event');
+    const [fn,ms]=next;
+    assert.ok(ms>0 && ms<5000,'retry must back off');
+    timers.delete(fn);fn();await flush();
+    return ms;
+  }
+  return {win,ed,state,root,disk,reports,reads,warnings,timers,flush,ack,nodes,commands,advance,type:(tab,text)=>win.bindModel(tab).type(text)};
+}
+
+test('editor edits register on the first key, merge in flight, release on discard and re-register after undo',async()=>{
+  const {win,state,root,reports,reads,type,ack}=editWindow(),[,a,b,c]=state.tabs;
+  type(a,'1');
+  assert.deepEqual(reports.map(r=>[r.root,r.paths]),[[root,[a.path]]]);
+  for(let i=0;i<100;i++) type(a,'first '+i);
+  type(b,'draft');type(c,'draft');type(b,'A');
+  assert.equal(reports.length,1);
+  await ack(0);
+  assert.deepEqual(reports[1].paths,[a.path,c.path]);
+  await ack(1);
+  for(let i=0;i<100;i++) type(c,'later '+i);
+  assert.equal(reports.length,2);
+  assert.deepEqual(reads,[a,c].map(t=>['wb_read_file',t.path,root,true]));
+  win.discard(c);
+  assert.deepEqual(reports[2].paths,[a.path]);
+  type(a,'A');
+  await ack(2);
+  assert.deepEqual(reports[3].paths,[]);
+  await ack(3);
+  type(a,'back');
+  assert.deepEqual(reports[4].paths,[a.path]);
+  await ack(4);
+  assert.deepEqual(reads.map(r=>r[1]),[a.path,c.path,a.path]);
+});
+
+test('editor edits keep the last lease through save, intervening undo, uncertainty and recovery conflicts',async()=>{
+  const {win,ed,state,reports,type,ack,flush}=editWindow(),[a,b,c]=state.tabs;
+  type(a,'B');await ack(0);
+  let complete;
+  win.zan.invoke=(method,p)=>new Promise(resolve=>{
+    assert.equal(method,'wb_lsp_save');
+    assert.equal(p.expectedRaw,a.rawDigest);
+    complete=()=>resolve({ok:true,path:a.path,digest:'b'.repeat(64),rawDigest:'b'.repeat(64),bom:false});
+  });
+  const saving=ed.saveActiveFile();
+  type(a,'A');
+  assert.equal(a.dirty,false);assert.equal(reports.length,1);
+  complete();assert.equal(await saving,false);
+  assert.equal(a.savedContent,'B');assert.equal(a.dirty,true);assert.equal(reports.length,1);
+  type(a,'B');assert.deepEqual(reports[1].paths,[]);await ack(1);
+  win.zan.invoke=async()=>({ok:false,retry:true});
+  b.saveUncertain=true;c.recoveryBase='f'.repeat(64);c.recoveryRawBase='d'.repeat(64);
+  ed.designerEditsChanged();await ack(2);
+  assert.deepEqual(reports[2].paths,[b.path,c.path]);
+  assert.ok(b.saveUncertain);assert.equal(c.recoveryRawBase,'d'.repeat(64));
+  win.discard(b);win.discard(c);await flush();await ack(3);
+  assert.deepEqual(reports[4].paths,[]);
+  await ack(4);
+});
+
+test('editor edits recheck a finished writer and a concurrent writer without adopting disk bytes or losing newer input',async()=>{
+  const {win,state,ed,reports,warnings,type,ack,disk,flush}=editWindow(),[a,b]=state.tabs;
+  let release;
+  const calls=[];
+  win.zan.invoke=async(method,p)=>{
+    calls.push([method,p.path,p.expectedRaw]);
+    if(method==='wb_lsp_save') return {ok:false,agentActive:true,error:'busy'};
+    if(p.path===a.path && calls.length===1) await new Promise(r=>{release=r;});
+    if(p.path===b.path) return {ok:false,missing:true};
+    return {...disk(a.path),bom:true,rawDigest:'e'.repeat(64)};
+  };
+  type(a,'first');await ack(0);
+  type(a,'later');release();await flush();
+  assert.ok(a.dirty && a.diskChanged);
+  assert.equal(a.content,'later');assert.equal(a.bom,false);assert.equal(a.rawDigest,disk(a.path).rawDigest);
+  type(b,'second');
+  await ack(1,{ok:false,registered:true,conflicts:[a.path.toUpperCase(),b.path],error:'overlap'});
+  assert.ok(warnings.includes('overlap'));assert.equal(reports.length,2);
+  assert.deepEqual(calls.map(row=>row[1]),[a.path,a.path,b.path]);
+  assert.ok(b.dirty && b.diskChanged);assert.equal(b.content,'second');
+  assert.equal(await ed.saveActiveFile(),false);
+  assert.deepEqual(calls.at(-1),['wb_lsp_save',a.path,disk(a.path).rawDigest]);
+  assert.equal(a.content,'later');assert.equal(reports.length,2);
+});
+
+test('editor edits keep a blocked writer read pending for the next external check even at equal mtime',async()=>{
+  const {win,state,ed,type,disk,reports,ack}=editWindow(),[a]=state.tabs,methods=[];
+  win.zan.invoke=async(method,p)=>{
+    methods.push(method);
+    if(method==='wb_stat_file') return {ok:true,path:p.path,exists:true,mtime:'7'};
+    if(methods.length===1) return {ok:false,retry:true,missing:true,error:'still writing'};
+    return {...disk(p.path),content:'C',digest:'c'.repeat(64),rawDigest:'c'.repeat(64)};
+  };
+  type(a,'B');await ack(0,{ok:false,registered:true,conflicts:[a.path]});
+  assert.ok(a.agentReadPending && a.dirty && !a.diskChanged);
+  type(a,'new input');await ed.checkExternalChanges();
+  assert.deepEqual(methods,['wb_read_file','wb_stat_file','wb_read_file']);
+  assert.ok(a.diskChanged);assert.equal(a.content,'new input');
+  assert.equal(a.rawDigest,disk(a.path).rawDigest);assert.equal(reports.length,1);
+});
+
+test('editor edits retry busy and dropped reads without focus, preserve the byte baseline and prompt only on explicit save',async()=>{
+  const {win,state,ed,root,type,disk,ack,advance,reports,warnings,nodes,timers}=editWindow(),[a]=state.tabs;
+  const changed={...disk(a.path),rawDigest:'e'.repeat(64),bom:true};
+  const reads=[],writes=[],questions=[];
+  win.confirm=question=>{questions.push(question);return false;};
+  win.zan.invoke=async(method,p)=>{
+    if(method==='wb_lsp_save'){
+      writes.push(p);
+      return {ok:false,conflict:true,path:p.path,diskDigest:changed.digest,diskRawDigest:changed.rawDigest,diskBom:true};
+    }
+    reads.push([method,p.path,p.expectedRoot,p.withDigest]);
+    if(reads.length===1)return {ok:false,agentActive:true,missing:true};
+    if(reads.length===2)throw Error('lost read');
+    return changed;
+  };
+  type(a,'first');await ack(0);
+  for(let i=0;i<100;i++)type(a,'typed '+i);
+  assert.equal(reads.length,1);assert.ok(!a.diskChanged && a.dirty);
+  const first=await advance();assert.ok(!a.diskChanged && a.dirty);
+  assert.ok(await advance()>first);
+  assert.deepEqual(reads,Array(3).fill(['wb_read_file',a.path,root,true]));
+  assert.equal(reports.length,1);assert.equal(timers.size,0);
+  assert.ok(a.dirty && a.diskChanged && !a.agentReadPending);
+  assert.equal(a.content,'typed 99');assert.equal(a.savedContent,'A');
+  assert.equal(a.rawDigest,disk(a.path).rawDigest);
+  assert.ok(warnings.some(s=>s.includes(a.path) && s.includes('保存')));
+  assert.match(nodes.editorTabsBar.markup,/磁盘.*变化/);
+  assert.equal(questions.length,0);assert.equal(writes.length,0);
+  assert.equal(await ed.saveActiveFile(),false);
+  assert.equal(questions.length,1);assert.match(questions[0],/覆盖/);
+  assert.equal(writes.length,1);assert.equal(writes[0].expectedRaw,disk(a.path).rawDigest);
+  assert.equal(writes[0].force,false);assert.ok(a.dirty && a.diskChanged);
+  assert.equal(a.content,'typed 99');
+});
+
+test('editor edits clear a restored probe without false conflicts and retire retries on undo, save and workspace replacement',async()=>{
+  for(const end of ['restored','undo','saved','switch','journal','exhausted']){
+    const {win,state,type,ed,disk,ack,advance,timers,reports,warnings}=editWindow(),[a]=state.tabs;
+    let count=0;
+    win.zan.invoke=async(method,p)=>{
+      if(method==='wb_lsp_save')return {...disk(p.path),digest:'b'.repeat(64),rawDigest:'b'.repeat(64)};
+      count++;
+      if(end==='journal')return {ok:false,pendingSave:true,error:'请处理未完成的保存'};
+      if(count===1 || end==='exhausted')return {ok:false,retry:true,missing:true};
+      return disk(p.path);
+    };
+    type(a,'B');await ack(0);
+    if(end==='undo')type(a,'A');
+    if(end==='saved')assert.ok(await ed.saveActiveFile());
+    if(end==='switch'){win.bumpWorkspace();state.workspaceRoot='Y:/other';state.tabs=[];ed.designerEditsChanged();}
+    for(let n=0;n<8 && timers.size;n++)await advance();
+    assert.equal(timers.size,0,end);
+    if(end==='exhausted'){
+      assert.ok(count>1 && count<=6);assert.ok(a.agentReadPending);
+      for(let i=0;i<100;i++)type(a,'later '+i);
+      assert.equal(timers.size,0);assert.equal(reports.length,1);
+      assert.ok(warnings.some(s=>s.includes(a.path) && s.includes('核对')));
+    }else assert.equal(count,end==='restored'?2:1,end);
+    if(end==='restored')assert.ok(a.dirty && !a.agentReadPending && a.content==='B');
+    if(end==='undo'||end==='saved')assert.ok(!a.dirty);
+    if(end==='journal')assert.ok(warnings.some(s=>s.includes('未完成')));
+    assert.ok(!a.diskChanged && !warnings.some(s=>s.includes('已变化')),end);
+  }
+});
+
+test('editor edits discard stale retry results on same-path re-entry and still detect deletion on a background tab',async()=>{
+  const {win,state,type,disk,ack,advance,flush,timers}=editWindow(),[,b]=state.tabs;
+  let release,count=0;
+  win.zan.invoke=async(_,p)=>{
+    count++;
+    if(count===2)return new Promise(resolve=>{release=resolve;});
+    if(count===3)return disk(p.path);
+    if(count===5)return {ok:false,path:p.path,missing:true};
+    return {ok:false,agentActive:true};
+  };
+  type(b,'old');await ack(0);await advance();
+  type(b,'A');type(b,'new');
+  release({ok:false,path:b.path,missing:true});await flush();
+  assert.ok(!b.diskChanged);await ack(1);await ack(2);
+  assert.equal(count,3);assert.ok(!b.diskChanged && b.content==='new');
+  type(b,'A');await ack(3);type(b,'last');await ack(4);await advance();
+  assert.ok(b.dirty && b.diskChanged && b.content==='last');assert.equal(timers.size,0);
+});
+
+test('editor edits serialize reads across snapshots, abandon only a timed out read and ignore its late body',async()=>{
+  const {win,state,type,disk,ack,advance,flush,timers,reports,warnings}=editWindow(),[a,b]=state.tabs;
+  const reads=[];
+  let release,signal;
+  win.zan.invoke=(method,p,options)=>{
+    reads.push([method,p.path]);
+    if(reads.length===1){
+      signal=options.signal;
+      return new Promise(r=>{release=r;});
+    }
+    return disk(p.path);
+  };
+  type(a,'one');await ack(0);
+  type(b,'two');await ack(1);
+  assert.deepEqual(reads,[['wb_read_file',a.path]]);
+  assert.equal(timers.size,1);
+  const [[expire,ms]]=timers;
+  assert.ok(ms>4900 && ms<=5000);timers.delete(expire);expire();await flush();
+  assert.ok(signal.aborted);assert.equal(reads[1][1],b.path);
+  await advance();
+  release({ok:false,path:a.path,missing:true});await flush();
+  assert.deepEqual(reads,[a,b,a].map(tab=>['wb_read_file',tab.path]));
+  assert.equal(reports.length,2);assert.equal(timers.size,0);
+  assert.ok(a.dirty && b.dirty && !a.diskChanged && !b.diskChanged && !a.agentReadPending);
+  assert.deepEqual(warnings,[]);
+});
+
+test('editor edits retry a failed snapshot and wait for confirmed final release before switching roots',async()=>{
+  const {state,ed,reports,warnings,timers,type,flush,ack}=editWindow(),[a]=state.tabs;
+  type(a,'draft');reports[0].reject(Error('transport'));await flush();
+  assert.ok(warnings.some(s=>s.includes('transport')));
+  const [retry]=[...timers].find(([,ms])=>ms===1000);
+  for(let i=0;i<100;i++) type(a,'retry '+i);
+  assert.equal(reports.length,1);retry();
+  assert.deepEqual(reports[1].paths,[a.path]);await ack(1);
+  assert.equal(a.content,'retry 99');
+  type(a,'A');
+  let switched=0;
+  const change=()=>ed.duringWorkspaceSwitch(()=>++switched);
+  const blocked=change();await flush();assert.equal(switched,0);
+  await ack(2,{ok:false,registered:false,error:'no release',conflicts:[]});
+  assert.equal(await blocked,false);assert.equal(switched,0);
+  const done=change();assert.equal(switched,0);
+  assert.deepEqual(reports[3].paths,[]);
+  await ack(3);assert.equal(await done,1);assert.equal(reports.length,4);
+});
+
+test('editor edits ignore stale A to B to A replies and never clear a newer workspace from an old callback',async()=>{
+  const {win,state,root,ed,reports,reads,warnings,type,ack}=editWindow(),[a]=state.tabs;
+  type(a,'old');
+  const activate=(name,tabs)=>{
+    win.bumpWorkspace();state.workspaceRoot=name;state.tabs=tabs;state.modelsByKey={};ed.designerEditsChanged();
+  };
+  activate('X:/other',[]);
+  const fresh={...a,content:'new'};
+  activate(root,[fresh]);
+  assert.equal(reports.length,1);
+  await ack(0,{ok:false,registered:true,conflicts:[a.path],error:'old reply'});
+  assert.deepEqual(warnings,[]);assert.deepEqual(reads,[]);
+  assert.deepEqual(reports.map(r=>[r.root,r.paths]),[[root,[a.path]],[root,[a.path]]]);
+  await ack(1);assert.equal(reads.length,1);
+  activate('X:/other',[]);
+  assert.deepEqual([reports[2].root,reports[2].paths],['X:/other',[]]);
+  await ack(2);assert.equal(fresh.content,'new');
+});
+
+test('editor edits cancel a switch overtaken by a new workspace and ignore late missing reads',async()=>{
+  const {win,state,ed,reports,warnings,type,ack,flush}=editWindow(),[a]=state.tabs;
+  let read,switched=false;
+  win.zan.invoke=()=>new Promise(resolve=>{read=resolve;});
+  type(a,'draft');await ack(0);
+  type(a,'A');assert.deepEqual(reports[1].paths,[]);
+  const pending=ed.duringWorkspaceSwitch(()=>{switched=true;});
+  win.bumpWorkspace();state.workspaceRoot='X:/new';
+  const fresh={...a,dirty:true,content:'new input'};
+  state.tabs=[fresh];state.modelsByKey={};ed.designerEditsChanged();
+  read({ok:false,missing:true});await flush();await ack(1);
+  assert.equal(reports[2].root,'X:/new');assert.deepEqual(reports[2].paths,[a.path]);
+  await ack(2);read({ok:true,path:a.path,content:'A',digest:a.digest,rawDigest:a.rawDigest,bom:false});
+  await flush();
+  assert.equal(await pending,false);assert.equal(switched,false);
+  assert.equal(fresh.content,'new input');assert.ok(!fresh.diskChanged);
+  assert.deepEqual(warnings,[]);assert.equal(reports.length,3);
+});
+
+test('editor edits stay silent outside the native top-level window and do not loop on unsupported hosts',async()=>{
+  for(const env of [{chrome:undefined},{top:{}},{location:{hostname:'example.invalid'}},{chrome:{webview:{}}}]) {
+    const {win,state,reports,warnings,type}=editWindow();
+    Object.assign(win,env);type(state.tabs[0],'typing');
+    assert.deepEqual(reports,[]);assert.deepEqual(warnings,[]);
+  }
+  const {state,reports,warnings,timers,type,ack}=editWindow(),[a]=state.tabs;
+  const unsupported={ok:false,registered:false,conflicts:[],unsupported:true};
+  type(a,'typing');await ack(0,unsupported);
+  type(a,'A');await ack(1,unsupported);
+  assert.equal(warnings.length,1);assert.equal(timers.size,0);
+  type(a,'later');await ack(2);
+  assert.equal(reports.length,3);
+});
+
+test('editor edits use the native bridge binding, forward only paths and release after the final edit',async()=>{
+  const {win,state,root,type,reads,flush}=editWindow(),[a,b]=state.tabs;
+  const native=[],invoke=win.zan.invoke;
+  win.chrome.webview.postMessage=message=>native.push(message);
+  require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname,'../web/zan-bridge.js'),'utf8'),
+    {window:win,document:{addEventListener(){}},setTimeout,clearTimeout,console});
+  win.zan.invoke=invoke;
+  const receive=message=>win.__zan_editor_edits({generation:1,...message});
+  const posted=i=>{
+    assert.match(native[i],/^zan-edits\t/);
+    return JSON.parse(native[i].split('\t')[1]);
+  };
+  const confirm=async i=>{
+    receive({seq:posted(i).seq,ok:true,registered:true,conflicts:[]});await flush();
+  };
+  type(a,'unpublished draft');type(b,'other input');
+  assert.deepEqual(native,['zan-edits\thello']);
+  native.shift();
+  receive({type:'challenge',ticket:'f'.repeat(32),root});
+  assert.equal(posted(0).type,'bind');
+  receive({type:'ready'});
+  assert.deepEqual(posted(1).paths,[a.path]);assert.equal(native.length,2);
+  await confirm(1);assert.deepEqual(posted(2).paths,[a.path,b.path]);
+  await confirm(2);assert.equal(reads.length,2);
+  type(a,'A');type(b,'A');
+  assert.deepEqual(posted(3).paths,[b.path]);await confirm(3);
+  assert.deepEqual(posted(4).paths,[]);await confirm(4);
+  assert.equal(native.length,5);assert.equal(reads.length,2);
+  assert.doesNotMatch(native.join(''),/unpublished draft|other input|rawDigest|savedContent/);
+});
+
+// Real save and file-tree handlers, with the host reply held until the dialog is open.
+function treeSaveWindow() {
+  const {win,nodes,document,element}=tabWindow(), {state,ZanEditor:ed}=win;
+  const root=state.workspaceRoot='X:/fixture', requests=[], writes=[], tree=element();
+  const events=new EventTarget();
+  win.addEventListener=events.addEventListener.bind(events);
+  win.dispatchEvent=events.dispatchEvent.bind(events);
+  win.CustomEvent=CustomEvent;
+  for (const id of ['treeMenu','treeNewMenu','treeNotice','treeFileDialog','treeFileForm','treeFileTitle',
+    'treeFileTarget','treeFilePath','treeFileApply','treeFileHint','treeFileCancel']) {
+    nodes[id]=element();
+    nodes[id].classList.toggle=()=>{};
+  }
+  const {treeFileDialog:dialog,treeFileApply:apply,treeFileHint:hint,treeFilePath:input}=nodes;
+  dialog.showModal=()=>{dialog.open=true;};
+  dialog.close=()=>{dialog.open=false;};
+  input.setSelectionRange=()=>{};
+  const view={items:new Map(),adjacent:()=>null};
+  for (const t of state.tabs) Object.assign(t,{content:'A',savedContent:'A',dirty:false});
+  win.zan={invoke:(method,params)=>new Promise(resolve=>requests.push({method,params,resolve}))};
+  require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname,'../web/zan-tree-menu.js'),'utf8'),
+    {window:win,document});
+  const menu=win.ZanTreeMenu.create(tree,{root:()=>state.workspaceRoot,view,
+    rpc:(method,p)=>{writes.push([method,p]);return new Promise(()=>{});}});
+  function open(path,key='Delete',type='file') {
+    const row=element(),item={type,path,name:path.split('/').pop(),children:[]};
+    row.classList.toggle=()=>{};row.querySelector=element;
+    row.closest=q=>q==='.file-tree-row'?row:null;
+    view.items.set(path.toLowerCase(),item);
+    menu.bind(row,item);
+    tree.keydown({key,target:row,preventDefault(){},stopPropagation(){}});
+    assert.ok(dialog.open);
+  }
+  const submit=()=>nodes.treeFileForm.onsubmit({preventDefault(){}});
+  const finish=(index=0,reply)=>{
+    const {params,resolve}=requests[index],row=({path})=>({path,digest:'a'.repeat(64)});
+    resolve(reply || (params.files?{ok:true,items:params.files.map(row)}:{ok:true,...row(params)}));
+  };
+  return {win,ed,root,document,view,dialog,apply,hint,input,open,submit,finish,requests,writes,tabs:state.tabs};
+}
+
+test('tree save dialog follows a clean Ctrl+S receipt without activating delete or moving focus',async()=>{
+  const {ed,document,dialog,apply,hint,open,submit,finish,requests,writes,tabs:[tab]}=treeSaveWindow();
+  const saving=ed.saveActiveFile();
+  assert.equal(requests[0].method,'wb_lsp_save');
+  open(tab.path,'F2');dialog.close();open(tab.path);
+  const focus=document.activeElement;
+  assert.ok(apply.disabled);submit();assert.equal(writes.length,0);
+  finish();assert.equal(await saving,true);
+  assert.equal(ed.isFileDirty(tab.path),false);
+  assert.equal(apply.disabled,false);
+  assert.match(hint.textContent,/永久删除/);
+  assert.ok(dialog.open);assert.equal(document.activeElement,focus);
+  assert.equal(requests.length,1);assert.equal(writes.length,0);
+  submit();submit();
+  assert.deepEqual(writes.map(([m,p])=>[m,p.path]),[['wb_delete_file',tab.path]]);
+});
+
+test('tree save dialog keeps dirty, failed, re-edited and superseded operations blocked',async()=>{
+  for (const mode of ['failure','new edit','revision','root','removed','replaced','closed']) {
+    const {win,ed,view,dialog,apply,hint,open,submit,finish,writes,tabs:[a,b]}=treeSaveWindow();
+    const saving=ed.saveActiveFile();
+    open(a.path);assert.ok(apply.disabled);assert.match(hint.textContent,/正在保存/);
+    if (mode==='new edit') {a.content='next';a.dirty=true;}
+    if (mode==='revision') win.bumpWorkspace();
+    if (mode==='root') win.state.workspaceRoot='X:/other';
+    if (mode==='removed') view.items.delete(a.path.toLowerCase());
+    if (mode==='replaced') {dialog.close();b.dirty=true;open(b.path);assert.match(hint.textContent,/未保存/);}
+    if (mode==='closed') dialog.close();
+    finish(0,mode==='failure'?{ok:false,retry:true,error:'busy'}:undefined);
+    await saving;
+    assert.ok(apply.disabled,mode);
+    if (mode==='failure') assert.match(hint.textContent,/未成功|失败|未完成/);
+    if (mode==='new edit'||mode==='replaced') assert.match(hint.textContent,/未保存/);
+    if (mode==='closed') assert.equal(dialog.open,false);
+    submit();assert.equal(writes.length,0);
+  }
+});
+
+test('tree save dialog rechecks Agent and later edits at confirmation, even after a successful save',async()=>{
+  for (const mode of ['agent','dirty','uncertain','revision']) {
+    const {win,ed,root,apply,open,submit,finish,writes,tabs:[a]}=treeSaveWindow();
+    const saving=ed.saveActiveFile();open(a.path);finish();await saving;
+    assert.equal(apply.disabled,false);
+    if (mode==='agent') assert.equal(ed.prepareAgentCommit(root,[a.path]).ok,true);
+    if (mode==='dirty') a.dirty=true;
+    if (mode==='uncertain') a.saveUncertain=true;
+    if (mode==='revision') win.bumpWorkspace();
+    submit();assert.ok(apply.disabled,mode);assert.equal(writes.length,0);
+  }
+});
+
+test('tree save dialog tracks batch descendants and keeps rename input and focus',async()=>{
+  const {win,ed,document,apply,hint,input,open,finish,requests,writes,tabs:[a,b,c]}=treeSaveWindow();
+  win.useBatch();
+  a.dirty=b.dirty=true;a.content=b.content='B';
+  const saving=ed.saveAllFiles();
+  await Promise.resolve();assert.equal(requests[0].method,'wb_lsp_save_batch');
+  open('release-module-2026-east','F2','dir');
+  assert.match(hint.textContent,/正在保存/);
+  input.value='edited';input.focus();
+  c.dirty=true;finish();await saving;
+  assert.equal(input.value,'edited');assert.equal(document.activeElement,input);
+  assert.equal(apply.disabled,false);assert.equal(writes.length,0);
+});
+
+test('tree save dialog ignores unrelated failures and rechecks an Agent writing a sibling on receipt',async()=>{
+  const {win,ed,root,apply,hint,open,finish,writes,tabs:[a,b]}=treeSaveWindow();
+  win.state.activePath=a.path;const saving=ed.saveActiveFile();
+  win.state.activePath=b.path;const other=ed.saveActiveFile();
+  open('release-module-2026-east','F2','dir');
+  finish(1,{ok:false,retry:true,error:'busy'});assert.equal(await other,false);
+  assert.ok(apply.disabled);assert.match(hint.textContent,/正在保存/);
+  const plan=ed.prepareAgentCommit(root,['release-module-2026-east/another.txt']);
+  assert.ok(plan.ok);
+  finish();assert.equal(await saving,true);
+  assert.ok(apply.disabled);assert.match(hint.textContent,/Agent/);
+  await ed.finishAgentCommit(plan.ticket,'rejected');
+  assert.ok(apply.disabled);assert.equal(writes.length,0);
+});
+
+test('tree save dialog waits for every matching writer and never unlocks an initially dirty directory',async()=>{
+  for (const dirty of [false,true]) {
+    const {win,ed,apply,hint,open,finish,tabs:[a,b,c]}=treeSaveWindow();
+    a.path='area/A.txt';b.path='area/nested/B.txt';c.path=dirty?'area/C.txt':'area2/C.txt';c.dirty=true;
+    win.state.activePath=a.path;const first=ed.saveActiveFile();
+    win.state.activePath=b.path;const second=ed.saveActiveFile();
+    open('area','F2','dir');assert.ok(apply.disabled);
+    assert.match(hint.textContent,dirty?/未保存/:/正在保存/);
+    c.dirty=false;finish(1);await second;assert.ok(apply.disabled);
+    finish(0);await first;assert.equal(apply.disabled,dirty);
+  }
+});
+
+test('Agent commit checks selected paths, protects directory segments and releases a rejection without reading',async()=>{
+  const {win}=tabWindow(), ed=win.ZanEditor, root=win.state.workspaceRoot='X:/fixture';
+  const [a,b,c,d,e]=win.state.tabs;
+  a.dirty=true;b.saving=Promise.resolve();c.diskChanged=true;d.saveUncertain=true;
+  const calls=[];win.zan={invoke:m=>calls.push(m)};
+  assert.equal(ed.prepareAgentCommit('X:/other',[]).ok,false);
+  assert.equal(ed.prepareAgentCommit(root,[]).ok,true);
+  for (const p of ['../outside','X:/fixture2/file','a|b']) assert.equal(ed.prepareAgentCommit(root,[p]).ok,false);
+  const blocked=ed.prepareAgentCommit(root,[a.path,b.path,c.path,d.path,e.path]);
+  assert.equal(blocked.ok,false);
+  assert.deepEqual(Array.from(blocked.conflicts,x=>x.path),[a.path,b.path,c.path,d.path]);
+  assert.equal(ed.isFileUnsettled(e.path),false);
+  const plan=ed.prepareAgentCommit('x:\\fixture\\',[e.path.toUpperCase().replaceAll('/','\\')]);
+  assert.ok(plan.ok && ed.isFileDirty('west/core',true) && ed.isFileUnsettled(e.path));
+  assert.equal(ed.isFileDirty('west/co',true),false);
+  assert.equal(ed.prepareAgentCommit(root,[e.path]).ok,false);
+  win.state.activePath=e.path;
+  assert.equal(await ed.saveActiveFile(),false);
+  await ed.checkExternalChanges();
+  await ed.finishAgentCommit(plan.ticket,'rejected');
+  assert.equal(ed.isFileUnsettled(e.path),false);
+  assert.deepEqual(calls,[]);
+});
+
+test('Agent commit reads only selected buffers, preserves later input, handles BOM and deletes without focus transfer',async()=>{
+  const {win,element,document}=tabWindow(), ed=win.ZanEditor, root=win.state.workspaceRoot='X:/fixture';
+  const [other,a,b,c,d]=win.state.tabs, input=element(), calls=[], removed=[];
+  input.focus();other.dirty=true;
+  const digest='A'.repeat(64),rawDigest='b'.repeat(64);
+  for (const t of [a,b,c,d]) Object.assign(t,{content:'A',savedContent:'A',digest,rawDigest:digest,bom:false});
+  win.ZanIntelliSense={removeWorkspaceFile:path=>removed.push(path)};
+  let unblock;
+  win.zan={invoke:async(method,{path,expectedRoot,withDigest})=>{
+    calls.push([method,path,expectedRoot,withDigest]);
+    if(path===a.path)await new Promise(resolve=>{unblock=resolve;});
+    if(path===c.path || path===d.path)return {ok:false,missing:true};
+    return {ok:true,path,content:path===a.path?'B':'A',digest,rawDigest,bom:true};
+  }};
+  const paths=[a,b,c,d].map(t=>t.path),plan=ed.prepareAgentCommit(root,paths);
+  const finish=ed.finishAgentCommit(plan.ticket,'committed');
+  a.content='typing';a.dirty=true;d.content='keep';d.dirty=true;
+  unblock();
+  const result=await finish;
+  assert.deepEqual(calls,paths.map(path=>['wb_read_file',path,root,true]));
+  assert.deepEqual(Array.from(result.updated),[b.path]);
+  assert.equal(b.rawDigest,rawDigest);assert.equal(b.bom,true);
+  assert.deepEqual(Array.from(result.deleted),[c.path]);assert.deepEqual(removed,[c.path]);
+  assert.deepEqual(Array.from(result.conflicts,x=>x.path),[a.path,d.path]);
+  for(const t of [a,d])assert.ok(t.dirty && t.diskChanged && t.rawDigest===digest && win.state.tabs.includes(t));
+  assert.equal(a.content,'typing');assert.equal(d.content,'keep');
+  assert.ok(!win.state.tabs.includes(c) && other.dirty && win.state.activePath===other.path);
+  assert.equal(document.activeElement,input);
+});
+
+function agentReadWindow() {
+  let now=0;
+  const timers=new Map(),bridge=isolatedBridge();
+  const tabs=tabWindow({performance:{now:()=>now},
+    setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);}});
+  const {win}=tabs, root=win.state.workspaceRoot='X:/fixture';
+  win.zan=bridge.window.zan;
+  const expire=async ms=>{
+    assert.equal(timers.size,1);
+    const [[fn,delay]]=timers;
+    assert.equal(delay,ms);
+    now+=ms;timers.delete(fn);fn();await bridge.flush();
+  };
+  return {...tabs,...bridge,root,expire,timers,ed:win.ZanEditor};
+}
+
+test('Agent commit times out a stalled body, ignores its late deletion and continues after rejection without replay',async()=>{
+  const {win,ed,root,calls,flush,expire,timers,document,element}=agentReadWindow();
+  const [active,a,b,c,d]=win.state.tabs, input=element(), removed=[];
+  input.focus();win.ZanIntelliSense={removeWorkspaceFile:path=>removed.push(path)};
+  const digest='a'.repeat(64),rawDigest='b'.repeat(64);
+  for(const tab of win.state.tabs) Object.assign(tab,{content:'A',savedContent:'A',mtime:'7',digest,rawDigest:digest,bom:false});
+  const paths=[a,active,b,c,d].map(t=>t.path),plan=ed.prepareAgentCommit(root,paths);
+  const done=ed.finishAgentCommit(plan.ticket,'committed');
+  let late;
+  calls[0].finish(new Promise(resolve=>{late=resolve;}));await flush();
+  for(const tab of [a,b]) Object.assign(tab,{dirty:true,content:'typing'});
+  await expire(5000);
+  assert.equal(calls[0].signal.aborted,true);
+  assert.equal(calls[1].params.path,active.path);
+  const after=win.zan.invoke('wb_list_files');
+  late({ok:false,missing:true});await flush();
+  assert.equal(calls.length,2,'late response released the next file lane');
+  calls[1].reject(Error('denied'));await flush();
+  assert.equal(calls[2].method,'wb_list_files');calls[2].finish();await after;await flush();
+  for(const index of [3,4]) {calls[index].finish({ok:false,missing:true});await flush();}
+  calls[5].finish({ok:true,path:d.path,content:'A',digest,rawDigest,bom:true});
+  const result=await done;
+  assert.deepEqual(calls.filter(c=>c.method==='wb_read_file').map(c=>c.params),
+    paths.map(path=>({path,withDigest:true,expectedRoot:root})));
+  assert.deepEqual(Array.from(result.skipped),[a.path,active.path]);
+  assert.deepEqual(Array.from(result.conflicts,x=>x.path),[a.path,b.path]);
+  assert.deepEqual(Array.from(result.updated),[d.path]);assert.equal(d.rawDigest,rawDigest);
+  assert.deepEqual(Array.from(result.deleted),[c.path]);assert.deepEqual(removed,[c.path]);
+  for(const tab of [a,b]) assert.ok(win.state.tabs.includes(tab) && tab.dirty && tab.content==='typing' && tab.rawDigest===digest);
+  assert.ok(b.diskChanged && !a.diskChanged && !active.dirty);
+  assert.equal(document.activeElement,input);assert.equal(timers.size,0);
+  await ed.finishAgentCommit(plan.ticket,'committed');assert.equal(calls.length,6);
+  const check=ed.checkExternalChanges();await flush();
+  assert.equal(calls[6].method,'wb_stat_file');calls[6].finish({ok:true,exists:true,mtime:'7'});await flush();
+  assert.equal(calls[7].method,'wb_read_file');assert.equal(calls[7].signal,undefined);
+  calls[7].finish({ok:true,path:active.path,content:'A',digest,rawDigest,bom:true});await check;
+  assert.equal(active.rawDigest,rawDigest);assert.ok(!active.agentReadPending);
+});
+
+test('Agent commit bounds the entire unknown receipt batch even with an older bridge ignoring cancellation',async()=>{
+  const {win,ed,root,expire,timers,flush}=agentReadWindow(),requests=[];
+  win.zan={invoke:(method,params)=>new Promise(resolve=>requests.push({method,params,resolve}))};
+  const paths=win.state.tabs.map(t=>t.path),last=win.state.tabs.at(-1);
+  const done=ed.finishAgentCommit(ed.prepareAgentCommit(root,paths).ticket,'unknown');
+  await expire(5000);await expire(5000);
+  last.content='still typing';last.dirty=true;
+  await expire(2000);
+  const result=await done;
+  assert.deepEqual(requests.map(r=>[r.method,r.params.path]),paths.slice(0,3).map(p=>['wb_read_file',p]));
+  assert.deepEqual(Array.from(result.skipped),paths);
+  assert.deepEqual(Array.from(result.conflicts,x=>x.path),[last.path]);
+  assert.equal(timers.size,0);
+  const retry=ed.prepareAgentCommit(root,paths.slice(0,4));assert.ok(retry.ok);
+  for(const r of requests) r.resolve({ok:false,missing:true});
+  await flush();assert.deepEqual(win.state.tabs.map(t=>t.path),paths);assert.equal(last.content,'still typing');
+  await ed.finishAgentCommit(retry.ticket,'rejected');assert.equal(requests.length,3);
+});
+
+test('Agent commit cancels queued reads without disturbing a prior writer or crossing a project barrier',async()=>{
+  const {win,ed,root,expire,calls,invoke,flush}=agentReadWindow(),tab=win.state.tabs[1];
+  const write=invoke('wb_write_file',{path:'other.txt'});
+  const done=ed.finishAgentCommit(ed.prepareAgentCommit(root,[tab.path]).ticket,'committed');
+  const change=invoke('wb_set_project'),next=invoke('wb_read_file',{path:'new.txt'});
+  await expire(5000);assert.deepEqual(Array.from((await done).skipped),[tab.path]);
+  assert.equal(calls.length,1);assert.equal(calls[0].signal,undefined);
+  calls[0].finish();await write;await flush();
+  assert.equal(calls[1].method,'wb_set_project');calls[1].finish();await change;await flush();
+  assert.equal(calls[2].params.path,'new.txt');assert.equal(calls[2].signal,undefined);
+  calls[2].finish();await next;assert.equal(calls.length,3);
+});
+
+test('Agent commit ignores expired native messages and keeps input when a blocked read claims missing',async()=>{
+  const {win,ed,root,expire,window:host,native,calls,flush,timers}=agentReadWindow();
+  host.location.hostname='fixture.invalid';
+  const [,a,b]=win.state.tabs;
+  const done=ed.finishAgentCommit(ed.prepareAgentCommit(root,[a.path,b.path]).ticket,'unknown');
+  await expire(5000);
+  assert.deepEqual(native.map(({method,params})=>({method,params})),[a,b].map(t=>({
+    method:'wb_read_file',params:{path:t.path,withDigest:true,expectedRoot:root}})));
+  b.content='new input';b.dirty=true;
+  host.__zan_rpc_resolve(native[0].id,{ok:false,missing:true});await flush();
+  assert.equal(timers.size,1);
+  host.__zan_rpc_resolve(native[1].id,{ok:false,missing:true,retry:true});
+  const result=await done;
+  assert.deepEqual(Array.from(result.skipped),[a.path,b.path]);
+  assert.deepEqual(Array.from(result.conflicts,c=>c.path),[b.path]);
+  assert.ok(win.state.tabs.includes(a) && win.state.tabs.includes(b) && b.dirty && b.content==='new input');
+  assert.equal(result.deleted.length,0);assert.equal(calls.length,0);assert.equal(timers.size,0);
+});
+
+test('Agent commit reconciles unknown receipts once and ignores stale models or workspace generations',async()=>{
+  const {win}=tabWindow(), ed=win.ZanEditor, root=win.state.workspaceRoot='X:/fixture';
+  const [,tab]=win.state.tabs;
+  let text='A',version=1,reads=0;
+  const model=win.state.modelsByKey[tab.path.toLowerCase()]={getValue:()=>text,isDisposed:()=>false,
+    getVersionId:()=>version,setValue:value=>{text=value;version++;}};
+  win.zan={invoke:()=>({ok:true,path:tab.path,digest:'d'.repeat(64),content:'B'+(++reads)})};
+  const start=()=>ed.prepareAgentCommit(root,[tab.path]).ticket;
+  const first=start();await ed.finishAgentCommit(first,'unknown');await ed.finishAgentCommit(first,'unknown');
+  assert.equal(reads,1);assert.equal(text,'B1');assert.equal(tab.savedContent,text);
+  const old=ed.finishAgentCommit(start(),'committed');win.bumpWorkspace();
+  assert.deepEqual(Array.from((await old).skipped),[tab.path]);assert.equal(text,'B1');
+  const changed=ed.finishAgentCommit(start(),'committed');model.setValue('typed');model.setValue('B1');
+  assert.equal((await changed).conflicts[0].path,tab.path);assert.equal(text,'B1');
+});
+
+test('Agent commit cancels prior disk checks, ignores reopened tabs and never downgrades a raw baseline',async()=>{
+  const {win}=tabWindow(),ed=win.ZanEditor,root=win.state.workspaceRoot='X:/fixture';
+  const [,tab]=win.state.tabs, path=tab.path, digest='a'.repeat(64);
+  Object.assign(tab,{content:'A',savedContent:'A',digest,rawDigest:digest,bom:false});
+  const reads=[];win.zan={invoke:(op)=>new Promise(resolve=>reads.push({op,resolve}))};
+  const finish=()=>ed.finishAgentCommit(ed.prepareAgentCommit(root,[path]).ticket,'committed');
+  const prior=ed.checkExternalChanges([path]);
+  const first=finish();
+  assert.deepEqual(reads.map(r=>r.op),['wb_stat_file','wb_read_file']);
+  reads[0].resolve({ok:true,path,exists:false});await prior;
+  assert.ok(win.state.tabs.includes(tab));
+  reads[1].resolve({ok:true,path,content:'B',digest});
+  assert.deepEqual(Array.from((await first).skipped),[path]);assert.equal(tab.rawDigest,digest);
+  const second=finish(), reopened={...tab,content:'new input',dirty:true};
+  win.state.tabs[1]=reopened;
+  reads[2].resolve({ok:false,missing:true});
+  assert.deepEqual(Array.from((await second).skipped),[path]);
+  assert.equal(reopened.content,'new input');assert.ok(win.state.tabs.includes(reopened));
+  assert.equal(tab.content,'A');
+});
+
 test('workspace symbol search uses declaration tokens, signature types and namespaces',()=>{
   intel.clearWorkspaceIndex();
   const source=`namespace Shop.Billing;
@@ -3501,10 +4433,10 @@ test('generic graph unifies physical declarations across instances and records t
 
 test('interface generation skips method type parameters while still implementing ordinary members',()=>{
   const rel=window.ZanRelations;rel.clear();
-  rel.update('IApi.zan','interface IApi { T Pick<T>(T value); int Size(); }');
+  rel.update('src/IApi.zan','interface IApi { T Pick<T>(T value); int Size(); }');
   const source='class Api : IApi {\n}';
-  rel.update('Api.zan',source);
-  const edit=window.ZanActions.implement('Api.zan',source,1,8);
+  rel.update('src/Api.zan',source);
+  const edit=window.ZanActions.implement('src/Api.zan',source,1,8);
   assert.match(edit.text,/int Size\(\)/);assert.doesNotMatch(edit.text,/Pick/);
 });
 
@@ -4549,12 +5481,410 @@ function isolatedBridge() {
     chrome:{webview:{postMessage:raw=>native.push(JSON.parse(raw))}}};
   const fetch=(url,req)=>new Promise((resolve,reject)=>{
     assert.equal(url,'/test/api/rpc');
-    calls.push({...JSON.parse(req.body),reject,finish:(value={ok:true})=>resolve({ok:true,json:()=>value})});
+    calls.push({...JSON.parse(req.body),signal:req.signal,reject,finish:(value={ok:true})=>resolve({ok:true,json:()=>value})});
   });
   const document={addEventListener:(name,fn)=>{listeners[name]=fn}};
   require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname,'../web/zan-bridge.js'),'utf8'),{window,document,fetch,console});
   return {window,native,calls,listeners,invoke:window.zan.invoke,flush:()=>new Promise(r=>setImmediate(r))};
 }
+const previewStart='wb_designer_preview',previewStop=previewStart+'_stop',previewStatus=previewStart+'_status';
+const previewRequest={expectedRoot:'D:/Shop',ticket:'preview-1',className:'Order',html:'<body/>',zan:'class Order {}'};
+function previewDesigner() {
+  const bridge=isolatedBridge(),{window}=bridge;
+  const timers=new Set(),nodes={},element=id=>nodes[id]??={style:{}};
+  window.ZanEditor={workspaceRoot:()=>previewRequest.expectedRoot};
+  // Bind the real preview handlers without mounting the unrelated canvas and inspector.
+  const js=fs.readFileSync(path.join(__dirname,'../web/designer.js'),'utf8');
+  require('node:vm').runInNewContext(js.replace('global.ZanDesigner = {',
+    `state.mounted=true;renderAll=renderPreviewStatusBar;
+     global.designState=state;global.writeDesign=syncDesignFilesToWorkspace;
+     global.editHtml=editHtml;global.redrawDesign=renderCanvasAndCode;
+     global.zan.on("designer_preview_status",updatePreview);
+     global.ZanDesigner = {runNativePreview,stopNativePreview,`),{
+    window,document:{getElementById:id=>id==='dsWinFrame'?null:element(id)},crypto:require('node:crypto'),console,
+    setTimeout(fn){timers.add(fn);return fn;},clearTimeout(fn){timers.delete(fn);}
+  });
+  const d=window.ZanDesigner;
+  d.getGeneratedCode();
+  const poll=()=>{assert.equal(timers.size,1,'expected one recovery poll');const [fn]=timers;timers.delete(fn);fn();};
+  return {...bridge,run:d.runNativePreview,stop:d.stopNativePreview,element,poll,timers};
+}
+function editDesignWindow(){
+  const fixture=editWindow(),{win,state,ed,warnings}=fixture;
+  const {window:w,element}=previewDesigner(),{doc,source}=w.designState;
+  const root=state.workspaceRoot=source.root;
+  win.ZanDesigner=w.ZanDesigner;w.ZanEditor=ed;
+  w.showToast=message=>warnings.push(message);
+  const html='views/Order.html',zan='src/Order.zan';
+  source.paths={htmlPath:'d:\\Shop\\views\\Order.html',zanPath:zan};
+  source.htmlDigest=source.htmlRawDigest=source.zanDigest=source.zanRawDigest='a'.repeat(64);
+  return {...fixture,w,element,doc,source,root,html,zan};
+}
+
+test('editor edits recheck both designer paths after a probe, retaining the canvas and only flagging a real byte change',async()=>{
+  const {win,w,doc,source,root,html,zan,reports,ack,advance,timers,disk,warnings,element}=editDesignWindow();
+  const reads=[];
+  win.zan.invoke=async(method,p)=>{
+    reads.push([method,p.path,p.expectedRoot,p.withDigest]);
+    if(reads.length<=2)return {ok:false,agentActive:true};
+    return p.path===html?{...disk(html),bom:true,rawDigest:'e'.repeat(64)}:disk(zan);
+  };
+  w.editHtml('first');await ack(0);
+  assert.deepEqual(reports[0].paths,[html,zan]);
+  for(let i=0;i<100;i++)w.editHtml('later '+i);
+  for(let n=0;n<4 && timers.size;n++)await advance();
+  assert.deepEqual(reads,[html,zan,html,zan].map(p=>['wb_read_file',p,root,true]));
+  assert.equal(reports.length,1);assert.equal(timers.size,0);
+  assert.equal(doc.htmlDraft,'later 99');assert.equal(source.htmlRawDigest,'a'.repeat(64));
+  assert.ok(warnings.some(s=>s.includes(html) && s.includes('画布')));
+  assert.ok(!warnings.some(s=>s.includes(zan)));
+  assert.ok(element('dsDiskWarning').textContent.includes(html));
+  assert.equal(element('dsDiskWarning').hidden,false);
+  w.editHtml(w.designState.generatedHtml);
+  assert.equal(element('dsDiskWarning').hidden,true);
+  assert.deepEqual(reports[1].paths,[]);
+});
+
+test('editor edits check new owners of an already registered path and ignore a replaced canvas',async()=>{
+  const {win,state,w,html,zan,ack,reports,type,disk,flush,warnings}=editDesignWindow();
+  const tab=state.tabs[1];tab.path=zan;
+  let release;
+  const reads=[];
+  win.zan.invoke=async(_,p)=>{
+    reads.push(p.path);
+    if(reads.length===1)return new Promise(r=>{release=r;});
+    if(p.path===zan && reads.length>=4)return {ok:false,path:zan,missing:true};
+    return disk(p.path);
+  };
+  w.editHtml('old');await ack(0);
+  w.designState.doc={...w.designState.doc,htmlDraft:'new'};w.redrawDesign();
+  release({ok:false,missing:true,path:html});await flush();
+  assert.ok(!warnings.some(s=>s.includes('画布')));
+  assert.deepEqual(reads,[html,html,zan]);
+  type(tab,'first key');await flush();
+  assert.equal(reports.length,1);assert.equal(reads.length,4);
+  assert.ok(tab.diskChanged && tab.dirty);
+  assert.ok(warnings.some(s=>s.includes(zan) && s.includes('画布')));
+  assert.equal(tab.content,'first key');assert.equal(w.designState.doc.htmlDraft,'new');
+});
+
+test('editor edits discard old designer warnings on replacement and recheck only the kept companion after journal resolution',async()=>{
+  const {win,w,html,zan,element,ack,commands,flush,disk,doc,source}=editDesignWindow();
+  const calls=[];
+  let phase='old';
+  win.zan.invoke=async(method,p)=>{
+    calls.push(p.op || p.path);
+    if(method==='wb_lsp_save_batch'){
+      if(p.op==='inspect')return {ok:true,kind:'probe',version:'v2',pending:true,items:[{path:html,state:'saved'}]};
+      if(p.op==='keep'){phase='kept';return {ok:true,resolved:true};}
+      throw Error('unexpected action');
+    }
+    if(phase==='new' && p.path===html)return {ok:false,pendingSave:true,error:'请先处理未完成的保存'};
+    if(phase==='old' && p.path===zan)return {ok:false,missing:true,path:zan};
+    return disk(p.path);
+  };
+  w.editHtml('one');await ack(0);
+  const note=element('dsDiskWarning');
+  assert.ok(note.textContent.includes(zan));
+  phase='new';
+  w.designState.doc={...doc,htmlDraft:'two'};w.redrawDesign();
+  assert.ok(note.hidden,'old warning must disappear before any new read finishes');
+  await flush();
+  assert.ok(!note.hidden && note.textContent.includes(html) && !note.textContent.includes(zan));
+  win.confirm=()=>true;
+  await commands.find(([,name])=>name.startsWith('保留磁盘版本'))[3]();await flush();
+  assert.deepEqual(calls,[html,zan,html,zan,'inspect','keep',html]);
+  assert.equal(note.hidden,true);assert.equal(w.designState.doc.htmlDraft,'two');
+  assert.equal(source.htmlRawDigest,'a'.repeat(64));
+});
+
+test('editor edits guard both restore checks against designer companions, retain inspect and keep and allow unrelated paths',async()=>{
+  for(const mode of ['before','during','inspect','keep','other','reverted']){
+    const {win,w,nodes,commands,doc,root,html,zan,warnings}=editDesignWindow();
+    for(const id of ['editorDrawerBody','changePanel','editorReferencePanel','editorBreakpointPanel'])
+      nodes[id]={style:{},classList:{toggle(){}}};
+    const ops=[],questions=[];
+    const path=mode==='other'?'neighbor/Order.html':mode==='during'?zan:html.toUpperCase();
+    win.zan.invoke=async(method,p)=>{
+      assert.equal(method,'wb_lsp_save_batch');assert.equal(p.expectedRoot,root);
+      ops.push(p.op);
+      if(p.op==='inspect')return {ok:true,kind:'probe',version:'v1',pending:true,items:[{path,state:'saved'}]};
+      assert.equal(p.version,'v1');return {ok:true,resolved:true};
+    };
+    if(mode!=='during')w.editHtml('keep me');
+    if(mode==='reverted')w.editHtml(w.designState.generatedHtml);
+    win.confirm=q=>{questions.push(q);if(mode==='during')w.editHtml('keep me');return true;};
+    const label=mode==='inspect'?'预览未完成':mode==='keep'?'保留磁盘版本':'处理未完成';
+    await commands.find(([,name])=>name.startsWith(label))[3]();
+    assert.deepEqual(ops,['inspect',...(['other','reverted'].includes(mode)?['restore']:mode==='keep'?['keep']:[])],mode);
+    assert.equal(questions.length,['inspect','before'].includes(mode)?0:1,mode);
+    if(mode==='before'||mode==='during')assert.ok(warnings.some(s=>s.includes('设计器')),mode);
+    if(mode==='keep')assert.match(questions[0],/画布/);
+    if(mode!=='reverted')assert.equal(doc.htmlDraft,'keep me');
+  }
+});
+
+test('editor edits track real designer paths, HTML revert, canvas rename and save without locking an untouched template',async()=>{
+  const {window:w}=previewDesigner(),{win,state,ed,reports,ack,flush}=editWindow();
+  const {doc,source}=w.designState,root=state.workspaceRoot=source.root;
+  win.ZanDesigner=w.ZanDesigner;w.ZanEditor=ed;
+  win.zan.invoke=w.zan.invoke=async()=>({ok:false,missing:true});
+  w.redrawDesign();assert.equal(reports.length,0);
+  w.editHtml('draft');
+  const original=Array.from(w.ZanDesigner.getPendingPaths(root));
+  assert.equal(original.length,2);assert.deepEqual(reports[0].paths,original);
+  await ack(0);
+  for(let i=0;i<100;i++) w.editHtml('input '+i);
+  assert.equal(reports.length,1);
+  assert.equal(await ed.duringWorkspaceSwitch(()=>true),false);
+  w.editHtml(w.designState.generatedHtml);
+  assert.deepEqual(reports[1].paths,[]);await ack(1);
+  const name=doc.window.className;
+  doc.window.className='OtherCanvas';w.redrawDesign();
+  assert.deepEqual(reports[2].paths,['src/OtherCanvas.html','src/OtherCanvas.zan']);await ack(2);
+  doc.window.className=name;w.redrawDesign();assert.deepEqual(reports[3].paths,[]);await ack(3);
+  let release;
+  ed.commitFiles=async(_,files)=>{
+    await new Promise(r=>{release=r;});
+    return files.map(()=>({digest:'b'.repeat(64)}));
+  };
+  ed.checkExternalChanges=async()=>{};
+  const saving=w.writeDesign();await flush();
+  assert.deepEqual(reports[4].paths,original);await ack(4);
+  doc.window.title+='!';w.redrawDesign();
+  release();assert.equal((await saving).ok,false);
+  assert.equal(reports.length,5,'new input is still protected');
+  doc.window.title=doc.window.title.slice(0,-1);w.redrawDesign();
+  assert.deepEqual(reports[5].paths,[]);await ack(5);
+});
+
+test('editor edits retain a clean designer pair on lost save receipt until a verified save',async()=>{
+  const {window:w}=previewDesigner(),{win,state,ed,reports,ack}=editWindow();
+  const {source}=w.designState,root=state.workspaceRoot=source.root;
+  win.useBatch();win.ZanDesigner=w.ZanDesigner;w.ZanEditor=ed;
+  w.zan.invoke=async()=>({ok:false,missing:true});
+  const writes=[];
+  win.zan.invoke=async(method,p)=>{
+    if (method==='wb_read_file') return {ok:false,retry:true,error:'read failed'};
+    assert.equal(method,'wb_lsp_save_batch');assert.equal(p.op,'save');
+    writes.push(p.files.map(f=>f.path));
+    if (writes.length===1) throw Error('lost receipt');
+    return {ok:true,items:p.files.map(f=>({path:f.path,digest:'b'.repeat(64)}))};
+  };
+  ed.checkExternalChanges=async()=>{};
+  const result=await w.writeDesign();
+  assert.equal(result.ok,false);assert.equal(result.error,'read failed');await ack(0);
+  const pair=Array.from(w.ZanDesigner.getPendingPaths(root));
+  assert.equal(pair.length,2);assert.deepEqual(reports[0].paths,pair);
+  assert.equal(writes.length,1);assert.equal(reports.length,1);
+  assert.equal(source.htmlDigest,'missing');assert.equal(source.zanDigest,'missing');
+  assert.equal((await w.writeDesign()).ok,true);
+  assert.equal(writes.length,2);assert.deepEqual(reports[1].paths,[]);await ack(1);
+});
+
+test('Agent commit protects edited designer companions and in-flight saves but not an untouched or reverted canvas',async()=>{
+  const {window:w}=previewDesigner(),root=w.ZanEditor.workspaceRoot(),doc=w.designState.doc;
+  const {win}=tabWindow(),editor=win.ZanEditor;
+  win.state.workspaceRoot=root;win.ZanDesigner=w.ZanDesigner;
+  const paths=()=>Array.from(w.ZanDesigner.getPendingPaths(root));
+  assert.deepEqual(paths(),[]);
+  const original=doc.window.title;doc.window.title+='!';
+  const pair=paths();assert.equal(pair.length,2);
+  assert.equal(editor.prepareAgentCommit(root,pair).conflicts.length,2);
+  assert.equal(editor.prepareAgentCommit(root,['src/Other.zan']).ok,true);
+  doc.window.title=original;assert.deepEqual(paths(),[]);
+  const plan=editor.prepareAgentCommit(root,pair);
+  assert.ok(plan.ok);doc.window.title='changed during commit';
+  assert.deepEqual(Array.from((await editor.finishAgentCommit(plan.ticket,'committed')).conflicts,c=>c.path),pair);
+  doc.window.title=original;
+  doc.htmlDraft='manual';assert.deepEqual(paths(),pair);delete doc.htmlDraft;
+  let release;
+  w.zan.invoke=async()=>({ok:false,missing:true});
+  Object.assign(w.ZanEditor,{isFileUnsettled:()=>false,checkExternalChanges:async()=>{},
+    commitFiles:async(_,files)=>{await new Promise(resolve=>{release=resolve;});return files.map(()=>({digest:'a'.repeat(64)}));}});
+  const saving=w.writeDesign();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(paths(),pair);
+  doc.window.title='later';release();assert.equal((await saving).ok,false);
+  assert.deepEqual(paths(),pair);doc.window.title=original;assert.deepEqual(paths(),[]);
+});
+test('preview queued behind run is cancelled by the stop button without a late native start',async()=>{
+  const {invoke,calls,flush,run,stop,element}=previewDesigner();
+  const hold=invoke('wb_run_status'),start=run(),cancel=stop();
+  assert.equal(calls.length,1);
+  await flush();
+  const ready=!element('dsBtnRunPreview').disabled;
+  calls[0].finish();await hold;await flush();
+  assert.deepEqual(calls.map(c=>c.method),['wb_run_status'],'cancelled preview reached transport after release');
+  await Promise.all([start,cancel]);
+  assert.equal(ready,true,'cancel must settle before run is released');
+  assert.match(element('dsPreviewPill').textContent,/取消/);
+  assert.equal(element('dsBtnStopPreview').style.display,'none');
+});
+for(const method of [previewStop,previewStatus]) test(`preview ${method} reaches transport while unrelated run is waiting`,async()=>{
+  const {invoke,calls,flush}=isolatedBridge();
+  const start=invoke(previewStart,previewRequest);
+  calls[0].finish({ok:true,started:true,ticket:previewRequest.ticket});await start;await flush();
+  const hold=invoke('wb_run_status'),request=invoke(method,method===previewStop?previewRequest:{});
+  await flush();
+  assert.deepEqual(calls.map(c=>c.method),[previewStart,'wb_run_status',method]);
+  calls[2].finish();await request;
+  calls[1].finish();await hold;
+});
+test('preview cancel matches both non-empty identifiers and never reaches back across a project switch',async()=>{
+  for(const [params,change] of [
+    [{...previewRequest,ticket:'old'}],[{...previewRequest,expectedRoot:'D:/Other'}],
+    [{...previewRequest,ticket:''}],[{...previewRequest,expectedRoot:''}],
+    [previewRequest,'wb_set_project'],[previewRequest,'dispatchAction']
+  ]) {
+    const {invoke,calls,flush}=isolatedBridge();
+    const startArgs=params.ticket && params.expectedRoot ? previewRequest : params;
+    const hold=invoke('wb_run_status'),start=invoke(previewStart,startArgs);
+    const barrier=change && invoke(change,'switch_project:2');
+    const stop=invoke(previewStop,params);
+    assert.equal(calls.length,1);
+    calls[0].finish();await hold;await flush();
+    assert.equal(calls[1].method,previewStart);calls[1].finish();await start;await flush();
+    if(change) {
+      assert.deepEqual(calls.map(c=>c.method),['wb_run_status',previewStart,change]);
+      calls[2].finish();await barrier;await flush();
+    }
+    assert.equal(calls.at(-1).method,previewStop);
+    calls.at(-1).finish({ok:false,error:'stale'});assert.equal((await stop).ok,false);
+  }
+});
+test('preview stop follows the full start reply even on loss, and a retry cannot overtake it',async()=>{
+  for(const lost of [false,true]) {
+    const {invoke,calls,flush}=isolatedBridge();
+    const start=invoke(previewStart,previewRequest);
+    const hold=invoke('wb_run_status'),stop=invoke(previewStop,previewRequest);
+    const retry=invoke(previewStart,{...previewRequest,ticket:'retry'});
+    let release;
+    calls[0].finish(new Promise((resolve,reject)=>{release=lost?reject:resolve}));
+    await flush();assert.equal(calls.length,1);
+    if(lost) {release(Error('lost body'));await assert.rejects(start,/lost body/);}
+    else {release({ok:true,started:true});await start;}
+    await flush();assert.deepEqual(calls.map(c=>c.method),[previewStart,'wb_run_status',previewStop]);
+    calls[1].finish();await hold;await flush();assert.equal(calls.length,3);
+    calls[2].finish();await stop;await flush();
+    assert.equal(calls[3].params.ticket,'retry');calls[3].finish();await retry;
+  }
+});
+test('preview queue removal wakes status, keeps four slots and leaves abort independent',async()=>{
+  const {invoke,calls,flush}=isolatedBridge();
+  const busy=['wb_run_status','wb_read_file','wb_lsp_hover','wb_search_text'].map(m=>invoke(m));
+  const start=invoke(previewStart,previewRequest),status=invoke(previewStatus),stop=invoke(previewStop,previewRequest);
+  assert.equal((await start).cancelled,true);assert.equal((await stop).cancelled,true);
+  assert.equal(calls.length,4);
+  const abort=invoke('dispatchAction','abort_task');await flush();
+  assert.equal(calls[4].params,'abort_task');calls[4].finish();await abort;
+  calls[1].finish();await flush();assert.equal(calls[5].method,previewStatus);
+  for(const call of calls)call.finish();
+  await Promise.all([...busy,status]);assert.equal(calls.length,6);
+});
+test('preview failed stop allows a second click and stale events cannot stop the retry',async()=>{
+  const {window,calls,run,stop,flush,element}=previewDesigner();
+  const start=run(),ticket=calls[0].params.ticket,root=previewRequest.expectedRoot;
+  const notify=(phase,id=ticket)=>window.__zan_event_dispatch('designer_preview_status',{ticket:id,root,phase});
+  const cancel=stop();await stop();notify('running');
+  assert.equal(calls.length,1);assert.equal(element('dsBtnStopPreview').disabled,true);
+  calls[0].finish({ok:true,started:true,ticket});await start;await flush();
+  assert.equal(calls[1].method,previewStop);calls[1].reject(Error('lost stop'));await cancel;await flush();
+  assert.match(element('dsPreviewPill').textContent,/重试/);
+  assert.equal(element('dsBtnStopPreview').disabled,false);
+  assert.equal(calls[2].method,previewStatus);
+  const second=stop();
+  calls[2].finish({phase:'idle'});await flush();
+  assert.equal(calls[3].method,previewStop);assert.equal(calls[3].params.ticket,ticket);
+  assert.equal(element('dsBtnStopPreview').disabled,true);
+  notify('cancelled');
+  const retry=run();
+  calls[3].finish({ok:false,error:'late reply'});await second;await flush();
+  assert.equal(calls[4].method,previewStart);assert.notEqual(calls[4].params.ticket,ticket);
+  notify('error');assert.equal(element('dsBtnRunPreview').disabled,true);
+  assert.doesNotMatch(element('dsPreviewPill').textContent,/重试/);
+  calls[4].finish({ok:false,error:'busy'});await retry;await flush();
+  assert.match(element('dsPreviewPill').textContent,/启动失败/);
+  assert.equal(element('dsBtnRunPreview').disabled,false);
+  assert.equal(calls[5].method,previewStatus);calls[5].finish({phase:'idle'});await flush();
+});
+test('preview confirmed status replaces a lost start or stop reply warning for that ticket',async()=>{
+  const {calls,run,stop,flush,element}=previewDesigner();
+  const start=run(),ticket=calls[0].params.ticket,root=previewRequest.expectedRoot;
+  calls[0].reject(Error('lost start'));await start;await flush();
+  assert.equal(calls[1].method,previewStatus);
+  calls[1].finish({root,ticket,phase:'running',message:'running'});await flush();
+  assert.equal(element('dsBtnRunPreview').disabled,true);
+  const running=element('dsPreviewPill').textContent;
+  const cancel=stop();
+  calls[2].reject(Error('lost stop'));await cancel;await flush();
+  assert.equal(calls[3].method,previewStatus);
+  calls[3].finish({root,ticket,phase:'cancelled',message:'cancelled'});await flush();
+  assert.deepEqual([running,element('dsPreviewPill').textContent],['running','cancelled']);
+  assert.equal(element('dsBtnRunPreview').disabled,false);
+});
+test('preview lost start reply keeps stop guarded until the terminal event',async()=>{
+  const {calls,window,run,stop,flush,element}=previewDesigner();
+  const start=run(),cancel=stop(),ticket=calls[0].params.ticket;
+  calls[0].reject(Error('lost start'));await start;await flush();
+  assert.equal(calls[1].method,previewStop);
+  assert.equal(element('dsBtnRunPreview').disabled,true,'cannot retry before stop acknowledgement');
+  calls[1].finish();await cancel;await flush();
+  assert.equal(element('dsBtnRunPreview').disabled,true);
+  window.__zan_event_dispatch('designer_preview_status',{ticket,root:previewRequest.expectedRoot,phase:'cancelled'});
+  assert.equal(element('dsBtnRunPreview').disabled,false);
+});
+test('preview recovery holds a lost start across the first failed status and refuses immediate retries',async()=>{
+  const {calls,run,flush,element,poll,timers}=previewDesigner();
+  const start=run(),ticket=calls[0].params.ticket,root=previewRequest.expectedRoot;
+  calls[0].finish(Promise.reject(Error('body lost')));await start;await flush();
+  assert.equal(calls[1].method,previewStatus);
+  calls[1].reject(Error('status offline'));await flush();
+  run();await flush();
+  assert.deepEqual(calls.map(c=>c.method),[previewStart,previewStatus],'second start while original ticket is unknown');
+  assert.equal(element('dsBtnRunPreview').disabled,true);
+  assert.equal(element('dsBtnStopPreview').disabled,false);
+  assert.match(element('dsPreviewPill').textContent,/未确认/);
+  poll();assert.equal(calls[2].method,previewStatus);
+  calls[2].finish({root,ticket,phase:'running',message:'active'});await flush();
+  assert.equal(element('dsPreviewPill').textContent,'active');
+  poll();calls[3].finish({root,ticket,phase:'exited'});await flush();
+  assert.equal(element('dsBtnRunPreview').disabled,false);assert.equal(timers.size,0);
+});
+test('preview recovery ignores old polls after a switch and permits retry on explicit rejection',async()=>{
+  const {window,calls,run,flush,poll,element,timers}=previewDesigner();
+  const start=run(),ticket=calls[0].params.ticket,root=previewRequest.expectedRoot;
+  calls[0].reject(Error('lost'));await start;await flush();
+  calls[1].finish({ok:false,error:'offline'});await flush();poll();
+  window.ZanEditor.workspaceRoot=()=>root+'/other';
+  window.ZanDesigner.onWorkspaceChanged();
+  const next=run();
+  calls[2].finish({root,ticket,phase:'running',message:'stale'});await flush();
+  assert.equal(calls[3].method,previewStatus);calls[3].finish({phase:'idle'});await flush();
+  assert.equal(calls[4].params.expectedRoot,root+'/other');
+  assert.equal(element('dsBtnRunPreview').disabled,true);
+  calls[4].finish({ok:false,error:'rejected'});await next;await flush();
+  assert.equal(element('dsBtnRunPreview').disabled,false);
+  const retry=run();
+  calls[5].reject(Error('status unavailable'));await flush();
+  assert.equal(calls[6].method,previewStart);assert.notEqual(calls[6].params.ticket,calls[4].params.ticket);
+  calls[6].finish({ok:true});await retry;await flush();
+  calls[7].finish({phase:'idle'});await flush();assert.equal(timers.size,0);
+});
+test('preview recovery keeps stop usable when the next poll still reports the same worker running',async()=>{
+  const {calls,run,stop,flush,element,poll,timers}=previewDesigner();
+  const start=run(),ticket=calls[0].params.ticket,root=previewRequest.expectedRoot;
+  calls[0].reject(Error('lost'));await start;await flush();
+  calls[1].reject(Error('offline'));await flush();
+  const cancel=stop();assert.equal(calls[2]?.method,previewStop);
+  assert.equal(calls[2].params.ticket,ticket);calls[2].finish();await cancel;await flush();
+  poll();calls[3].finish({root,ticket,phase:'running'});await flush();
+  assert.equal(element('dsBtnRunPreview').disabled,true);
+  assert.equal(element('dsBtnStopPreview').disabled,false);
+  const again=stop();assert.equal(calls[4].params.ticket,ticket);calls[4].finish();await again;await flush();
+  poll();calls[5].finish({phase:'idle'});await flush();
+  assert.equal(element('dsBtnRunPreview').disabled,false);assert.equal(timers.size,0);
+});
 test('window, picker, abort and confirmation stay accessible with four occupied RPC groups',async()=>{
   const {window,invoke,native,calls,flush}=isolatedBridge();
   const work=['wb_search_text','wb_write_file','wb_lsp_hover','getDashboardState','wb_dap_status'].map(m=>invoke(m));
@@ -4580,6 +5910,217 @@ test('RPC transport failure releases the next write once, and project change wai
   assert.equal(calls.length,4);assert.equal(calls[3].params,'switch_project:2');calls[3].finish();await change;await flush();
   assert.equal(calls[4].method,'wb_read_file');calls[4].finish();await read;
   assert.equal(calls.length,5);assert.equal(native.length,0);
+});
+test('bridge versioned symbols body cannot stall change, save or close on either target',async()=>{
+  for (const targetSeq of [0,7]) {
+    const {invoke,calls,flush}=isolatedBridge();
+    const target={expectedRoot:'D:/Shop',path:targetSeq?'Notes.zan':'src/Main.zan',lspSession:3,targetSeq};
+    const symbols=invoke('wb_lsp_symbols',{...target,documentVersion:11});
+    let release;
+    calls[0].finish(new Promise(resolve=>{release=resolve}));
+    await flush();
+    const change=invoke('wb_lsp_change',{...target,openVersion:9,baseVersion:11,content:'class Edited {}'});
+    const save=invoke('wb_lsp_save',{...target,openVersion:9,baseVersion:12,content:'class Edited {}'});
+    const close=invoke('wb_lsp_close',{...target,openVersion:9,documentVersion:12});
+    const sent=()=>calls.map(c=>c.method);
+    await flush();
+    assert.deepEqual(sent(),['wb_lsp_symbols','wb_lsp_change']);
+    calls[1].finish({ok:true,version:12});await flush();
+    assert.deepEqual(sent(),['wb_lsp_symbols','wb_lsp_change','wb_lsp_save']);
+    assert.equal(calls[2].params.content,'class Edited {}');
+    calls[2].finish();await flush();
+    assert.deepEqual(sent(),['wb_lsp_symbols','wb_lsp_change','wb_lsp_save','wb_lsp_close']);
+    assert.deepEqual(calls[3].params,{...target,openVersion:9,documentVersion:12});
+    calls[3].finish();await Promise.all([change,save,close]);
+    const stale={ok:false,staleDocument:true};
+    release(stale);assert.deepEqual(await symbols,stale);await flush();
+    assert.equal(calls.length,4);
+  }
+});
+test('bridge versioned reads alone may overlap a later write, never an earlier document operation',async()=>{
+  const ticket={path:'src/Main.zan',documentVersion:4};
+  for (const name of ['symbols','complete','hover','signature','definition','references','semantic_tokens',
+    'inlay_hints','highlight','folding']) {
+    const {invoke,calls,flush}=isolatedBridge();
+    const open=invoke('wb_lsp_open',{path:ticket.path,content:'class Main {}'});
+    const query=invoke('wb_lsp_'+name,ticket);
+    const save=invoke('wb_lsp_save_batch',{op:'save',files:[]});
+    const write=invoke('wb_write_file',{path:'other.txt',content:'one'});
+    assert.deepEqual(calls.map(c=>c.method),['wb_lsp_open']);
+    calls[0].finish({ok:true,version:4});await flush();
+    assert.deepEqual(calls.map(c=>c.method),['wb_lsp_open','wb_lsp_'+name,'wb_lsp_save_batch']);
+    assert.deepEqual(calls[1].params,ticket);
+    calls[2].finish();await flush();
+    assert.equal(calls[3].method,'wb_write_file');
+    calls[3].finish();calls[1].finish();await Promise.all([open,query,save,write]);
+  }
+});
+test('bridge versioned read guard preserves legacy, full text and non-query LSP ordering',async()=>{
+  const valid={path:'Main.zan',documentVersion:1};
+  const cases=[{},JSON.stringify(valid),{content:'class Main {}'},...['',null,undefined].map(content=>({...valid,content})),
+    ...[0,-1,1.5,2147483648,Infinity,true,'1'].map(documentVersion=>({...valid,documentVersion})),
+    Object.create(valid),{...valid,toJSON:()=>({content:'class Legacy {}'})}];
+  const ordered=['open','change','save','save_batch','close','start','status','diagnostics','format',
+    'prepare_rename','rename','code_actions','unknown'];
+  for (const [method,args] of [...cases.map(p=>['wb_lsp_symbols',p]),...ordered.map(m=>['wb_lsp_'+m,valid])]) {
+    const {invoke,calls,flush}=isolatedBridge();
+    const first=invoke(method,args),second=invoke('wb_lsp_close',valid);
+    await flush();assert.deepEqual(calls.map(c=>c.method),[method]);
+    calls[0].finish();await flush();assert.equal(calls[1].method,'wb_lsp_close');
+    calls[1].finish();await Promise.all([first,second]);
+  }
+});
+test('bridge versioned symbol bursts share only identical unsent reads and never cross a project switch',async()=>{
+  const {invoke,calls,flush}=isolatedBridge();
+  const ticket={path:'Main.zan',expectedRoot:'D:/Shop',documentVersion:4,lspSession:8,targetSeq:5};
+  const symbols=p=>invoke('wb_lsp_symbols',p);
+  const first=symbols(ticket),again=Array.from({length:40},()=>symbols({...ticket}));
+  const other={...ticket,targetSeq:6};
+  const next=symbols(other);
+  other.content='do not send';other.documentVersion=0;
+  const change=invoke('wb_set_project',{root:'D:/Shop'}),after=symbols(ticket);
+  await flush();assert.equal(calls.length,1);
+  calls[0].finish({ok:false,staleTarget:true});await flush();
+  assert.equal((await first).staleTarget,true);
+  assert.deepEqual(calls[1].params,ticket);calls[1].finish({ok:true,symbols:['Main']});await flush();
+  assert.deepEqual(calls[2].params,{...ticket,targetSeq:6});
+  for (const reply of await Promise.all(again)) assert.deepEqual(reply.symbols,['Main']);
+  assert.equal(calls.length,3);
+  calls[2].finish();await flush();assert.equal(calls[3].method,'wb_set_project');assert.equal(calls.length,4);
+  calls[3].finish();await flush();assert.equal(calls[4].method,'wb_lsp_symbols');
+  calls[4].finish();await Promise.all([next,change,after]);assert.equal(calls.length,5);
+});
+test('bridge versioned symbol sharing stops at dispatched writes even after they leave the queue',async()=>{
+  const {invoke,calls,flush}=isolatedBridge();
+  const ticket={path:'src/Main.zan',documentVersion:4,lspSession:8,targetSeq:0};
+  const symbols=()=>invoke('wb_lsp_symbols',ticket);
+  const held=symbols(),before=symbols();
+  const edit=invoke('wb_lsp_change',{path:'src/Other.zan',content:'class Other {}',baseVersion:2});
+  assert.equal(calls[1].method,'wb_lsp_change');
+  calls[1].finish();await edit;await flush();
+  const after=symbols(),diags=invoke('wb_lsp_diagnostics',ticket),duplicate=symbols();
+  assert.equal(calls[2].method,'wb_lsp_diagnostics');
+  calls[2].finish();await diags;
+  calls[0].finish();await held;await flush();
+  assert.equal(calls[3].method,'wb_lsp_symbols');
+  calls[3].finish({ok:true,symbols:['first']});await flush();
+  assert.equal(calls.length,5);
+  calls[4].finish({ok:true,symbols:['second']});await flush();
+  assert.deepEqual((await before).symbols,['first']);
+  assert.deepEqual((await after).symbols,['second']);
+  assert.deepEqual((await duplicate).symbols,['second']);
+  assert.equal(calls.length,5);
+});
+test('bridge versioned read backlog is bounded per window and releases on body failure without replay',async()=>{
+  const a=isolatedBridge(),b=isolatedBridge();
+  const hover=(w,line)=>w.invoke('wb_lsp_hover',{path:'Main.zan',documentVersion:2,line});
+  const first=hover(a,0),queue=Array.from({length:16},(_,i)=>hover(a,i+1));
+  const overflow=hover(a,17),second=hover(b,17),close=a.invoke('wb_lsp_close',{path:'Main.zan'});
+  await a.flush();
+  assert.deepEqual(a.calls.map(c=>c.method),['wb_lsp_hover','wb_lsp_close']);
+  assert.equal(b.calls.length,1);
+  const busy=await overflow;
+  assert.equal(busy.ok,false);assert.equal(busy.retry,true);
+  b.calls[0].finish();a.calls[1].finish();await Promise.all([second,close]);
+  a.calls[0].finish(Promise.reject(Error('bad body')));await assert.rejects(first,/bad body/);
+  for (let i=0;i<queue.length;i++) {
+    await a.flush();
+    assert.equal(a.calls.length,i+3);
+    assert.equal(a.calls.at(-1).params.line,i+1);
+    a.calls.at(-1).finish();
+  }
+  await Promise.all(queue);await a.flush();assert.equal(a.calls.length,18);
+});
+test('bridge writes wait for the prior response body in either order without replaying agentActive',async()=>{
+  for(const reverse of [false,true]) {
+    const {invoke,calls,flush,native}=isolatedBridge();
+    const jobs=[['wb_write_file',{path:'phase.txt',content:'closing'}],['wb_lsp_save',{path:'src/App.zan',content:'edit'}]];
+    if(reverse)jobs.reverse();
+    const [first,second]=jobs.map(args=>invoke(...args));
+    await flush();
+    assert.deepEqual(calls.map(c=>c.method),[jobs[0][0]],'second writer reached the host before the first replied');
+    let release;
+    calls[0].finish(new Promise(resolve=>{release=resolve}));
+    await flush();assert.equal(calls.length,1,'headers alone do not finish a save');
+    release({ok:true});assert.equal((await first).ok,true);await flush();
+    assert.deepEqual(calls.map(c=>c.method),jobs.map(([method])=>method));
+    const conflict={ok:false,agentActive:true};
+    calls[1].finish(conflict);assert.deepEqual(await second,conflict);await flush();
+    assert.equal(calls.length,2);assert.equal(native.length,0);
+  }
+});
+test('bridge writes preserve file tree, batch recovery and project configuration ordering',async()=>{
+  const {invoke,calls,flush}=isolatedBridge();
+  const sequence=[
+    ['wb_create_item',{path:'src/New.zan'}],['wb_lsp_save_batch',{op:'save'}],
+    ['wb_copy_file',{}],['wb_lsp_save_batch',{op:'restore'}],
+    ['wb_rename_file',{}],['wb_lsp_save_batch',{op:'keep'}],
+    ['wb_delete_file',{}],['wb_publish_config_save',{}],
+    ['wb_directory_action',{action:'move'}],['wb_lsp_save',{content:''}],
+    ['wb_directory_action',{action:'copy'}],['wb_lsp_save_batch',{op:'inspect'}],
+    ['wb_directory_action',{action:'deleteEmpty'}],['wb_lsp_save',{content:'done'}]
+  ];
+  const all=sequence.map(args=>invoke(...args));
+  for(const [i,[method,params]] of sequence.entries()) {
+    assert.equal(calls.length,i+1,method);
+    assert.equal(calls[i].method,method);assert.deepEqual(calls[i].params,params);
+    calls[i].finish();await flush();
+  }
+  await Promise.all(all);assert.equal(calls.length,sequence.length);
+});
+test('bridge writes queued behind reads cannot be overtaken by another writer or a later same-lane read',async()=>{
+  for(const reverse of [false,true]) {
+    const {invoke,calls,flush}=isolatedBridge();
+    const files=['wb_read_file','wb_write_file','wb_stat_file'], lsp=['wb_lsp_hover','wb_lsp_save','wb_lsp_change'];
+    const [a,b]=reverse?[lsp,files]:[files,lsp];
+    const order=[a[0],b[0],a[1],b[1],b[2],a[2]];
+    const work=order.map(method=>invoke(method,{content:'x'}));
+    const sent=()=>calls.map(c=>c.method);
+    assert.deepEqual(sent(),order.slice(0,2),'ordinary reads must overlap');
+    calls[1].finish();await flush();
+    assert.deepEqual(sent(),order.slice(0,2),'earlier queued writer owns the next turn');
+    calls[0].finish();await flush();assert.deepEqual(sent(),order.slice(0,3));
+    calls[2].finish();await flush();assert.deepEqual(sent(),[...order.slice(0,4),a[2]]);
+    calls[3].finish();await flush();assert.deepEqual(sent(),[...order.slice(0,4),a[2],b[2]]);
+    calls[4].finish();calls[5].finish();await Promise.all(work);
+  }
+});
+test('bridge writes release on transport and JSON errors while cancellation, search and project barriers remain live',async()=>{
+  const {invoke,calls,flush}=isolatedBridge();
+  const first=invoke('wb_lsp_save',{content:'first'}),second=invoke('wb_write_file',{content:'second'});
+  const batch=invoke('wb_lsp_save_batch',{op:'save'}),search=query=>invoke('wb_search_text',{query,interactive:true});
+  const active=search('active'),old=search('old'),latest=search('latest');
+  const poll=invoke('getDashboardState'),debug=invoke('wb_dap_status'),extra=invoke('wb_solution_sources');
+  const change=invoke('wb_set_project'),next=invoke('wb_write_file',{content:'new project'}),after=search('after');
+  assert.equal((await old).superseded,true);
+  assert.deepEqual(calls.map(c=>c.method),['wb_lsp_save','wb_search_text','getDashboardState','wb_dap_status']);
+  const abort=invoke('dispatchAction','abort_task');await flush();
+  assert.equal(calls.length,5);assert.equal(calls[4].params,'abort_task');calls[4].finish();await abort;
+  calls[0].reject(Error('lost response'));await assert.rejects(first,/lost response/);await flush();
+  assert.equal(calls.length,6);assert.equal(calls[5].params.content,'second');
+  calls[5].finish(Promise.reject(Error('bad JSON')));await assert.rejects(second,/bad JSON/);await flush();
+  assert.equal(calls.length,7);assert.equal(calls[6].method,'wb_lsp_save_batch');
+  calls[1].finish();calls[2].finish();calls[3].finish();await flush();
+  assert.equal(calls.length,9);assert.equal(calls[7].params.query,'latest');assert.equal(calls[8].method,'wb_solution_sources');
+  calls[7].finish();calls[8].finish();await flush();assert.equal(calls.length,9);
+  calls[6].finish();await flush();assert.equal(calls.length,10);assert.equal(calls[9].method,'wb_set_project');
+  calls[9].finish();await flush();assert.equal(calls.length,12);
+  assert.equal(calls[10].params.content,'new project');assert.equal(calls[11].params.query,'after');
+  calls[10].finish();calls[11].finish();await Promise.all([batch,active,latest,poll,debug,extra,change,next,after]);
+  await flush();assert.equal(calls.length,12);
+});
+test('bridge writes stay window-local and a failed request encoding releases both lanes',async()=>{
+  const a=isolatedBridge(),b=isolatedBridge();
+  const save=a.invoke('wb_lsp_save',{content:'pending'}),other=b.invoke('wb_write_file',{content:'separate'});
+  assert.equal(a.calls.length,1);assert.equal(b.calls.length,1);
+  b.calls[0].finish({ok:false,agentActive:true});assert.equal((await other).agentActive,true);
+  const broken=a.invoke('wb_write_file',{toJSON(){throw Error('cannot encode')}});
+  const next=a.invoke('wb_lsp_save_batch',{op:'save'}),read=a.invoke('wb_read_file');
+  assert.equal(a.calls.length,1);
+  a.calls[0].finish();await assert.rejects(broken,/cannot encode/);await a.flush();
+  assert.deepEqual(a.calls.map(c=>c.method),['wb_lsp_save','wb_lsp_save_batch','wb_read_file']);
+  a.calls[1].finish();a.calls[2].finish();await Promise.all([save,next,read]);
+  assert.equal(b.calls.length,1);
 });
 test('solution scan cannot queue a run stop and a ticketed recheck stop bypasses a busy dashboard',async()=>{
   const {invoke,calls,flush}=isolatedBridge();

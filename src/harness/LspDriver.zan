@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Platform;
 using System.Text;
 using System.Collections.Generic;
 using Zan.Json;
@@ -488,30 +489,35 @@ public class LspDriver {
     public static string DumpAstWithVfs(string workspaceRoot, string filePath, MemVfs vfs) {
         string zanc = ResolveZancPath();
         string root = (workspaceRoot != null && workspaceRoot.Length > 0) ? workspaceRoot : ".";
-        string metaDir = root + "/build";
-        try { if (!Directory.Exists(metaDir)) Directory.CreateDirectory(metaDir); } catch (Exception ex) {}
-        string metaOut = metaDir + "/ast_meta.json";
-        try { if (File.Exists(metaOut)) File.Delete(metaOut); } catch (Exception ex) {}
+        string dir = SafeExec.CreateToolDirectory();
+        try {
+            string metaOut = Path.Combine(dir, "ast_meta.json");
+            string cmd = SafeExec.EscapeArgument(zanc) + " " + SafeExec.EscapeArgument(filePath) +
+                         " --auto-stdlib" + ZanSdkLocator.PkgDirArg() +
+                         " --gen-meta " + SafeExec.EscapeArgument(metaOut);
+            ExecResult res = vfs != null
+                ? SafeExec.RunGateProbeWithVfs(cmd, root, vfs)
+                : SafeExec.RunGateProbe(cmd, root);
 
-        string cmd = SafeExec.EscapeArgument(zanc) + " " + SafeExec.EscapeArgument(filePath) +
-                     " --auto-stdlib" + ZanSdkLocator.PkgDirArg() +
-                     " --gen-meta " + SafeExec.EscapeArgument(metaOut);
-        ExecResult res = vfs != null
-            ? SafeExec.RunGateProbeWithVfs(cmd, root, vfs)
-            : SafeExec.RunGateProbe(cmd, root);
-
-        string metaContent = "";
-        if (File.Exists(metaOut)) {
-            try { metaContent = File.ReadAllText(metaOut); } catch (Exception ex) {}
-            try { File.Delete(metaOut); } catch (Exception ex) {}
+            string metaContent = "";
+            if (!Pal.FileSystem.IsReparsePoint(dir) && File.Exists(metaOut) && !Pal.FileSystem.IsReparsePoint(metaOut)) {
+                try { metaContent = File.ReadAllText(metaOut); }
+                catch (Exception ex) { metaContent = ""; }
+            }
+            bool exported = metaContent != null && metaContent.Length > 0;
+            if (res.IsSuccess() && !exported) {
+                return "{\"ok\":false,\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ast\":\"\",\"error\":\"无法读取本次导出的语法树\"}";
+            }
+            if (!exported) {
+                metaContent = res.stdout != null ? res.stdout : "";
+            }
+            if (metaContent.Length > 12000) {
+                metaContent = metaContent.Substring(0, 12000) + "...(truncated)";
+            }
+            return "{\"ok\":" + (res.IsSuccess() ? "true" : "false") + ",\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ast\":\"" + LspSymbolInfo.EscapeJson(metaContent) + "\"}";
+        } finally {
+            SafeExec.ReleaseToolDirectory(dir);
         }
-        if (metaContent == null || metaContent.Length == 0) {
-            metaContent = res.stdout != null ? res.stdout : "";
-        }
-        if (metaContent.Length > 12000) {
-            metaContent = metaContent.Substring(0, 12000) + "...(truncated)";
-        }
-        return "{\"ok\":" + (res.exitCode == 0 ? "true" : "false") + ",\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ast\":\"" + LspSymbolInfo.EscapeJson(metaContent) + "\"}";
     }
 
     // 3. 导出 LLVM IR (zanc --emit-ir，自动携带 --pkg-dir)

@@ -9,6 +9,13 @@ using Zan.Security.Cryptography;
 // never to the project. Disk restoration always compares raw bytes (including BOM).
 public class EditorSaveBatch {
     internal static object Gate = new object();
+    internal const int Idle = 0;
+    internal const int Occupied = 1;
+    internal const int Recorded = 2;
+    internal const int Unknown = 3;
+    // A staged probe keeps the whole set of owners between calls. The token
+    // indexes the scope under Gate, with no owner back-reference.
+    static Dictionary<string, EditorSaveBatch> probes = new Dictionary<string, EditorSaveBatch>();
 
     static string Root(string root) {
         if (root == null || root == "") throw new IOException("无法确定工程目录");
@@ -23,9 +30,13 @@ public class EditorSaveBatch {
         #endif
     }
 
+    // A file has the same key when opened through a parent or child project.
+    internal static string FileKey(string full) { return Key(Root(full)); }
+
     internal static bool AgentActive(string root) {
         if (root == null || root == "") return false;
-        return EditorSaveOwner.Active(Key(Root(root)));
+        try { return EditorSaveOwner.Active(Key(Root(root))); }
+        catch (Exception ex) { return true; }
     }
 
     static string Digest(string value) {
@@ -38,30 +49,317 @@ public class EditorSaveBatch {
         return Root(Path.GetDirectoryName(settings)) + "/saves";
     }
 
-    static string Journal(string root) {
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "GetFileAttributesW")]
+    private static extern int WinAttributes(nint path);
+    [DllImport("kernel32", EntryPoint = "GetLastError")]
+    private static extern int WinLastError();
+    [DllImport("kernel32", EntryPoint = "CreateFileW")]
+    private static extern nint WinCreate(nint path, int access, int share, nint security, int disposition, int flags, nint template);
+    [DllImport("kernel32", EntryPoint = "WriteFile")]
+    private static extern int WinWrite(nint handle, byte[] data, int count, byte[] written, nint overlapped);
+    [DllImport("kernel32", EntryPoint = "SetFileInformationByHandle")]
+    private static extern int WinSetInfo(nint handle, int kind, byte[] info, int size);
+    [DllImport("kernel32", EntryPoint = "GetFileInformationByHandleEx")]
+    private static extern int WinGetInfo(nint handle, int kind, byte[] info, int size);
+    [DllImport("user32", EntryPoint = "IsGUIThread")]
+    private static extern int WinGuiThread(int convert);
+    [DllImport("kernel32", EntryPoint = "SetFilePointerEx")]
+    private static extern int WinSeek(nint handle, long offset, nint position, int origin);
+    [DllImport("kernel32", EntryPoint = "ReadFile")]
+    private static extern int WinRead(nint handle, byte[] data, int count, byte[] read, nint overlapped);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int WinClose(nint handle);
+
+    // MAX_PATH includes the terminator. Zan string lengths count UTF-8 bytes.
+    static bool TooLong(string file, int limit = 259) {
+        if (file.Length <= limit) return false;
+        int units = Wide.ToWide(Wide.Utf8(), 8, (nint)file, file.Length, 0, 0);
+        if (units <= 0) throw new IOException("无法核对文件路径长度");
+        return units > limit;
+    }
+
+    // File.Exists also returns false for access errors. Only FILE_NOT_FOUND
+    // and PATH_NOT_FOUND can indicate absence.
+    internal static bool CheckWindowsPath(string file, bool directory, string label) {
+        nint path = Wide.Of(file);
+        if (path == 0) throw new IOException("无法核对" + label + "路径");
+        try {
+            int attrs = WinAttributes(path);
+            int error = WinLastError();
+            if (attrs == -1 || attrs == 4294967295) {
+                if (error == 2 || error == 3) return false;
+                throw new IOException("无法核对" + label);
+            }
+            if ((attrs & 0x400) != 0 || ((attrs & 16) != 0) != directory) throw new IOException(label + "路径无效");
+            return true;
+        } finally { Wide.Free(path); }
+    }
+    #else
+    [DllImport("crt", EntryPoint = "access")]
+    private static extern int PosixAccess(string path, int mode);
+    #endif
+
+    // Called after OpenFile. A missing workspace or a file in place of a
+    // parent directory must not close a background editor tab.
+    internal bool ProjectFileExists(string file) {
+        #if WINDOWS
+        if (TooLong(file)) throw new IOException("工程文件路径过长，无法核对文件是否存在");
+        if (CheckWindowsPath(file, false, "工程文件")) return true;
+        string dir = Path.GetDirectoryName(Root(file));
+        while (dir.Length > this.workspace.Length) {
+            if (CheckWindowsPath(dir, true, "工程目录")) return false;
+            dir = Path.GetDirectoryName(dir);
+        }
+        if (!CheckWindowsPath(this.workspace, true, "工程目录")) throw new IOException("无法核对工程目录");
+        #else
+        if (File.Exists(file)) return true;
+        if (PosixAccess(file, 0) == 0 || Pal.Library.GetLastSystemError() != 2 || !Directory.ExistsOnDisk(this.workspace))
+            throw new IOException("无法核对工程文件");
+        #endif
+        return false;
+    }
+
+    internal EditorFileSnapshot ReadProjectFile(string file) {
+        if (!this.ProjectFileExists(file)) return new EditorFileSnapshot();
+        return EditorFileSnapshot.FromBytes(EditorFileSnapshot.ReadBytes(file));
+    }
+
+    static bool CheckJournalPath(string file, bool directory = false) {
+        #if WINDOWS
+        return CheckWindowsPath(file, directory, "保存记录");
+        #else
+        if (Pal.FileSystem.IsReparsePoint(file) || (directory ? File.Exists(file) : Directory.ExistsOnDisk(file)))
+            throw new IOException("保存记录路径无效");
+        return directory ? Directory.ExistsOnDisk(file) : File.Exists(file);
+        #endif
+    }
+
+    static string JournalDirectory() {
         string parent = SaveDirectory();
+        #if WINDOWS
+        // Both key spellings have the same length. Beyond MAX_PATH even an
+        // existing journal can report ERROR_PATH_NOT_FOUND.
+        if (TooLong(parent, 259 - 1 - 64 - 8)) throw new IOException("保存记录路径过长，请缩短用户配置目录");
+        #endif
+        return parent;
+    }
+
+    static string FindJournal(string root, out bool exists) {
+        exists = false;
+        string parent = JournalDirectory();
         // The host can put its isolated profile below the working directory.
         // The only authority is the configured profile, never project metadata.
         string prefix = root.EndsWith("/") ? root : root + "/";
         string dir = Path.GetDirectoryName(parent);
-        if (Pal.FileSystem.IsReparsePoint(parent) || Pal.FileSystem.IsReparsePoint(dir)) throw new IOException("保存记录目录无效");
+        CheckJournalPath(parent, true);
+        CheckJournalPath(dir, true);
         while (Key(dir).StartsWith(Key(prefix))) {
             dir = Path.GetDirectoryName(dir);
-            if (Pal.FileSystem.IsReparsePoint(dir)) throw new IOException("保存记录目录无效");
+            CheckJournalPath(dir, true);
         }
-        string file = parent + "/" + Digest(Key(root)) + ".pending";
+        string key = Key(root);
+        string file = parent + "/" + Digest(key) + ".pending";
+        exists = CheckJournalPath(file);
         // Older editor records used the exact spelling of the project path.
-        if (Key(root) != root && !File.Exists(file)) {
+        if (key != root && !exists) {
             string old = parent + "/" + Digest(root) + ".pending";
-            if (File.Exists(old)) file = old;
+            exists = CheckJournalPath(old);
+            if (exists) file = old;
         }
-        if (Pal.FileSystem.IsReparsePoint(file) || Directory.ExistsOnDisk(file)) throw new IOException("保存记录路径无效");
         return file;
     }
 
+    // Foreground admission observes even a complete save between the owner
+    // and journal checks. Never take Gate from previewLock or a scheduler lock.
+    internal static int Status(string root, bool allowJournal = false, bool observe = true) {
+        if (root == null || root == "") return Idle;
+        EditorSaveOwner watch = null;
+        try {
+            string dir = Root(root);
+            string key = Key(dir);
+            if (observe && !allowJournal) watch = EditorSaveOwner.Watch(key);
+            int state = EditorSaveOwner.Status(key);
+            if (state != Idle) return state;
+            bool exists = false;
+            if (!allowJournal) FindJournal(dir, out exists);
+            // Only the current root can review its own journal. A dead parent
+            // writer no longer has an event on the affected child directories.
+            if (!exists) exists = ParentPending(dir);
+            if (watch != null && !watch.Unchanged()) {
+                return EditorSaveOwner.Status(key) == Occupied ? Occupied : Unknown;
+            }
+            return exists ? Recorded : Idle;
+        } catch (Exception ex) { return Unknown; }
+        finally { if (watch != null) watch.Release(); }
+    }
+
     internal static bool Pending(string root) {
-        if (root == null || root == "") return false;
-        try { return AgentActive(root) || File.Exists(Journal(Root(root))); } catch (Exception ex) { return true; }
+        // No reader event. Only matching ancestor journal names need parsing.
+        return Status(root, false, false) != Idle;
+    }
+
+    internal static string LaunchBlock(string root) {
+        int state = Status(root);
+        if (state == Idle) return "";
+        if (state == Occupied) return WorkbenchRouter.AgentActiveReply();
+        if (state == Recorded) return PendingReply();
+        return WorkbenchRouter.SourceRetry();
+    }
+
+    internal static void RequireRecheck(string root) {
+        int state = Status(root);
+        if (state == Idle) return;
+        if (state == Occupied) throw new IOException("工程文件暂时被占用，请稍后重新复测");
+        if (state == Recorded) throw new IOException("工程有未完成的保存，请先按 Ctrl+Q 处理未完成的保存");
+        throw new IOException("暂时无法核对工程文件，请稍后重新复测");
+    }
+
+    // One scope per operation. All writer registration and release is under
+    // Gate. Acquisition never waits, including when a second root is busy.
+    string workspace;
+    bool writing;
+    bool canRejectSave;
+    List<EditorSaveOwner> held = new List<EditorSaveOwner>();
+    HashSet<string> covered = new HashSet<string>();
+
+    internal void Close() {
+        for (int i = this.held.Count - 1; i >= 0; i--) this.held[i].Release();
+        this.held.Clear();
+    }
+
+    internal bool Unchanged() {
+        foreach (EditorSaveOwner owner in this.held) {
+            if (!owner.Unchanged()) return false;
+        }
+        return true;
+    }
+
+    string Enter(string dir, bool allowJournal) {
+        string key = Key(dir);
+        if (this.covered.Contains(key)) return "";
+        try {
+            EditorSaveOwner owner = this.writing ? EditorSaveOwner.TryAcquire(key) : EditorSaveOwner.Watch(key);
+            if (owner == null) return WorkbenchRouter.AgentActiveReply();
+            this.held.Add(owner);
+            // The writer already owns this key. Only readers check for a peer.
+            if (!this.writing) {
+                int state = EditorSaveOwner.Status(key);
+                if (state == Occupied) return WorkbenchRouter.AgentActiveReply();
+                if (state != Idle) return WorkbenchRouter.SourceRetry();
+            }
+            bool exists = false;
+            if (!allowJournal) FindJournal(dir, out exists);
+            if (!owner.Unchanged()) return WorkbenchRouter.SourceRetry();
+            if (exists) return WorkbenchRouter.PendingSaveReply();
+            this.covered.Add(key);
+            return "";
+        } catch (Exception ex) { return WorkbenchRouter.SourceRetry(); }
+    }
+
+    // A parent transaction owns the descendant directories while live. After
+    // a crash only its journal remains. Examine just ancestor journal names,
+    // never enumerate workspaces or take ownership of unrelated siblings.
+    static bool ParentPending(string root) {
+        string dir = root;
+        string prefix = Key(root + "/");
+        while (dir.Length > 1 && !dir.EndsWith("/")) {
+            dir = Path.GetDirectoryName(dir);
+            if (dir == "") dir = "/";
+            if (dir.Length == 2 && dir[1] == ':') dir += "/";
+            bool exists = false;
+            string file = FindJournal(dir, out exists);
+            if (!exists) continue;
+            string raw = "";
+            JsonValue plan;
+            try { plan = ReadPlan(dir, file, ref raw); }
+            catch (Exception ex) { return true; } // A known but unreadable record still blocks descendants.
+            JsonValue items = plan.Get("items");
+            for (int i = 0; i < items.Count(); i++) {
+                string path = items.At(i).Str("path", "");
+                if (path == "" || path.Contains("..") || path.Contains("\\") || path.StartsWith("/")) return true;
+                string parent = dir.EndsWith("/") ? dir : dir + "/";
+                if (Key(parent + path + "/").StartsWith(prefix)) return true;
+            }
+        }
+        return false;
+    }
+
+    internal string Begin(string root, bool write, bool allowJournal = false) {
+        this.workspace = Root(root);
+        this.writing = write;
+        string blocked = this.Enter(this.workspace, allowJournal);
+        if (blocked != "") return blocked;
+        try {
+            if (ParentPending(this.workspace)) return WorkbenchRouter.PendingSaveReply();
+        } catch (Exception ex) { return WorkbenchRouter.SourceRetry(); }
+        return "";
+    }
+
+    // Every directory can itself be opened as a workspace. A missing manifest
+    // (even a staged deletion) must not change the keys that protect this path.
+    internal string Cover(string full, bool folder = false) {
+        string path = Root(full);
+        string dir = this.workspace;
+        if (folder && Key(path) == Key(dir)) return "";
+        string prefix = dir.EndsWith("/") ? dir : dir + "/";
+        if (!Key(path).StartsWith(Key(prefix))) throw new IOException("路径超出工作区");
+        List<string> parts = path.Substring(prefix.Length).Split('/');
+        for (int i = 0; i < parts.Count; i++) {
+            string part = parts[i];
+            if (part == "" || part.Contains(":") || part.EndsWith(".") || part.EndsWith(" ")) throw new IOException("文件名无效");
+            dir = (dir.EndsWith("/") ? dir : dir + "/") + part;
+            if (Pal.FileSystem.IsReparsePoint(dir)) throw new IOException("请选择工程内的实际文件和目录");
+            if (folder || i + 1 < parts.Count) {
+                string blocked = this.Enter(dir, false);
+                if (blocked != "") return blocked;
+            }
+        }
+        return "";
+    }
+
+    // The interrupted-save review exception belongs only to the current root.
+    // Evaluate it under the same watch/ownership as the actual file operation.
+    internal string OpenFile(string root, string full, bool write, bool allowEditorJournal) {
+        string blocked = this.Begin(root, write, true);
+        if (blocked != "") return blocked;
+        blocked = this.Cover(full);
+        if (blocked != "") return blocked;
+        bool exists = false;
+        string file;
+        try { file = FindJournal(this.workspace, out exists); }
+        catch (Exception ex) { return WorkbenchRouter.SourceRetry(); }
+        if (!this.Unchanged()) return WorkbenchRouter.SourceRetry();
+        if (!exists) return "";
+        try {
+            string raw = "";
+            JsonValue plan = ReadPlan(this.workspace, file, ref raw);
+            JsonValue items = plan.Get("items");
+            bool editor = allowEditorJournal && plan.Str("kind", "editor") == "editor";
+            for (int i = 0; i < items.Count(); i++) {
+                string target = Target(this.workspace, items.At(i).Str("path", ""));
+                if (!editor && Key(target) == Key(Root(full))) return WorkbenchRouter.PendingSaveReply();
+            }
+            return "";
+        } catch (Exception ex) { return WorkbenchRouter.PendingSaveReply(); }
+    }
+
+    // For native readers without editor recovery privileges. Never call
+    // language-service code while holding Gate or return invalidated text.
+    internal static string ReadText(string root, string full, ref string text) {
+        lock (Gate) {
+            EditorSaveBatch scope = new EditorSaveBatch();
+            try {
+                string blocked = scope.Begin(root, false);
+                if (blocked == "") blocked = scope.Cover(full);
+                if (blocked != "") return blocked;
+                string content = File.Exists(full) ? File.ReadAllText(full) : "";
+                if (content == null || !scope.Unchanged()) return WorkbenchRouter.SourceRetry();
+                text = content;
+                return "";
+            } catch (Exception ex) { return WorkbenchRouter.SourceRetry(); }
+            finally { scope.Close(); }
+        }
     }
 
     internal static string PendingReply() {
@@ -79,7 +377,7 @@ public class EditorSaveBatch {
         }
         RequireRoot(root);
         root = Root(root);
-        return Save(root, files, null, false);
+        return Save(root, files, null, false, true);
     }
 
     internal static string Target(string root, string path) {
@@ -90,15 +388,16 @@ public class EditorSaveBatch {
         }
         WorkbenchRouter.ValidateProjectItemPath(root, path, false);
         string full = root + "/" + path;
+        #if WINDOWS
+        if (TooLong(full)) throw new IOException("保存目标路径过长 " + path);
+        #endif
         if (Key(Root(full) + "/").StartsWith(Key(SaveDirectory() + "/"))) throw new IOException("不能修改保存记录目录");
         return full;
     }
 
     internal static string Raw(string full) {
         if (!File.Exists(full)) return Directory.ExistsOnDisk(full) ? "directory" : "missing";
-        byte[] bytes = File.ReadAllBytes(full);
-        if (bytes.Length != FileInfo.GetLength(full)) throw new IOException("文件读取不完整 " + full);
-        return Hex.Encode(Sha256.Hash(bytes));
+        return Hex.Encode(Sha256.Hash(EditorFileSnapshot.ReadBytes(full)));
     }
 
     static void RequireRoot(string root) {
@@ -109,28 +408,135 @@ public class EditorSaveBatch {
         if (items == null || !items.IsArray() || items.Count() < 1 || items.Count() > 256) throw new IOException("一次关联保存需包含 1 至 256 个文件");
     }
 
+    #if WINDOWS
+    static nint CreateExclusive(string file, int access, int flags) {
+        nint name = Wide.Of(file);
+        if (name == 0) throw new IOException("无法核对暂存路径");
+        nint handle = 0;
+        try {
+            handle = WinCreate(name, access, 0, 0, 1, flags, 0); // CREATE_NEW
+        } finally { Wide.Free(name); }
+        if (handle == 0 || handle == (nint)(-1)) throw new IOException("暂存路径被占用或不可写 " + file);
+        return handle;
+    }
+
+    static void WriteBytes(nint handle, byte[] data) {
+        if (data.Length == 0) return;
+        byte[] written = new byte[4];
+        if (WinWrite(handle, data, data.Length, written, 0) == 0 || BitConverter.ToInt32(written, 0) != data.Length)
+            throw new IOException("暂存文件写入不完整");
+    }
+    #endif
+
+    internal static void WriteNew(string file, byte[] data) {
+        #if WINDOWS
+        nint handle = CreateExclusive(file, 0x40000000, 0);
+        bool complete = false;
+        try {
+            WriteBytes(handle, data);
+            complete = true;
+        } finally {
+            WinClose(handle);
+            if (!complete) File.Delete(file);
+        }
+        #else
+        if (File.Exists(file) || Pal.FileSystem.IsReparsePoint(file)) throw new IOException("暂存路径被占用");
+        File.WriteAllBytes(file, data);
+        #endif
+    }
+
     static string WriteLog(string file, JsonValue plan) {
         string body = plan.ToJson();
         string raw = Digest(body) + "\n" + body;
         Directory.CreateDirectoryRecursive(Path.GetDirectoryName(file));
-        string temp = file + "." + WebSecurity.GenerateToken() + ".part";
-        if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("保存记录暂存路径被占用");
+        string suffix = WebSecurity.GenerateToken() + ".part";
+        string temp = file + "." + suffix;
+        #if WINDOWS
+        if (TooLong(temp)) temp = Path.GetDirectoryName(file) + "/" + suffix;
+        #endif
+        WriteNew(temp, raw.ToBytes());
         try {
-            File.WriteAllText(temp, raw);
             if (File.GetSize(temp) > 25165824 || File.ReadAllText(temp) != raw) throw new IOException("保存记录过大或写入不完整");
             File.Move(temp, file, false);
-            return raw;
-        } finally { if (File.Exists(temp)) File.Delete(temp); }
+        } catch (Exception ex) {
+            File.Delete(temp);
+            throw ex;
+        }
+        return raw;
     }
 
     static void Retire(string file, string raw) {
         if (Pal.FileSystem.IsReparsePoint(file) || File.ReadAllText(file) != raw) throw new IOException("保存记录已变化");
         File.Delete(file);
-        if (File.Exists(file)) throw new IOException("未能清理保存记录");
+        if (CheckJournalPath(file)) throw new IOException("未能清理保存记录");
+    }
+
+    #if WINDOWS
+    static string ExtendedPath(string full) {
+        string path = Root(full);
+        if (path.StartsWith("//") && !path.StartsWith("//?/") && !path.StartsWith("//./"))
+            return "\\\\?\\UNC\\" + path.Substring(2).Replace("/", "\\");
+        if (path.Length < 3 || path[1] != ':' || path[2] != '/') throw new IOException("保存路径无效");
+        return "\\\\?\\" + path.Replace("/", "\\");
+    }
+    #endif
+
+    internal static void EnsureSaveDirectory(string dir) {
+        if (dir == null || dir.Length == 0 || Directory.ExistsOnDisk(dir)) return;
+        #if WINDOWS
+        // CreateDirectoryW reserves room for an 8.3 name on ordinary paths.
+        // Extend each missing component separately, after Cover checked the path.
+        if (TooLong(dir, 247)) {
+            EnsureSaveDirectory(Path.GetDirectoryName(dir));
+            Directory.CreateDirectoryUtf8(ExtendedPath(dir));
+            if (!CheckWindowsPath(dir, true, "保存目录")) throw new IOException("无法创建保存目录");
+            return;
+        }
+        #endif
+        Directory.CreateDirectory(dir);
+    }
+
+    // Retain the exact legacy sibling, including for interrupted old saves.
+    // Only its internal Win32 spelling changes, never the target or journal.
+    static string StagePath(string full, string token) {
+        string temp = full + "." + token + ".tmp";
+        #if WINDOWS
+        if (TooLong(temp)) {
+            // No such Windows component can exist. Never guess another name
+            // for cleanup, even for a record left by a prior version.
+            if (TooLong(Path.GetFileName(temp), 255)) return "";
+            return ExtendedPath(temp);
+        }
+        #endif
+        return temp;
     }
 
     static string Stage(string root, JsonValue item, string token) {
-        return Target(root, item.Str("path", "")) + "." + token + ".tmp";
+        return StagePath(Target(root, item.Str("path", "")), token);
+    }
+
+    internal static string SingleStage(string full) {
+        #if WINDOWS
+        if (TooLong(full)) throw new IOException("保存目标路径过长");
+        #endif
+        string temp = StagePath(full, WebSecurity.GenerateToken());
+        if (temp == "") throw new IOException("暂存文件名过长");
+        return temp;
+    }
+
+    static bool StageExists(string temp) {
+        #if WINDOWS
+        return CheckWindowsPath(temp, false, "暂存文件");
+        #else
+        if (Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("临时路径已变化");
+        return File.Exists(temp);
+        #endif
+    }
+
+    // Only the off-Gate verification and failure cleanup read the staged bytes.
+    internal static bool MatchesStage(string temp, EditorFileSnapshot saved, bool checkBytes) {
+        if (!StageExists(temp) || FileInfo.GetLength(temp) != saved.bytes.Length) return false;
+        return !checkBytes || Raw(temp) == saved.rawDigest;
     }
 
     // Only count ancestors of a validated relative target. Never accept a directory
@@ -159,18 +565,127 @@ public class EditorSaveBatch {
         }
     }
 
-    static void CleanStage(string root, JsonValue item, string token) {
+    static string CheckStage(string root, JsonValue item, string token) {
         string temp = Stage(root, item, token);
-        if (Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("临时路径已变化");
-        if (File.Exists(temp)) {
-            string value = Raw(temp);
-            if (value != item.Str("after", "") && value != item.Str("before", "")) throw new IOException("临时文件已变化 " + temp);
+        if (temp == "" || !StageExists(temp)) return "";
+        string value = Raw(temp);
+        if (value == "missing" || (value != item.Str("after", "") && value != item.Str("before", ""))) throw new IOException("临时文件已变化 " + temp);
+        return temp;
+    }
+
+    static void CleanStage(string root, JsonValue item, string token) {
+        string temp = CheckStage(root, item, token);
+        if (temp != "") {
             File.Delete(temp);
-            if (File.Exists(temp)) throw new IOException("未能清理临时文件 " + temp);
+            if (StageExists(temp)) throw new IOException("未能清理临时文件 " + temp);
         }
     }
 
-    static void Restore(string root, JsonValue item, string token, List<string> external) {
+    static byte[] Original(JsonValue item) {
+        byte[] data = Base64.Decode(item.Str("original", ""));
+        if (Hex.Encode(Sha256.Hash(data)) != item.Str("before", "")) throw new IOException("副本校验失败 " + item.Str("path", ""));
+        return data;
+    }
+
+    #if WINDOWS
+    // A legacy deletion may have no representable stage leaf. Create a
+    // private sibling solely for this restore. Never reopen, rename or
+    // remove it by name; cleanup belongs to this exclusive handle only.
+    static void RestoreLongLeaf(string root, string path, string full, byte[] original) {
+        string temp = Path.GetDirectoryName(full) + "/" + WebSecurity.GenerateToken() + ".tmp";
+        byte[] disposition = new byte[4];
+        disposition[0] = 1;
+        bool moved = false;
+        nint handle = CreateExclusive(temp, 0xC0010000, 0); // read, write, DELETE
+        try {
+            // FileDispositionInfo keeps an interrupted write delete-pending.
+            if (WinSetInfo(handle, 4, disposition, 4) == 0) throw new IOException("无法保护恢复暂存文件");
+            WriteBytes(handle, original);
+            byte[] check = new byte[original.Length];
+            byte[] count = new byte[4];
+            if (original.Length > 0 && (WinSeek(handle, 0L, 0, 0) == 0 ||
+                WinRead(handle, check, check.Length, count, 0) == 0 || BitConverter.ToInt32(count, 0) != check.Length ||
+                !NativeMemory.SequenceEqual((nint)check, (nint)original, original.Length))) throw new IOException("恢复暂存校验失败");
+            // FILE_RENAME_INFO with ReplaceIfExists=false and no root handle.
+            int offset = Environment.Is64BitProcess ? 16 : 8;
+            nint name = Wide.Of(full.Replace("/", "\\"));
+            if (name == 0) throw new IOException("无法核对恢复目标");
+            try {
+                // FileNameLength excludes the trailing wide NUL but the
+                // Win32 buffer still needs space for it.
+                int bytes = Wide.Length(name) * 2;
+                byte[] rename = new byte[offset + 4 + bytes + 2];
+                rename[offset] = (byte)(bytes & 255);
+                rename[offset + 1] = (byte)(bytes >> 8);
+                NativeMemory.Copy((nint)rename + (nint)(offset + 4), name, bytes);
+                if (Raw(Target(root, path)) != "missing") throw new IOException("文件已变化 " + path);
+                // Windows denies rename on a delete-pending handle. Clear the
+                // flag only for the non-replacing rename, still under share=0.
+                disposition[0] = 0;
+                if (WinSetInfo(handle, 4, disposition, 4) == 0) throw new IOException("无法发布恢复文件");
+                if (WinSetInfo(handle, 3, rename, rename.Length) == 0) {
+                    int error = WinLastError();
+                    throw new IOException("无法重命名恢复文件，系统错误 " + error);
+                }
+                moved = true;
+            } finally { Wide.Free(name); }
+        } finally {
+            if (!moved) {
+                disposition[0] = 1;
+                WinSetInfo(handle, 4, disposition, 4);
+            }
+            WinClose(handle);
+        }
+    }
+    #endif
+
+    #if WINDOWS
+    // Only the live scope owns these identities. They never enter a journal
+    // or authorize recovery after restart.
+    Dictionary<string, string> probeVersions;
+    string probeRecord = "";
+
+    // Ask for DELETE access without deleting anything. A failed MoveFileEx
+    // can report ACCESS_DENIED for both readers and unrelated errors. Retry
+    // only this non-mutating check, never a move with an uncertain outcome.
+    static int ProbeAccess(string file) {
+        nint name = Wide.Of(file);
+        if (name == 0) return -1;
+        try {
+            nint handle = WinCreate(name, 0x10000, 0, 0, 3, 0x200000, 0);
+            int error = WinLastError();
+            if (handle == (nint)(-1) || handle == 0) return error == 0 ? -1 : error;
+            WinClose(handle);
+            return 0;
+        } finally { Wide.Free(name); }
+    }
+
+    static string ProbeVersion(string file) {
+        nint name = Wide.Of(file);
+        if (name == 0) return "";
+        nint handle = 0;
+        try {
+            handle = WinCreate(name, 128, 7, 0, 3, 0x200000, 0);
+            if (handle == 0 || handle == (nint)(-1)) return "";
+            byte[] id = new byte[24]; // FILE_ID_INFO includes the volume.
+            byte[] info = new byte[40]; // FILE_BASIC_INFO, excluding last access.
+            if (WinGetInfo(handle, 18, id, id.Length) == 0 || WinGetInfo(handle, 0, info, info.Length) == 0 ||
+                (BitConverter.ToInt32(info, 32) & 0x411) != 0 || BitConverter.ToInt64(info, 24) == 0) return "";
+            for (int i = 8; i < 16; i++) info[i] = 0;
+            return Hex.Encode(id) + Hex.Encode(info);
+        } finally {
+            if (handle != 0 && handle != (nint)(-1)) WinClose(handle);
+            Wide.Free(name);
+        }
+    }
+
+    static bool SameRestoreStage(string root, JsonValue item, string token, string temp, int size, string version) {
+        return version != "" && Stage(root, item, token) == temp && StageExists(temp) &&
+            FileInfo.GetLength(temp) == size && ProbeVersion(temp) == version;
+    }
+    #endif
+
+    static void Restore(string root, JsonValue item, string token, List<string> external, EditorSaveBatch live) {
         string path = item.Str("path", "");
         string full = Target(root, path);
         string before = item.Str("before", "");
@@ -184,39 +699,83 @@ public class EditorSaveBatch {
         }
         if (current == before) return;
         if (current != after) throw new IOException("保留外部修改 " + path);
+        #if WINDOWS
+        string targetVersion = live != null && live.probeVersions.ContainsKey(path) ? live.probeVersions[path] : "";
+        if (targetVersion != "" && targetVersion != ProbeVersion(full)) throw new IOException("验证期间文件已替换 " + path);
+        #endif
         if (before == "missing") {
             if (Raw(full) != after) throw new IOException("文件已变化 " + path);
             File.Delete(full);
         } else {
-            byte[] original = Base64.Decode(item.Str("original", ""));
-            if (Hex.Encode(Sha256.Hash(original)) != before) throw new IOException("副本校验失败 " + path);
+            byte[] original = Original(item);
             string temp = Stage(root, item, token);
-            if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("暂存文件已存在");
-            File.WriteAllBytes(temp, original);
-            if (Raw(temp) != before || Raw(Target(root, path)) != after) throw new IOException("文件已变化 " + path);
-            File.Move(temp, full, after != "missing");
+            if (temp == "") {
+                #if WINDOWS
+                if (after != "missing") throw new IOException("暂存文件名过长");
+                RestoreLongLeaf(root, path, full, original);
+                #endif
+            } else {
+                #if WINDOWS
+                string stageVersion = null;
+                #endif
+                WriteNew(temp, original);
+                try {
+                    #if WINDOWS
+                    if (targetVersion != "" && live.probeRecord != "" && FileInfo.GetLength(full) <= 1048576 &&
+                        ProbeAccess(full) == 32 && WinGuiThread(0) == 0) {
+                        // One short grace period per live probe, never per file.
+                        // No yielding the gate to a coroutine on this thread.
+                        string record = live.probeRecord;
+                        live.probeRecord = "";
+                        stageVersion = ProbeVersion(temp);
+                        if (stageVersion == "" || targetVersion != ProbeVersion(full)) throw new IOException("文件已变化 " + path);
+                        Pal.Sleep(8);
+                        bool exists = false;
+                        string file = FindJournal(root, out exists);
+                        if (!exists || FileInfo.GetLength(file) != record.Length || File.ReadAllText(file) != record)
+                            throw new IOException("保存记录已变化");
+                        if (!SameRestoreStage(root, item, token, temp, original.Length, stageVersion))
+                            throw new IOException("恢复暂存文件已变化 " + path);
+                        if (ProbeAccess(full) != 0) throw new IOException("Could not move file: 还原目标被占用或不可用 " + path);
+                    }
+                    #endif
+                    if (Raw(temp) != before || Raw(Target(root, path)) != after) throw new IOException("文件已变化 " + path);
+                    #if WINDOWS
+                    if ((stageVersion != null && stageVersion != ProbeVersion(temp)) ||
+                        (targetVersion != "" && targetVersion != ProbeVersion(full)))
+                        throw new IOException("文件已变化 " + path);
+                    #endif
+                    File.Move(temp, full, after != "missing");
+                } catch (Exception ex) {
+                    #if WINDOWS
+                    if (stageVersion != null && !SameRestoreStage(root, item, token, temp, original.Length, stageVersion)) throw ex;
+                    #endif
+                    CleanStage(root, item, token);
+                    throw ex;
+                }
+            }
         }
         if (Raw(full) != before) throw new IOException("未能还原 " + path);
     }
 
-    static string Undo(string root, JsonValue items, string token, int written, List<string> external, bool keep) {
+    static string Undo(string root, JsonValue items, string token, int written, List<string> external, bool keep, HashSet<string> staged = null, EditorSaveBatch live = null) {
         string failures = "";
         for (int i = items.Count() - 1; i >= 0; i--) {
             JsonValue item = items.At(i);
             try {
-                CleanStage(root, item, token);
-                if (i < written) Restore(root, item, token, external);
+                // A live probe moved every stage already. In a failed batch
+                // clean only files this writer actually created and still owns.
+                if (external == null && (staged == null || staged.Contains(item.Str("path", "")))) CleanStage(root, item, token);
+                if (i < written) Restore(root, item, token, external, live);
                 if (!keep) CleanParents(root, item);
             } catch (Exception ex) { failures += " " + item.Str("path", "") + " " + ex.Message; }
         }
         return failures;
     }
 
-    static string Recover(string root, string file, JsonValue req) {
-        string op = req.Str("op", "");
-        if (!File.Exists(file)) return "{\"ok\":true,\"pending\":false}";
+    static JsonValue ReadPlan(string root, string file, ref string raw) {
         if (FileInfo.GetLength(file) > 25165824) throw new IOException("保存记录超限");
-        string raw = File.ReadAllText(file);
+        raw = File.ReadAllText(file);
         if (raw.Length < 66 || raw[64] != '\n' || Digest(raw.Substring(65)) != raw.Substring(0, 64)) throw new IOException("保存记录校验失败，已保留原件");
         JsonValue plan = JsonValue.Parse(raw.Substring(65));
         if (plan == null || Key(plan.Str("root", "")) != Key(root)) throw new IOException("保存记录与工程不符");
@@ -224,15 +783,26 @@ public class EditorSaveBatch {
         if (kind != "editor" && kind != "commit" && kind != "probe") throw new IOException("保存记录类型无效");
         string token = plan.Str("token", "");
         if (token.Length != 32 || Hex.Encode(Hex.Decode(token)).ToLower() != token) throw new IOException("保存标识无效");
+        CheckCount(plan.Get("items"));
+        return plan;
+    }
+
+    string Recover(string root, string file, string op, string version) {
+        string raw = "";
+        JsonValue plan = ReadPlan(root, file, ref raw);
+        string kind = plan.Str("kind", "editor");
+        string token = plan.Str("token", "");
         JsonValue items = plan.Get("items");
-        CheckCount(items);
         JsonValue summary = JsonValue.NewArray();
         string state = raw.Substring(0, 64);
         bool conflict = false;
         for (int i = 0; i < items.Count(); i++) {
             JsonValue item = items.At(i);
             string path = item.Str("path", "");
-            string actual = Raw(Target(root, path));
+            string full = Target(root, path);
+            string blocked = this.Cover(full);
+            if (blocked != "") return blocked;
+            string actual = Raw(full);
             state += ":" + actual;
             string status = actual == item.Str("before", "") ? "original" : (actual == item.Str("after", "") ? "saved" : "external");
             if (status == "external") conflict = true;
@@ -244,6 +814,11 @@ public class EditorSaveBatch {
             summary.Append(row);
         }
         if (op == "inspect") {
+            // A peer may have finished recovery and published another plan
+            // entirely during the scan. Never grant file access from that old plan.
+            bool exists = false;
+            if (FindJournal(root, out exists) != file || !exists || File.ReadAllText(file) != raw)
+                throw new IOException("保存记录已变化，请重新核对");
             JsonValue result = JsonValue.NewObject();
             result.PutBool("ok", true);
             result.PutBool("pending", true);
@@ -253,8 +828,21 @@ public class EditorSaveBatch {
             result.Put("items", summary);
             return result.ToJson();
         }
-        if (req.Str("version", "") != Digest(state) || (op != "restore" && op != "keep")) throw new IOException("保存记录或文件已变化，请重新核对");
+        if (version != Digest(state) || (op != "restore" && op != "keep")) throw new IOException("保存记录或文件已变化，请重新核对");
         if (op == "restore" && conflict) throw new IOException("检测到外部修改，请先核对磁盘文件");
+        // Undo runs in reverse. Validate every sibling and backup before even
+        // cleaning the last one. Undo repeats the checks at use time.
+        for (int i = 0; i < items.Count(); i++) {
+            JsonValue item = items.At(i);
+            CheckStage(root, item, token);
+            if (op == "restore" && item.Str("before", "") != "missing") Original(item);
+        }
+        bool current = false;
+        if (FindJournal(root, out current) != file || !current || File.ReadAllText(file) != raw)
+            throw new IOException("保存记录已变化，请重新核对");
+        // Admit a manual restore as one group before touching even the first
+        // temporary file. Once Undo starts, a later edit must not split it.
+        if (op == "restore") this.HoldWrites(root, items, "restore");
         string failures = Undo(root, items, token, op == "restore" ? items.Count() : 0, null, op == "keep");
         if (failures.Length > 0) throw new IOException(failures);
         Retire(file, raw);
@@ -275,43 +863,104 @@ public class EditorSaveBatch {
         if (plan == null) return;
         string root = plan.Str("root", "");
         string token = plan.Str("token", "");
-        EditorSaveOwner owner = EditorSaveOwner.ForProbe(Key(root), token);
+        if (token == "" || !probes.ContainsKey(token) || Key(probes[token].workspace) != Key(root))
+            throw new IOException("临时验证记录已变化");
+        EditorSaveBatch scope = probes[token];
         try {
             JsonValue items = plan.Get("items");
             List<string> external = new List<string>();
-            string failures = Undo(root, items, token, items.Count(), external, false);
+            // Keep the original claims. A later edit can block a new commit,
+            // but must never prevent removal of the live probe's own bytes.
+            #if WINDOWS
+            if (backup.record != null && backup.record.Length <= 1048576) scope.probeRecord = backup.record;
+            #endif
+            string failures = Undo(root, items, token, items.Count(), external, false, null, scope);
             string report = external.Count == 0 ? "" : "已保留验证期间的外部修改 " + string.Join(", ", external);
             if (failures.Length > 0) throw new IOException(report + " 文件恢复失败，请按 Ctrl+Q 处理未完成的保存" + failures);
-            Retire(Journal(root), backup.record);
+            bool exists = false;
+            string file = FindJournal(root, out exists);
+            if (!exists) throw new IOException("保存记录已变化");
+            Retire(file, backup.record);
             if (report.Length > 0) throw new IOException(report);
         } finally {
             backup.plan = null;
             backup.record = null;
-            owner.Release();
+            probes.Remove(token);
+            scope.Close();
         }
     }
 
     // All callers already hold Gate. Resolve even the legacy journal name under
     // ownership. Only a successfully staged, nonempty probe outlives this call.
-    static string Save(string root, JsonValue files, VfsStagedBackup agent, bool probe) {
-        EditorSaveOwner owner = EditorSaveOwner.Acquire(Key(root));
+    static string Save(string root, JsonValue files, VfsStagedBackup agent, bool probe, bool windowItem = false, bool editor = false) {
+        if (agent != null || windowItem) JournalDirectory();
+        EditorSaveBatch scope = new EditorSaveBatch();
         bool staged = false;
         try {
-            string result = SaveOwned(root, Journal(root), files, agent, probe);
+            string blocked = scope.Begin(root, true);
+            if (blocked == "") {
+                scope.canRejectSave = editor && agent == null && !windowItem;
+                CheckCount(files);
+                for (int i = 0; i < files.Count(); i++) {
+                    blocked = scope.Cover(Target(root, files.At(i).Str("path", "")));
+                    if (blocked != "") break;
+                }
+            }
+            if (blocked != "") {
+                if (agent == null) return blocked;
+                throw new IOException(JsonValue.Parse(blocked).Str("error", "工程正在保存或恢复"));
+            }
+            if (windowItem) {
+                string view = Target(root, files.At(0).Str("path", ""));
+                string source = Target(root, files.At(1).Str("path", ""));
+                if (File.Exists(source) || Directory.ExistsOnDisk(source)) throw new IOException("已存在同名项目项 " + files.At(1).Str("path", ""));
+                if (File.Exists(view) || Directory.ExistsOnDisk(view)) throw new IOException("同名 .html 视图已存在，未创建窗口");
+                string dir = Path.GetDirectoryName(view);
+                if (!Directory.ExistsOnDisk(dir)) Directory.CreateDirectoryRecursive(dir);
+                if (!Directory.ExistsOnDisk(dir)) throw new IOException("无法创建目录");
+            }
+            string result = scope.SaveOwned(root, files, agent, probe);
             if (probe && agent.plan != null) {
-                owner.probeToken = agent.plan.Str("token", "");
+                probes.Add(agent.plan.Str("token", ""), scope);
                 staged = true;
             }
             return result;
+        } catch (Exception ex) {
+            if (!scope.canRejectSave) throw ex;
+            JsonValue error = JsonValue.NewObject();
+            error.PutBool("ok", false);
+            error.PutBool("saveRejected", true);
+            error.PutStr("error", ex.Message);
+            return error.ToJson();
         } finally {
-            if (!staged) owner.Release();
+            if (!staged) scope.Close();
+        }
+    }
+
+    // All targets have passed Target and raw-version validation. Keep these
+    // handles through Retire or Undo; Close releases them before the directories.
+    int HoldWrites(string root, JsonValue items, string kind) {
+        int first = this.held.Count;
+        for (int i = 0; i < items.Count(); i++) {
+            string key = FileKey(root + "/" + items.At(i).Str("path", ""));
+            this.held.Add(EditorSaveOwner.ClaimCommit(key, kind));
+        }
+        this.CheckEdits(first, items);
+        return first;
+    }
+
+    void CheckEdits(int first, JsonValue items) {
+        for (int i = 0; i < items.Count(); i++) {
+            this.held[first + i].RequireUnedited(items.At(i).Str("path", ""));
         }
     }
 
     // Agent-only operations are selected by the native caller, never by fields
     // in an editor request. The same before/after format covers all three kinds.
-    static string SaveOwned(string root, string file, JsonValue files, VfsStagedBackup agent, bool probe) {
-        if (File.Exists(file)) {
+    string SaveOwned(string root, JsonValue files, VfsStagedBackup agent, bool probe) {
+        bool exists = false;
+        string file = FindJournal(root, out exists);
+        if (exists) {
             if (agent == null) return PendingReply();
             throw new IOException("工程有未完成的保存，请先处理后再写入");
         }
@@ -324,7 +973,7 @@ public class EditorSaveBatch {
         plan.PutStr("kind", agent == null ? "editor" : (probe ? "probe" : "commit"));
         plan.Put("items", items);
         List<string> seen = new List<string>();
-        List<string> contents = new List<string>();
+        List<EditorFileSnapshot> contents = new List<EditorFileSnapshot>();
         long remaining = 16777216;
         for (int i = 0; i < files.Count(); i++) {
             JsonValue entry = files.At(i);
@@ -335,37 +984,65 @@ public class EditorSaveBatch {
             seen.Add(full.ToLower());
             bool deleted = agent != null && entry.Bool("deleted", false);
             if (!deleted && (!entry.Has("content") || !entry.Get("content").IsString())) throw new IOException("缺少文件内容 " + path);
-            string content = entry.Str("content", "");
-            string expected = entry.Str("expectedDigest", "");
             JsonValue item = JsonValue.NewObject();
             item.PutStr("path", path);
-            item.PutStr("after", deleted ? "missing" : Digest(content));
-            string before = "missing";
+            EditorFileSnapshot disk = new EditorFileSnapshot();
             if (File.Exists(full)) {
                 long size = FileInfo.GetLength(full);
                 remaining -= size;
                 if (size < 0 || remaining < 0) throw new IOException("原文件合计超过 16 MiB，未写入");
-                byte[] original = File.ReadAllBytes(full);
-                if (original.Length != size) throw new IOException("文件读取不完整 " + path);
-                before = Hex.Encode(Sha256.Hash(original));
-                if (agent == null && Digest(File.ReadAllText(full)) != expected) throw new IOException(path + " 已被外部修改");
-                item.PutStr("original", Base64.Encode(original));
-            } else if (agent == null && expected != "missing") throw new IOException(path + " 已被外部删除");
-            if (agent != null && entry.Str("expectedRaw", before) != before) throw new IOException(path + " 已被外部修改");
+                disk = EditorFileSnapshot.FromBytes(EditorFileSnapshot.ReadBytes(full, size));
+            }
+            // Agent writes pin only the raw version, but an edit must still be
+            // safe as text. Deletion and journal restoration operate on bytes.
+            string textDigest = deleted ? "" : disk.Digest();
+            if (!disk.MatchesRaw(entry) || (agent == null && textDigest != entry.Str("expectedDigest", ""))) {
+                if (agent != null) throw new IOException(path + " 已被外部修改");
+                return disk.Conflict(path, full);
+            }
+            string before = disk.rawDigest;
             if (deleted && before == "missing") continue;
             if (before == "missing") {
                 int parents = MissingParents(root, path, agent);
                 if (parents > 0) item.PutInt("parents", parents);
                 if (agent != null) agent.createdPaths.Add(full);
-            }
+            } else item.PutStr("original", Base64.Encode(disk.bytes));
+            // Editor, probe and commit publish the exact bytes named by after.
+            EditorFileSnapshot saved = deleted ? new EditorFileSnapshot() : EditorFileSnapshot.Encode(entry.Str("content", ""), disk.bom);
             item.PutStr("before", before);
+            item.PutStr("after", saved.rawDigest);
             items.Append(item);
-            contents.Add(content);
+            contents.Add(saved);
         }
         if (items.Count() == 0) return "";
+        int first = 0;
         if (agent == null) RequireRoot(root);
+        else first = this.HoldWrites(root, items, probe ? "probe" : "commit");
+        #if WINDOWS
+        for (int i = 0; i < items.Count(); i++) {
+            JsonValue item = items.At(i);
+            string path = item.Str("path", "");
+            string full = root + "/" + path;
+            if (!TooLong(full, 259 - 37)) continue;
+            string temp = Stage(root, item, token);
+            if (temp == "") throw new IOException("暂存文件名过长 " + path);
+            if (item.Str("after", "") == "missing") {
+                // A delete has no forward stage. Verify its undo can allocate
+                // this exact sibling before publishing the log or deleting.
+                WinClose(CreateExclusive(temp, 0x40000000, 0x04000000)); // DELETE_ON_CLOSE
+            }
+            if (StageExists(temp)) throw new IOException("暂存路径被占用 " + path);
+        }
+        #endif
+        HashSet<string> staged = new HashSet<string>();
+        // Publication itself can fail ambiguously. Only a verified rollback
+        // and successful journal retirement can make rejection definitive again.
+        bool editorRequest = this.canRejectSave;
+        this.canRejectSave = false;
         string raw = WriteLog(file, plan);
         int written = 0;
+        string replacing = "";
+        string conflict = "";
         JsonValue rows = JsonValue.NewArray();
         try {
             for (int i = 0; i < items.Count(); i++) {
@@ -373,10 +1050,13 @@ public class EditorSaveBatch {
                 if (item.Str("after", "") == "missing") continue;
                 if (item.Int("parents", 0) > 0) Directory.CreateDirectoryRecursive(Path.GetDirectoryName(Target(root, item.Str("path", ""))));
                 string temp = Stage(root, item, token);
-                if (File.Exists(temp) || Pal.FileSystem.IsReparsePoint(temp)) throw new IOException("暂存路径被占用");
-                File.WriteAllText(temp, contents[i]);
+                WriteNew(temp, contents[i].bytes);
+                staged.Add(item.Str("path", ""));
                 if (Raw(temp) != item.Str("after", "")) throw new IOException("暂存校验失败");
             }
+            // Registration never waits for Gate. Check the group after staging,
+            // each target at replacement, then the group again before success.
+            if (agent != null) this.CheckEdits(first, items);
             for (int i = 0; i < items.Count(); i++) {
                 if (agent == null) RequireRoot(root);
                 JsonValue item = items.At(i);
@@ -386,37 +1066,68 @@ public class EditorSaveBatch {
                 string after = item.Str("after", "");
                 if (after == "missing") {
                     if (Raw(full) != before) throw new IOException(path + " 已被外部修改");
+                    if (agent != null) this.held[first + i].RequireUnedited(path);
+                    replacing = path;
                     File.Delete(full);
                     if (File.Exists(full)) throw new IOException("文件删除失败 " + path);
                 } else {
                     string temp = Stage(root, item, token);
-                    if (Pal.FileSystem.IsReparsePoint(temp) || Raw(temp) != after || Raw(full) != before) throw new IOException(path + " 已被外部修改");
+                    if (Pal.FileSystem.IsReparsePoint(temp) || Raw(temp) != after) throw new IOException("暂存文件已变化 " + path);
+                    EditorFileSnapshot current = EditorFileSnapshot.Read(full);
+                    if (current.rawDigest != before) {
+                        if (agent == null) conflict = current.Conflict(path, full);
+                        throw new IOException(path + " 已被外部修改");
+                    }
+                    if (agent != null) this.held[first + i].RequireUnedited(path);
+                    replacing = path;
                     File.Move(temp, full, before != "missing");
+                    staged.Remove(path);
                 }
                 written++;
+                replacing = "";
                 if (agent == null) {
                     JsonValue row = JsonValue.NewObject();
                     row.PutStr("path", path);
-                    row.PutStr("digest", after);
+                    contents[i].PutVersion(row);
                     row.PutStr("mtime", "" + FileInfo.GetLastWriteTime(full));
                     rows.Append(row);
                 }
             }
+            #if WINDOWS
+            if (probe) this.probeVersions = new Dictionary<string, string>();
+            #endif
             for (int i = 0; i < items.Count(); i++) {
                 JsonValue item = items.At(i);
                 string path = item.Str("path", "");
-                if (Raw(Target(root, path)) != item.Str("after", "")) throw new IOException("写入后文件已变化 " + path);
+                string full = Target(root, path);
+                if (Raw(full) != item.Str("after", "")) throw new IOException("写入后文件已变化 " + path);
+                #if WINDOWS
+                if (probe && item.Str("after", "") != "missing") this.probeVersions.Add(path, ProbeVersion(full));
+                #endif
             }
             if (agent == null) RequireRoot(root);
+            else this.CheckEdits(first, items);
             if (probe) {
                 agent.plan = plan;
                 agent.record = raw;
             } else Retire(file, raw);
         } catch (Exception ex) {
-            string failures = Undo(root, items, token, written, null, false);
+            string failures = Undo(root, items, token, written, null, false, staged);
+            // A failed move/delete is outside Undo's written prefix. Even a
+            // match with "after" could belong to somebody else. Never restore
+            // this item automatically or retire its backup without proof.
+            if (failures == "" && replacing != "") {
+                try {
+                    string full = Target(root, replacing);
+                    if (this.ReadProjectFile(full).rawDigest != items.At(written).Str("before", ""))
+                        failures = " 文件已变化 " + replacing;
+                } catch (Exception ignored) { failures = " 无法核对文件 " + replacing; }
+            }
             if (failures.Length > 0) throw new IOException(ex.Message + "，请按 Ctrl+Q 处理未完成的保存" + failures);
             Retire(file, raw);
-            throw new IOException(ex.Message + "，本组未提交");
+            if (conflict != "") return conflict;
+            this.canRejectSave = editorRequest;
+            throw new IOException(ex.Message + (probe ? "，本组未暂存" : "，本组未提交"));
         }
         if (agent != null) {
             agent.count = written;
@@ -432,13 +1143,23 @@ public class EditorSaveBatch {
         try {
             string root = Root(req.Str("expectedRoot", ""));
             RequireRoot(root);
+            JournalDirectory();
             string op = req.Str("op", "");
-            if (AgentActive(root)) throw new IOException("工程正在保存、验证或恢复，请稍后重试");
+            string busy = WorkbenchRouter.SourceBlock(root, true);
+            if (busy != "") return busy;
             lock (Gate) {
-                if (op == "save") return Save(root, req.Get("files"), null, false);
-                EditorSaveOwner owner = EditorSaveOwner.Acquire(Key(root));
-                try { return Recover(root, Journal(root), req); }
-                finally { owner.Release(); }
+                if (op == "save") return Save(root, req.Get("files"), null, false, false, req.Bool("editor", false));
+                EditorSaveBatch scope = new EditorSaveBatch();
+                try {
+                    string blocked = scope.Begin(root, op != "inspect", true);
+                    if (blocked != "") return blocked;
+                    bool exists = false;
+                    string file;
+                    try { file = FindJournal(root, out exists); }
+                    catch (Exception ex) { return WorkbenchRouter.SourceRetry(); }
+                    string result = exists ? scope.Recover(root, file, op, req.Str("version", "")) : "{\"ok\":true,\"pending\":false}";
+                    return scope.Unchanged() ? result : WorkbenchRouter.SourceRetry();
+                } finally { scope.Close(); }
             }
         } catch (Exception ex) {
             JsonValue error = JsonValue.NewObject();

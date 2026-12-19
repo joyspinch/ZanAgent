@@ -6,6 +6,7 @@
   const identifier = s => !!s && /^[a-zA-Z_]\w*$/.test(s);
   const keywords = new Set('return throw new if else for foreach while do switch catch using lock typeof sizeof nameof await is as in'.split(' '));
   let graph = null, declarations = null, importsByType = null, revision = 0;
+  let duplicates, resolvedNames, partialParts, qualifiedParts, partialTargets;
 
   // Argument and parameter splitting uses the same lexical rules as the call index.
   function tokenize(path, source, script=false) {
@@ -77,13 +78,14 @@
 
   // A constructed type is kept intact until member lookup. Splitting at
   // top-level commas preserves nested generic arguments and array suffixes.
+  const typeName = value => value.includes('.') ? value.split('.').every(identifier) : identifier(value);
   function typeRef(raw) {
     if (typeof raw !== 'string' || !raw || raw.length > 4096) return null;
     const value = raw.replace(/\s+/g, '').replace(/\?$/, '');
     const left = value.indexOf('<');
-    if (left < 0) return identifier(value) ? {name:value, args:[]} : null;
+    if (left < 0) return typeName(value) ? {name:value, args:[]} : null;
     const name = value.slice(0,left);
-    if (!identifier(name) || !value.endsWith('>')) return null;
+    if (!typeName(name) || !value.endsWith('>')) return null;
     const args = [];
     let first = left + 1, depth = 0;
     for (let i = first; i < value.length; i++) {
@@ -267,6 +269,10 @@
     return true;
   }
 
+  // The member view is already bound to the caller's namespace. Keep this
+  // context through specialization without changing the declaration or label.
+  const callScope = Symbol('callScope');
+
   // Match a method's type parameters afresh at each call site. The editor and
   // reference graph share this code, but graph candidates keep their original declaration.
   function bindMethods(methods,args,explicit,partial=false) {
@@ -276,7 +282,7 @@
     for (const candidate of methods) {
       const m=candidate.member || candidate, names=m.parameters;
       if (!names?.length) {
-        if (!explicit && args.every((t,i)=>conversion(t,m.params[i]?.type)>=0)) result.push(candidate);
+        if (!explicit && args.every((t,i)=>conversion(t,m.params[i]?.type,m[callScope])>=0)) result.push(candidate);
         continue;
       }
       if (explicit && explicit.length!==names.length) continue;
@@ -303,12 +309,43 @@
     return result;
   }
 
+  // Compare constructed types invariantly. Keep all punctuation and argument
+  // positions; only a resolved project name can change its spelling. An
+  // ambiguous element must not silently send the call to an object overload.
+  const constructed = raw => typeof raw==='string' && (raw.includes('<') || raw.endsWith('[]'));
+  const typeNames = /[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*/g;
+  function constructedKey(raw,scope) {
+    const types=typeIndex();
+    let ambiguous=false;
+    const key=raw.replace(typeNames,name=>{
+      if (!types.has(name)) return name;
+      const type=boundType(name,scope);
+      if (!type || scope.typeParameters?.has(name)) ambiguous=true;
+      return type?.namespace ? type.namespace+'.'+type.name : name;
+    });
+    return ambiguous ? null : key;
+  }
+
   // Rank the conversions we can prove locally. A known bad argument must
   // never select a method simply because it is the only one with this arity.
-  function conversion(actual, expected) {
-    if (!actual || actual===expected) return 0;
+  function conversion(actual, expected, scope) {
+    if (!actual) return 0;
     if (typeof actual!=='string' || !expected) return -1;
+    if (scope && constructed(actual) && (actual!==expected || duplicates?.size)) {
+      const arg=constructedKey(actual,scope);
+      if (!arg) return -1;
+      if (constructed(expected) && arg===constructedKey(expected,scope)) return 0;
+    }
+    if (actual===expected) return 0;
     if (actual==='int' && ['long','nint','uint','double','float'].includes(expected)) return 1;
+    // scopedMember has already qualified a short formal if its declaration
+    // differs from the caller's. Never infer identity by suffix alone.
+    if (scope && duplicates?.size && (duplicates.has(actual) || duplicates.has(expected))) {
+      if (scope.typeParameters?.has(actual)) return expected==='object' ? 2 : -1;
+      const arg=projectType(actual,scope);
+      if (!arg && duplicates.has(actual)) return -1;
+      if (arg && arg===projectType(expected,scope)) return 0;
+    }
     if (expected==='object' && !actual.includes(' ')) return 2;
     const ref=typeRef(actual), parent=typeRef(expected);
     if (!ref || !parent || scalarTypes.has(ref.name) || scalarTypes.has(parent.name)) return -1;
@@ -322,7 +359,8 @@
     for (const m of methods) {
       if (!acceptsArity(m.params,args.length,partial)) continue;
       if (!partial && args.length<m.params.length && args.some(t=>!t)) continue;
-      const ranks=args.map((type,i)=>conversion(type,m.params[i].type));
+      const scope=(m.member || m)[callScope];
+      const ranks=args.map((type,i)=>conversion(type,m.params[i].type,scope));
       if (!ranks.includes(-1)) ranked.push({m,ranks});
     }
     // Require a unique best method. A better match on one argument cannot
@@ -358,30 +396,38 @@
     return example ? {summary,params,returns,example} : {summary,params,returns};
   }
 
+  function qualifiedLast(text, first, end = text.length) {
+    let i = first;
+    while (i+2 < end && text[i+1] === '.' && identifier(text[i+2])) i += 2;
+    return i;
+  }
+
   // File-scoped namespaces only. Do not insert directives into conditional
   // blocks, alias lists or ambiguous headers.
   function header(tokens, lines) {
     const {text, positions} = tokens;
     const imports = [];
-    let i = 0, namespace = '', safe = true;
+    let i = 0, namespace = '', safe = true, valid = true;
     while (text[i] === 'using' || text[i] === 'namespace') {
       const start = i++, kind = text[start];
-      if (!identifier(text[i])) { safe = false; break; }
-      let name = text[i++];
-      while (text[i] === '.' && identifier(text[i+1])) { name += '.' + text[i+1]; i += 2; }
-      if (text[i] !== ';') { safe = false; break; }
+      if (!identifier(text[i])) { valid = false; break; }
+      const first = i;
+      i = qualifiedLast(text,first)+1;
+      const name = text.slice(first,i).join('');
+      if (text[i] !== ';') { valid = false; break; }
       const line = positions[i].line;
       if (kind === 'namespace') {
-        if (namespace) safe = false;
+        if (namespace) valid = false;
         namespace = name;
       } else {
-        if (namespace || positions[start].line !== line || !/^\s*using\b/.test(lines[line-1]) ||
+        if (namespace) valid = false;
+        if (positions[start].line !== line || !/^\s*using\b/.test(lines[line-1]) ||
             !/^\s*(?:\/\/.*)?$/.test(lines[line-1].slice(positions[i].column))) safe = false;
         imports.push({name,line});
       }
       i++;
     }
-    if (text[i] === '#' || text.indexOf('namespace',i) !== -1) safe = false;
+    if (text[i] === '#' || text.indexOf('namespace',i) !== -1) valid = false;
     let insert = imports.at(-1)?.line || 0;
     if (!insert) {
       // Preserve the file header and leave documentation attached to its type.
@@ -390,7 +436,8 @@
       while (insert > 0 && /^\s*\/\/\//.test(lines[insert-1])) insert--;
       if (positions[0] && !/^\s*$/.test(lines[first].slice(0,positions[0].column-1))) safe = false;
     }
-    return {imports,namespace,insert,safe};
+    // A compact using line can be read even when it is unsafe to insert an import.
+    return {imports,namespace,insert,valid,safe:safe && valid};
   }
 
   function parse(path, source, declarationsOnly = false, tokens = tokenize(path, source)) {
@@ -411,22 +458,38 @@
     }
     const dot = i => text[i] === '.' || text[i] === '?.';
     const place = i => ({ ...positions[i], name: text[i] });
-    // Keep the declaring type on each occurrence, including generic arguments.
+    // Bind the full name, but navigation and rename cover only the last token.
+    // Type parameters can shadow a short name, never a qualified one.
     let enclosing, methodParams;
+    const typeParameter = name => enclosing.parameters.includes(name) || methodParams?.includes(name);
     function useType(first, end = first + 1) {
       for (let n = first; n < end; n++) {
-        if (!identifier(text[n]) || enclosing.parameters.includes(text[n]) || methodParams?.includes(text[n]) || text[n+1] === '.') continue;
-        typeUses.push({...place(n), owner:enclosing.name});
+        if (!identifier(text[n]) || dot(n-1)) continue;
+        const head = n;
+        n = qualifiedLast(text,head,end);
+        if (dot(n+1)) continue;
+        if (head===n && typeParameter(text[n])) {
+          (meta.typeParameters ??= new Set()).add(text[n]);
+          continue;
+        }
+        const site = {...place(n), owner:enclosing.name};
+        if (head!==n) site.qualifiedName = text.slice(head,n+1).join('');
+        typeUses.push(site);
       }
     }
-    // Recognize the identifier following a simple type, List<T>, T[] or T?.
+    function typeLast(i) {
+      const last = qualifiedLast(text,i);
+      return text[last+1]==='<' ? anglePair(text,last+1) : last;
+    }
+    function qualifiedFirst(i, start) {
+      while (i >= start+2 && text[i-1] === '.' && identifier(text[i-2])) i -= 2;
+      return i;
+    }
+    // Start at the head of a possible declaration, never inside a member chain.
     function variableIndex(i) {
-      let j = i + 1;
-      if (text[j] === '<') {
-        const last = anglePair(text,j);
-        if (last < 0) return -1;
-        j = last + 1;
-      }
+      if (dot(i-1) || text[i-1]==='new') return -1;
+      let j = typeLast(i) + 1;
+      if (!j) return -1;
       if (text[j] === '?') j++;
       if (text[j] === '[' && text[j + 1] === ']') j += 2;
       const caught = text[i-2] === 'catch' && text[i-1] === '(' && text[j+1] === ')';
@@ -490,10 +553,14 @@
         if (dot(index-1) || prev === 'new' || next === ':' && ['(',','].includes(prev)) return;
         binding.uses.push({...place(index),access:accessAt(index)});
       }
+      const calleeIndex = last => text[last]==='>' ? anglePair(text,last)-1 : last;
+      function constructedType(last, callee) {
+        const head=qualifiedFirst(callee,start);
+        return identifier(text[head]) && text[head-1]==='new' ? text.slice(head,last+1).join('') : null;
+      }
       function initializerType(open) {
         const last=text[open-1]===')' && pair[open-1]!=null ? pair[open-1]-1 : open-1;
-        const head=text[last]==='>' ? anglePair(text,last)-1 : last;
-        return identifier(text[head]) && text[head-1]==='new' ? text.slice(head,last+1).join('') : null;
+        return constructedType(last,calleeIndex(last));
       }
       function receiver(i, depth = 0) {
         if (depth > 16) return null;
@@ -504,9 +571,9 @@
         if (text[i] === ')' && pair[i] !== undefined) {
           if (groupedValue(text,pair[i])) return argument(pair[i]+1,i,depth+1);
           const last = pair[i] - 1;
-          const callee = text[last] === '>' ? anglePair(text,last) - 1 : last;
-          if (text[callee - 1] === 'new') return { type: text.slice(callee,last+1).join('') };
-          return { call: callee };
+          const callee = calleeIndex(last);
+          const type = constructedType(last,callee);
+          return type ? {type} : {call:callee};
         }
         if (text[i] === ']' && pair[i] > 0) return { indexed: receiver(pair[i]-1, depth+1) };
         if (text[i] === '>') {
@@ -646,9 +713,9 @@
         if (!identifier(word) || keywords.has(word)) continue;
         // Type positions cannot read a same-named field or local.
         if (['as','is'].includes(text[i-1]) || (text[i-1]==='(' && ['typeof','sizeof'].includes(text[i-2]))) {
-          const last=text[i+1]==='<' ? anglePair(text,i+1) : -1;
-          useType(i,Math.max(i,last)+1);
-          if (last>i) i=last;
+          const last=Math.max(i,typeLast(i));
+          useType(i,last+1);
+          i=last;
           continue;
         }
         if (text[i+1]==='<' && text[i-1]!=='new') {
@@ -671,7 +738,7 @@
             const first = variable + 2, rhs = text[first] || '';
             type = stop===first+1 ? literalType(rhs) : null;
             if (!type && rhs==='new') {
-              const nameEnd=text[first+2]==='<' ? anglePair(text,first+2) : first+1;
+              const nameEnd=typeLast(first+1);
               const next=nameEnd+1;
               if (nameEnd>first && text[next]==='[' && pair[next] && (pair[next]===stop-1 || text[pair[next]+1]==='{')) {
                 type=text.slice(first+1,next).join('')+'[]';
@@ -702,16 +769,19 @@
           continue;
         }
         const isNew = text[i - 1] === 'new';
+        const first = i;
+        if (isNew) i = qualifiedLast(text,i);
         if (!isNew && !['this','base','true','false','null'].includes(word)) fieldUse(i,method);
         const open = text[i+1] === '<' ? anglePair(text,i+1) + 1 : i + 1;
         if (open <= i || text[open] !== '(' || !pair[open] || pair[open] > end) {
           if (isNew) {
-            useType(i,Math.max(i+1,open));
+            useType(first,Math.max(i+1,open));
             if (open>i+1) i=open-1;
           }
           continue;
         }
-        const target = dot(i - 1) ? receiver(i - 2) : { name: 'this' };
+        const qualified = !isNew && dot(i - 1);
+        const target = qualified ? receiver(i - 2) : { name: 'this' };
         if (open > i+1) {
           useType(i+2,open-1);
         }
@@ -721,7 +791,8 @@
         const enclosingLambda=scopes.findLast(s=>'lambdaField' in s);
         calls.push({ ...place(i), endOffset:positions[pair[open]].offset+1, index: i, argumentSites, caller: method, lambdaField:enclosingLambda?.lambdaField,
           typeArgs:!isNew && open>i+1 ? typeRef(text.slice(i,open).join(''))?.args || [] : null,
-          lambdaArgument:enclosingLambda?.lambdaArgument, target, args, isNew, constructed:isNew ? text.slice(i,open).join('') : null, qualified: dot(i - 1) });
+          lambdaArgument:enclosingLambda?.lambdaArgument, target, args, isNew, qualified,
+          constructed:isNew && (first!==i || !typeParameter(word)) ? text.slice(first,open).join('') : null });
         i=open-1;
       }
     }
@@ -738,8 +809,7 @@
         }
         ret--;
       }
-      while (ret >= start + 2 && text[ret - 1] === '.' && identifier(text[ret - 2])) ret -= 2;
-      return ret;
+      return qualifiedFirst(ret,start);
     }
     function readDelegate(i,owner) {
       let open=i+2;
@@ -872,11 +942,20 @@
       }
       if (text[colon] === ':') for (const [p, end] of parts(colon + 1, body, true)) {
         if (!identifier(text[p])) continue;
-        const args = text[p + 1] === '<' && text[end - 1] === '>' ?
-          parts(p + 2, end - 1, true).map(([a, b]) => text.slice(a, b).join('')) : [];
-        type.bases.push({ name: text[p], args, simple: end === p + 1 || args.length > 0 });
-        type.parents.push(text[p]);
+        // A nullable or unfinished base cannot establish a complete hierarchy.
+        const base = text[end-1] !== '?' && typeRef(text.slice(p,end).join(''));
+        type.bases.push(base ? {...base,simple:true} : {name:'',args:[],simple:false});
+        if (base) type.parents.push(base.name);
         useType(p, end);
+      }
+      // Do not let an unfinished parameter list look like a non-generic
+      // declaration (or silently drop a trailing comma while editing).
+      if (!declarationsOnly && path && type.kind==='class' && type.modifiers.includes('partial') && type.close && meta.valid) {
+        const params=type.parameters;
+        type.partialHeader = new Set(type.modifiers).size===type.modifiers.length &&
+          params.every(identifier) && new Set(params).size===params.length &&
+          colon===i+2+(params.length ? 2*params.length+1 : 0) &&
+          (colon===body || (text[colon]===':' && type.bases.length && text[body-1]!==',' && type.bases.every(b=>b.simple)));
       }
       types.push(type);
       symbols.push(type);
@@ -888,9 +967,99 @@
   }
   // Quick fixes need the declarations, without rebuilding call sites as the cursor moves.
   let delegateIndex;
+  // The active project listing spans several compile targets. Mirror
+  // RunPublishService.ResolveCompileTarget for a preferred file: only root
+  // src/ is a directory target. Tests have their own explicit input lists,
+  // which are not a workspace-wide declaration of shared membership.
+  function compileTarget(path) {
+    if (!path) return;
+    const p=key(path);
+    if (!p.endsWith('.zan') || p.includes(':') ||
+        p.split('/').some(part=>!part || part==='.' || part==='..' || part==='.zan-packages')) return null;
+    return p.startsWith('src/') ? 'src/' : p;
+  }
+  function inPartialTarget(type,meta) {
+    if (!type) return true;
+    if (!partialTargets) typeIndex();
+    if (!partialTargets.has(type)) return true;
+    const target=partialTargets.get(type);
+    // An anonymous buffer cannot establish membership even for a lone part.
+    return !!target && target===meta?.target;
+  }
+  // A representative is only a lookup key. No parsed declaration is rewritten.
+  function indexParts(name,choices) {
+    if (!choices.some(t=>partialTargets.has(t))) return;
+    const namespaces=new Map();
+    for (const type of choices) {
+      if (!namespaces.has(type.namespace)) namespaces.set(type.namespace,[]);
+      namespaces.get(type.namespace).push(type);
+    }
+    for (const [ns,all] of namespaces) {
+      if (!all.some(t=>partialTargets.has(t))) continue;
+      // Include ordinary duplicates in this check, so an ordinary declaration
+      // in src still blocks a merge, but an independent test cannot veto it.
+      for (const t of all) partialTargets.set(t,files.get(key(t.path)).meta.target);
+      if (ns) qualifiedParts.set(ns+'.'+name,all);
+      const parts=all.filter(t=>partialTargets.get(t)==='src/');
+      if (parts.length<2) continue;
+      const paths=new Set(), fields=new Set(), first=parts[0];
+      const modifiers=t=>[...t.modifiers].sort().join();
+      if (!parts.every(t=>{
+        const path=key(t.path);
+        if (!t.partialHeader || t.parameters.join()!==first.parameters.join() ||
+            modifiers(t)!==modifiers(first) || paths.has(path)) return false;
+        paths.add(path);
+        for (const field of t.fieldDefs) {
+          if (fields.has(field.name)) return false;
+          fields.add(field.name);
+        }
+        return true;
+      })) continue;
+      if (parts.some(t=>t.methods.some(m=>fields.has(m.name)))) continue;
+      // One physical base list can be resolved in its own import context.
+      // Conflicting or distributed base lists require compiler semantics.
+      if (parts.filter(t=>t.bases.length).length>1) continue;
+      const primary=t=>key(t.path).split('/').at(-1)===name.toLowerCase()+'.zan';
+      parts.sort((a,b)=>b.bases.length-a.bases.length || primary(b)-primary(a) || (key(a.path)<key(b.path)?-1:1));
+      Object.freeze(parts);
+      for (const part of parts) partialParts.set(part,parts);
+    }
+  }
+  function classParts(type) {
+    if (!type?.partialHeader) return;
+    typeIndex();
+    return partialParts.get(type);
+  }
+  // Generation needs one physical declaration in the caller's compile target.
+  // Do not use a partial group's read representative as an insertion point.
+  function generationType(name, from) {
+    if (!name || !from?.path) return null;
+    const meta = files.get(key(from.path))?.meta;
+    if (!meta?.target || !meta.valid) return null;
+    const unique = typeIndex().get(name);
+    if (unique === undefined) return null;
+    const dot = name.lastIndexOf('.');
+    const candidates = unique ? [unique] : duplicates.get(name.slice(dot + 1));
+    let match;
+    for (const type of candidates) {
+      if (dot >= 0 && type.namespace !== name.slice(0, dot)) continue;
+      const source = files.get(key(type.path));
+      if (source?.meta.target !== meta.target) continue;
+      if (match || !source.meta.valid || !type.close) return null;
+      match = type;
+    }
+    if (dot < 0 && match?.namespace && match.namespace !== meta.namespace &&
+        !meta.imports.some(u => u.name === match.namespace)) return null;
+    return match || null;
+  }
   function typeIndex() {
     if (!declarations) {
       declarations = new Map();
+      duplicates = new Map();
+      partialParts = new WeakMap();
+      partialTargets = new WeakMap();
+      qualifiedParts = new Map();
+      resolvedNames = new WeakMap();
       delegateIndex = new Map();
       for (const file of files.values()) for (const d of file.delegates) {
         if (!delegateIndex.has(d.name)) delegateIndex.set(d.name,[]);
@@ -898,18 +1067,115 @@
       }
       importsByType = new Map();
       for (const file of files.values()) for (const type of file.types) {
-        declarations.set(type.name, declarations.has(type.name) ? null : type);
+        if (type.modifiers.includes('partial')) partialTargets.set(type,file.meta.target);
+        if (declarations.has(type.name)) {
+          if (!duplicates.has(type.name)) duplicates.set(type.name,[declarations.get(type.name)]);
+          duplicates.get(type.name).push(type);
+          declarations.set(type.name,null);
+        } else declarations.set(type.name,type);
+        if (type.namespace) {
+          const qualified=type.namespace+'.'+type.name;
+          declarations.set(qualified,declarations.has(qualified) ? null : type);
+        }
         if (!type.namespace || !file.meta.safe) importsByType.set(type.name, null);
         if (!importsByType.has(type.name)) importsByType.set(type.name, new Set());
         if (type.modifiers.includes('public')) importsByType.get(type.name)?.add(type.namespace);
       }
+      for (const [name,choices] of duplicates) indexParts(name,choices);
     }
     return declarations;
+  }
+  // A short name may denote a different declaration in each source file.
+  // Equal-priority imports never break a tie by indexing order.
+  function projectType(name,meta) {
+    const types=typeIndex();
+    const qualified=qualifiedParts.get(name);
+    if (!qualified && !duplicates.has(name)) {
+      const type=types.get(name);
+      return inPartialTarget(type,meta) ? type : null;
+    }
+    let scope=resolvedNames.get(meta);
+    if (!scope) resolvedNames.set(meta,scope=new Map());
+    if (!scope.has(name)) {
+      const choices=(qualified || duplicates.get(name)).filter(t=>inPartialTarget(t,meta) &&
+        (!partialParts.has(t) || partialParts.get(t)[0]===t));
+      let matches=qualified ? choices : choices.filter(t=>t.namespace===meta.namespace);
+      if (!matches.length) matches=choices.filter(t=>!t.namespace && partialTargets.has(t));
+      if (!matches.length) matches=choices.filter(t=>meta.imports.some(u=>u.name===t.namespace));
+      scope.set(name,matches.length===1 ? matches[0] : null);
+    }
+    return scope.get(name);
+  }
+  // A unique project declaration can be used by the compiler when no visible
+  // package declaration competes with it. Once a package is visible, an
+  // unimported namespaced project type must not shadow that package.
+  function visibleProjectType(name,meta) {
+    const type=projectType(name,meta);
+    if (!type || name.includes('.')) return type;
+    return !type.namespace || type.namespace===meta?.namespace ||
+      meta?.imports?.some(u=>u.name===type.namespace) ? type : null;
+  }
+
+  // A unique but unimported project declaration can still lose to a visible
+  // library. Resolve the name in its own file before comparing type arguments.
+  function boundType(name,meta) {
+    const project=projectType(name,meta);
+    if (!project || visibleProjectType(name,meta)) return project;
+    return global.ZanIntelliSense?.libraryType(name,meta)?.cls.declaration || project;
+  }
+
+  // Preserve the declaration's meaning across a file boundary. Bind before
+  // substituting T: actual type arguments already belong to the caller.
+  function scopedType(raw,from,to,owner,method) {
+    if (!raw || !from || from===to) return raw;
+    if (!declarations) typeIndex();
+    const composite=constructed(raw);
+    if (!duplicates.size && !composite) return raw;
+    let ambiguous=false;
+    const result=raw.replace(typeNames,name=>{
+      if (name.includes('.') || owner?.parameters?.includes(name) || method?.parameters?.includes(name)) return name;
+      if (!duplicates.has(name) && !(composite && declarations.get(name)?.namespace)) return name;
+      const type=boundType(name,from);
+      if (type && type===boundType(name,to) && !to.typeParameters?.has(name)) return name;
+      if (type?.namespace) return type.namespace+'.'+name;
+      ambiguous=true;
+      return name;
+    });
+    return ambiguous ? null : result;
+  }
+  // Keep a concrete local distinct from a same-named type parameter used
+  // elsewhere in the file. Both completion and the graph see this spelling.
+  function argumentType(raw,meta,owner,method) {
+    if (!meta.typeParameters) return raw;
+    function qualify(name) {
+      if (!meta.typeParameters.has(name) || owner?.parameters.includes(name) || method.parameters?.includes(name)) return name;
+      const type=boundType(name,meta);
+      return type?.namespace ? type.namespace+'.'+name : name;
+    }
+    return constructed(raw) ? raw.replace(typeNames,qualify) : qualify(raw);
+  }
+  function scopedMember(member,owner,from,to) {
+    if (!declarations) typeIndex();
+    if (!to) return member;
+    const scoped=duplicates.size || member.params?.some(p=>constructed(p.type));
+    if (member.params?.length && (scoped || to.typeParameters)) member={...member,[callScope]:to};
+    if (!scoped || !from || from===to) return member;
+    const bind=raw=>scopedType(raw,from,to,owner,member);
+    const result=member.ret ? 'ret' : 'type';
+    const type=bind(member[result]);
+    let params=member.params;
+    for (let i=0;i<params?.length;i++) {
+      const p=params[i], value=bind(p.type);
+      if (value===p.type) continue;
+      if (params===member.params) params=params.slice();
+      params[i]={...p,type:value || ''};
+    }
+    return type===member[result] && params===member.params ? member : {...member,[result]:type,params};
   }
   // Share instantiated ancestors between implementation navigation and quick fixes.
   // An incomplete hierarchy can still supply links, but must never drive an insertion.
   function substitute(text, bindings) {
-    return bindings.size ? text.replace(/\b[A-Za-z_]\w*\b/g, word => bindings.get(word) || word) : text;
+    return bindings.size ? text.replace(/\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\b/g, word => bindings.get(word) || word) : text;
   }
   function genericSuffix(types) {
     return types?.length ? '<'+types.join(', ')+'>' : '';
@@ -938,12 +1204,12 @@
     result.specialized = true;
     return result;
   }
-  function hierarchy(target, args = [], resolve = name => typeIndex().get(name)) {
+  function hierarchy(target, args = [], resolve = name => typeIndex().get(name), bindBase = arg=>arg) {
     const entries = [], seen = new Set(), active = new Set();
     let complete = true;
     function visit(type, bindings) {
       if (active.has(type) || active.size >= 64 || entries.length >= 1024) { complete = false; return; }
-      const key = type.name + '<' + [...bindings.values()].join(',') + '>';
+      const key = (type.namespace || '') + '.' + type.name + '<' + [...bindings.values()].join(',') + '>';
       if (seen.has(key)) return;
       seen.add(key);
       if (!type.close) complete = false;
@@ -952,8 +1218,8 @@
       for (const base of type.bases) {
         const parent = resolve(base.name,type);
         if (!base.simple || !parent || parent.parameters.length !== base.args.length) { complete = false; continue; }
-        const args = base.args.map(arg => substitute(arg, bindings));
-        if (args.some(arg => arg.length > 4096)) { complete = false; continue; }
+        const args = base.args.map(arg => substitute(bindBase(arg,type) || '', bindings));
+        if (args.some(arg => !arg || arg.length > 4096)) { complete = false; continue; }
         visit(parent, new Map(parent.parameters.map((name, i) => [name, args[i]])));
       }
       active.delete(type);
@@ -965,9 +1231,8 @@
   // Completion can overlay a newer, incomplete buffer without linking the graph.
   function delegateFor(raw,owner,syntax,path) {
     const ref=typeRef(raw);
-    if (!ref || typeIndex().has(ref.name)) return null;
     const file=typeof syntax==='string' ? files.get(key(syntax)) : syntax;
-    if (!file) return null;
+    if (!ref || !file || visibleProjectType(ref.name,file.meta)) return null;
     let choices=delegateIndex.get(ref.name) || [];
     if (file.tokens) {
       choices=choices.filter(d=>!path || key(d.path)!==key(path));
@@ -1030,17 +1295,53 @@
   // A short generic argument such as T or Model may mean different things in
   // two files. Keep unresolved/ambiguous arguments out of global reference groups.
   const scalarTypes=new Set('bool byte sbyte short ushort int uint long ulong float double decimal char string object nint nuint'.split(' '));
-  function knownArgument(raw,meta,intel,depth=0) {
+  function knownArgument(raw,meta,intel,depth=0,projectCall=false,completion=false) {
     if (depth>16) return false;
     const ref=typeRef(raw.replace(/(?:\[\]|\?)+$/,''));
     if (!ref) return false;
     if (scalarTypes.has(ref.name)) return !ref.args.length;
-    const project=typeIndex().get(ref.name);
+    // Project methods bind explicit arguments in the caller. A builtin's
+    // shared reference group still requires a globally unique argument.
+    const project=projectCall ? projectType(ref.name,meta) : typeIndex().get(ref.name);
     if (project===null) return false;
     const declaration=project || intel?.uniqueLibraryType(ref.name,meta)?.cls.declaration;
     if (!declaration || declaration.parameters.length!==ref.args.length) return false;
-    if (project?.namespace && project.namespace!==meta.namespace && !meta.imports.some(u=>u.name===project.namespace)) return false;
-    return ref.args.every(arg=>knownArgument(arg,meta,intel,depth+1));
+    // Filtering server fields needs a concrete declaration for every argument.
+    // A fully qualified argument doesn't need a matching using directive.
+    if (completion && (meta.typeParameters?.has(ref.name) || (project && (!project.close ||
+        compileTarget(project.path)!==meta.target || boundType(ref.name,meta)!==project)))) return false;
+    if (project?.namespace && !(completion && ref.name.includes('.')) && project.namespace!==meta.namespace &&
+        !meta.imports.some(u=>u.name===project.namespace)) return false;
+    return ref.args.every(arg=>knownArgument(arg,meta,intel,depth+1,projectCall,completion));
+  }
+  // Presentation only. Try both meanings of a short generic argument without
+  // choosing an import order or turning a possible overload into a graph edge.
+  function uncertainResult(record,meta) {
+    const choices=record?.possible;
+    if (!choices || !meta.valid || !meta.target) return;
+    const {site,args}=record, ref=typeRef(args[0]);
+    if (ref?.args.length!==1 || args[0].endsWith('?')) return;
+    const name=ref.args[0];
+    if (!duplicates.has(name) || meta.typeParameters?.has(name) || projectType(name,meta)) return;
+    const elements=duplicates.get(name).filter(t=>meta.imports.some(u=>u.name===t.namespace) &&
+      compileTarget(t.path)===meta.target);
+    if (elements.length!==2 || elements.some(t=>!t.close || t.partialHeader || t.parameters.length ||
+        !t.modifiers.includes('public') || generationType(t.namespace+'.'+name,site)!==t)) return;
+    const owner=choices[0].ownerType;
+    if (owner.partialHeader || owner.parameters.length || generationType(record.raw,site)!==owner ||
+        choices.some(c=>c.ownerType!==owner || c.declaration.parameters?.length || c.params.length!==1 ||
+          !knownArgument(c.params[0].type,meta,global.ZanIntelliSense,0,true,true))) return;
+    const returns=new Set();
+    for (const t of elements) {
+      const actual=`${ref.name}<${t.namespace}.${name}>`;
+      if (!knownArgument(actual,meta,global.ZanIntelliSense,0,true,true)) return;
+      const match=selectOverload(choices,[actual]);
+      if (!match) return;
+      const result=generationType(match.declaration.ret,match.declaration);
+      if (!result || result.partialHeader || result.parameters.length) return;
+      returns.add(result);
+    }
+    if (returns.size>1) return {name,returns};
   }
   const libraryKey=m=>JSON.stringify([m.path,m.line,m.column,m.parameters?.length ? m.genericSignature || m.signature : m.signature,m.builtin ? m.owner : null]);
   // Resolve only calls left over after project binding. Keep the result separate
@@ -1074,7 +1375,7 @@
         }
         function evaluate(expr,level) {
           if (expr.op) {
-            return evaluateOperation(expr,x=>returned(x,level+1),name=>!typeIndex().has(name) &&
+            return evaluateOperation(expr,x=>returned(x,level+1),name=>!visibleProjectType(name,file.meta) &&
               intel.libraryType(name,file.meta)?.cls.declaration.kind==='class');
           }
           if (expr.member) {
@@ -1082,7 +1383,8 @@
             let raw=returned(base,level+1);
             // A qualified SDK static property can provide the instance for
             // another call. Never reinterpret a field or local as a type.
-            const isType=!raw && base?.site && !base.expression && !shadowed?.has(base.name) && !typeIndex().has(base.name);
+            const isType=!raw && base?.site && !base.expression && !shadowed?.has(base.name) &&
+              !visibleProjectType(base.name,file.meta);
             if (isType) raw=base.name;
             if (expr.member==='Length' && (raw==='string' || raw?.endsWith('[]'))) return 'int';
             const view=libraryView(raw);
@@ -1099,7 +1401,8 @@
           if (!m || m.modifiers.includes('async')) return null;
           if (m.builtin) {
             const type=typeRef(m.ret);
-            if (type && type.name==='List' && (typeIndex().has('List') || !intel.libraryType('List',file.meta)?.builtin)) return null;
+            if (type && type.name==='List' && (visibleProjectType('List',file.meta) ||
+                !intel.libraryType('List',file.meta)?.builtin)) return null;
             return m.ret;
           }
           return visibleType(m.ret,m.path);
@@ -1139,7 +1442,7 @@
       }
       function libraryView(receiver) {
         const ref=typeRef(receiver);
-        if (!ref || typeIndex().has(ref.name)) return null;
+        if (!ref || visibleProjectType(ref.name,file.meta)) return null;
         if (!views.has(receiver)) {
           const candidate=intel.libraryMembers(receiver,file.meta);
           const ambiguous=candidate?.builtin && !ref.args.every(arg=>knownArgument(arg,file.meta,intel));
@@ -1176,9 +1479,9 @@
     return (symbol?.kind==='method' && externalIndex().methods.get(symbol)) || graph.info.get(symbol);
   }
   function link() {
-    let deferred=0,lambdaArgumentCount=0;
+    let deferred=0,lambdaArgumentCount=0,dependsOnLibraries=false;
     const types = typeIndex(), info = new Map(), byFile = new Map(), tiesByLine = new Map();
-    const duplicates = new Map(), owners = new Map(), scopes = new Map();
+    const owners = new Map();
     const membersByFile = new Map(), fieldNames = new Set(), pending=new Map();
     function register(symbol) {
       const data = {symbol, incoming:[], outgoing:[], bases:[], implementations:[], callbacks:[], callbackRefs:[]};
@@ -1186,37 +1489,32 @@
       return data;
     }
     for (const file of files.values()) {
-      for (const type of file.types) {
-        owners.set(type,file);
-        if (types.get(type.name) !== null) continue;
-        if (!duplicates.has(type.name)) duplicates.set(type.name,[]);
-        duplicates.get(type.name).push(type);
-      }
+      for (const type of file.types) owners.set(type,file);
       for (const symbol of file.symbols) {
         const data = register(symbol);
         if (symbol.kind !== 'method') { data.dependencies = []; data.dependents = []; data.typeSites = []; }
       }
     }
-    // A short name may denote a different declaration in each source file.
-    // Equal-priority imports never break a tie by indexing order.
-    function resolve(name,file) {
-      if (!duplicates.has(name)) return types.get(name);
-      const meta = file.meta;
-      if (!scopes.has(file)) scopes.set(file,new Map());
-      const scope = scopes.get(file);
-      if (!scope.has(name)) {
-        const choices = duplicates.get(name);
-        let matches = choices.filter(t=>t.namespace === meta.namespace);
-        if (!matches.length) matches = choices.filter(t=>meta.imports.some(u=>u.name === t.namespace));
-        scope.set(name,matches.length === 1 ? matches[0] : null);
-      }
-      return scope.get(name);
+    for (const type of owners.keys()) {
+      const parts=partialParts.get(type);
+      if (parts) info.get(type).typeSites=info.get(parts[0]).typeSites;
     }
+    const resolve = (name,file) => {
+      const project=projectType(name,file.meta);
+      if (!project || visibleProjectType(name,file.meta)) return project;
+      // An unimported project type wins when it is the only declaration. If a
+      // visible package supplies the same short name, the compiler gives the
+      // package the call-site meaning and the project type stays out of this
+      // graph.
+      dependsOnLibraries=true;
+      const library=global.ZanIntelliSense?.libraryType(name,file.meta);
+      return library ? null : project;
+    };
     const parentType = (name,owner) => resolve(name,owners.get(owner));
     // Associate a delegate signature with its declaring field, never with a
     // spelling alone. Equal-priority imports cannot select a callback target.
     for (const [type,file] of owners) for (const f of type.fieldDefs) {
-      if (resolve(type.name,file)!==type) continue;
+      if (resolve(type.name,file)!==type && !partialParts.has(type)) continue;
       const signature=f.kind==='field' && !type.parameters.includes(f.type) && delegateFor(f.type,type.name,file);
       const data=register(f);
       if (signature) data.delegate=signature;
@@ -1249,10 +1547,10 @@
       for (const { type: parent, bindings } of hierarchy(type,[],parentType).entries.slice(1)) {
         if (!type.abstract && !linked.has(parent)) info.get(parent).implementations.push(type);
         linked.add(parent);
-        for (const method of type.methods) {
+        for (const part of partialParts.get(type) || [type]) for (const method of part.methods) {
           if (method.ctor || method.modifiers.includes('static') || method.modifiers.includes('private')) continue;
           if (parent.kind !== 'interface' && !method.modifiers.includes('override')) continue;
-          for (const base of parent.methods) {
+          for (const source of partialParts.get(parent) || [parent]) for (const base of source.methods) {
             if (base.name !== method.name || base.modifiers.includes('static') ||
                 substitute(base.signature, bindings) !== method.signature || substitute(base.ret, bindings) !== method.ret ||
                 info.get(method).bases.includes(base)) continue;
@@ -1267,29 +1565,32 @@
     // Cache each constructed receiver independently. The signature is used
     // for overload selection, while edges always refer to the declaration.
     const views = new Map();
+    let viewScope;
     function viewOf(raw,file) {
       if (!raw) return null;
       const ref = typeRef(raw), type = resolve(ref?.name,file);
       if (!type) return null;
       const cacheKey = duplicates.has(type.name) ? type.path + ':' + raw : raw;
       if (views.has(cacheKey)) return views.get(cacheKey);
-      const {entries} = hierarchy(type,ref.args,parentType);
+      const {entries} = hierarchy(type,ref.args,parentType,
+        (arg,base)=>scopedType(arg,owners.get(base).meta,file.meta,base));
       const fields = new Map(), methods = new Map(), constructors = [], hidden = new Map(), slots = new Map();
-      for (const entry of entries.sort((a,b)=>a.depth-b.depth)) {
-        for (const f of entry.type.fieldDefs) {
+      function collect(entry,part) {
+        const bind = member => specialize(scopedMember(member,part,owners.get(part).meta,file.meta),entry.bindings);
+        for (const f of part.fieldDefs) {
           const previous=slots.get(f.name);
           if (previous?.depth===entry.depth) {
             previous.data=null;
             fields.delete(f.name);
           }
           if (previous) continue;
-          const member=specialize(f,entry.bindings);
+          const member=bind(f);
           slots.set(f.name,{depth:entry.depth,data:info.get(f),bindings:entry.bindings,owner:entry.type,member});
           fields.set(f.name,member.type);
         }
-        for (const declaration of entry.type.methods) {
+        for (const declaration of part.methods) {
           if (declaration.ctor && (entry.depth || declaration.modifiers.includes('static'))) continue;
-          const member = specialize(declaration,entry.bindings);
+          const member = bind(declaration);
           const candidate = {params:member.params, declaration, member, ownerType:entry.type};
           if (declaration.ctor) { constructors.push(candidate); continue; }
           const id = member.name + member.signature;
@@ -1299,11 +1600,21 @@
           methods.get(member.name).push(candidate);
         }
       }
+      for (const entry of entries.sort((a,b)=>a.depth-b.depth)) {
+        const parts=partialParts.get(entry.type);
+        if (parts) for (const part of parts) collect(entry,part);
+        else collect(entry,entry.type);
+      }
       const view = {type,fields,methods,constructors,slots,ancestors:new Set(entries.map(e=>e.type))};
       views.set(cacheKey,view);
       return view;
     }
     for (const [path, file] of files) {
+      // Share constructed views only while the same short names can be used.
+      const scope=[file.meta.target,file.meta.namespace,...file.meta.imports.map(u=>u.name),
+        '',...(file.meta.typeParameters || [])].join('|');
+      if (viewScope!==scope) views.clear();
+      viewScope=scope;
       const resolved = new Map(), lines = new Map();
       const calls = new Map(file.calls.map(c => [c.index, c]));
       const unbound=new Map();
@@ -1395,7 +1706,7 @@
         if (!call || depth > 32) return null;
         if (resolved.has(call.index)) return resolved.get(call.index);
         const owner = resolve(call.caller.owner,file);
-        const args = call.args.map(a => expressionType(a, owner, call.caller, depth));
+        const args = call.args.map(a => argumentType(expressionType(a, owner, call.caller, depth),file.meta,owner,call.caller));
         const raw = call.isNew ? call.constructed : expressionType(call.target,owner,call.caller,depth);
         const view = viewOf(raw,file);
         let candidates = call.isNew ? view?.constructors : view?.methods.get(call.name);
@@ -1403,7 +1714,7 @@
         if (call.isNew && candidates && view.type!==owner) {
           candidates=candidates.filter(c=>!c.declaration.modifiers.some(m=>m==='private' || m==='protected'));
         }
-        if (call.typeArgs && !call.typeArgs.every(t=>knownArgument(t,file.meta,global.ZanIntelliSense))) candidates=[];
+        if (call.typeArgs && !call.typeArgs.every(t=>knownArgument(t,file.meta,global.ZanIntelliSense,0,true))) candidates=[];
         if (!call.isNew && candidates) {
           const visible=(candidates || []).filter(({member:m,ownerType})=>
             (ownerType===owner || (!m.modifiers.includes('private') && (!m.modifiers.includes('protected') || viewOf(owner?.name,file)?.ancestors.has(ownerType)))) &&
@@ -1439,7 +1750,23 @@
             !candidates?.length ? '未匹配可访问的方法或泛型参数' :
             !candidates.some(c=>acceptsArity(c.params,args.length)) ? '实参数量不匹配' :
             args.some(t=>!t) ? '未确定实参类型' : '未匹配参数类型或访问条件';
-          failures.set(call.index,{reason,ties});
+          // An unresolved type argument can exclude every overload, leaving
+          // no tie. Keep possible owners for rename only, never as call edges.
+          let possible=ties.length ? ties : candidates;
+          if (!view && call.target?.call!=null) {
+            // var v = r.Pick(b); v.Save(); also depends on the failed Pick.
+            const previous=failures.get(call.target.call)?.possible;
+            if (previous?.length) {
+              const returns=new Set(previous.map(c=>c.member.ret));
+              possible=[...returns].flatMap(ret=>viewOf(ret,file)?.methods.get(call.name) || [])
+                .filter(c=>!c.member.modifiers.includes('static'));
+            }
+          }
+          // Even an unknown element type cannot make List<T> an int.
+          possible=possible?.filter(c=>file.meta.target && compileTarget(c.declaration.path)===file.meta.target &&
+            acceptsArity(c.params,args.length) && args.every((arg,i)=>!constructed(arg) ||
+              c.params[i].type==='object' || !scalarTypes.has(c.params[i].type)));
+          failures.set(call.index,{reason,ties,possible});
         }
         resolved.set(call.index, callee);
         return callee;
@@ -1508,7 +1835,7 @@
         record(data,use,handler,handler && use.handlerSite);
       }
       for (const use of file.typeUses) {
-        const type = resolve(use.name,file);
+        const type = resolve(use.qualifiedName || use.name,file);
         if (!type) continue;
         bind(use,type);
         info.get(type).typeSites.push(use);
@@ -1520,7 +1847,7 @@
           continue;
         }
         const match = resolveCall(call), callee = match?.declaration;
-        const type = call.isNew ? resolve(call.name,file) : match?.ownerType;
+        const type = call.isNew ? resolve(typeRef(call.constructed)?.name,file) : match?.ownerType;
         if (call.isNew && type) info.get(type).typeSites.push(call);
         dependency(resolve(call.caller.owner,file),type,call);
         if (!callee) {
@@ -1537,6 +1864,14 @@
           // Only confirmed targets become edges. Keep the original call site
           // so the user can inspect what was excluded from the project map.
           const failure=failures.get(call.index);
+          const record=unbound.get(call.index);
+          if (record && !call.isNew && !failure?.ties.length && failure?.possible?.length>1 &&
+              record.args.length===1 && record.args[0]?.includes('<') && file.meta.imports.length>1) {
+            record.possible=failure.possible;
+          }
+          if (!call.isNew && !failure?.ties.length) for (const c of failure?.possible || []) {
+            (info.get(c.declaration).unconfirmedCalls ??= []).push(call);
+          }
           const item={site:call,kind:call.isNew?'constructor':call.qualified?'qualified':'direct',reason:failure?.reason || '未确定唯一声明'};
           unmatched.push(item);
           if (failure?.ties.length) {
@@ -1589,11 +1924,11 @@
         info.get(callee).incoming.push(edge);
       }
     }
-    return { info, byFile, membersByFile, pending, tiesByLine, deferred, lambdaArgumentCount };
+    return { info, byFile, membersByFile, pending, tiesByLine, deferred, lambdaArgumentCount, dependsOnLibraries };
   }
   function changed() {
     revision++;
-    browserIndex = graph = declarations = importsByType = null;
+    browserIndex = graph = declarations = importsByType = duplicates = resolvedNames = partialParts = qualifiedParts = partialTargets = null;
     listeners.forEach(fn => fn());
   }
   function scopeAt(file, position) {
@@ -1613,7 +1948,8 @@
         continue;
       }
       variables.set(item.name,item.type);
-      bindings.set(item.name,item);
+      const type=argumentType(item.type,file.meta,owner,body.method);
+      bindings.set(item.name,type===item.type ? item : {...item,type});
     }
     return {owner,variables,bindings,initializing,method:body.method,
       inLambda:body.lambdas.some(contains), inInitializer:body.initializers.some(contains)};
@@ -1710,14 +2046,19 @@
   }
 
   global.ZanRelations = {
-    outline, browseTypes, memberLabel, importPlan, delegateFor, matchesDelegate, simpleDelegate, typeRef, elementType, anglePair, specialize,
+    outline, browseTypes, memberLabel, importPlan, delegateFor, matchesDelegate, simpleDelegate, typeRef, elementType, anglePair, specialize, scopedType, scopedMember,
     // Completion must also work for edits that have not reached the workspace index yet.
     parseDeclarations: (path, source, tokens) => parse(path, source, true, tokens),
     analyze(source, path) {
       const cached = path && files.get(key(path));
-      return cached?.source === source ? { ...cached, tokens: tokenize(path, source) } : parse('', source);
+      if (cached?.source === source) return { ...cached, tokens: tokenize(path, source) };
+      const file=parse('',source);
+      file.meta.target=compileTarget(path);
+      return file;
     },
     scopeAt, localAt, tokenize, literalType, genericSuffix, bindMethods, conversion, selectOverload, hierarchy, substitute, valueExpression, operatorType, groupedValue,
+    // A read group does not prove a unique insertion or rename target.
+    classParts, inPartialTarget, generationType,
     uniqueType(name) { return typeIndex().get(name); },
     get revision() { return revision; },
     revisionOf(path) { return files.get(key(path))?.revision; },
@@ -1730,7 +2071,10 @@
       if (!file || file.source!==source) return null;
       graph ??= link();
       const pending=graph.pending.get(file), lines=graph.byFile.get(key(path));
-      return {file,lines,methodFor(call) {
+      const snapshot=revision;
+      return {file,lines,uncertainResult(index) {
+        if (snapshot===revision) return uncertainResult(pending.records.get(index),file.meta);
+      },methodFor(call) {
         const matched=pending.resolved.get(call.index)?.member;
         if (matched) return matched;
         if (!pending.records.has(call.index)) return null;
@@ -1766,6 +2110,7 @@
       if (cached?.source === source) return cached;
       const file = parse(path, source);
       file.path=path;
+      file.meta.target=compileTarget(path);
       file.revision = {}; // A detached identity token, without retaining the parsed file.
       files.set(key(path), file);
       changed();
@@ -1775,7 +2120,10 @@
     clear() { files.clear(); changed(); },
     librariesChanged() {
       revision++;
-      if (graph) graph.external=null;
+      // A newly imported package can change a project overload when an
+      // unimported project name was the only available short name before.
+      if (graph?.dependsOnLibraries) graph=null;
+      else if (graph) graph.external=null;
       listeners.forEach(fn=>fn('libraries'));
     },
     onChange(fn) { listeners.add(fn); return { dispose: () => listeners.delete(fn) }; },
@@ -1797,6 +2145,15 @@
         const data=graph.info.get(member);
         for (const base of data.bases) group.add(base);
         for (const override of data.overrides || []) group.add(override);
+      }
+      // A perfectly ordinary interface/override can lead to a split owner.
+      // Validate the entire closure; dropping just that member would let an
+      // incomplete rename pass the workspace coverage check.
+      for (const member of group) {
+        const owner=member.owner ? files.get(key(member.path))?.types.find(t=>
+          t.name===member.owner && (t.methods.includes(member) || t.fieldDefs.includes(member))) : member;
+        if (!owner || partialParts.has(owner) ||
+            duplicates.get(owner.name)?.some(t=>t!==owner && t.namespace===owner.namespace)) return [];
       }
       return [...group].map(entryFor);
     },

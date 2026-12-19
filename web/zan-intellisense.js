@@ -4,7 +4,7 @@
  */
 (function () {
     "use strict";
-    const { tokenize, genericSuffix, bindMethods, selectOverload, valueExpression, operatorType, groupedValue, literalType, typeRef, elementType, anglePair, hierarchy, specialize } = window.ZanRelations;
+    const { tokenize, genericSuffix, bindMethods, selectOverload, valueExpression, operatorType, groupedValue, literalType, typeRef, elementType, anglePair, hierarchy, specialize, scopedType, scopedMember } = window.ZanRelations;
 
     // =========================================================================
     // 1. Keywords & Built-in Types
@@ -981,7 +981,7 @@
             window.ZanRelations?.sourceOf(normPath) === sourceText) return;
         const parsed = analyzeSource(sourceText, window.ZanRelations?.update(normPath, sourceText),normPath);
         const defs = parsed.defs.map(d => ({ ...d, path: normPath }));
-        const entry = { path: normPath, namespace: parsed.syntax?.meta.namespace, imports:parsed.syntax?.meta.imports, classes: parsed.classes, defs, source:sourceText, digest, catalogRevision };
+        const entry = { path: normPath, target:parsed.syntax?.meta.target, namespace: parsed.syntax?.meta.namespace, imports:parsed.syntax?.meta.imports, classes: parsed.classes, defs, source:sourceText, digest, catalogRevision };
         entry.search = searchDeclarations(parsed.syntax, normPath);
         forgetClasses(previous);
         workspaceIndex.set(normPath, entry);
@@ -1104,33 +1104,46 @@
         catalogRevision++;
     }
 
+    function workspaceClass(entry,name) {
+        if (entry.catalogRevision!==catalogRevision && (entry.source.includes('HtmlView') ||
+            [...entry.classes.values()].some(c=>hasSourceCatalog(c.baseType)))) {
+            entry.classes = analyzeSource(entry.source,window.ZanRelations.update(entry.path,entry.source),entry.path).classes;
+            entry.catalogRevision = catalogRevision;
+        }
+        return {cls:entry.classes.get(name),path:entry.path,meta:entry};
+    }
+
     function findWorkspaceClass(typeName, analysis) {
         if (!typeName) return null;
         const meta = analysis?.syntax?.meta;
+        const dot = typeName.lastIndexOf('.');
+        const namespace = dot < 0 ? null : typeName.slice(0,dot);
+        if (namespace) typeName = typeName.slice(dot+1);
         let best = null, score = -1, ambiguous = false;
         for (const entry of classFiles.get(typeName) || []) {
+            if (namespace && entry.namespace !== namespace) continue;
+            const type=entry.classes.get(typeName).declaration;
+            if (!window.ZanRelations.inPartialTarget(type,meta)) continue;
+            const parts=window.ZanRelations.classParts(type);
+            if (parts && (parts[0]!==type || (!namespace && !visibleIn(type.namespace,meta)))) continue;
             const priority = entry.namespace === meta?.namespace ? 3 : !entry.namespace ? 2 : meta?.imports.some(u => u.name === entry.namespace) ? 1 : 0;
             if (priority === score) ambiguous = true;
             if (priority <= score) continue;
-            if (entry.catalogRevision!==catalogRevision && (entry.source.includes('HtmlView') ||
-                [...entry.classes.values()].some(c=>hasSourceCatalog(c.baseType)))) {
-                entry.classes = analyzeSource(entry.source,window.ZanRelations.update(entry.path,entry.source),entry.path).classes;
-                entry.catalogRevision = catalogRevision;
-            }
-            best = { cls: entry.classes.get(typeName), path: entry.path, meta:entry };
+            best = workspaceClass(entry,typeName);
             score = priority;
             ambiguous = false;
         }
         return ambiguous ? null : best;
     }
 
-    function findDefinition(symbolName, ownerType) {
+    function findDefinition(symbolName, ownerType, meta) {
         if (!symbolName) return [];
         const exact = [];
         const fallback = [];
         for (const entry of workspaceIndex.values()) {
             for (const d of entry.defs) {
                 if (d.name !== symbolName) continue;
+                if (meta && !window.ZanRelations.inPartialTarget(entry.classes.get(d.owner || d.name)?.declaration,meta)) continue;
                 if (ownerType && d.owner === ownerType) exact.push(d);
                 else if (!ownerType && !d.owner) exact.push(d);
                 else fallback.push(d);
@@ -1139,14 +1152,15 @@
         return exact.length ? exact : fallback;
     }
 
-    function canAccess(member, analysis, staticOnly) {
+    function canAccess(member, analysis, staticOnly, declaringType) {
         const mods = member.modifiers;
         if (!mods) return true;
         if (staticOnly != null && staticOnly !== (mods.includes("static") || mods.includes("const"))) return false;
-        if (analysis.owner?.name === member.owner) return true;
+        if (analysis.owner?.name === member.owner &&
+            (!declaringType || declaringType.namespace === analysis.owner?.namespace)) return true;
         if (mods.includes("private")) return false;
         if (!mods.includes("protected")) return true;
-        let base = analysis.owner?.parents[0];
+        let base = (window.ZanRelations.classParts(analysis.owner)?.[0] || analysis.owner)?.parents[0];
         const seen = new Set();
         while (base && !seen.has(base)) {
             if (base === member.owner) return true;
@@ -1167,13 +1181,16 @@
         const name = ref.name === "String" && !analysis.classes.has("String") && !classFiles.has("String") && !hasSourceCatalog("String") ? "string" : ref.name;
         const typeName = ref.args.length ? `${name}<${ref.args.join(", ")}>` : name;
         if (name === "this") return null;
-        const getClass = key => analysis.classes.has(key) ? {cls:analysis.classes.get(key)} :
-            sdkClass(key,analysis) || findWorkspaceClass(key,analysis);
+        const getClass = key => {
+            const local=analysis.classes.get(key);
+            if (local && !window.ZanRelations.classParts(local.declaration)) return {cls:local};
+            return sdkClass(key,analysis) || findWorkspaceClass(key,analysis);
+        };
         const origin = getClass(name) || (classFiles.has(name) ? null : builtinClass(name));
         // Project declarations such as class App can shadow SDK catalog names.
         // Do not substitute an unrelated class from an unimported namespace.
         const ns=origin?.cls.declaration?.namespace;
-        const visible=origin && visibleIn(ns,analysis.syntax.meta);
+        const visible=origin && (name.includes('.') || visibleIn(ns,analysis.syntax.meta));
         if (!visible && (hasSourceCatalog(name) || builtinClass(name))) return null;
         if (!visible && Object.hasOwn(TYPE_CATALOG, name)) {
             if (TYPE_CATALOG[name].staticOnly && staticOnly===false) return null;
@@ -1186,30 +1203,45 @@
         if (!origin) return null;
         const {cls,path} = origin;
         const sources = new Map([[cls.declaration,origin]]);
-        const entries = cls.declaration ? hierarchy(cls.declaration,ref.args,(key,parent)=>{
+        const tree = cls.declaration && hierarchy(cls.declaration,ref.args,(key,parent)=>{
             const from = sources.get(parent);
             const base = from?.sdk ? sdkClass(key,analysis,from.cls.meta) :
-                from?.meta && !analysis.classes.has(key) ? getClassInFile(key,from.meta) : getClass(key);
+                from?.meta ? getClassInFile(key,from.meta) : getClass(key);
             if (base?.cls.declaration) sources.set(base.cls.declaration,base);
             return base?.cls.declaration;
-        }).entries :
-            [{type:{name},bindings:new Map(),depth:0}];
+        },(arg,parent)=>scopedType(arg,sources.get(parent)?.meta,analysis.syntax.meta,parent));
+        const entries = tree?.entries || [{type:{name},bindings:new Map(),depth:0}];
         if (!entries.length) return null;
         const members = [], constructors = [], hidden = new Set();
-        for (const entry of entries.sort((a,b)=>a.depth-b.depth)) {
-            const source = sources.get(entry.type) || origin;
+        function collect(entry,source,part=false) {
             for (const item of source.cls.hidden || []) hidden.add(item);
             const bind = m => {
-                const member = specialize(m,entry.bindings);
+                const member = specialize(scopedMember(m,entry.type,source.meta,analysis.syntax.meta),entry.bindings);
                 if (member.builtin) return {...member,owner:intrinsicNames.has(name) && name!=='string' ? source.cls.declaration.name : typeName,depth:entry.depth,doc:m.doc};
                 return {...member,path:member.htmlControl || member.sdk ? member.path : source.path || member.path,depth:entry.depth};
             };
             for (const member of source.cls.members) {
-                if (canAccess(member,analysis,staticOnly)) members.push(bind(member));
+                // Only lexical declarations acquire a column in analyzeSource.
+                // Don't export a line-only guess (e.g. text in a verbatim string).
+                if (part && member.line && !member.column && !member.htmlControl) continue;
+                if (canAccess(member,analysis,staticOnly,entry.type)) members.push(bind(member));
                 else hidden.add(member.name);
             }
-            if (!entry.depth) for (const ctor of cls.constructors || []) {
-                if (canAccess(ctor,analysis)) constructors.push(bind(ctor));
+            if (!entry.depth) for (const ctor of source.cls.constructors || []) {
+                if (canAccess(ctor,analysis,undefined,entry.type)) constructors.push(bind(ctor));
+            }
+        }
+        // Resolve each part's imports before specializing the receiver. The
+        // shared hierarchy supplies visibility, never a replacement path.
+        let split=false;
+        for (const entry of entries.sort((a,b)=>a.depth-b.depth)) {
+            const parts=window.ZanRelations.classParts(entry.type);
+            if (!parts) collect(entry,sources.get(entry.type) || origin);
+            else for (const part of parts) {
+                const file=workspaceIndex.get(part.path);
+                if (file?.classes.get(part.name)?.declaration!==part) return null;
+                collect(entry,workspaceClass(file,part.name),true);
+                split=true;
             }
         }
         // System.Convert is split between SDK encoding helpers and compiler
@@ -1221,7 +1253,8 @@
                     !members.some(other=>other.name===m.name && other.signature===m.signature)) members.push({...m,depth:0});
             }
         }
-        return { typeName, path, members, constructors, hidden, sdk:origin.sdk, builtin:origin.builtin };
+        return { typeName, path, members, constructors, hidden, split, sdk:origin.sdk, builtin:origin.builtin,
+            complete:tree?.complete && !split && !cls.declaration.partialHeader };
     }
 
     const modelCache = new WeakMap(), modelPaths = new WeakMap();
@@ -1231,9 +1264,11 @@
         if (path) modelPaths.set(model,path);
         path = modelPaths.get(model);
         let cached = modelCache.get(model);
-        if (!version || cached?.version !== version || cached.path !== path || cached.catalogRevision !== catalogRevision) {
+        const revision=path && window.ZanRelations.revisionOf(path);
+        if (!version || cached?.version !== version || cached.path !== path || cached.catalogRevision !== catalogRevision ||
+            cached.revision!==revision) {
             const source = model.getValue();
-            cached = { version, path, catalogRevision, result: analyzeSource(source, window.ZanRelations?.analyze(source, path), path) };
+            cached = { version, path, revision, catalogRevision, result: analyzeSource(source, window.ZanRelations?.analyze(source, path), path) };
             modelCache.set(model, cached);
         }
         return cached.result;
@@ -1276,7 +1311,14 @@
         return resolveMembersForIdentifier(type, analysis, staticOnly);
     }
 
-    function variableType(name, analysis, depth = 0) {
+    function siblingField(name,analysis) {
+        const parts=window.ZanRelations.classParts(analysis.owner);
+        const part=parts?.find(t=>t!==analysis.owner && t.fields.has(name));
+        return part && scopedType(part.fields.get(name),workspaceIndex.get(part.path),analysis.syntax.meta,part);
+    }
+
+    function variableType(name, analysis, depth = 0, overload) {
+        if (!analysis.varTypes.has(name)) return siblingField(name,analysis);
         const type = analysis.varTypes.get(name);
         if (!type?.expression) return type;
         if (depth > 10) return null;
@@ -1291,12 +1333,12 @@
             const scope = window.ZanRelations.scopeAt(analysis.syntax,{lineNumber:line,column:column-1});
             if (scope) context = {...analysis,scope,varTypes:scopedVariableTypes(analysis,scope),requireKnownType:true};
         }
-        const inferred = valueType(tokens,0,tokens.text.length,context,depth+1) || (!context.requireKnownType && /^([A-Za-z_]\w*)\.Create\(/.exec(type.expression)?.[1]) || null;
+        const inferred = valueType(tokens,0,tokens.text.length,context,depth+1,type.call!=null ? overload : null) || (!context.requireKnownType && /^([A-Za-z_]\w*)\.Create\(/.exec(type.expression)?.[1]) || null;
         analysis.varTypes.set(name, inferred);
         return inferred;
     }
 
-    function valueType(tokens,start,end,analysis,depth=0) {
+    function valueType(tokens,start,end,analysis,depth=0,overload) {
         if (depth>10) return null;
         const {text}=tokens;
         if (end===start+2 && ['out','ref','in'].includes(text[start])) {
@@ -1305,8 +1347,10 @@
         }
         return valueExpression(tokens,start,end,(a,b)=>{
             if (b===a+1) return literalType(text[a]) || variableType(text[a],analysis,depth) || null;
-            if (b===a+3 && text[a]==='this' && text[a+1]==='.') return analysis.owner?.fields.get(text[a+2]) || null;
-            return receiver(tokens.render(a,b)+'.',analysis,depth+1)?.rawType || null;
+            if (b===a+3 && text[a]==='this' && text[a+1]==='.') {
+                return analysis.owner?.fields.get(text[a+2]) || siblingField(text[a+2],analysis) || null;
+            }
+            return receiver(tokens.render(a,b)+'.',analysis,depth+1,a===start && b===end ? overload : null)?.rawType || null;
         },(op,left,right,condition)=>operatorType(op,left,right,condition,name=>{
             const cls=analysis.classes.get(name) || findWorkspaceClass(name,analysis)?.cls || libraryType(name,analysis.syntax.meta)?.cls;
             return cls?.declaration?.kind==='class' && visibleIn(cls.declaration.namespace,analysis.syntax.meta);
@@ -1352,7 +1396,7 @@
         if (!ref || (ref.args.length && !ref.args.every(t=>{
             const local=typeRef(t.replace(/(?:\[\]|\?)+$/,''));
             return (local && analysis.classes.get(local.name)?.declaration?.parameters.length===local.args.length) ||
-                window.ZanRelations.knownArgument(t,analysis.syntax.meta,window.ZanIntelliSense);
+                window.ZanRelations.knownArgument(t,analysis.syntax.meta,window.ZanIntelliSense,0,!owner?.sdk);
         }))) return [];
         return bindMethods(methodGroup(owner,ref.name),args,ref.args.length ? ref.args : null);
     }
@@ -1363,7 +1407,7 @@
     }
 
     // Follow each call's selected return type, preserving arrays and generic element types.
-    function receiver(prefix, analysis, depth = 0) {
+    function receiver(prefix, analysis, depth = 0, overload) {
         if (depth > 10) return null;
         const tokens = tokenize("", prefix);
         const { text, pair } = tokens;
@@ -1398,16 +1442,27 @@
         }
         const root = chain.pop();
         if (!root) return null;
+        // Carry only the terminal call's choice to this completion. Never
+        // attach it to the cached model or to a subsequent field/index access.
+        function pick(group,part) {
+            const selected=selectOverload(group,part.args);
+            if (overload && selected && !chain.length && !part.indexed && group.length>1) {
+                Object.assign(overload,{selected,group,args:part.args});
+            }
+            return selected;
+        }
         let rawType = root.type || root.name;
         if (!root.type && !root.call) {
             if (literalType(root.name)==="string") rawType="string";
             else if (root.name === "this" && analysis.owner) rawType = analysis.owner.name;
             else if (root.name === "base" && analysis.owner) {
-                const base = analysis.owner.bases[0];
+                const base = (window.ZanRelations.classParts(analysis.owner)?.[0] || analysis.owner).bases[0];
                 rawType = base?.args.length ? `${base.name}<${base.args.join(",")}>` : base?.name;
             }
-            else if (analysis.varTypes.has(root.name)) rawType = variableType(root.name, analysis, depth);
-            else if (analysis.owner?.bases.length && !classFiles.has(root.name) && !Object.hasOwn(TYPE_CATALOG,root.name)) {
+            else if (analysis.varTypes.has(root.name)) rawType = variableType(root.name, analysis, depth,
+                !chain.length && !root.indexed ? overload : null);
+            else if ((analysis.owner?.bases.length || window.ZanRelations.classParts(analysis.owner)) &&
+                !classFiles.has(root.name) && !Object.hasOwn(TYPE_CATALOG,root.name)) {
                 const inherited = callOwner("",analysis)?.members.find(m=>m.name === root.name && m.kind !== "method");
                 if (inherited) rawType = inherited.type;
             }
@@ -1415,14 +1470,14 @@
             if (analysis.scope?.bindings.has(typeRef(root.name)?.name)) return null;
             let group = callMethods(callOwner("", analysis), root.name, root.args,analysis);
             if (analysis.scope?.method.modifiers.includes('static')) group=group.filter(m=>m.modifiers?.includes('static'));
-            rawType = selectOverload(group, root.args)?.ret;
+            rawType = pick(group,root)?.ret;
         }
         const staticOnly = !root.call && rawType === root.name && !["this", "base"].includes(root.name) && !analysis.varTypes.has(root.name);
         for (let n = 0; n < root.indexed; n++) rawType = elementType(rawType);
         let current = resolveTypedReceiver(rawType, analysis, staticOnly);
         while (current && chain.length) {
             const part = chain.pop();
-            const member = part.call ? selectOverload(callMethods(current, part.name, part.args,analysis), part.args) :
+            const member = part.call ? pick(callMethods(current, part.name, part.args,analysis),part) :
                 current.members.find(m => m.name === part.name && m.kind !== "method");
             if (!member) return null;
             rawType = member.ret || member.type;
@@ -1431,6 +1486,31 @@
         }
         if (!current && rawType && !chain.length) return { rawType, typeName: rawType, members: [] };
         return current && { ...current, rawType };
+    }
+
+    // The language server can offer a plain field of a different overload's
+    // result. Only remove an exact field match from a known sibling declaration.
+    // Server edits, extensions and missing declarations carry no such proof.
+    function otherOverloadFields(overload,resolved,analysis,available) {
+        if (!overload?.selected || !resolved.complete || resolved.sdk || resolved.builtin) return;
+        const {selected,group,args}=overload, r=window.ZanRelations;
+        const meta=analysis.syntax.meta;
+        if (!meta.valid || !meta.target || workspaceIndex.get(selected.path)?.target!==meta.target) return;
+        const owner=r.generationType(selected.owner,selected), result=r.generationType(selected.ret,selected);
+        const known=t=>typeof t==='string' && r.knownArgument(t,meta,window.ZanIntelliSense,0,true,true);
+        if (!owner || owner.partialHeader || !result || result.path!==resolved.path || selected.ret!==resolved.rawType ||
+            !args.every(known) || !selected.params.every(p=>known(p.type))) return;
+        const fields=new Map();
+        for (const other of group) {
+            if (other===selected || other.ret===selected.ret || other.params.length!==args.length ||
+                other.sdk || other.path!==selected.path || other.owner!==selected.owner ||
+                !other.params.every(p=>known(p.type))) continue;
+            const type=r.generationType(other.ret,other);
+            if (!type || type===result || type.partialHeader || type.parameters.length) continue;
+            for (const f of type.fieldDefs) if (f.kind==='field' && !available.has(f.name) &&
+                f.modifiers.includes('public') && !f.modifiers.includes('static')) fields.set(f.name,f.type);
+        }
+        return fields;
     }
 
     // A chain can start on an earlier line. Reuse the model's comment-free
@@ -1510,20 +1590,21 @@
         return {args,ctor:text[lo-1]==='new',type:text.slice(lo,open).join('')};
     }
 
-    // Resolve an implicit call only if it actually binds to an inherited library method.
-    // Locals, overrides, constructors and static contexts must retain normal lookup.
-    function implicitLibraryCall(analysis,position,word) {
-        if (!analysis.owner?.parents.length || !analysis.scope || analysis.scope.bindings.has(word.word)) return null;
+    // An unqualified call can cross files via inheritance or another part of
+    // the enclosing class. Local bindings still take precedence.
+    function implicitCall(analysis,position,word) {
+        const parts=window.ZanRelations.classParts(analysis.owner);
+        if ((!parts && !analysis.owner?.parents.length) || !analysis.scope || analysis.scope.bindings.has(word.word)) return null;
         const {text,positions}=analysis.syntax.tokens;
         const i=tokenAtPosition(positions,position.lineNumber,word.startColumn);
         if (text[i]!==word.word || text[i+1]!=='(' || ['new','.','?.'].includes(text[i-1])) return null;
         const owner=callOwner('',analysis);
         if (!owner) return null;
         const candidates=owner.members.filter(m=>m.name===word.word);
-        if (!candidates.length || candidates.some(m=>!m.sdk || m.kind!=='method')) return null;
+        if (!candidates.length || candidates.some(m=>m.kind!=='method' || (!parts && !m.sdk))) return null;
         const stat=analysis.scope.method.modifiers.includes('static');
         const members=candidates.filter(m=>!stat || m.modifiers.includes('static'));
-        return members.length ? {...owner,members,sdk:true} : null;
+        return members.length ? {...owner,members,sdk:members.every(m=>m.sdk)} : null;
     }
 
     function definitionAt(model, position) {
@@ -1532,7 +1613,7 @@
         const prefix = model.getLineContent(position.lineNumber).slice(0, word.startColumn - 1);
         const analysis = analyzeModel(model, position);
         const owner = receiver(memberPrefix(prefix,analysis,position.lineNumber), analysis) ||
-            implicitLibraryCall(analysis,position,word);
+            implicitCall(analysis,position,word);
         if (!owner && !prefix.trimEnd().endsWith('.') && analysis.owner && !analysis.scope.method.modifiers.includes('static') && !analysis.scope.bindings.has(word.word)) {
             const field = analysis.classes.get(analysis.owner.name)?.members.find(m=>m.htmlControl && m.name===word.word);
             if (field) return [field];
@@ -1541,6 +1622,10 @@
         if (owner) {
             const matches = owner.members.filter(m=>m.name === word.word);
             if (!matches.length && owner.hidden?.has(word.word)) return [];
+            // A missing member cannot be supplied by another namespace's
+            // identically named class through the global definition fallback.
+            const receiverName=typeRef(owner.typeName)?.name.split('.').at(-1);
+            if (!matches.length && classFiles.get(receiverName)?.size > 1) return [];
             const {args,type} = invocationAt(analysis,position,word);
             const group = args ? callMethods(owner,type,args,analysis) : methodGroup(owner, word.word);
             if (args && !group.length && (type!==word.word || matches.some(m=>m.parameters?.length))) return [];
@@ -1565,11 +1650,13 @@
         }
         // Global name lookup cannot establish a field's receiver. A resolved
         // local field has already been handled by the relationship index.
-        let hits = findDefinition(word.word, owner && owner.typeName)
+        let hits = findDefinition(word.word, owner && owner.typeName,analysis.syntax.meta)
             .filter(d=>d.kind!=='field' && d.kind!=='property');
         if (hits.length > 1) {
-            const path = findWorkspaceClass(owner?.typeName || word.word, analysis)?.path;
-            if (path && hits.some(d => d.path === path)) hits = hits.filter(d => d.path === path);
+            const preferred = findWorkspaceClass(owner?.typeName || word.word, analysis);
+            const parts=window.ZanRelations.classParts(preferred?.cls.declaration);
+            if (parts) hits=hits.filter(d=>parts.some(t=>t.path===d.path));
+            else if (preferred && hits.some(d => d.path === preferred.path)) hits = hits.filter(d => d.path === preferred.path);
         }
         return owner && owner.typeName !== "this" ? hits.filter(d => d.owner === owner.typeName) : hits;
     }
@@ -1909,7 +1996,7 @@
         // Never prefer a shorter overload just because the user hasn't yet
         // typed the next comma. All surviving signatures must agree here.
         const candidates=bindMethods(call.methods,args,call.explicit,true).filter(m=>m.params.length>index &&
-            args.every((type,i)=>window.ZanRelations.conversion(type,m.params[i].type)>=0));
+            args.every((type,i)=>window.ZanRelations.conversion(type,m.params[i].type,analysis.syntax.meta)>=0));
         const params=candidates.map(m=>m.params[index]);
         const param=params[0];
         if (!param || params.some(p=>p.type!==param.type)) return null;
@@ -2257,10 +2344,12 @@
         // Case A: Member access completion (`foo.bar` or `Form.`)
         const memberMatch = /\.\s*\w*$/.exec(linePrefix);
         if (memberMatch && !/^\s*using\s+/.test(linePrefix)) {
-            const resolved = receiver(memberPrefix(linePrefix.slice(0,memberMatch.index+1),analysis,position.lineNumber),analysis);
+            const field=monaco.languages.CompletionItemKind.Field;
+            const overload=suggestions.some(item=>item.kind===field) ? {} : null;
+            const resolved = receiver(memberPrefix(linePrefix.slice(0,memberMatch.index+1),analysis,position.lineNumber),analysis,0,overload);
             // A server may return the union of two same-named types. Discard
             // members exclusive to the other declaration or hidden by access rules.
-            const receiverName = typeRef(resolved?.typeName)?.name;
+            const receiverName = typeRef(resolved?.typeName)?.name.split('.').at(-1);
             const sources = classFiles.get(receiverName);
             if ((!analysis.owner || analysis.scope?.method.modifiers.includes('static')) && /\b(?:this|base)\s*\??\.\s*\w*$/.test(linePrefix)) {
                 return {suggestions:[],suppressed:true};
@@ -2274,7 +2363,14 @@
                 for (const entry of sources || []) {
                     for (const m of entry.classes.get(receiverName).members) if (!available.has(m.name)) others.add(m.name);
                 }
-                for (let i=suggestions.length-1;i>=0;i--) if (others.has(suggestions[i].label)) suggestions.splice(i,1);
+                const siblings=otherOverloadFields(overload,resolved,analysis,available);
+                for (let i=suggestions.length-1;i>=0;i--) {
+                    const item=suggestions[i];
+                    if (others.has(item.label) || (item.kind===field && item.detail && siblings?.get(item.label)===item.detail &&
+                        !item.keepServerEdit && !item.additionalTextEdits && !item.insertTextRules && !item.command &&
+                        (!item.filterText || item.filterText===item.label) &&
+                        (!item.insertText || item.insertText===item.label))) suggestions.splice(i,1);
+                }
             }
             addMembers(resolved,false,sources);
             return rankedList();
@@ -2361,6 +2457,7 @@
         workspaceIndex.forEach((entry) => {
             if (!entry.classes) return;
             entry.classes.forEach((clsObj, clsName) => {
+                if (!window.ZanRelations.inPartialTarget(clsObj.declaration,analysis.syntax.meta)) return;
                 if (sdkClass(clsName,analysis)) return;
                 if (classFiles.get(clsName)?.size > 1) {
                     const preferred = findWorkspaceClass(clsName, analysis);
@@ -2453,7 +2550,7 @@
 
         // Check qualified members and implicit inherited library calls.
         const resolved = beforeWord.trimEnd().endsWith(".") ?
-            receiver(memberPrefix(beforeWord,analysis,position.lineNumber),analysis) : implicitLibraryCall(analysis,position,word);
+            receiver(memberPrefix(beforeWord,analysis,position.lineNumber),analysis) : implicitCall(analysis,position,word);
         if (resolved) {
             const {args,type} = invocationAt(analysis,position,word);
             const group = args ? callMethods(resolved,type,args,analysis) : methodGroup(resolved, word.word);
@@ -2561,7 +2658,9 @@
         if (text[end - 1] === ",") args.push(null);
         const methods=bindMethods(call.methods,args,call.explicit,true);
         if (!methods.length) return null;
-        const resolved = selectOverload(methods,args,true);
+        const ties=owner?.split ? [] : null;
+        const resolved = selectOverload(methods,args,true,ties);
+        if (ties?.length && args.every(Boolean) && ties.every(m=>m.params.length===args.length)) return null;
         const selected = resolved || methods.find(m => m.params.length >= args.length) || methods[0];
         const signatures = methods.map(m => ({
             label: (m.ctor ? owner.typeName : (m.ret || "void") + " " + owner.typeName + "." + name) + m.sig,

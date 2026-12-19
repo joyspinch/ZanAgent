@@ -1,0 +1,205 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+// Only the HTTP calls backed by WorkbenchRouter.QueryDocument can wait here.
+// Keep synchronous stdio off the HTTP scheduler, including its accept loop.
+[ThreadSafe]
+internal sealed class LspHttpQuery {
+    const int WorkerLimit = 2;
+    const int QueueLimit = 16;
+    const int TimeoutMs = 9000;
+    const string Busy = "{\"ok\":false,\"retry\":true,\"error\":\"语言服务查询繁忙，请稍后重试\"}";
+    const string Timeout = "{\"ok\":false,\"retry\":true,\"error\":\"语言服务查询超时，请重试\"}";
+
+    static object sync = new object();
+    static List<LspHttpQuery> jobs = new List<LspHttpQuery>();
+    static Semaphore ready;
+    static int workers;
+    static int sleeping;
+    static bool stopped;
+    static bool changing;
+
+    LspDocumentQuery query;
+    string payload;
+    string root;
+    bool changesDocument;
+    internal int session;
+    internal int versionCeiling;
+    internal long closeCeiling;
+    long deadline;
+    Gate gate;
+    bool claimed;
+    bool cancelled;
+    string reply = "";
+
+    // Capture on the receiving thread, before the first await. Only pass
+    // serialized arguments and native admission state to the synchronous worker.
+    internal LspHttpQuery(LspDocumentQuery query, JsonValue args) {
+        this.query = query;
+        this.root = WorkbenchRouter.GetActiveProjectRoot();
+        if (args != null && (args.IsString() || args.Has("content"))) LspClient.CaptureLegacyQuery(this);
+        if (args != null && args.IsString()) args = JsonValue.ParseLenient(args.AsString(""));
+        if (args == null || !args.IsObject()) {
+            this.reply = "{\"ok\":false,\"error\":\"非法文件路径\"}";
+            return;
+        }
+        // Pin legacy requests to the project at admission. Never replace an
+        // explicit client ticket or infer a version from the current editor.
+        if (!args.Has("expectedRoot")) args.PutStr("expectedRoot", this.root);
+        else if (!args.Get("expectedRoot").IsString() || args.Str("expectedRoot", "") != this.root) {
+            this.reply = WorkbenchRouter.SourceRetry();
+            return;
+        }
+        this.changesDocument = args.Has("content") && args.Int("documentVersion", 0) <= 0;
+        this.payload = args.ToJson();
+    }
+
+    internal async string Dispatch() {
+        if (this.reply != "") return this.reply;
+        this.gate = new Gate();
+        try {
+            if (!this.gate.IsValid() || !Offer()) return Busy;
+            // Wait can also resume on timeout. Only a published reply counts.
+            await this.gate.Wait(TimeoutMs);
+            return Result();
+        } finally {
+            Detach();
+            this.gate.Close();
+        }
+    }
+
+    bool Offer() {
+        lock (sync) {
+            if (stopped || jobs.Count >= QueueLimit + WorkerLimit) return false;
+            int pending = 0;
+            for (int i = 0; i < jobs.Count; i++) {
+                if (!jobs[i].claimed) pending++;
+            }
+            if (pending >= QueueLimit) return false;
+            if (ready == null) ready = new Semaphore(0, WorkerLimit);
+            while (workers < WorkerLimit && Thread.Start(Worker)) workers++;
+            if (workers == 0) return false;
+            this.deadline = Stopwatch.GetMilliseconds() + TimeoutMs;
+            jobs.Add(this);
+            WakeLocked();
+            return true;
+        }
+    }
+
+    // One permit per parked worker, never per queued job. Expired requests
+    // can be removed immediately even if both workers are stuck in stdio.
+    static void WakeLocked() {
+        if (sleeping > 0) {
+            sleeping--;
+            ready.Release();
+        }
+    }
+
+    static LspHttpQuery Take() {
+        while (true) {
+            lock (sync) {
+                if (stopped) return null;
+                for (int i = 0; i < jobs.Count; i++) {
+                    LspHttpQuery job = jobs[i];
+                    if (job.claimed || job.cancelled) continue;
+                    // A legacy full-text query can implicitly send didChange.
+                    // Keep those ordered without serializing versioned reads.
+                    if (job.changesDocument && changing) continue;
+                    if (job.changesDocument) changing = true;
+                    job.claimed = true;
+                    return job;
+                }
+                sleeping++;
+            }
+            ready.WaitOne();
+        }
+    }
+
+    static void Worker() {
+        try {
+            while (true) {
+                LspHttpQuery job = Take();
+                if (job == null) return;
+                string answer = Busy;
+                try {
+                    if (job.CanRun()) answer = WorkbenchRouter.QueryDocument(job.payload, job.query, job);
+                } catch (Exception ex) {
+                    JsonValue error = JsonValue.NewObject();
+                    error.PutBool("ok", false);
+                    error.PutStr("error", ex.Message);
+                    answer = error.ToJson();
+                } finally {
+                    job.Finish(answer);
+                }
+            }
+        } finally {
+            lock (sync) {
+                workers--;
+                if (workers == 0 && stopped) ready.Dispose();
+            }
+        }
+    }
+
+    internal bool CanRun() {
+        if (this.root != WorkbenchRouter.GetActiveProjectRoot()) return false;
+        lock (sync) {
+            return !stopped && !this.cancelled && Stopwatch.GetMilliseconds() < this.deadline;
+        }
+    }
+
+    void Finish(string answer) {
+        lock (sync) {
+            if (this.changesDocument) changing = false;
+            if (this.cancelled || stopped) return;
+            if (Stopwatch.GetMilliseconds() < this.deadline) this.reply = answer;
+        }
+        this.gate.Signal();
+    }
+
+    string Result() {
+        if (this.root != WorkbenchRouter.GetActiveProjectRoot()) return WorkbenchRouter.SourceRetry();
+        lock (sync) {
+            if (stopped || this.cancelled) return WorkbenchRouter.SourceRetry();
+            return this.reply != "" && Stopwatch.GetMilliseconds() < this.deadline ? this.reply : Timeout;
+        }
+    }
+
+    void Detach() {
+        lock (sync) {
+            this.cancelled = true;
+            jobs.Remove(this);
+        }
+    }
+
+    internal static void RefreshRoot() {
+        Cancel(WorkbenchRouter.GetActiveProjectRoot());
+    }
+
+    internal static void Stop() {
+        // App shuts down the language service after WebServer.Stop. Never
+        // join a thread here that may need that shutdown to unblock a write.
+        Cancel(null);
+    }
+
+    static void Cancel(string keepRoot) {
+        List<LspHttpQuery> wake = new List<LspHttpQuery>();
+        lock (sync) {
+            if (stopped) return;
+            if (keepRoot == null) {
+                stopped = true;
+                while (sleeping > 0) WakeLocked();
+                if (workers == 0 && ready != null) ready.Dispose();
+            }
+            for (int i = jobs.Count - 1; i >= 0; i--) {
+                LspHttpQuery job = jobs[i];
+                if (!stopped && job.root == keepRoot) continue;
+                job.cancelled = true;
+                jobs.RemoveAt(i);
+                wake.Add(job);
+            }
+        }
+        for (int i = 0; i < wake.Count; i++) wake[i].gate.Signal();
+    }
+}

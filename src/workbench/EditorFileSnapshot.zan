@@ -1,0 +1,149 @@
+using System;
+using System.IO;
+using System.Text;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+// A missing file has no bytes. A zero-length file and a BOM-only file both
+// have empty text, but distinct raw versions. Never normalize the text.
+internal class EditorFileSnapshot {
+    internal byte[] bytes;
+    internal bool bom;
+    internal string rawDigest = "missing";
+    string digest = "";
+
+    static bool HasBom(byte[] data) {
+        return data.Length >= 3 && (data[0] & 255) == 239 && (data[1] & 255) == 187 && (data[2] & 255) == 191;
+    }
+
+    internal static byte[] ReadBytes(string full, long size = -1L) {
+        // ReadAllBytes uses an int-sized buffer and clamps longer files.
+        if (size < 0) size = FileInfo.GetLength(full);
+        if (size < 0 || size > 2147483647) throw new IOException("无法完整读取文件 " + full);
+        byte[] data = File.ReadAllBytes(full);
+        if (data.Length != size || data.Length != FileInfo.GetLength(full)) throw new IOException("文件读取不完整 " + full);
+        return data;
+    }
+
+    // Keep the journal and raw comparisons binary-safe. Only admit lossless
+    // UTF-8 to text operations. NUL is treated as a binary file marker.
+    static void RequireText(byte[] data, int offset) {
+        if (data.Contains((byte)0)) throw new IOException("文件含 NUL 字节，无法按文本编辑");
+        if (data.IsAscii(offset, data.Length - offset)) return;
+        // As in Sha256.Hash(byte[]), use a length-delimited UTF-8 view.
+        // Invalid sequences consume one byte, a real U+FFFD consumes three.
+        string utf8 = data;
+        int i = offset;
+        while (i < data.Length) {
+            if ((data[i] & 255) < 128) { i++; continue; }
+            int width = (int)(Encoding.DecodeCodePointFast(utf8, i) >> 32);
+            if (width < 2) throw new IOException("文件含无效 UTF-8 字节，无法按文本编辑");
+            i += width;
+        }
+    }
+
+    static string Decode(byte[] data, bool bom) {
+        int offset = bom ? 3 : 0;
+        int length = data.Length - offset;
+        RequireText(data, offset);
+        string text = length == 0 ? "" : data.ToStr(offset, length);
+        if (text == null || text.Length != length || !NativeMemory.SequenceEqual((nint)data + (nint)offset, (nint)text, length))
+            throw new IOException("文件无法无损转换为 UTF-8 文本");
+        return text;
+    }
+
+    internal static string ReadContent(byte[] data, bool withDigest, JsonValue doc) {
+        bool bom = HasBom(data);
+        string text = Decode(data, bom);
+        if (withDigest) {
+            EditorFileSnapshot disk = FromBytes(data);
+            disk.digest = bom ? Hex.Encode(Sha256.Hash(text)) : disk.rawDigest;
+            disk.PutVersion(doc);
+        } else doc.PutBool("bom", bom);
+        return text;
+    }
+
+    // Rechecking a staged write only needs rawDigest. Avoid decoding the file
+    // again or allocating a text copy for unmarked files during save.
+    internal string Digest() {
+        if (this.rawDigest == "missing") return "missing";
+        if (this.digest == "") {
+            if (this.bom) this.digest = Hex.Encode(Sha256.Hash(Decode(this.bytes, true)));
+            else {
+                RequireText(this.bytes, 0);
+                this.digest = this.rawDigest;
+            }
+        }
+        return this.digest;
+    }
+
+    internal static EditorFileSnapshot Read(string full) {
+        if (!File.Exists(full)) {
+            if (Directory.ExistsOnDisk(full)) throw new IOException("文件或目录无效 " + full);
+            return new EditorFileSnapshot();
+        }
+        return FromBytes(ReadBytes(full));
+    }
+
+    internal static EditorFileSnapshot FromBytes(byte[] data) {
+        EditorFileSnapshot disk = new EditorFileSnapshot();
+        disk.bytes = data;
+        disk.bom = HasBom(data);
+        disk.rawDigest = Hex.Encode(Sha256.Hash(data));
+        return disk;
+    }
+
+    internal static EditorFileSnapshot Encode(string content, bool bom) {
+        byte[] body = content.ToBytes();
+        if (body.Length != content.Length || !NativeMemory.SequenceEqual((nint)body, (nint)content, body.Length))
+            throw new IOException("正文无法无损转换为 UTF-8 字节");
+        RequireText(body, 0);
+        // A leading U+FEFF cannot round-trip as unmarked text. Don't silently
+        // drop a character or publish two signatures. Interior U+FEFF is data.
+        if (HasBom(body)) throw new IOException("正文开头包含 U+FEFF，请核对后再保存");
+        EditorFileSnapshot saved = new EditorFileSnapshot();
+        saved.bom = bom;
+        saved.digest = Hex.Encode(Sha256.Hash(body));
+        if (bom) {
+            if (body.Length > 2147483644) throw new IOException("正文过大，无法附加 UTF-8 BOM");
+            byte[] data = new byte[body.Length + 3];
+            data[0] = (byte)239;
+            data[1] = (byte)187;
+            data[2] = (byte)191;
+            Array.Copy(body, 0, data, 3, body.Length);
+            saved.bytes = data;
+            saved.rawDigest = Hex.Encode(Sha256.Hash(data));
+        } else {
+            saved.bytes = body;
+            saved.rawDigest = saved.digest;
+        }
+        return saved;
+    }
+
+    internal bool MatchesRaw(JsonValue request) {
+        if (!request.Has("expectedRaw")) return true;
+        JsonValue expected = request.Get("expectedRaw");
+        return expected != null && expected.IsString() && expected.AsString("") == this.rawDigest;
+    }
+
+    internal void PutVersion(JsonValue doc) {
+        doc.PutStr("digest", this.Digest());
+        doc.PutStr("rawDigest", this.rawDigest);
+        doc.PutBool("bom", this.bom);
+    }
+
+    internal string Conflict(string path, string full) {
+        bool missing = this.rawDigest == "missing";
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("ok", false);
+        doc.PutBool("conflict", true);
+        doc.PutStr("path", path);
+        doc.PutBool("missing", missing);
+        doc.PutStr("diskMtime", missing ? "0" : "" + FileInfo.GetLastWriteTime(full));
+        doc.PutStr("diskDigest", this.Digest());
+        doc.PutStr("diskRawDigest", this.rawDigest);
+        doc.PutBool("diskBom", this.bom);
+        doc.PutStr("error", path + (missing ? " 已被外部删除" : " 已被外部修改"));
+        return doc.ToJson();
+    }
+}

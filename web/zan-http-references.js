@@ -97,37 +97,82 @@
       k=pair[body];
     }
   }
+  const dataKey=/^data\.[A-Za-z_][\w-]{0,79}$/;
+  const delimiter=c=>/^:?-{3,}:?$/.test(c.value);
+  // Simple pipe tables only. Reject ambiguous separators rather than attributing
+  // an example in a different column to the endpoint. Offsets are UTF-16.
+  function cells(raw) {
+    if(!raw || raw.length>4097 || !raw.includes('|') || raw.includes('\\|') ||
+       /^(?: {4}| *[\t>#]| {0,3}(?:`{3,}|~{3,}|(?:[-+*]|\d{1,9}[.)])[ \t]))/.test(raw))return null;
+    const text=raw.trimEnd();
+    if(text.length>4096)return null;
+    const parts=text.split('|');
+    let offset=0;
+    if(!parts[0].trim())offset=parts.shift().length+1;
+    if(text.endsWith('|'))parts.pop();
+    return parts.map(part=>{
+      const value=part.trim(), start=offset+part.indexOf(value);
+      offset+=part.length+1;
+      return {value,start};
+    });
+  }
+  function fieldTable(lines,at) {
+    if(!lines[at]?.trim())at++;
+    const header=cells(lines[at]), rule=cells(lines[at+1]);
+    if(!header?.length || header.length!==rule?.length || !rule.every(delimiter))return null;
+    const fields=header.filter(c=>/^(?:字段名?|field(?: name)?)$/i.test(c.value));
+    if(fields.length!==1)return null;
+    return {first:at+2,width:header.length,index:header.indexOf(fields[0])};
+  }
   // Only explicit method/path references in headings or inline code. Keep no
   // document prose. An adjacent data key is a lead for review, never a caller.
   function documentLinks(project,path,source) {
-    const links=[];
-    let fence='',line=0;
-    for (const raw of source.split('\n')) {
-      line++;
-      const text=raw.trimEnd();
+    const links=[],lines=source.split('\n');
+    let fence='';
+    for(let i=0;i<lines.length;i++) {
+      const text=lines[i].trimEnd();
       if (fence) {
         const end=text.trimStart();
-        if(end.startsWith(fence)&&[...end].every(c=>c===fence[0]))fence='';
+        if(!/^(?: {4}| *\t)/.test(text)&&end.startsWith(fence)&&[...end].every(c=>c===fence[0]))fence='';
         continue;
       }
       const start=text.match(/^ {0,3}(`{3,}|~{3,})/);
       if(start){fence=start[1];continue;}
       if(text.length>4096||/^(?: {4}|\t| *>)/.test(text))continue;
       const spans=[...text.matchAll(/(?<![\\`])`([^`\n]+)`(?!`)/g)];
-      const heading=text.match(/^ {0,3}#{1,6}\s+([A-Z]+ \/\S+)$/)?.[1];
+      const heading=text.match(/^ {0,3}#{1,6}\s+(`?)([A-Z]+ \/[^`\s]*)\1$/);
       const mentions=spans.map(m=>m[1]).filter(s=>/^[A-Z]+ \//.test(s));
-      if(heading&&!heading.includes('`'))mentions.push(heading);
+      if(heading&&!heading[1])mentions.push(heading[2]);
       if(mentions.length!==1)continue;
       const [verb,url,extra]=mentions[0].split(' ');
       if(!verbs.test(verb)||extra!==undefined||!/^\/[\w./%~:{}-]{0,255}$/.test(url)||url.includes('..')||url.includes('//'))continue;
-      const keys=spans.filter(m=>/^data\.[A-Za-z_][\w-]{0,79}$/.test(m[1]));
-      const add=(field,column)=>links.push({project,path,line,column,verb,url,role:'document',label:'文档提及',field});
-      if(!keys.length)add('',text.indexOf(mentions[0])+1);
+      // A malformed table can fall through here. Keep explicit inline pairs
+      // within the same cell, using the actual code span, not a prose match.
+      const at=spans.find(m=>m[1]===mentions[0])?.index ?? text.indexOf(mentions[0]);
+      const left=text.lastIndexOf('|',at), right=text.indexOf('|',at);
+      const keys=spans.filter(m=>m.index>left && (right<0 || m.index<right) && dataKey.test(m[1]));
+      const add=(field,column)=>links.push({project,path,line:i+1,column,verb,url,role:'document',label:'文档提及',field});
+      if(!keys.length)add('',at+(text[at]==='`'?2:1));
       for(const m of keys) {
         add(m[1],m.index+2);
         if(links.length>=128)break;
       }
       if(links.length>=128)return {links,limited:true};
+      if(!heading)continue;
+      const table=fieldTable(lines,i+1);
+      if(!table)continue;
+      i=table.first-1;
+      while(i+1<lines.length) {
+        const row=cells(lines[i+1]);
+        if(!row || row.length!==table.width)break;
+        i++;
+        if(row.every(delimiter) || row.some(c=>/\b[A-Z]+ \//.test(c.value)))break;
+        const {value,start}=row[table.index];
+        const field=literal(value);
+        if(value[0]!=='`' || !dataKey.test(field))continue;
+        add(field,start+2);
+        if(links.length>=128)return {links,limited:true};
+      }
     }
     return {links};
   }

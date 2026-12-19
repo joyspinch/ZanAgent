@@ -28,7 +28,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zan-quickfix-'));
 const src = path.join(root, 'src');
 const exe = path.join(root, 'cache' + suffix);
 function write(name, text) {
-  fs.writeFileSync(path.join(src, name), text);
+  fs.writeFileSync(path.join(name.startsWith('src/') ? root : src, name), text);
   window.ZanRelations.update(name, text);
 }
 function run(command, args) {
@@ -76,33 +76,33 @@ class Probe { static void Main() {
   assert.notEqual(badBranch.status,0);assert.match(badBranch.log,/S0117/);
   console.log('PASS compiler conditional, boolean and exception expressions, rejected conflicting branches');
   console.log('PASS compiler builtin signatures, grouped receivers, arithmetic, rejected List.Join and invalid concatenation');
-  write('Contracts.zan', `interface IStore<T> { T Read(int id); void Save(T value); }
+  write('src/Contracts.zan', `interface IStore<T> { T Read(int id); void Save(T value); }
 interface ICache<U> : IStore<U> { async U Load(string key); }
 abstract class CacheBase { protected abstract int Count(); }`);
   const source = `class Cache : CacheBase, ICache<string> {
     public string Read(int key) { return "existing"; }
 }
 class Program { static void Main() { Cache c = new Cache(); } }`;
-  write('Cache.zan', source);
+  write('src/Cache.zan', source);
   const before = run(compiler, [src, '--auto-stdlib', '--check-only']);
   assert.notEqual(before.status, 0, before.log);
   assert.match(before.log, /E1015/);
   assert.match(before.log, /E2093/);
-  const fix = window.ZanActions.implement('Cache.zan', source, 1, 7);
+  const fix = window.ZanActions.implement('src/Cache.zan', source, 1, 7);
   assert.equal(fix?.title, '实现接口和抽象方法（3 项）');
   const result = source.slice(0, fix.start) + fix.text + source.slice(fix.start);
   assert.match(result, /protected override int Count\(\)/);
   assert.match(result, /public async string Load\(string key\)/);
   assert.match(result, /public void Save\(string value\)/);
-  write('Cache.zan', result);
-  assert.equal(window.ZanActions.implement('Cache.zan', result, 1, 7), null);
+  write('src/Cache.zan', result);
+  assert.equal(window.ZanActions.implement('src/Cache.zan', result, 1, 7), null);
   const order = `class Order {
     private readonly int _id;
     private string _name;
     public int Count = 5;
 }`;
-  write('Order.zan', order);
-  write('Cache.zan', result.replace('Cache c = new Cache();', `Cache c = new Cache();
+  write('src/Order.zan', order);
+  write('src/Cache.zan', result.replace('Cache c = new Cache();', `Cache c = new Cache();
     Order empty = new Order();
     Order item = new Order(42, "defined");
     if (empty.Count != 5 || item.Id != 42 || item.Name != "defined" || item.Count != 5) {
@@ -113,17 +113,17 @@ class Program { static void Main() { Cache c = new Cache(); } }`;
   const noCtor = run(compiler, [src, '--auto-stdlib', '--check-only']);
   assert.notEqual(noCtor.status, 0);
   assert.match(noCtor.log, /E2018/);
-  const ctor = window.ZanActions.generateConstructor('Order.zan', order, 1, 8);
+  const ctor = window.ZanActions.generateConstructor('src/Order.zan', order, 1, 8);
   assert.equal(ctor?.title, '生成构造函数（2 个字段）');
   const constructed = order.slice(0, ctor.start) + ctor.text + order.slice(ctor.start);
-  write('Order.zan', constructed);
-  const props = window.ZanActions.generateProperties('Order.zan', constructed, 2, 1, '    ',
+  write('src/Order.zan', constructed);
+  const props = window.ZanActions.generateProperties('src/Order.zan', constructed, 2, 1, '    ',
     { start: constructed.indexOf('private'), end: constructed.indexOf('public int Count') });
   assert.equal(props?.title, '生成公开属性（2 项）');
   const generated = constructed.slice(0, props.start) + props.text + constructed.slice(props.start);
-  write('Order.zan', generated);
+  write('src/Order.zan', generated);
   const priceBook = 'class PriceBook {}';
-  write('PriceBook.zan', priceBook);
+  write('src/PriceBook.zan', priceBook);
   const bill = `class Bill {
     public static int Run(PriceBook book, int units) {
         int total = book.Calculate(units, "VIP");
@@ -131,18 +131,22 @@ class Program { static void Main() { Cache c = new Cache(); } }`;
         return total;
     }
 }`;
-  write('Bill.zan', bill);
+  write('src/Bill.zan', bill);
   const missing = run(compiler, [src, '--auto-stdlib', '--check-only']);
   assert.notEqual(missing.status, 0);
   assert.match(missing.log, /S0114.*Calculate/);
   assert.match(missing.log, /S0114.*Log/);
-  const calculate = window.ZanActions.generateMethod('Bill.zan', bill, 3, 28);
+  const calculate = window.ZanActions.generateMethod('src/Bill.zan', bill, 3, 28);
+  assert.equal(calculate.path, 'src/PriceBook.zan');
   assert.equal(calculate.signature, 'public int Calculate(int units, string arg2)');
   const add = (text, fix) => text.slice(0, fix.start) + fix.text + text.slice(fix.start);
   write(calculate.path, add(priceBook, calculate));
-  const log = window.ZanActions.generateMethod('Bill.zan', bill, 4, 11);
+  const log = window.ZanActions.generateMethod('src/Bill.zan', bill, 4, 11);
+  assert.equal(log.path, 'src/Bill.zan');
   assert.equal(log.signature, 'private static void Log(int total)');
   write(log.path, add(bill, log));
+  // Later refactoring fixtures reindex the entry point as Cache.zan.
+  window.ZanRelations.remove('src/Cache.zan');
   write('Store.zan', `public class Store<T> {
     public T Current;
     public T Read(int id) { return Current; }

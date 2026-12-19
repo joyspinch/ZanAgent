@@ -7,6 +7,9 @@ using Zan.Security.Cryptography;
 // A header is an explicit reference to a requirement, never proof that an assertion ran.
 internal sealed class TaskAcceptance {
     private int id;
+    private Dictionary<string, string> retryBindings;
+    private Dictionary<string, string> retryAssertions;
+    private Dictionary<string, string> retryLinks;
     private Dictionary<int, bool> marked = new Dictionary<int, bool>();
 
     internal string Summary() {
@@ -18,6 +21,9 @@ internal sealed class TaskAcceptance {
 
     internal TaskAcceptance(TaskRecord task) {
         id = task.id;
+        retryBindings = task.retryBindings;
+        retryAssertions = task.retryAssertions;
+        retryLinks = task.retryLinks;
         foreach (string source in task.requirements.Split('\n')) {
             string text = source.Trim();
             if (text.Length == 0 || text == "【功能要求】" || text == "【验收标准】") continue;
@@ -43,7 +49,7 @@ internal sealed class TaskAcceptance {
 
     // Read the original and current headers with the same rules. Original lines never
     // count towards the current task and may refer to criteria that no longer exist.
-    private int Header(string source, string path, JsonValue claims, Dictionary<string, int> keys, bool original) {
+    private int Header(string source, string path, JsonValue claims, Dictionary<string, int> keys, bool original, TaskCheckLinks links = null) {
         if (source == null || !source.Contains("// zan-accept:")) return 0;
         int bad = 0;
         int start = 0;
@@ -58,7 +64,12 @@ internal sealed class TaskAcceptance {
             string body = text.Substring("// zan-accept:".Length).Trim();
             int split = body.IndexOf(' ');
             string key = split < 0 ? body : body.Substring(0, split);
-            if (!key.StartsWith("T-") || TaskScheduler.ParseTaskId(key) != id) continue;
+            if (!key.StartsWith("T-")) continue;
+            int owner = TaskScheduler.ParseTaskId(key);
+            if (owner != id) {
+                if (owner > 0 && links != null) links.otherHeader = true;
+                continue;
+            }
             string requirement = split < 0 ? "" : body.Substring(split + 1).Trim();
             if (!Claim(requirement, line, path, claims, keys, original, "") && bad == 0) bad = line;
         }
@@ -102,6 +113,34 @@ internal sealed class TaskAcceptance {
         return active.ContainsKey(hash) ? active[hash] : -1;
     }
 
+    // Match a retired requirement only against conditions from its own entry.
+    private int Displaced(string prior, Dictionary<string, int> observed) {
+        IndexCriteria();
+        int first = 0;
+        for (int i = 0; i < prior.Length; i += 192) {
+            if (active.ContainsKey(prior.Substring(i + 64, 64))) continue;
+            string hash = prior.Substring(i + 128, 64);
+            if (observed.ContainsKey(hash) && (first == 0 || observed[hash] < first)) first = observed[hash];
+        }
+        return first;
+    }
+
+    // Across paths require the same complete assertion set AND the same explicit
+    // inputs from one prior entry. A lone unmarked guard can be common boilerplate.
+    private int FindDisplaced(TaskCheckLinks links, string path, string digest, TaskTestInputs inputs, bool markedHere, bool migration) {
+        if (links.observed == null || links.observed.Keys.Count == 0) return 0;
+        int line = Displaced(links.priorEntry, links.observed);
+        if (line > 0 || !migration || (!markedHere && (links.otherHeader || links.observed.Keys.Count < 2))) return line;
+        string linked = TaskEvidence.LinkHash(inputs.all);
+        foreach (string entry in retryBindings.Keys) {
+            if (entry == path || !retryAssertions.ContainsKey(entry) || retryAssertions[entry] != digest ||
+                !retryLinks.ContainsKey(entry) || retryLinks[entry] != linked) continue;
+            line = Displaced(retryBindings[entry], links.observed);
+            if (line > 0) return line;
+        }
+        return 0;
+    }
+
     // Signature = code digest followed by the sorted set of this task's marker digests.
     // Only a previously marked entry can lose a link. New and legacy tests stay usable.
     internal int Scan(string source, string path, JsonValue claims = null, TaskEvidence proof = null, string original = null, JsonValue locations = null, TaskTestInputs inputs = null) {
@@ -114,10 +153,16 @@ internal sealed class TaskAcceptance {
         checks = null;
         firstLine = 1;
         Dictionary<string, int> keys = new Dictionary<string, int>();
-        int bad = Header(source, path, claims, keys, false);
-        int assertionLine = 0;
         TaskCheckLinks links = new TaskCheckLinks(id);
+        int bad = Header(source, path, claims, keys, false, links);
+        int assertionLine = 0;
         bool inlineChecks = source != null && source.Contains("// zan-check:");
+        Dictionary<string, string> history = proof == null ? retryBindings : proof.bindings;
+        bool migration = proof == null && inputs != null && inputs.all.Count > 0 && retryBindings != null &&
+            retryAssertions != null && retryLinks != null;
+        if (inputs != null && history != null && history.ContainsKey(path)) links.priorEntry = history[path];
+        if (migration || links.priorEntry.Length > 0) links.observed = new Dictionary<string, int>();
+        int displaced = 0;
         if (original != null && original.Contains("// zan-test-input:")) {
             TaskTestInputs priorInputs = new TaskTestInputs(original);
             foreach (string prior in priorInputs.resources) {
@@ -127,8 +172,8 @@ internal sealed class TaskAcceptance {
             }
         }
         bool reads = inputs != null && inputs.resources.Count > 0;
-        if ((keys.Keys.Count > 0 || inlineChecks || reads) && (bad == 0 || locations != null)) {
-            TaskAssertions current = new TaskAssertions(source, inlineChecks ? links : null, reads ? inputs : null);
+        if ((keys.Keys.Count > 0 || inlineChecks || reads || links.observed != null) && (bad == 0 || locations != null)) {
+            TaskAssertions current = new TaskAssertions(source, inlineChecks || links.observed != null ? links : null, reads ? inputs : null);
             if (reads) {
                 inputs.ValidateReads();
                 if (inputs.errorLine > 0) { diagnostic = inputs.error; return inputs.errorLine; }
@@ -139,6 +184,8 @@ internal sealed class TaskAcceptance {
             foreach (int at in links.names.Keys) {
                 if (!Claim(links.requirements[at], at - 1, path, claims, keys, false, links.names[at]) && bad == 0) bad = at - 1;
             }
+            displaced = FindDisplaced(links, path, current.digest, inputs, keys.Keys.Count > 0, migration);
+            links.observed = null;
             if (keys.Keys.Count > 0) {
                 List<string> ordered = keys.Keys;
                 ordered.Sort();
@@ -161,6 +208,26 @@ internal sealed class TaskAcceptance {
             diagnostic = "zan-accept 或 zan-check 标记与当前需求不匹配或存在重名，请核对需求和断言。";
             return bad;
         }
+        int mismatch = CompareOriginal(path, proof, original, keys, links, assertionLine);
+        if (mismatch != 0) return mismatch;
+        // The disk original may already have been relabeled before the worker
+        // started. Compare the same named checks even for an unchanged test file.
+        if (proof == null && bindingHash.Length > 0 && retryBindings != null && retryBindings.ContainsKey(path)) {
+            links.Compare(retryBindings[path], firstLine, true);
+            if (links.errorLine > 0) {
+                diagnostic = "待核对上次验收的断言。" + links.error;
+                wordingReview = links.reviewable;
+                return links.errorLine;
+            }
+        }
+        if (displaced > 0) {
+            diagnostic = "待核对上次验收的断言。已变更需求的旧条件仍在此处，请核对迁移后的 zan-check、输入和预期值。";
+            return displaced;
+        }
+        return 0;
+    }
+
+    private int CompareOriginal(string path, TaskEvidence proof, string original, Dictionary<string, int> keys, TaskCheckLinks links, int assertionLine) {
         string previous = "";
         string priorConditions = "";
         string priorBindings = "";

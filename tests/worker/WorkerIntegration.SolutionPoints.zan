@@ -1,0 +1,275 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// Tools are dispatched directly. No model, fabricated suite result or auditor verdict.
+public partial class WorkerIntegration {
+    private static void PointSources(string root, string project, string folder, JsonValue files) {
+        JsonValue request = JsonValue.NewObject();
+        request.PutStr("root", root);
+        request.PutStr("expectedRoot", WorkbenchRouter.GetActiveProjectRoot());
+        request.PutStr("path", project);
+        request.PutStr("directory", folder);
+        request.PutBool("reviewLinks", true);
+        JsonValue page = JsonValue.Parse(SolutionSources.Read(request));
+        Require(page.Bool("ok", false) && page.Int("next", 0) == -1 && page.Int("skipped", -1) == 0,
+            "complete source page " + project + "/" + folder + " " + page.Str("error", ""));
+        JsonValue rows = page.Get("files");
+        for (int i = 0; i < rows.Count(); i++) {
+            JsonValue file = rows.At(i);
+            file.PutStr("project", project);
+            file.PutStr("path", folder + "/" + file.Str("name", ""));
+            files.Append(file);
+        }
+    }
+
+    private static void PointTask(ProjectInstance project, JsonValue input, JsonValue result, bool server) {
+        string scope = server ? "src/PointsController.zan,tests/PointsTests.zan" : "src/points.js";
+        string features = input.Str("features", "");
+        Require(input.Str("writes", "") == scope && features.Contains("GET /api/points") &&
+            features.Contains("server/docs/Points.md:4:") && features.Contains("frontend/src/points.js:") &&
+            !features.Contains("PRIVATE_"), "only locations from the solution review enter the task");
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("title", "用户积分字段改为 reward_points");
+        req.PutBool("combined", server);
+        req.PutStr("features", features);
+        req.PutStr("acceptance", server ? "用户积分按原值返回" : "展示用户积分，缺失时显示零");
+        req.PutStr("expectedRoot", project.rootPath);
+        req.PutStr("writeFiles", scope + (server ? ",../frontend/src/points.js" : ",../server/src/PointsController.zan"));
+        Require(AgentEngine.DispatchAction("create_task", req.ToJson()).Contains("\"ok\":false") &&
+            project.ledger.GetAllTasks().Count == 0, "reference cannot extend task writes");
+        req.Set("writeFiles", JsonValue.NewStr(scope));
+        string created = AgentEngine.DispatchAction("create_task", req.ToJson());
+        Require(created.Contains("\"taskId\":1") && !created.Contains("\"synced\":false"), "create scoped points task " + created);
+        TaskRecord task = project.scheduler.PopNextReadyTask(1, "");
+        if (task == null) { Require(false, "missing points lease"); return; }
+        Require(task.id == 1 && task.requirements.Contains(features) &&
+            project.scheduler.ResolvePrimaryScope(task) == scope, "independent task and lease");
+        int revision = project.scheduler.CurrentRevision();
+        MemVfs draft = new MemVfs(project.rootPath);
+        draft.trackOriginals = true;
+        draft.acceptance = new TaskAcceptance(task);
+        LlmDriver tools = new LlmDriver(draft, project.rootPath);
+        tools.workerMode = true;
+        tools.workerScope = project.scheduler.ResolvePrimaryScope(task);
+        string other = server ? "../frontend/src/points.js" : "../server/src/PointsController.zan";
+        string denied = tools.DispatchTool("chunk_patch", "{\"path\":\"" + other + "\",\"search\":\"legacy_points\",\"replace\":\"wrong\"}");
+        Require(denied.StartsWith("[GOVERNANCE_BLOCKED]") && tools.DispatchTool("mem_read", other).StartsWith("ERROR:") &&
+            !draft.HasEffectiveChanges(), "sibling contents and edits blocked");
+        string hits = tools.DispatchTool("search_code", "{\"query\":\"LegacyPoints\",\"impact\":true,\"field\":true}");
+        if (!server) {
+            Require(hits.Contains("src/points.js:") && !hits.Contains("PointsController.zan:") &&
+                !hits.Contains("leak.js") && !hits.Contains("Points.md:"), "frontend search confined to active project");
+            string patched = tools.DispatchTool("chunk_patch", "{\"path\":\"src/points.js\",\"search\":\"model.data.legacy_points\",\"replace\":\"model.data.reward_points\"}");
+            Require(patched.StartsWith("PATCH SUCCESS") && draft.HasChange("src/points.js") && task.evidence == null,
+                "client patch remains an unverified draft " + patched);
+            result.PutStr("draft", tools.DispatchTool("mem_read", "src/points.js"));
+            return;
+        }
+        Require(hits.Contains("src/PointsController.zan:") && hits.Contains("输出键") && hits.Contains("docs/Points.md:4 文档提及") &&
+            !hits.Contains("nested/") && !hits.Contains("src/points.js:"), "server search includes local document only " + hits);
+        Require(tools.DispatchTool("mem_read", "docs/Points.md").Contains("data.legacy_points") &&
+            tools.DispatchTool("chunk_patch", "{\"path\":\"docs/Points.md\",\"search\":\"legacy_points\",\"replace\":\"reward_points\"}").StartsWith("ERROR:") &&
+            !draft.HasEffectiveChanges(), "reading the guide does not grant a write lease");
+        string batch = tools.DispatchTool("batch_patch", "{\"patches\":[" +
+            "{\"path\":\"src/PointsController.zan\",\"search\":\"legacy_points\",\"replace\":\"reward_points\"}," +
+            "{\"path\":\"tests/PointsTests.zan\",\"search\":\"legacy_points\",\"replace\":\"reward_points\"}]}");
+        Require(batch.StartsWith("BATCH_PATCH SUCCESS"), "server patch " + batch);
+        string output = tools.DispatchTool("zan_test", "{}");
+        JsonValue suite = JsonValue.Parse(output);
+        Require(WorkerImpact.SuitePassed(suite) && suite.Int("total", 0) == 1 &&
+            WorkerImpact.Evidence(draft, "zan_test " + output, null), "linked controller suite " + output);
+        JsonValue run = suite.Get("details").At(0);
+        Require(run.Str("file", "") == "tests/PointsTests.zan" && run.Str("linkedSources", "") == "src/PointsController.zan",
+            "only the controller is a direct test input");
+        result.PutStr("output", run.Str("output", ""));
+        Require(project.scheduler.CommitWorkerTask(task.id, 1, draft, true, false, revision) == 2,
+            "commit only tested server changes");
+        project.SyncTasksToMarkdown(project.rootPath);
+        TaskRecord done = project.ledger.GetTask(task.id);
+        Require(done != null && done.state == 3 && done.evidence != null && done.evidence.kind == "suite" && done.evidence.files.Keys.Count == 2 &&
+            done.evidence.files.ContainsKey("src/PointsController.zan") && done.evidence.files.ContainsKey("tests/PointsTests.zan"),
+            "server suite cannot certify the frontend or guide");
+    }
+
+    private static void PointRevision(ProjectInstance project) {
+        TaskRecord task = project.ledger.GetTask(1);
+        if (task == null) { Require(false, "missing persisted points task"); return; }
+        Require(task.state == 3 && task.review.Length == 0 && task.evidence != null && task.evidence.tests.Count == 1,
+            "server delivery survives restart");
+        string path = project.rootPath + "/TASKS.md";
+        string text = File.ReadAllText(path);
+        Require(text.Contains("用户积分按原值返回") && !text.Contains("PRIVATE_"), "task persists sanitized handoff");
+        File.WriteAllText(path, text.Replace("用户积分按原值返回", "用户积分最高返回二十"));
+        JsonValue preview = JsonValue.Parse(project.document.Sync(project, JsonValue.NewObject()));
+        Require(preview.Bool("ok", false) && preview.Get("rows")?.Count() == 1, "preview points revision " + preview.ToJson());
+        JsonValue plan = preview.Get("rows").At(0).Get("regression");
+        Require(plan.Int("count", 0) == 1 && plan.Int("priority", 0) == 1 && plan.Int("added", 0) == 1 &&
+            plan.Int("removed", 0) == 1 && plan.Get("tests").At(0).Str("example", "") == "用户积分按原值返回" &&
+            task.review.Length == 0 && !project.recheck.Busy(), "preview identifies obsolete points test before execution");
+        JsonValue apply = JsonValue.NewObject();
+        apply.PutStr("mode", "apply");
+        apply.PutStr("token", preview.Str("token", ""));
+        Require(project.document.Sync(project, apply).Contains("已同步") && task.review.Length > 0 &&
+            task.requirements.Contains("用户积分最高返回二十"), "new requirement reopens review");
+        Require(project.recheck.Request(RecheckRequest(project, task, "start")).Contains("\"ok\":true"), "recheck previous proof");
+        JsonValue failed = WaitRecheck(project, "failed");
+        Require(failed.Str("failure", "") == "tests/PointsTests.zan" && failed.Int("failureLine", 0) == 2 &&
+            failed.Str("output", "").Contains("zan-accept") && task.review.Length > 0, "old claim cannot certify capped points");
+    }
+
+    private static void PointRequeue(ProjectInstance project) {
+        project.verification.Check();
+        TaskRecord task = project.ledger.GetTask(1);
+        if (task == null || task.evidence == null) { Require(false, "missing points history"); return; }
+        Require(project.recheck.Request(RecheckRequest(project, task, "start")).Contains("\"ok\":true"), "recheck saved marker");
+        Require(WaitRecheck(project, "failed").Str("output", "").Contains("ceiling"), "old condition still needs review");
+        string reply = AgentEngine.DispatchAction("sync_tasks_md", RecheckRequest(project, task, "retry").ToJson());
+        Require(reply.Contains("已同步") && task.state == 1 && task.evidence == null, "retry clears completion " + reply);
+        string path = "tests/PointsTests.zan";
+        string disk = File.ReadAllText(project.rootPath + "/" + path);
+        TaskAcceptance map = new TaskAcceptance(task);
+        Require(map.Scan(disk, path) > 0 && map.diagnostic.Contains("ceiling"), "unchanged linked test checked before restart");
+        Require(map.Scan(disk, "tests/unit/PointsTests.zan") == 0, "same name in another entry is independent");
+        Require(map.Scan("Require(true);", path) == 0 && map.Scan(disk.Replace("ceiling", "different"), path) == 0,
+            "unmarked and new checks do not inherit a named condition");
+        Require(map.Scan(disk.Replace("ceiling", "different"), path, null, null, disk) > 0 &&
+            map.diagnostic.Contains("改名"), "still protect current draft originals");
+
+        // A related entry is checked by expression, not by inheriting a name.
+        string moved = "tests/MovedTests.zan";
+        string changed = disk.Replace("actual != 37", "actual != 20");
+        Require(map.Scan(changed, moved, null, null, null, null, new TaskTestInputs(changed)) == 0 &&
+            map.Scan(changed.Replace("ceiling", "cap"), path, null, null, null, null, new TaskTestInputs(changed)) == 0,
+            "new condition permits a saved rename or migration");
+        string foreign = disk.Replace("T-01", "T-02");
+        Require(map.Scan(foreign, moved, null, null, null, null, new TaskTestInputs(foreign)) == 0,
+            "another task's independent entry is not a migration");
+        string bare = disk.Replace("// zan-accept: T-01 用户积分最高返回二十\n", "").Replace("        // zan-check: T-01 ceiling 用户积分最高返回二十\n", "");
+        string separate = bare.Replace("src/PointsController.zan", "src/OtherController.zan");
+        Require(!bare.Contains("T-01") && map.Scan(bare, moved, null, null, null, null, new TaskTestInputs(bare)) > 0 &&
+            map.Scan(separate, moved, null, null, null, null, new TaskTestInputs(separate)) == 0,
+            "an unmarked migration must share an explicit task input");
+        string otherCheck = disk.Replace("// zan-accept: T-01 用户积分最高返回二十\n", "").Replace("T-01", "T-02");
+        Require(map.Scan(otherCheck, moved, null, null, null, null, new TaskTestInputs(otherCheck)) == 0,
+            "another task's inline check is independent even without a header");
+        string sameExpression = "// zan-test-source: src/PointsController.zan\nif (value == 37 && actual != 37) Environment.Exit(9);";
+        Require(map.Scan(sameExpression, moved, null, null, null, null, new TaskTestInputs(sameExpression)) == 0,
+            "one shared condition and input do not identify an unrelated test as a migration");
+        string extra = "// zan-test-source: src/Extra.zan\n" + bare;
+        Require(map.Scan(extra, moved, null, null, null, null, new TaskTestInputs(extra)) == 0,
+            "partially overlapping input lists do not identify a migration");
+        PointCommonGuards(path, moved);
+        TaskRecord other = new TaskRecord(1, 1, 1, 0, 0, "other", "", "");
+        other.requirements = "用户积分最高返回二十";
+        Require(new TaskAcceptance(other).Scan(disk, path, null, null, null, null, new TaskTestInputs(disk)) == 0,
+            "same id without history has no prior condition");
+        other.requirements = "用户积分按原值返回\n其他要求有调整";
+        other.retryBindings = task.retryBindings;
+        string retained = disk.Replace("用户积分最高返回二十", "用户积分按原值返回");
+        Require(new TaskAcceptance(other).Scan(retained, path, null, null, null, null, new TaskTestInputs(retained)) == 0,
+            "an unrelated requirement change keeps the original check valid");
+        other.requirements = "用户积分最高返回二十";
+        TaskAcceptance legacy = new TaskAcceptance(other);
+        Require(legacy.Scan(bare, moved, null, null, null, null, new TaskTestInputs(bare)) == 0 &&
+            legacy.Scan(bare, path, null, null, null, null, new TaskTestInputs(bare)) > 0,
+            "without migration digests only the original entry can be identified");
+    }
+
+    private static void PointCommonGuards(string path, string moved) {
+        string header = "// zan-test-source: src/PointsController.zan\n";
+        string guard = "if (!ok) Environment.Exit(9);\n";
+        string marker = "// zan-check: T-01 check 旧验收\n";
+        string group = "if (missing) Environment.Exit(8);\n";
+        TaskRecord done = new TaskRecord(1, 1, 3, 100, 0, "previous", "", "");
+        done.evidence = new TaskEvidence("suite");
+        TaskCheckLinks links = new TaskCheckLinks(1);
+        TaskAssertions parsed = new TaskAssertions(header + marker + guard + group, links);
+        done.evidence.bindings.Add(path, links.Snapshot());
+        done.evidence.assertions.Add(path, parsed.digest);
+        done.evidence.links.Add(path, TaskEvidence.LinkHash(new TaskTestInputs(header).all));
+        string singlePath = "tests/SingleTests.zan";
+        TaskCheckLinks single = new TaskCheckLinks(1);
+        TaskAssertions lone = new TaskAssertions(header + marker + guard, single);
+        done.evidence.bindings.Add(singlePath, single.Snapshot());
+        done.evidence.assertions.Add(singlePath, lone.digest);
+        done.evidence.links.Add(singlePath, done.evidence.links[path]);
+        TaskRecord next = new TaskRecord(1, 1, 1, 0, 0, "updated", "", "");
+        next.InheritRetry(done);
+        TaskAcceptance map = new TaskAcceptance(next);
+        string independent = header + guard + "if (invalid) Environment.Exit(7);\n";
+        string migrated = header + group + guard;
+        Require(map.Scan(independent, moved, null, null, null, null, new TaskTestInputs(independent)) == 0 &&
+            map.Scan(migrated, moved, null, null, null, null, new TaskTestInputs(migrated)) == 3,
+            "a shared generic guard is independent, an entire reordered group stays linked");
+        Require(map.Scan(independent, path, null, null, null, null, new TaskTestInputs(independent)) == 2,
+            "editing a different guard in the original entry cannot hide a stale one");
+        Require(map.Scan(header + guard, moved, null, null, null, null, new TaskTestInputs(header)) == 0,
+            "a single unmarked generic guard is insufficient to infer ownership");
+    }
+
+    private static void PointAttempt(ProjectInstance project, JsonValue input, JsonValue result) {
+        TaskRecord saved = project.ledger.GetTask(1);
+        if (saved == null) { Require(false, "missing requeued points task"); return; }
+        Require(saved.evidence == null && saved.requirements.Contains("用户积分最高返回二十"), "replayed retry is not proof");
+        if (saved.state == 5) Require(project.scheduler.RetryTask(1), "retry failed points task");
+        Require(project.scheduler.PopNextReadyTask(1, "") != null, "lease points retry");
+        TaskRecord task = project.ledger.SnapshotWorkerTask(1, 1);
+        if (task == null) { Require(false, "missing worker snapshot"); return; }
+        int revision = project.scheduler.CurrentRevision();
+        MemVfs draft = new MemVfs(project.rootPath);
+        draft.trackOriginals = true;
+        draft.acceptance = new TaskAcceptance(task);
+        draft.WriteText("src/PointsController.zan", input.Str("source", ""));
+        draft.WriteText("tests/PointsTests.zan", input.Str("test", ""));
+        string output = RunPublishService.RunDeterministicTestSync(project.rootPath, "", draft);
+        JsonValue suite = JsonValue.Parse(output);
+        result.Put("suite", suite);
+        if (WorkerImpact.SuitePassed(suite)) {
+            Require(WorkerImpact.Evidence(draft, "zan_test " + output, null), "tested both points targets");
+            Require(project.scheduler.CommitWorkerTask(1, 1, draft, true, false, revision) == 2, "commit capped points");
+        } else project.scheduler.FailAndQuarantineTask(1);
+        project.SyncTasksToMarkdown(project.rootPath);
+        result.PutInt("state", saved.state);
+        Require(!EditorSaveBatch.Pending(project.rootPath), "no pending points writes");
+    }
+
+    private static void VerifySolutionPoints() {
+        string dir = Environment.GetEnvironmentVariable("ZAN_POINTS_CASE");
+        Require(dir != null && dir.Length > 0 && Directory.GetCurrentDirectory().Replace("\\", "/") == dir + "/solution" &&
+            ProjectLocations.SettingsFile().Replace("\\", "/") == dir + "/local/ZanWorkbench/project-locations.json", "isolated solution and profile");
+        AgentEngine.Initialize();
+        string root = WorkbenchRouter.GetActiveProjectRoot();
+        Require(root == dir + "/solution" && SolutionProjects.Manifest(root, "server") == "zan.proj" &&
+            SolutionProjects.Manifest(root, "frontend") == "package.json", "two independent projects");
+        JsonValue input = JsonValue.Parse(File.ReadAllText(dir + "/request.json"));
+        string action = input.Str("action", "");
+        JsonValue result = JsonValue.NewObject();
+        LlmDriver parent = AgentEngine.llmDriver;
+        string list = parent.DispatchTool("list_files", "{}");
+        Require(!list.StartsWith("ERROR:") && !list.Contains("server/") && !list.Contains("frontend/") &&
+            parent.DispatchTool("search_code", "{\"dir\":\"server\",\"query\":\"points\"}").StartsWith("ERROR:") &&
+            parent.DispatchTool("mem_read", "frontend/src/points.js").StartsWith("ERROR:") &&
+            parent.DispatchTool("chunk_patch", "{\"path\":\"server/src/PointsController.zan\",\"search\":\"legacy_points\",\"replace\":\"wrong\"}").StartsWith("[GOVERNANCE_BLOCKED]"),
+            "solution root grants no child tool access");
+        string name = action == "draft" ? "frontend" : "server";
+        string opened = AgentEngine.DispatchAction("add_project", name + "|" + root + "/" + name);
+        ProjectInstance project = AgentEngine.projectMgr.GetActiveProject();
+        if (project == null) { Require(false, "missing active project " + name); return; }
+        Require(opened.Contains("\"ok\":true") && project.rootPath == root + "/" + name, "switch to " + name + " " + opened);
+        if (action == "change" || action == "draft") PointTask(project, input, result, action == "change");
+        else if (action == "revision") PointRevision(project);
+        else if (action == "requeue") PointRequeue(project);
+        else if (action == "attempt") PointAttempt(project, input, result);
+        else Require(action == "scan", "scan solution");
+        if (action != "draft") {
+            JsonValue files = JsonValue.NewArray();
+            PointSources(root, "server", "src", files);
+            PointSources(root, "server", "tests", files);
+            PointSources(root, "server", "docs", files);
+            PointSources(root, "frontend", "src", files);
+            result.Put("files", files);
+        }
+        File.WriteAllText(dir + "/result.json", result.ToJson());
+    }
+}

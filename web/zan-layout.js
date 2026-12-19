@@ -2,14 +2,53 @@
 (function(){
   'use strict';
   const $=selector=>document.querySelector(selector),sizes={},panes=new Map(),changed=new Set();
-  let saving,drag;
+  let saving,drag,writing=false,patch={};
   const storage='zan.panes.v1';
   const read=()=>{try{return JSON.parse(localStorage.getItem(storage))}catch{return null}};
+  const rowsKey='zan.expandedTabRows';
+  const validRows=n=>n===2 || n===4;
+  function applyRows(n){
+    $('#editorTabsBar')?.classList.toggle('expanded-rows',n===4);
+    $('#tabMenu [data-action="more-rows"]')?.setAttribute('aria-checked',String(n===4));
+  }
+  function paneSnapshot(){
+    const snapshot={...sizes};
+    if(drag){
+      const key=drag.grip.dataset.pane;
+      if(drag.previous)snapshot[key]=drag.previous;else delete snapshot[key];
+    }
+    return snapshot;
+  }
+  function cachePanes(){
+    try{localStorage.setItem(storage,JSON.stringify(paneSnapshot()))}catch{}
+  }
+  // One writer and one pending value per field. Keep the flat snapshot for
+  // older hosts. A current host merges just the edits with its latest file.
+  async function flush(){
+    clearTimeout(saving);saving=0;
+    if(writing)return;
+    writing=true;
+    try{
+      await ready;
+      while(!saving && Object.keys(patch).length){
+        const edits=patch;patch={};
+        try{await window.zan?.invoke('workbenchLayout',{...paneSnapshot(),patch:edits})}catch{}
+      }
+    }finally{writing=false}
+  }
   function save(key){
     changed.add(key);
-    try{localStorage.setItem(storage,JSON.stringify(sizes))}catch{}
+    patch[key]=sizes[key]??0; // zero resets just this pane
+    cachePanes();
     clearTimeout(saving);
-    saving=setTimeout(()=>window.zan?.invoke('workbenchLayout',sizes).catch(()=>{}),120);
+    saving=setTimeout(flush,120);
+  }
+  function setTabRows(n){
+    if(!validRows(n))return;
+    changed.add('tabRows');applyRows(n);
+    try{localStorage.setItem(rowsKey,n===4?'on':'off')}catch{}
+    patch.tabRows=n;
+    flush();
   }
   function attach(key,label,selector,edge,min,max,options={}){
     const host=$(selector),target=options.target?$(options.target):host;
@@ -68,9 +107,11 @@
     function finish(cancel){
       if(drag?.grip!==grip)return;
       const d=drag;cancelAnimationFrame(d.frame);
-      if(cancel){if(d.previous)sizes[key]=d.previous;else delete sizes[key];apply()}
-      else if(d.moved){update();save(key)}
-      drag=null;grip.classList.remove('moving');document.body.removeAttribute('data-resizing');
+      if(cancel || !d.moved){if(d.previous)sizes[key]=d.previous;else delete sizes[key];apply()}
+      else update();
+      drag=null;
+      if(!cancel && d.moved)save(key);
+      grip.classList.remove('moving');document.body.removeAttribute('data-resizing');
       if(grip.hasPointerCapture(d.id))grip.releasePointerCapture(d.id);
     }
     grip.onpointerdown=e=>{
@@ -105,17 +146,34 @@
   attach('md','Markdown 源码比例','#editorPanes','right',20,80,{target:'#monacoEditorContainer',parent:'#editorPanes',percent:true,prop:'--source-size'});
   attach('stack','调用栈宽度','#editorDebugPanel .debug-col:first-child','right',15,42,{percent:true,prop:'--stack-size'});
   attach('watch','监视区宽度','.debug-eval-col','left',18,45,{percent:true,prop:'--watch-size'});
-  window.ZanLayout={designer(){
+  window.ZanLayout={setTabRows,designer(){
     attach('palette','组件栏宽度','.ds-left-pane','right',165,el=>Math.floor(el.clientWidth*.38));
     attach('properties','属性栏宽度','.ds-right-pane','left',190,el=>Math.floor(el.clientWidth*.4));
   }};
   function restore(data){
     if(!data)return;
     for(const [key,value] of Object.entries(data)){
-      if(!/^(left|right|ai|bottom|md|stack|watch|composer|palette|properties)$/.test(key) || changed.has(key) || drag?.grip.dataset.pane===key)continue;
-      if(Number.isInteger(value)&&value>0&&value<=8192){sizes[key]=value;panes.get(key)?.apply()}
+      if(!/^(left|right|ai|bottom|md|stack|watch|composer|palette|properties)$/.test(key) || changed.has(key))continue;
+      if(!Number.isInteger(value) || value<=0 || value>8192)continue;
+      // Keep the drag under the pointer. Cancel must restore the loaded value.
+      if(drag?.grip.dataset.pane===key){drag.previous=value;continue}
+      sizes[key]=value;panes.get(key)?.apply();
     }
   }
   const local=read();restore(local);
-  if(!local)window.zan?.invoke('workbenchLayout','read').then(restore).catch(()=>{});
+  try{if(localStorage.getItem(rowsKey)==='on')applyRows(4)}catch{}
+  // The service port changes on restart. An existing pane cache may predate
+  // tabRows, so read once even when that cache is populated.
+  async function load(){
+    try{
+      const data=await window.zan?.invoke('workbenchLayout','read');
+      if(!local){
+        restore(data);
+        // A resize before the read completed cached only part of the layout.
+        if([...changed].some(key=>key!=='tabRows'))cachePanes();
+      }
+      if(!changed.has('tabRows') && validRows(data?.tabRows))applyRows(data.tabRows);
+    }catch{}
+  }
+  const ready=load();
 })();

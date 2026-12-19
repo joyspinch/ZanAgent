@@ -12,6 +12,8 @@ const original = 'using System;\nclass App {\n    public static void Main() {\n 
 const patch = (a,b) => ['chunk_patch',{path:'src/App.zan',search:`Console.WriteLine(${a});`,replace:`Console.WriteLine(${b});`}];
 async function run(scenario) {
   if (scenario==='recovery') return require('./worker/recovery.cjs')(exe);
+  if (scenario==='probetools') return require('./worker/probe-tools.cjs')(exe);
+  if (scenario==='solutionpoints') return require('./worker/solutionpoints.cjs')(exe);
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(),'zan-worker-'));
   for (const name of ['src','bin','profile','local','roaming']) fs.mkdirSync(path.join(cwd,name));
   const write = (file,value) => fs.writeFileSync(path.join(cwd,file),value);
@@ -503,7 +505,7 @@ class UserTests {
 }
 (async()=>{
   const cases=process.argv.slice(3);
-  const defaults=['publish','sync','stale','recheck','fields','resources','points','quality','process','recovery','parallel','mergeconflict','combined','incomplete','batch','testfix','reviewfix','gatefix','gatefail','partial','newtest','success','noop','badpatch','failed','failedtest','invalid','external','pending','rework','graph','suite','cancel'];
+  const defaults=['publish','sync','stale','recheck','fields','resources','points','solutionpoints','quality','process','recovery','parallel','mergeconflict','combined','incomplete','batch','testfix','reviewfix','gatefix','gatefail','partial','newtest','success','noop','badpatch','failed','failedtest','invalid','external','pending','rework','graph','suite','cancel'];
   for (const name of cases.length?cases:defaults) {
     try { await run(name); }
     catch (err) {

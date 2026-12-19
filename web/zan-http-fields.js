@@ -78,6 +78,12 @@
     if (site.reads.length<96) site.reads.push(field);
     else site.limited=true;
   }
+  // At parse time the response may still be either Json(body) or Ok({data:body}).
+  // Passing a leaf to a helper is safe. Passing the envelope or payload is not.
+  function uncertain({site,path}) {
+    if (!path?.length) site.unresolvedFields=true;
+    else if (path.length===1 && path[0]==='data') site.unresolvedData=true;
+  }
   // Zan.Net verb helpers return a string. Require a direct Parse of that response before following accessors.
   const getters=new Map([['Str','string'],['Int','number'],['Long','number'],['Double','number'],['Bool','boolean'],
     ['Get',''],['PathInt','number'],['PathStr','string'],['PathGet','']]);
@@ -92,16 +98,21 @@
       let {site,path}=value, end=start;
       while (path.length<2 && t[end]==='.' && getters.has(t[end+1]) && t[end+2]==='(' && pair[end+2]>end) {
         const fn=t[end+1], at=end+3, close=pair[end+2], type=getters.get(fn);
-        if (type?t[at+1]!==',':close!==at+1) return null;
+        if (type?t[at+1]!==',':close!==at+1) {uncertain({site,path});return null;}
         const name=fn.startsWith('Path') && /^"[A-Za-z_]\w{0,79}\.[A-Za-z_]\w{0,79}"$/.test(t[at])?t[at].slice(1,-1):key(t[at]);
-        if (!name) return null;
+        if (!name) {
+          uncertain({site,path});
+          return null;
+        }
         path=path.concat(name.split('.'));
         if (path.length>2) return null;
         remember(site,point(positions[at],path.join('.'),type),!!type);
         if (type) return null;
         end=close+1;
       }
-      return t[end]===';'?{site,path}:null;
+      if (t[end]===';') return {site,path};
+      uncertain({site,path});
+      return null;
     }
     for(let i=0;i<t.length;i++) {
       if (t[i]==='{') {blocks.push([]);continue;}
@@ -167,7 +178,7 @@
     // Destructuring reads the original key even with a fallback. Never infer the
     // response type from the fallback, or follow an alias to a fallback object.
     function destructure(open,value,depth=0) {
-      if (depth>3 || pair[open]-open>512) {bindings.clear();return;}
+      if (depth>3 || pair[open]-open>512) {if(value) uncertain(value);bindings.clear();return;}
       for (const [a,b] of parts(open+1,pair[open])) {
         const keyName=id(t[a])?t[a]:key(t[a]);
         const target=t[a+1]===':'?a+2:a;
@@ -182,7 +193,7 @@
             next={...value,path,shape};
             remember(value.site,point(positions[a],path.join('.'),primitive(shape)),fallback);
           }
-        }
+        } else if (value) uncertain(value);
         if (fallback) next=null;
         if (nested) destructure(target,next,depth+1);
         else if (id(t[target])) bind(t[target],next);
@@ -213,6 +224,7 @@
         remember(site,point(positions[field.at],path.join('.'),type || annotation),fallback);
         field=member(t,i);
       }
+      if (t[i]==='[' || (t[i]==='?.' && t[i+1]==='[')) uncertain({site,path});
       return {site,kind,path,shape,end:i};
     }
     for(let i=0;i<t.length;i++) {
@@ -220,7 +232,13 @@
       if (t[i]==='}') { for (const undo of (scopes.pop() || []).reverse()) undo();continue; }
       if (t[i]==='=>' || t[i]==='function' || t[i]==='class' || t[i]==='catch') {
         // Avoid resolving a captured or shadowed name across a function boundary.
+        for (const value of bindings.values()) uncertain(value);
         bindings.clear();
+      }
+      if (t[i].startsWith('`') && t[i].includes('${')) {
+        // Template expressions are opaque to the tokenizer.
+        for (const [word] of t[i].matchAll(/[A-Za-z_$][\w$]*/g))
+          if (bindings.has(word)) uncertain(bindings.get(word));
       }
       if (['const','let','var'].includes(t[i])) {
         const name=t[i+1], destructured=name==='{' && pair[i+1]>i+1;
@@ -248,7 +266,9 @@
             }
           }
           if (value && t[value.end] && ![';','}'].includes(t[value.end]) &&
-              (positions[value.end].line===positions[value.end-1].line || ['.','?.','[','(','?','|','&'].includes(t[value.end]))) value=null;
+              (positions[value.end].line===positions[value.end-1].line || ['.','?.','[','(','?','|','&'].includes(t[value.end]))) {
+            uncertain(value);value=null;
+          }
           if (value && declared && value.kind==='body') value.shape=declared;
           if (value) skipUntil=value.end-1;
         }
@@ -262,7 +282,10 @@
       if (i<=skipUntil || !bindings.has(t[i]) || ['.','?.'].includes(t[i-1])) continue;
       if (t[i+1]==='=' && t[i+2]!=='=') {bindings.delete(t[i]);continue;}
       const bound=bindings.get(t[i]);
-      if (bound.kind!=='fetch') access({...bound,start:i},i+1);
+      if (bound.kind!=='fetch') {
+        const used=access({...bound,start:i},i+1);
+        if (used) uncertain(used);
+      }
     }
   }
   // Compare only within one known response. Keep the actual read and write
@@ -271,6 +294,17 @@
     if (!/^[a-zA-Z][a-zA-Z0-9]*(?:[_-][a-zA-Z0-9]+)*$/.test(name)) return '';
     return name.replace(/([A-Z]+)([A-Z][a-z])/g,'$1_$2').replace(/([a-z0-9])([A-Z])/g,'$1_$2')
       .replaceAll('-','_').toLowerCase();
+  }
+  function nameKey(name) {
+    if (typeof name!=='string' || !name) return '';
+    const parts=name.split('.');
+    if (parts.some(part=>!words(part))) return '';
+    return parts.map(words).join('.');
+  }
+  function matchName(name,query) {
+    const actual=nameKey(name), wanted=nameKey(query);
+    if (!actual || !wanted) return false;
+    return actual===wanted || (!wanted.includes('.') && actual.split('.').at(-1)===wanted);
   }
   function alternatives(writes) {
     const index=new Map();
@@ -349,7 +383,7 @@
       r.defaulted=r.reads.some(x=>x.field.defaulted);
       r.risk=!!response && (!r.write || !!mismatch || !!r.model?.dbConflict);
     }
-    return {rows:result.sort((a,b)=>Number(b.risk)-Number(a.risk)),risks:result.filter(r=>r.risk).length,limited};
+    return {rows:result.sort((a,b)=>Number(b.risk)-Number(a.risk)),risks:result.filter(r=>r.risk).length,limited,complete};
   }
-  global.ZanHttpFields={server,clients,zanClients,compare};
+  global.ZanHttpFields={server,clients,zanClients,compare,matchName};
 })(window);

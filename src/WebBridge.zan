@@ -10,7 +10,7 @@ using Zan.Gui.Workplace;
 
 public delegate string BridgeHandler(string payload);
 
-public class WebBridge : AppLoopOwner, AppLoopParticipant {
+public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     Form form;
     BackendWindow win;
     WebViewBox webViewBox;
@@ -184,6 +184,9 @@ public class WebBridge : AppLoopOwner, AppLoopParticipant {
 
     void InitNativeBridge() {
         this.webViewBox.View().AddMessageHandler("zan");
+        #if WINDOWS
+        InitEditorEdits();
+        #endif
         // Form.Every requests a full native redraw even when no messages arrived.
         // A loop participant gets the same UI-thread affinity without idle repainting.
         nextPoll = BackendWindow.GetTickMs();
@@ -370,6 +373,13 @@ public class WebBridge : AppLoopOwner, AppLoopParticipant {
 
     void HandleIncomingMessage(string raw) {
         if (raw == null || raw.Length == 0) return;
+        // Private WebView channel. Never enter the shared HTTP handler table.
+        if (raw.StartsWith("zan-edits\t")) {
+            #if WINDOWS
+            try { HandleEditorEdits(raw.Substring(10)); } catch (Exception ex) {}
+            #endif
+            return;
+        }
 
         // WebView.TakeMessage() 统一返回 "<handler>\t<body>" 格式（如 "zan\t{...}"），
         // 必须剥离前缀后再解析 JSON，否则 macOS/Linux 上所有原生 RPC 都会解析失败。
@@ -408,7 +418,7 @@ public class WebBridge : AppLoopOwner, AppLoopParticipant {
             string resultJson = "null";
             if (handlers.ContainsKey(method)) {
                 try {
-                    resultJson = handlers[method](paramPayload);
+                    resultJson = ExecuteHandler(method, paramPayload);
                 } catch (Exception ex) {
                     JsonValue errObj = JsonValue.NewObject();
                     errObj.PutStr("error", ex.Message);
@@ -520,6 +530,13 @@ public class WebBridge : AppLoopOwner, AppLoopParticipant {
 
     public string ExecuteHandler(string method, string payload) {
         if (handlers.ContainsKey(method)) {
+            #if WINDOWS
+            if (WorkbenchRouter.ChangesEditorRoot(method, payload)) {
+                if (!BeginEditorSwitch()) return "{\"ok\":false,\"error\":\"请先保存未保存的编辑，等待编辑保护更新完成后再切换工程\"}";
+                try { return handlers[method](payload); }
+                finally { EditorRootChanged(true); }
+            }
+            #endif
             return handlers[method](payload);
         }
         return "null";
@@ -528,14 +545,26 @@ public class WebBridge : AppLoopOwner, AppLoopParticipant {
     void FlushPendingEvents() {
         // Swap queues in O(1). Never hold the producer lock while invoking WebView.
         if (drainingNames == null) {
+            #if WINDOWS
+            Action finish;
+            #endif
             lock (eventQueueLock) {
-                if (pendingEventNames.Count == 0) return;
-                drainingNames = pendingEventNames;
-                drainingPayloads = pendingEventPayloads;
-                pendingEventNames = new List<string>();
-                pendingEventPayloads = new List<string>();
-                nextEvent = 0;
+                #if WINDOWS
+                finish = pendingEdits;
+                pendingEdits = null;
+                #endif
+                if (pendingEventNames.Count > 0) {
+                    drainingNames = pendingEventNames;
+                    drainingPayloads = pendingEventPayloads;
+                    pendingEventNames = new List<string>();
+                    pendingEventPayloads = new List<string>();
+                    nextEvent = 0;
+                }
             }
+            #if WINDOWS
+            if (finish != null) finish();
+            #endif
+            if (drainingNames == null) return;
         }
         long start = Environment.TickCount64;
         for (int n = 0; n < 32 && nextEvent < drainingNames.Count; n++) {

@@ -2,7 +2,7 @@ using System;
 using System.Threading;
 using System.Collections.Generic;
 
-// Poll only recorded inputs. Never inspect the temporary disk image of a staged probe.
+// One background worker per project checks TASKS.md and recorded delivery inputs.
 [ThreadSafe]
 internal sealed class TaskEvidenceMonitor {
     private weak ProjectInstance owner;
@@ -12,22 +12,36 @@ internal sealed class TaskEvidenceMonitor {
     private bool again = false;
     private long next = 0;
     private int cursor = 0;
+    private int documentSequence = 0;
+    private int pendingDocument = 0;
+
+    // Reserve before starting the worker. A queued scan is already pending, but
+    // a forced delivery check must not bypass or postpone the document deadline.
+    private void ReserveDocument(long now) {
+        if (now < next) return;
+        next = now + 6000;
+        documentSequence++;
+        pendingDocument = documentSequence;
+    }
+
+    internal int PendingDocument() {
+        lock (this) { return pendingDocument; }
+    }
 
     internal void Schedule(bool force, string paths = "") {
         ProjectInstance project = owner;
         if (project == null) return;
         lock (this) {
             if (running) { if (force) again = true; return; }
-            if (!force && Environment.TickCount64 < next) return;
-            if (EditorSaveBatch.Pending(project.rootPath)) return;
-            next = Environment.TickCount64 + 6000;
-            bool any = false;
-            foreach (TaskRecord task in project.ledger.GetAllTasks()) {
-                if (task.evidence != null) { any = true; break; }
-            }
-            if (!any) return;
+            long now = Environment.TickCount64;
+            if (!force && now < next) return;
+            ReserveDocument(now);
             running = true;
-            if (!Thread.Start(() => { Run(force, paths); })) { running = false; next = 0; }
+            if (!Thread.Start(() => { Run(force, paths); })) {
+                if (pendingDocument != 0) next = 0;
+                pendingDocument = 0;
+                running = false;
+            }
         }
     }
 
@@ -36,10 +50,18 @@ internal sealed class TaskEvidenceMonitor {
         try {
             while (true) {
                 if (project == null || AgentEngine.projectMgr.GetActiveProject() != project) return;
+                if (PendingDocument() != 0) {
+                    bool changed = project.document.Poll(project);
+                    // Poll publishes the notice first. Delivery checks may take much longer.
+                    lock (this) { pendingDocument = 0; }
+                    if (changed) AgentEngine.Broadcast("task_evidence_changed", "{}");
+                }
+                if (AgentEngine.projectMgr.GetActiveProject() != project) return;
                 if (Check(!force, paths)) AgentEngine.Broadcast("task_evidence_changed", "{}");
                 lock (this) {
                     if (!again) break;
                     again = false;
+                    ReserveDocument(Environment.TickCount64);
                     force = true;
                     paths = "";
                 }
@@ -47,7 +69,7 @@ internal sealed class TaskEvidenceMonitor {
         } catch (Exception ex) { AgentEngine.AddLog("验收记录核对失败 " + ex.Message); }
         finally {
             bool repeat = false;
-            lock (this) { repeat = again; again = false; running = false; }
+            lock (this) { pendingDocument = 0; repeat = again; again = false; running = false; }
             if (repeat) Schedule(true);
         }
     }

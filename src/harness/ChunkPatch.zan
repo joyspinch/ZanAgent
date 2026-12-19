@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 
 public class PatchResult {
     public bool success;
@@ -140,11 +141,21 @@ public class ChunkPatch {
                 return new PatchResult(false, source, "Ambiguous match: searchBlock appears multiple times in source", -1, false);
             }
 
-            string before = source.Substring(0, exactIdx);
-            string after = source.Substring(exactIdx + searchBlock.Length);
-            string result = before + (replaceBlock != null ? replaceBlock : "") + after;
-
-            int line = CountLines(before) + 1;
+            int end = exactIdx + searchBlock.Length;
+            if ((exactIdx > 0 && source[exactIdx - 1] == '\r' && source[exactIdx] == '\n') ||
+                (end < source.Length && source[end - 1] == '\r' && source[end] == '\n')) {
+                return new PatchResult(false, source, "Search block splits CRLF; include the whole line break or omit it", -1, false);
+            }
+            string replacement = replaceBlock != null ? replaceBlock : "";
+            // A match reaching EOF owns the final terminator. Keep it outside
+            // a nonempty replacement. Exact deletion removes only the matched bytes.
+            bool keepEnd = end == source.Length && replacement.Length > 0;
+            bool includesBreak = source[end - 1] == '\n' || source[end - 1] == '\r';
+            if (keepEnd && includesBreak) {
+                end -= source.EndsWith("\r\n") ? 2 : 1;
+            }
+            string result = Splice(source, exactIdx, end, SplitLines(replacement, null, keepEnd), includesBreak && !keepEnd);
+            int line = CountLines(source, exactIdx) + 1;
             return new PatchResult(true, result, null, line, false);
         }
 
@@ -156,37 +167,31 @@ public class ChunkPatch {
     // 消除字符模糊性，直接在指定行区间进行语法块置换 (1-based 行号)
     public static PatchResult ApplyLineRangePatch(string source, int startLine, int endLine, string replaceBlock) {
         if (source == null) return new PatchResult(false, null, "Source text is null", -1, false);
-        List<string> srcLines = SplitLines(source);
+        List<int> starts = new List<int>();
+        List<string> srcLines = SplitLines(source, starts);
+        // RepoMap and other external line references may count LF only.
+        for (int i = 1; i < starts.Count; i++) {
+            if (source[starts[i] - 1] == '\r') {
+                return new PatchResult(false, source, "Standalone CR makes line numbers unsafe; use a unique search or anchor", -1, false);
+            }
+        }
+        bool terminated = source.Length > 0 && starts[starts.Count - 1] == source.Length;
         if (startLine < 1) startLine = 1;
         if (endLine > srcLines.Count) endLine = srcLines.Count;
         if (startLine > endLine) {
             return new PatchResult(false, source, "Invalid line range: " + startLine + " > " + endLine, -1, false);
         }
 
-        List<string> replaceLines = SplitLines(replaceBlock != null ? replaceBlock : "");
-        List<string> outLines = new List<string>();
-
-        // 1. 拷贝 startLine 之前的代码
-        for (int i = 0; i < startLine - 1; i++) {
-            outLines.Add(srcLines[i]);
+        // The empty position after a final break can still be addressed for
+        // appending. A range covering real rows leaves that break in place.
+        List<string> replacement = SplitLines(replaceBlock, null, true);
+        if (terminated && endLine == srcLines.Count) {
+            if (startLine < endLine) endLine--;
+            else if (replaceBlock != null && replaceBlock.Length > 0) replacement.Add("");
         }
-
-        // 2. 插入替换内容 (自动继承基准行缩进)
-        string baseIndent = "";
-        if (startLine - 1 < srcLines.Count) {
-            baseIndent = GetLeadingWhitespace(srcLines[startLine - 1]);
-        }
-        for (int i = 0; i < replaceLines.Count; i++) {
-            outLines.Add(replaceLines[i]);
-        }
-
-        // 3. 拷贝 endLine 之后的代码
-        for (int i = endLine; i < srcLines.Count; i++) {
-            outLines.Add(srcLines[i]);
-        }
-
-        string finalResult = JoinLines(outLines);
-        return new PatchResult(true, finalResult, null, startLine, false);
+        int end = starts[endLine - 1] + srcLines[endLine - 1].Length;
+        string result = Splice(source, starts[startLine - 1], end, replacement);
+        return new PatchResult(true, result, null, startLine, false);
     }
 
     // 3. 语法树级大括号作用域深度块置换 (Bracket-Depth Block Patch)
@@ -197,7 +202,8 @@ public class ChunkPatch {
             return new PatchResult(false, source, "Anchor signature is empty", -1, false);
         }
 
-        List<string> srcLines = SplitLines(source);
+        List<int> starts = new List<int>();
+        List<string> srcLines = SplitLines(source, starts);
         string sigTrimmed = anchorSignature.Trim();
         int matchLine = -1;
 
@@ -237,24 +243,25 @@ public class ChunkPatch {
             }
         }
 
-        return ApplyLineRangePatch(source, matchLine + 1, endBlockLine + 1, replaceBlock);
+        int end = starts[endBlockLine] + srcLines[endBlockLine].Length;
+        string result = Splice(source, starts[matchLine], end, SplitLines(replaceBlock, null, true));
+        return new PatchResult(true, result, null, matchLine + 1, false);
     }
 
     private static PatchResult ApplyFuzzyBlockMatch(string source, string searchBlock, string replaceBlock) {
-        List<string> srcLines = SplitLines(source);
-        List<string> searchLines = SplitLines(searchBlock);
-        List<string> replaceLines = SplitLines(replaceBlock != null ? replaceBlock : "");
+        List<int> starts = new List<int>();
+        List<string> srcLines = SplitLines(source, starts);
+        List<string> searchLines = SplitLines(searchBlock, null, true);
+        List<string> replaceLines = SplitLines(replaceBlock, null, true);
 
-        TrimTrailingEmptyLines(searchLines);
-        TrimTrailingEmptyLines(replaceLines);
-
-        if (searchLines.Count == 0) {
+        // Trailing blank rows must not disambiguate an otherwise repeated match.
+        int searchCount = searchLines.Count;
+        while (searchCount > 0 && searchLines[searchCount - 1].Trim().Length == 0) searchCount--;
+        if (searchCount == 0) {
             return new PatchResult(false, source, "Search block has no non-empty lines", -1, false);
         }
 
-        int searchCount = searchLines.Count;
         int matchStart = -1;
-        int matchCount = 0;
 
         for (int i = 0; i <= srcLines.Count - searchCount; i++) {
             bool allMatch = true;
@@ -272,7 +279,6 @@ public class ChunkPatch {
                     return new PatchResult(false, source, "Fuzzy match is ambiguous: pattern matches at multiple locations", -1, false);
                 }
                 matchStart = i;
-                matchCount++;
             }
         }
 
@@ -303,18 +309,16 @@ public class ChunkPatch {
             adjustedReplaceLines.Add(baseIndent + extra + trimmed);
         }
 
-        List<string> outLines = new List<string>();
-        for (int i = 0; i < matchStart; i++) {
-            outLines.Add(srcLines[i]);
+        int last = matchStart + searchCount - 1;
+        // Consume only blank rows explicitly present in both the search and source.
+        while (last + 1 < matchStart + searchLines.Count && last + 1 < starts.Count &&
+            starts[last + 1] < source.Length && srcLines[last + 1].Trim().Length == 0) last++;
+        int end = starts[last] + srcLines[last].Length;
+        // Empty fuzzy replacements delete the matched rows, including their separator.
+        if (replaceBlock == null || replaceBlock.Length == 0) {
+            end = last + 1 < starts.Count ? starts[last + 1] : source.Length;
         }
-        for (int i = 0; i < adjustedReplaceLines.Count; i++) {
-            outLines.Add(adjustedReplaceLines[i]);
-        }
-        for (int i = matchStart + searchCount; i < srcLines.Count; i++) {
-            outLines.Add(srcLines[i]);
-        }
-
-        string finalResult = JoinLines(outLines);
+        string finalResult = Splice(source, starts[matchStart], end, adjustedReplaceLines);
         return new PatchResult(true, finalResult, null, matchStart + 1, true);
     }
 
@@ -325,30 +329,54 @@ public class ChunkPatch {
         return s.Substring(i);
     }
 
-    private static List<string> SplitLines(string text) {
+    // Offsets and Substring both use UTF-8 bytes. A terminator closes a row,
+    // while consecutive terminators represent distinct empty rows.
+    internal static List<string> SplitLines(string text, List<int> starts = null, bool dropFinal = false) {
         List<string> list = new List<string>();
-        if (text == null) return list;
-        string norm = text.Replace("\r\n", "\n").Replace("\r", "\n");
-        List<string> raw = norm.Split('\n');
-        for (int i = 0; i < raw.Count; i++) {
-            list.Add(raw[i]);
+        if (text == null) text = "";
+        int start = 0;
+        for (int i = 0; i < text.Length; i++) {
+            if (text[i] != '\r' && text[i] != '\n') continue;
+            if (starts != null) starts.Add(start);
+            list.Add(text.Substring(start, i - start));
+            if (text[i] == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
+            start = i + 1;
+        }
+        if (start < text.Length || start == 0 || !dropFinal) {
+            if (starts != null) starts.Add(start);
+            list.Add(text.Substring(start));
         }
         return list;
     }
 
-    private static string JoinLines(List<string> lines) {
-        string res = "";
-        for (int i = 0; i < lines.Count; i++) {
-            if (i > 0) res += "\n";
-            res += lines[i];
+    // Copy each corresponding break, then extend the last local style for
+    // added rows. On an unterminated final row use the preceding break.
+    private static string Splice(string source, int start, int end, List<string> lines, bool includesBreak = false) {
+        StringBuilder result = new StringBuilder();
+        result.Append(source.Substring(0, start));
+        result.Append(lines[0]);
+        int cursor = start;
+        string newline = "";
+        for (int i = 1; i < lines.Count; i++) {
+            if (cursor < end || (cursor == end && !includesBreak)) {
+                while (cursor < source.Length && source[cursor] != '\r' && source[cursor] != '\n') cursor++;
+                if (cursor < source.Length) {
+                    newline = source[cursor] == '\r' ? "\r" : "\n";
+                    if (source[cursor] == '\r' && cursor + 1 < source.Length && source[cursor + 1] == '\n') newline = "\r\n";
+                    cursor += newline.Length;
+                }
+            }
+            if (newline.Length == 0) {
+                int prev = start - 1;
+                while (prev >= 0 && source[prev] != '\r' && source[prev] != '\n') prev--;
+                newline = prev >= 0 && source[prev] == '\r' ? "\r" : "\n";
+                if (prev > 0 && source[prev - 1] == '\r' && source[prev] == '\n') newline = "\r\n";
+            }
+            result.Append(newline);
+            result.Append(lines[i]);
         }
-        return res;
-    }
-
-    private static void TrimTrailingEmptyLines(List<string> lines) {
-        while (lines.Count > 0 && lines[lines.Count - 1].Trim().Length == 0) {
-            lines.RemoveAt(lines.Count - 1);
-        }
+        result.Append(source.Substring(end));
+        return result.ToString();
     }
 
     private static string GetLeadingWhitespace(string line) {
@@ -365,11 +393,10 @@ public class ChunkPatch {
         return ws;
     }
 
-    private static int CountLines(string text) {
-        if (text == null) return 0;
+    internal static int CountLines(string text, int end) {
         int count = 0;
-        for (int i = 0; i < text.Length; i++) {
-            if (text[i] == '\n') count++;
+        for (int i = 0; i < end; i++) {
+            if (text[i] == '\n' || (text[i] == '\r' && (i + 1 >= text.Length || text[i + 1] != '\n'))) count++;
         }
         return count;
     }

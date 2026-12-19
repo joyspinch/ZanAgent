@@ -1,0 +1,301 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui.WebView;
+using Zan.Json;
+
+public partial class WebBridge {
+    #if WINDOWS
+    // Only short state transitions share this lock with HTTP project changes.
+    // No WebView calls, file operations or waits under the lock.
+    object editGate = new object();
+    bool editSwitching;
+    bool editClosed;
+    bool editPreparing;
+    string editJob = "";
+    string editRoot = "";
+    int editEpoch;
+    EditorEditLease editLease;
+    List<EditorEditLease> retainedEdits = new List<EditorEditLease>();
+
+    // UI thread only. NavSeq also changes for a hash change. Continuity requires
+    // proof of the previous challenge, never just the same URL or a page ID.
+    string editUrl = "";
+    int editHandle;
+    int editNav;
+    int editOfferedEpoch;
+    int editGeneration;
+    int editSequence;
+    int editTicketEpoch;
+    int editTicketHandle;
+    string editPage = "";
+    string editChallenge = "";
+    string editTicket = "";
+
+    static string WithoutFragment(string url) {
+        if (url == null) return "";
+        int hash = url.IndexOf('#');
+        return hash < 0 ? url : url.Substring(0, hash);
+    }
+
+    void InitEditorEdits() {
+        editRoot = WorkbenchRouter.GetActiveProjectRoot();
+        WebView view = this.webViewBox.View();
+        // App.OnLoad navigates this newly created view to the private workbench
+        // before the message loop starts. Pin its first native request once.
+        view.NavStart.Add(() => {
+            if (this.editUrl != "") return;
+            string first = WithoutFragment(this.webViewBox.View().LastRequest());
+            if (!first.StartsWith("http://127.0.0.1:") || !first.EndsWith("/index.html")) return;
+            int slash = first.IndexOf('/', 17);
+            if (slash > 17 && first.Length == slash + 44) this.editUrl = first;
+        });
+        view.NavComplete.Add(() => { this.OfferEditorEdits(); });
+    }
+
+    bool BeginEditorSwitch() {
+        lock (editGate) {
+            if (editClosed || editSwitching || editPreparing || editLease != null) return false;
+            editSwitching = true;
+            return true;
+        }
+    }
+
+    internal void EditorRootChanged(bool finished = false) {
+        string root = WorkbenchRouter.GetActiveProjectRoot();
+        lock (editGate) {
+            if (finished) editSwitching = false;
+            if (editClosed) return;
+            if (root != editRoot) {
+                editRoot = root;
+                editEpoch++;
+            }
+            if (editSwitching) return;
+        }
+        this.form.GetApp().TryPost(() => { this.OfferEditorEdits(); });
+    }
+
+    bool EditorLocation(WebView view) {
+        return editUrl != "" && view.handle != 0 && !view.IsLoading() && view.LastStatus() == 200 &&
+            WithoutFragment(WebViewBackend.GetUrl(view.handle)) == editUrl;
+    }
+
+    void SendEditorReply(JsonValue reply) {
+        reply.PutInt("generation", editGeneration);
+        string script = "if(window===top && location.origin+location.pathname+location.search===\"" + EscapeForJsString(editUrl) +
+            "\") window.__zan_editor_edits?.(JSON.parse(\"" + EscapeForJsString(reply.ToJson()) + "\"));";
+        this.webViewBox.View().EvalAsync(script);
+    }
+
+    void OfferEditorEdits(bool requested = false) {
+        WebView view = this.webViewBox.View();
+        if (!EditorLocation(view)) return;
+        int nav = WebViewBackend.NavSeq(view.handle);
+        string root;
+        bool same;
+        lock (editGate) {
+            if (editClosed || editSwitching) return;
+            same = editHandle == view.handle && editNav == nav && editOfferedEpoch == editEpoch;
+            if (same && (!requested || editChallenge == "")) return;
+            root = editRoot;
+            editOfferedEpoch = editEpoch;
+        }
+        if (!same) {
+            string token = WebSecurity.GenerateToken();
+            editHandle = view.handle;
+            editNav = nav;
+            editGeneration++;
+            editChallenge = token;
+        }
+        JsonValue offer = JsonValue.NewObject();
+        offer.PutStr("type", "challenge");
+        offer.PutStr("ticket", editChallenge);
+        offer.PutStr("root", root);
+        SendEditorReply(offer);
+    }
+
+    bool EditorDocumentCurrent() {
+        WebView view = this.webViewBox.View();
+        return view.handle == editHandle && EditorLocation(view) && WebViewBackend.NavSeq(view.handle) == editNav;
+    }
+
+    void RejectEditorEdits(int seq, string reason) {
+        JsonValue reply = JsonValue.NewObject();
+        reply.PutInt("seq", seq);
+        reply.PutBool("ok", false);
+        reply.PutBool("registered", false);
+        reply.Put("conflicts", JsonValue.NewArray());
+        reply.PutStr("error", reason);
+        SendEditorReply(reply);
+    }
+
+    void HandleEditorEdits(string body) {
+        // A lost offer may be requested again, but a hello never rotates a
+        // bound ticket, signs a snapshot, releases a lease or reveals a ticket.
+        if (body == "hello") {
+            OfferEditorEdits(true);
+            return;
+        }
+        if (body.Length > 1048576 || !EditorDocumentCurrent()) return;
+        JsonValue req = JsonValue.Parse(body);
+        if (req == null || !req.IsObject()) return;
+        JsonValue generation = req.Get("generation");
+        if (generation == null || !generation.IsNumber() || generation.ToJson() != editGeneration.ToString()) return;
+        string root = req.Str("root", "");
+        string ticket = req.Str("ticket", "");
+        lock (editGate) {
+            if (editClosed || editOfferedEpoch != editEpoch || root != editRoot) return;
+        }
+        if (root != WorkbenchRouter.GetActiveProjectRoot()) return;
+        if (req.Str("type", "") == "bind") {
+            string page = req.Str("page", "");
+            if (page.Length != 32) return;
+            bool repeat = editChallenge == "" && ticket != "" && ticket == editTicket && page == editPage;
+            if (!repeat && (editChallenge == "" || ticket != editChallenge)) return;
+            bool continuous = page == editPage && editTicket != "" && req.Str("previous", "") == editTicket &&
+                editTicketEpoch == editOfferedEpoch && editTicketHandle == editHandle;
+            bool retained = false;
+            lock (editGate) {
+                if (editClosed || editOfferedEpoch != editEpoch) return;
+                if (!repeat && !continuous && editLease != null) {
+                    retainedEdits.Add(editLease);
+                    editLease = null;
+                }
+                retained = retainedEdits.Count > 0;
+            }
+            if (!repeat) {
+                editPage = page;
+                editTicket = editChallenge;
+                editTicketEpoch = editOfferedEpoch;
+                editTicketHandle = editHandle;
+                editChallenge = "";
+                if (!continuous) editSequence = 0;
+            }
+            JsonValue ready = JsonValue.NewObject();
+            ready.PutStr("type", "ready");
+            ready.PutBool("retained", retained);
+            SendEditorReply(ready);
+            return;
+        }
+        if (req.Str("type", "") != "update" || editChallenge != "" || ticket == "" || ticket != editTicket ||
+            req.Str("page", "") != editPage) return;
+        int seq = req.Int("seq", 0);
+        JsonValue number = req.Get("seq");
+        if (seq <= editSequence || number == null || !number.IsNumber() || number.ToJson() != seq.ToString()) return;
+        editSequence = seq;
+        JsonValue files = req.Get("paths");
+        if (files == null || !files.IsArray() || files.Count() > 4096) {
+            RejectEditorEdits(seq, "未保存文件列表无效或过大");
+            return;
+        }
+        string snapshot = files.ToJson();
+        string job = ticket + ":" + seq;
+        bool admitted = false;
+        lock (editGate) {
+            if (!editClosed && !editPreparing && !editSwitching && editOfferedEpoch == editEpoch) {
+                editPreparing = true;
+                admitted = true;
+            }
+        }
+        if (!admitted) {
+            RejectEditorEdits(seq, "工程或编辑保护正在切换，请重新核对");
+            return;
+        }
+        editJob = job;
+        if (!Thread.Start(() => { WebBridge.PrepareEditorEdits(job, ticket, seq, root, snapshot); })) {
+            editJob = "";
+            lock (editGate) { editPreparing = false; }
+            RejectEditorEdits(seq, "无法启动编辑保护");
+        }
+    }
+
+    // Prepare an independent set. Even an empty snapshot must pass the second
+    // UI-thread check before it can retire any handle of the published set.
+    static void PrepareEditorEdits(string job, string ticket, int seq, string root, string snapshot) {
+        List<string> paths = new List<string>();
+        EditorEditLease candidate = new EditorEditLease();
+        JsonValue result;
+        try {
+            JsonValue files = JsonValue.Parse(snapshot);
+            if (files == null || !files.IsArray()) throw new Exception("未保存文件列表无效");
+            for (int i = 0; i < files.Count(); i++) {
+                JsonValue item = files.At(i);
+                if (item == null || !item.IsString() || item.AsString("") == "") throw new Exception("未保存文件路径无效");
+                paths.Add(item.AsString(""));
+            }
+            result = candidate.Update(root, paths);
+        } catch (Exception ex) {
+            result = JsonValue.NewObject();
+            result.PutBool("ok", false);
+            result.PutBool("registered", false);
+            result.Put("conflicts", JsonValue.NewArray());
+            result.PutStr("error", ex.Message);
+        }
+        // One host per process, one admitted job. Transfer ownership to the
+        // existing event queue. Only the UI consumer can inspect a WebBridge.
+        int count = paths.Count;
+        Action deliver = () => { WebBridge.DeliverEditorEdits(job, ticket, seq, root, count, candidate, result); };
+        bool queued = false;
+        lock (eventQueueLock) {
+            if (!editQueueClosed) {
+                pendingEdits = deliver;
+                queued = true;
+            }
+        }
+        if (!queued) candidate.Close();
+    }
+
+    static Action pendingEdits;
+    static bool editQueueClosed;
+
+    static void DeliverEditorEdits(string job, string ticket, int seq, string root, int count, EditorEditLease candidate, JsonValue result) {
+        WebBridge bridge = WebBridge.Instance;
+        if (bridge == null || bridge.editJob != job || bridge.editClosed) {
+            candidate.Close();
+        } else {
+            bridge.editJob = "";
+            bridge.PublishEditorEdits(ticket, seq, root, count, candidate, result);
+        }
+    }
+
+    void PublishEditorEdits(string ticket, int seq, string root, int count, EditorEditLease candidate, JsonValue result) {
+        bool current = ticket == editTicket && editChallenge == "" && seq == editSequence &&
+            EditorDocumentCurrent() && root == WorkbenchRouter.GetActiveProjectRoot();
+        EditorEditLease previous = null;
+        bool installed = false;
+        lock (editGate) {
+            editPreparing = false;
+            current = current && !editClosed && !editSwitching && editEpoch == editOfferedEpoch && root == editRoot;
+            if (current && result.Bool("registered", false)) {
+                previous = editLease;
+                installed = count > 0;
+                editLease = installed ? candidate : null;
+            }
+        }
+        if (!installed) candidate.Close();
+        if (previous != null) previous.Close();
+        if (!current) return;
+        result.PutInt("seq", seq);
+        SendEditorReply(result);
+    }
+
+    // Called after form.Run exits, never on a close request, pagehide or timeout.
+    internal void CloseEditorEdits() {
+        lock (editGate) {
+            if (editClosed) return;
+            editClosed = true;
+            if (editLease != null) retainedEdits.Add(editLease);
+            editLease = null;
+        }
+        foreach (EditorEditLease lease in retainedEdits) lease.Close();
+        retainedEdits.Clear();
+        Action finish;
+        lock (eventQueueLock) {
+            editQueueClosed = true;
+            finish = pendingEdits;
+            pendingEdits = null;
+        }
+        if (finish != null) finish();
+    }
+    #endif
+}

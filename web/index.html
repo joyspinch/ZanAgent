@@ -286,10 +286,12 @@
           </footer>
         </dialog>
         <div class="sidebar-search-box">
+          <button type="button" id="btnOpenFilesOnly" class="btn btn-xs btn-outline" title="仅看已打开文件" aria-label="仅看已打开文件" aria-pressed="false" aria-controls="openFilesList projectFilesList" data-wb-icon="files"></button>
           <button id="btnLocateFile" class="btn btn-xs btn-outline" title="在文件树中定位当前文件" aria-label="定位当前文件" data-wb-icon="target"></button>
           <button id="btnFollowFile" class="btn btn-xs btn-outline" title="自动跟踪当前文件" aria-label="自动跟踪当前文件" aria-pressed="true" data-wb-icon="sync"></button>
-          <input type="text" id="fileTreeSearch" class="sidebar-search-input" placeholder="输入关键字过滤工作区文件..." />
+          <input type="text" id="fileTreeSearch" class="sidebar-search-input" aria-label="筛选工作区文件" aria-controls="projectFilesList" placeholder="输入关键字过滤工作区文件..." />
         </div>
+        <div id="openFilesList" role="group" aria-label="已打开文件" hidden></div>
         <div class="file-tree-scroll file-tree-container" id="projectFilesList">
           <!-- 动态渲染多层级折叠展开树形工程文件 -->
         </div>
@@ -335,10 +337,7 @@
               <button id="btnNavForward" type="button" aria-label="前进" title="前进 (Alt+→)" data-wb-icon="arrow-right" disabled></button>
               <button id="btnNavigationHistory" type="button" aria-label="导航历史" title="导航历史和上次编辑位置" aria-controls="navigationMenu" aria-expanded="false" aria-haspopup="menu" data-wb-icon="chevron-down" disabled></button>
             </div>
-            <button type="button" id="ideLauncher" title="命令、工程替换与编辑设置 (Ctrl+Q)" aria-haspopup="dialog"><span data-wb-icon="search" aria-hidden="true"></span>命令</button>
-            <div class="editor-tabs-bar" id="editorTabsBar">
-              <div class="editor-tabs-placeholder">从左侧文件树选择文件开始编码</div>
-            </div>
+            <button type="button" id="ideLauncher" title="命令、工程替换与编辑设置 (Ctrl+Q)" aria-label="命令" aria-haspopup="dialog"><span data-wb-icon="search" aria-hidden="true"></span><span class="command-label">命令</span></button>
           </div>
           <div class="editor-actions-bar" role="group" aria-label="编辑与调试">
             <button id="lspStatusBadge" class="lsp-status-pill lsp-off" title="点击启动/重新预热 zan-lsp" data-wb-icon="circle-filled"> LSP 未启动</button>
@@ -363,6 +362,16 @@
               <button id="btnPublishProject" class="btn btn-xs btn-outline" title="打开发布工作室 (多平台交叉编译 / .zrp 加密 / macOS .app / 签名)"><span data-wb-icon="package" aria-hidden="true"></span> 发布</button>
             </div>
           </div>
+        </div>
+
+        <div class="editor-tabs-row" id="editorTabsRow" role="group" aria-label="打开的文件">
+          <div class="editor-tabs-bar" id="editorTabsBar">
+            <div class="editor-tabs-placeholder">从左侧文件树选择文件开始编码</div>
+          </div>
+          <button type="button" id="btnOpenTabs" class="editor-tabs-toggle" title="所有打开的文件" aria-label="所有打开的文件" aria-haspopup="dialog" aria-controls="openTabsMenu" aria-expanded="false" disabled>
+            <span id="openTabsCount">0</span>
+            <span data-wb-icon="chevron-down" aria-hidden="true"></span>
+          </button>
         </div>
 
         <div id="editorDebugBar" class="editor-debug-bar" style="display: none;">
@@ -603,12 +612,13 @@
 
           <div class="session-actions-right" style="display: flex; align-items: center; gap: 8px;">
             <button id="btnAbortTask" class="btn btn-xs btn-danger" style="display: none;" title="立即中止当前执行或推理">中止任务</button>
-            <button id="btnRunProbe" class="btn btn-xs btn-outline font-mono" style="display: none;" title="运行该任务绑定的自动化测试">运行测试</button>
+            <button id="btnRunProbe" class="btn btn-xs btn-outline font-mono" style="display: none;" title="暂存全部 Agent 草稿进行测试，不提交、不改变任务状态">运行测试</button>
 
             <!-- 更多会话管理操作下拉菜单 -->
             <div class="session-more-dropdown" style="position: relative; display: inline-block;">
-              <button id="btnSessionMore" class="btn btn-xs btn-outline" title="更多会话与灾备选项" style="padding: 2px 8px; font-weight: 700; font-family: monospace;">···</button>
+              <button id="btnSessionMore" class="btn btn-xs btn-outline" title="更多任务与会话操作" style="padding: 2px 8px; font-weight: 700; font-family: monospace;">···</button>
               <div id="sessionMoreMenu" class="session-more-menu-panel" style="display: none; position: absolute; right: 0; top: 100%; margin-top: 4px; z-index: 100; min-width: 165px; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 6px; box-shadow: var(--shadow-popover); padding: 4px;">
+                <button id="btnFinalizeTask" class="dropdown-item-btn btn btn-xs" style="display: none;" title="验证通过后保存全部 Agent 草稿并完成任务">验证并完成任务</button>
                 <button id="btnHistoryPanel" class="dropdown-item-btn btn btn-xs">对话记录与记忆</button>
                 <button id="btnLocalUsage" class="dropdown-item-btn btn btn-xs">本地工作流与 AI 记录</button>
                 <button id="btnForkSession" class="dropdown-item-btn" style="width: 100%; text-align: left; padding: 6px 10px; background: transparent; border: none; color: var(--text-primary); font-size: 11px; cursor: pointer; border-radius: 4px; display: flex; align-items: center; gap: 6px;" title="分叉会话：基于当前上下文分支创建新探索会话">分叉探索分支</button>
@@ -826,7 +836,7 @@
           </div>
           <div style="display: flex; gap: 4px;">
             <button id="btnCreateCheckpoint" class="btn btn-xs btn-outline" title="创建备份检查点">创建备份</button>
-            <button id="btnCommitSelected" disabled class="btn btn-xs btn-primary" title="将当前修改应用到本地磁盘">✓ 保存修改</button>
+            <button id="btnCommitSelected" disabled class="btn btn-xs btn-primary" title="仅保存勾选的 Agent 草稿，包含勾选的删除项">✓ 保存所选</button>
             <button id="btnRefreshDiff" class="btn btn-xs btn-outline">刷新</button>
           </div>
         </div>
@@ -1776,6 +1786,7 @@
   </dialog>
 
   <div id="navigationMenu" role="menu" aria-label="导航历史" hidden></div>
+  <div id="openTabsMenu" class="editor-tabs-menu tree-menu" role="dialog" aria-label="所有打开的文件" hidden></div>
   <div id="tabMenu" role="menu" class="tree-menu" hidden></div>
   <dialog id="recoveryDialog" aria-labelledby="recoveryTitle">
     <strong id="recoveryTitle">本地代码草稿</strong>
