@@ -773,6 +773,18 @@ public partial class AgentEngine {
         if (action == "orch_tick") {
             return CrossRepoOrchestrator.TickMultiRepoJson(projectMgr);
         }
+        if (action == "orch_run") {
+            bool runAll = false;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(payload);
+                    if (req != null && req.IsObject()) runAll = req.Bool("all", false);
+                } catch (Exception ex) {}
+            } else if (payload != null && payload.Trim().ToLower() == "all") {
+                runAll = true;
+            }
+            return CrossRepoOrchestrator.RunWaveJson(projectMgr, runAll);
+        }
         if (action == "orch_git") {
             string mode = "status";
             string relPath = "";

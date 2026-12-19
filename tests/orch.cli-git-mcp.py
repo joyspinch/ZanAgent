@@ -154,6 +154,27 @@ def main():
         cleared = run_orch("plan", "clear", "--repo", str(repo_a))
         assert cleared["ok"] is True and cleared["cleared"] is True
 
+        # 2b. Real multi-repo wave execution (orch run --all) + failure isolation
+        run_orch("plan", "add", "w1:a", "repo_a", "Verify repo_a git", "--probe", "git rev-parse --short HEAD", "--repo", str(repo_a), "--repo", str(repo_b))
+        run_orch("plan", "add", "w2:b", "repo_b", "Verify repo_b git", "--deps", "w1:a", "--probe", "git rev-parse --short HEAD", "--repo", str(repo_a), "--repo", str(repo_b))
+        wave_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert wave_run["ok"] is True
+        assert wave_run["wavesExecuted"] == 2
+        assert wave_run["succeededCount"] == 2
+        assert wave_run["failedCount"] == 0
+        assert wave_run["plan"]["completedNodes"] == 2
+
+        # Failing probe must halt downstream wave
+        run_orch("plan", "clear", "--repo", str(repo_a))
+        run_orch("plan", "add", "f1:a", "repo_a", "Failing probe", "--probe", "false", "--repo", str(repo_a), "--repo", str(repo_b))
+        run_orch("plan", "add", "f2:b", "repo_b", "Downstream blocked", "--deps", "f1:a", "--probe", "true", "--repo", str(repo_a), "--repo", str(repo_b))
+        fail_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False)
+        assert fail_run["ok"] is False
+        assert fail_run["failedCount"] == 1
+        assert fail_run["wavesExecuted"] == 1
+        assert fail_run["plan"]["completedNodes"] == 0
+        run_orch("plan", "clear", "--repo", str(repo_a))
+
         # 3. Live stdio MCP NDJSON handshake + tools/list + tools/call
         mock_srv = tmp_path / "mock_mcp.py"
         write_mock_mcp_server(mock_srv)

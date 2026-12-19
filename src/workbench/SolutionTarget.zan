@@ -6,7 +6,7 @@ public class SolutionTarget {
     internal string phase = "queued";
     internal string binary = "";
     internal int code = 0;
-    internal ProcessSpawn process;
+    internal ProcessSpawn? process;
     internal bool debug;
     internal string waitFor = "";
     internal int port;

@@ -22,6 +22,7 @@ public class CliOrchestrator {
         List<string> pos = new List<string>();
         List<string> repos = new List<string>();
         bool staged = false;
+        bool runAll = false;
         string pathArg = "";
         int limitArg = 10;
         string depsArg = "";
@@ -34,6 +35,8 @@ public class CliOrchestrator {
                 repos.Add(args[++i]);
             } else if (a == "--staged") {
                 staged = true;
+            } else if (a == "--all") {
+                runAll = true;
             } else if (a == "--path" && i + 1 < args.Length) {
                 pathArg = args[++i];
             } else if (a == "--limit" && i + 1 < args.Length) {
@@ -69,6 +72,13 @@ public class CliOrchestrator {
         if (sub == "tick") {
             Console.WriteLine(CrossRepoOrchestrator.TickMultiRepoJson(pm));
             return 0;
+        }
+
+        if (sub == "run") {
+            string runJson = CrossRepoOrchestrator.RunWaveJson(pm, runAll);
+            Console.WriteLine(runJson);
+            JsonValue parsed = JsonValue.ParseLenient(runJson);
+            return (parsed != null && parsed.Bool("ok", false)) ? 0 : 1;
         }
 
         if (sub == "git") {

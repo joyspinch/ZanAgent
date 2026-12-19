@@ -427,4 +427,98 @@ public class CrossRepoOrchestrator {
         res.Put("repoQueues", repoReadyArr);
         return res.ToJson();
     }
+
+    // Execute ready cross-repo plan nodes wave-by-wave in their target repositories.
+    public static string RunWaveJson(ProjectManager pm, bool runAllWaves) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        plan.SyncFromLedgers(pm);
+
+        JsonValue executed = JsonValue.NewArray();
+        int wavesRun = 0;
+        int succeeded = 0;
+        int failed = 0;
+        int maxWaves = runAllWaves ? 16 : 1;
+
+        while (wavesRun < maxWaves) {
+            List<CrossRepoNode> ready = plan.GetReadyNodes(pm);
+            if (ready.Count == 0) break;
+            wavesRun++;
+            bool waveHadFailure = false;
+
+            for (int i = 0; i < ready.Count; i++) {
+                CrossRepoNode node = ready[i];
+                ProjectInstance proj = FindProject(pm, node.repoId);
+                JsonValue row = JsonValue.NewObject();
+                row.PutStr("id", node.id);
+                row.PutStr("repoId", node.repoId);
+                row.PutInt("wave", wavesRun);
+
+                if (proj == null) {
+                    node.state = "BLOCKED";
+                    row.PutBool("ok", false);
+                    row.PutStr("state", "BLOCKED");
+                    row.PutStr("error", "目标仓库未挂载: " + node.repoId);
+                    executed.Append(row);
+                    failed++;
+                    waveHadFailure = true;
+                    continue;
+                }
+
+                string blocked = SafeExec.WorkspaceBlock(proj.rootPath);
+                if (blocked.Length > 0) {
+                    node.state = "BLOCKED";
+                    row.PutBool("ok", false);
+                    row.PutStr("state", "BLOCKED");
+                    row.PutStr("error", "目标仓库工作区被占用");
+                    executed.Append(row);
+                    failed++;
+                    waveHadFailure = true;
+                    continue;
+                }
+
+                node.state = "RUNNING";
+                if (node.probeCommand.Length > 0) {
+                    ExecResult er = SafeExec.RunGateProbe(node.probeCommand, proj.rootPath);
+                    bool pass = er.IsSuccess();
+                    node.state = pass ? "COMPLETED" : "FAILED";
+                    row.PutBool("ok", pass);
+                    row.PutStr("state", node.state);
+                    row.PutInt("exitCode", er.exitCode);
+                    row.PutInt("durationMs", (int)er.durationMs);
+                    string outText = er.stdout != null && er.stdout.Length > 0 ? er.stdout : (er.stderr != null ? er.stderr : "");
+                    if (outText.Length > 800) outText = outText.Substring(0, 800) + "...";
+                    row.PutStr("output", outText);
+                    if (pass) succeeded++;
+                    else { failed++; waveHadFailure = true; }
+                } else {
+                    node.state = "COMPLETED";
+                    row.PutBool("ok", true);
+                    row.PutStr("state", "COMPLETED");
+                    row.PutInt("exitCode", 0);
+                    row.PutStr("output", "里程碑节点已自动放行");
+                    succeeded++;
+                }
+                executed.Append(row);
+            }
+
+            plan.SaveToFile(planPath);
+            if (!runAllWaves || waveHadFailure) break;
+        }
+
+        res.PutBool("ok", failed == 0);
+        res.PutInt("wavesExecuted", wavesRun);
+        res.PutInt("executedCount", executed.Count());
+        res.PutInt("succeededCount", succeeded);
+        res.PutInt("failedCount", failed);
+        res.Put("results", executed);
+        res.Put("plan", plan.ToJson(pm));
+        return res.ToJson();
+    }
 }

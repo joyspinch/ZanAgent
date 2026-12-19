@@ -1,0 +1,58 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+SKIP_BUILD=0
+if [ "${1:-}" = "--skip-build" ]; then
+    SKIP_BUILD=1
+fi
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+    echo "==> [1/4] Build ZanAgent & check version"
+    BUILD_LOG="$(mktemp)"
+    trap 'rm -f "$BUILD_LOG"' EXIT
+    bash scripts/build.sh 2>&1 | tee "$BUILD_LOG"
+    ./bin/ZanAgent --version
+
+    echo "==> [2/4] Check compiler warning gate (zero S0203, <= 37 total)"
+    if grep -q "warning: \[S0203\]" "$BUILD_LOG"; then
+        echo "FAIL: S0203 null-safety warning detected!" >&2
+        grep "warning: \[S0203\]" "$BUILD_LOG" >&2
+        exit 1
+    fi
+    WARN_COUNT="$(grep -oE '[0-9]+ warnings emitted' "$BUILD_LOG" | tail -n 1 | awk '{print $1}' || true)"
+    if [ -n "$WARN_COUNT" ] && [ "$WARN_COUNT" -gt 37 ]; then
+        echo "FAIL: Compiler warning count regressed ($WARN_COUNT > 37)" >&2
+        exit 1
+    fi
+    echo "PASS: Compiler warnings = ${WARN_COUNT:-0} (baseline <= 37, 0 S0203)"
+else
+    echo "==> [1-2/4] Skipping build (--skip-build); verifying existing binary"
+    ./bin/ZanAgent --version
+fi
+
+echo "==> [3/4] Run Cross-Repo Orchestrator (CLI/Git/MCP/DAG/Wave) E2E test"
+python3 tests/orch.cli-git-mcp.py
+
+echo "==> [4/4] Run Frontend JSC Runtime Smoke Check (if jsc available)"
+JSC_BIN="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+if [ -x "$JSC_BIN" ]; then
+    "$JSC_BIN" -e '
+        var window = globalThis;
+        var document = { createElement: function() { return {}; }, getElementById: function() { return null; }, querySelector: function() { return null; }, querySelectorAll: function() { return []; }, addEventListener: function() {} };
+        load("web/zan-builtins.js");
+        load("web/zan-relations.js");
+        load("web/zan-intellisense-catalog.js");
+        load("web/zan-intellisense-docs.js");
+        load("web/zan-intellisense-providers.js");
+        load("web/zan-intellisense.js");
+        if (typeof window.ZanIntelliSense === "undefined" && typeof ZanIntelliSense === "undefined") throw new Error("ZanIntelliSense missing");
+        print("PASS: JSC frontend module load check passed");
+    '
+else
+    echo "SKIP: jsc not present on this platform"
+fi
+
+echo "==> ALL LOCAL VERIFICATION GATES PASSED!"

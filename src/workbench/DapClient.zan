@@ -399,7 +399,7 @@ public class DapClient {
         // global-merge-func pass is unavailable in some bundled LLVM versions.
         string pipeline = Environment.GetEnvironmentVariable("ZAN_OPT_PIPELINE");
         bool compat = ZanSdkLocator.ExeExt() == ".exe" && (pipeline == null || pipeline.Length == 0);
-        ProcessSpawn comp = null;
+        ProcessSpawn? comp = null;
         try {
             if (compat) Environment.SetEnvironmentVariable("ZAN_OPT_PIPELINE", "globaldce,default<O2>");
             comp = ProcessSpawn.SpawnManaged(zanc, cArgs, root);

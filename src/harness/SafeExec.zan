@@ -235,7 +235,7 @@ public class SafeExec {
             if (token == null && !retainAbortSignal) abortRequested = false;
             return new ExecResult(-999, "", "Command aborted by user.", true, 0);
         }
-        ProcessSpawn child = null;
+        ProcessSpawn? child = null;
         long bytes = 0;
         bool cancelled = false;
         bool expired = false;

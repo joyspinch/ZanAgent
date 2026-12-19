@@ -134,7 +134,7 @@ public class SolutionLaunch {
     }
 
     static void Release(SolutionTarget t) {
-        ProcessSpawn p = t.process;
+        ProcessSpawn? p = t.process;
         if (p == null) return;
         try { if (!p.HasExitCode()) { p.Kill(); p.WaitExitCode(600); } } catch (Exception ex) {}
         try { p.Close(); } catch (Exception ex) {}
@@ -142,7 +142,7 @@ public class SolutionLaunch {
     }
 
     static int Pump(SolutionTarget t, int waitMs) {
-        ProcessSpawn p = t.process;
+        ProcessSpawn? p = t.process;
         if (p == null) return -1;
         string chunk = p.ReadAvailable(32768);
         if (chunk != null && chunk.Length > 0) Output(t, chunk);
@@ -208,7 +208,7 @@ public class SolutionLaunch {
         long nextCheck = 0;
         while (!Cancelled()) {
             if (!DrainRunning(true)) return false;
-            ProcessSpawn process = t.process;
+            ProcessSpawn? process = t.process;
             if (process == null) return t.phase == "exited";
             long now = Stopwatch.GetMilliseconds();
             if (now >= t.deadline) return Fail(t, "等待" + condition + "超时（" + t.timeoutSec + " 秒），已取消后续启动");
@@ -233,7 +233,7 @@ public class SolutionLaunch {
         if (Cancelled() || !DrainRunning(true)) return false;
         foreach (SolutionTarget t in targets) {
             if (t.waitFor != "tcp" || t.phase != "running") continue;
-            ProcessSpawn process = t.process;
+            ProcessSpawn? process = t.process;
             if (process == null || SolutionListener.Check(process.Pid(), t.port) != 1) {
                 return Fail(t, "后续项目启动前已无法确认 TCP 端口 " + t.port + " 仍在监听");
             }
