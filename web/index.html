@@ -2006,9 +2006,11 @@
               <select id="orchNodeRepoId" class="form-control font-mono"></select>
               <input id="orchNodeTitle" type="text" class="form-control" placeholder="节点说明 (如 编译后端 API)" />
             </div>
-            <div style="display: grid; grid-template-columns: 180px 1fr auto; gap: 8px;">
+            <div style="display: grid; grid-template-columns: 180px 1fr 110px 90px auto; gap: 8px;">
               <input id="orchNodeDeps" type="text" class="form-control font-mono" placeholder="前置节点 ID，逗号分隔" />
               <input id="orchNodeProbe" type="text" class="form-control font-mono" placeholder="验证/构建命令 (如 bash scripts/verify.sh)" />
+              <input id="orchNodeTimeoutMs" type="number" min="0" max="600000" step="500" class="form-control font-mono" placeholder="超时 ms" title="可选自定义超时毫秒数 (0=默认30000ms)" />
+              <input id="orchNodeRetries" type="number" min="0" max="5" step="1" class="form-control font-mono" placeholder="重试 0-5" title="可选失败自动重试次数 (0-5)" />
               <button type="button" id="btnOrchAddNode" class="btn btn-xs btn-primary">添加节点</button>
             </div>
           </div>

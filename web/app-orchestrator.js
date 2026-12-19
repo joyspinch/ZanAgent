@@ -94,9 +94,14 @@
       const line = `[Wave ${ev.wave}] ▶ 开始 ${ev.id} (${ev.repoId}) ${ev.title || ""}`.trim();
       appendOutputLine("跨仓波次实时执行流", line);
       setStatusHint(`执行中: Wave ${ev.wave} · ${ev.id} (${ev.repoId})`, false);
+    } else if (t === "node_retry") {
+      const line = `[Wave ${ev.wave}] ↻ 重试 ${ev.id} (${ev.repoId}) 第 ${ev.attempt}/${ev.maxAttempts} 次失败 (exit=${ev.exitCode})${ev.error ? " · " + ev.error : ""}`;
+      appendOutputLine("跨仓波次实时执行流", line);
+      setStatusHint(`重试中: ${ev.id} (${ev.attempt}/${ev.maxAttempts})`, false);
     } else if (t === "node_done") {
       const mark = ev.ok ? "✓" : "✗";
-      const extra = ev.error ? ` ${ev.error}` : ` exit=${ev.exitCode}, ${ev.durationMs}ms`;
+      const att = Number(ev.attempts || 1) > 1 ? `, ${ev.attempts}次尝试` : "";
+      const extra = ev.error ? ` ${ev.error}${att}` : ` exit=${ev.exitCode}, ${ev.durationMs}ms${att}`;
       const line = `[Wave ${ev.wave}] ${mark} 完成 ${ev.id} (${ev.repoId}) -> ${ev.state} (${extra.trim()})`;
       appendOutputLine("跨仓波次实时执行流", line);
     } else if (t === "wave_done") {
@@ -240,9 +245,14 @@
       const deps = Array.isArray(node.dependsOn) && node.dependsOn.length ? node.dependsOn.join(", ") : "无";
       const probe = node.probeCommand ? `<div class="font-mono" style="font-size: 11px; color: var(--accent); margin-top: 4px; word-break: break-all;">$ ${escapeHtml(node.probeCommand)}</div>` : "";
       const hasRun = Number(node.lastRunAtMs || 0) > 0;
+      const attStr = Number(node.attemptCount || 0) > 1 ? ` · ${Number(node.attemptCount)}次` : "";
       const telemetryBadge = hasRun
-        ? `<span class="meta-badge font-mono" style="${Number(node.lastExitCode) === 0 ? "color: var(--green);" : "color: var(--red);"}">exit=${Number(node.lastExitCode)} · ${Number(node.lastDurationMs || 0)}ms</span>`
+        ? `<span class="meta-badge font-mono" style="${Number(node.lastExitCode) === 0 ? "color: var(--green);" : "color: var(--red);"}">exit=${Number(node.lastExitCode)} · ${Number(node.lastDurationMs || 0)}ms${attStr}</span>`
         : "";
+      const policyBadges = [
+        Number(node.timeoutMs || 0) > 0 ? `<span class="meta-badge font-mono">timeout=${Number(node.timeoutMs)}ms</span>` : "",
+        Number(node.maxRetries || 0) > 0 ? `<span class="meta-badge font-mono">retries=${Number(node.maxRetries)}</span>` : ""
+      ].filter(Boolean).join("");
       const errLine = node.lastError
         ? `<div class="font-mono" style="font-size: 11px; color: var(--red); margin-top: 4px; word-break: break-word;">错误: ${escapeHtml(node.lastError)}</div>`
         : "";
@@ -257,6 +267,7 @@
               <span class="meta-badge font-mono" style="${stateBadgeStyle(node.state)}">${escapeHtml(node.state || "PENDING")}</span>
               <span class="meta-badge font-mono">repo: ${escapeHtml(node.repoId || "-")}</span>
               ${node.taskId ? `<span class="meta-badge font-mono">#${Number(node.taskId)}</span>` : ""}
+              ${policyBadges}
               ${telemetryBadge}
             </div>
             <div style="font-size: 12px; color: var(--text-primary); margin-top: 4px;">${escapeHtml(node.title || "")}</div>
@@ -299,7 +310,11 @@
               ${availBadge}
               <span class="meta-badge font-mono">${escapeHtml(srv.source || "config")}</span>
             </div>
-            <button type="button" class="btn btn-xs btn-outline" data-orch-mcp-tools="${escapeHtml(srv.name)}" ${srv.available ? "" : "disabled"}>拉取工具 (tools/list)</button>
+            <div style="display: flex; gap: 4px; flex-wrap: wrap;">
+              <button type="button" class="btn btn-xs btn-outline" data-orch-mcp-tools="${escapeHtml(srv.name)}" ${srv.available ? "" : "disabled"}>工具 (tools)</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-orch-mcp-resources="${escapeHtml(srv.name)}" ${srv.available ? "" : "disabled"}>资源 (resources)</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-orch-mcp-prompts="${escapeHtml(srv.name)}" ${srv.available ? "" : "disabled"}>提示词 (prompts)</button>
+            </div>
           </div>
           <div class="font-mono" style="font-size: 11px; color: var(--text-muted); margin-top: 4px; word-break: break-all;">${escapeHtml(cmdLine)}</div>
         </div>
@@ -433,10 +448,14 @@
     const titleEl = $("orchNodeTitle");
     const depsEl = $("orchNodeDeps");
     const probeEl = $("orchNodeProbe");
+    const timeoutEl = $("orchNodeTimeoutMs");
+    const retriesEl = $("orchNodeRetries");
     const id = idEl ? idEl.value.trim() : "";
     const repoId = repoEl ? repoEl.value.trim() : "";
     const title = titleEl ? titleEl.value.trim() : "";
     const probeCommand = probeEl ? probeEl.value.trim() : "";
+    const timeoutMs = timeoutEl && timeoutEl.value.trim() ? Math.max(0, parseInt(timeoutEl.value.trim(), 10) || 0) : 0;
+    const maxRetries = retriesEl && retriesEl.value.trim() ? Math.max(0, Math.min(5, parseInt(retriesEl.value.trim(), 10) || 0)) : 0;
     const depsRaw = depsEl ? depsEl.value.trim() : "";
     const dependsOn = depsRaw
       ? depsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
@@ -454,7 +473,9 @@
         taskId: 0,
         title: title || id,
         dependsOn,
-        probeCommand
+        probeCommand,
+        timeoutMs,
+        maxRetries
       });
       if (!res || !res.ok) {
         setStatusHint((res && res.error) ? res.error : "添加节点失败", true);
@@ -464,6 +485,8 @@
       if (titleEl) titleEl.value = "";
       if (depsEl) depsEl.value = "";
       if (probeEl) probeEl.value = "";
+      if (timeoutEl) timeoutEl.value = "";
+      if (retriesEl) retriesEl.value = "";
       toast(`已添加跨仓节点 ${id}`, "success");
       await refresh();
     } catch (err) {
@@ -583,6 +606,48 @@
     }
   }
 
+  async function inspectMcpResources(serverName) {
+    if (!serverName) return;
+    state.selectedMcpServer = serverName;
+    if (state.lastStatus) renderMcp(state.lastStatus);
+    setStatusHint(`正在向 MCP 服务 ${serverName} 拉取 resources/list...`, false);
+    try {
+      const res = await invokeOrch("orch_mcp_resources", { server: serverName });
+      setOutput(`MCP resources/list — ${serverName}`, JSON.stringify(res, null, 2));
+      const count = (res && res.result && Array.isArray(res.result.resources)) ? res.result.resources.length : 0;
+      setStatusHint(res && res.ok ? `已从 ${serverName} 加载 ${count} 个资源` : ((res && res.error) || "拉取 MCP 资源失败"), !(res && res.ok));
+    } catch (err) {
+      setStatusHint("拉取 MCP 资源异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function readMcpResource(serverName, uri) {
+    if (!serverName || !uri) return;
+    setStatusHint(`正在读取 MCP 资源 ${uri}...`, false);
+    try {
+      const res = await invokeOrch("orch_mcp_read", { server: serverName, uri });
+      setOutput(`MCP resources/read — ${serverName} (${uri})`, JSON.stringify(res, null, 2));
+      setStatusHint(res && res.ok ? `读取资源 ${uri} 完成` : ((res && res.error) || "读取 MCP 资源失败"), !(res && res.ok));
+    } catch (err) {
+      setStatusHint("读取 MCP 资源异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function inspectMcpPrompts(serverName) {
+    if (!serverName) return;
+    state.selectedMcpServer = serverName;
+    if (state.lastStatus) renderMcp(state.lastStatus);
+    setStatusHint(`正在向 MCP 服务 ${serverName} 拉取 prompts/list...`, false);
+    try {
+      const res = await invokeOrch("orch_mcp_prompts", { server: serverName });
+      setOutput(`MCP prompts/list — ${serverName}`, JSON.stringify(res, null, 2));
+      const count = (res && res.result && Array.isArray(res.result.prompts)) ? res.result.prompts.length : 0;
+      setStatusHint(res && res.ok ? `已从 ${serverName} 加载 ${count} 个提示词` : ((res && res.error) || "拉取 MCP 提示词失败"), !(res && res.ok));
+    } catch (err) {
+      setStatusHint("拉取 MCP 提示词异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
   function open(initialTab) {
     const modal = $("modalOrchestrator");
     if (!modal) return;
@@ -651,6 +716,10 @@
         removeNode(target.dataset.orchNodeRemove);
       } else if (target.dataset.orchMcpTools) {
         inspectMcpTools(target.dataset.orchMcpTools);
+      } else if (target.dataset.orchMcpResources) {
+        inspectMcpResources(target.dataset.orchMcpResources);
+      } else if (target.dataset.orchMcpPrompts) {
+        inspectMcpPrompts(target.dataset.orchMcpPrompts);
       } else if (target.dataset.orchPickTool) {
         const sel = $("orchMcpToolSelect");
         if (sel) sel.value = target.dataset.orchPickTool;
@@ -680,6 +749,9 @@
     retryFailed,
     clearPlan,
     inspectMcpTools,
+    inspectMcpResources,
+    readMcpResource,
+    inspectMcpPrompts,
     callMcpTool,
     renderStatus,
     handleOrchEvent,

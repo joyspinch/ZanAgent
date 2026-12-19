@@ -105,6 +105,35 @@ def write_mock_mcp_server(script_path: Path, framed: bool = False):
         "                'content': [{'type': 'text', 'text': text}]\n"
         "            },\n"
         "        })\n"
+        "    elif method == 'resources/list':\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0',\n"
+        "            'id': req_id,\n"
+        "            'result': {\n"
+        "                'resources': [\n"
+        "                    {'uri': 'zan://readme', 'name': 'README', 'mimeType': 'text/plain'},\n"
+        "                ]\n"
+        "            },\n"
+        "        })\n"
+        "    elif method == 'resources/read':\n"
+        "        uri = req.get('params', {}).get('uri', '')\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0',\n"
+        "            'id': req_id,\n"
+        "            'result': {\n"
+        "                'contents': [{'uri': uri, 'mimeType': 'text/plain', 'text': 'RESOURCE_BODY:' + uri}]\n"
+        "            },\n"
+        "        })\n"
+        "    elif method == 'prompts/list':\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0',\n"
+        "            'id': req_id,\n"
+        "            'result': {\n"
+        "                'prompts': [\n"
+        "                    {'name': 'code_review', 'description': 'Review local diff'},\n"
+        "                ]\n"
+        "            },\n"
+        "        })\n"
     )
     script_path.write_text(script, encoding="utf-8")
     script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR)
@@ -221,6 +250,42 @@ def main():
         assert unblocked_run["ok"] is True and unblocked_run["succeededCount"] == 1
         run_orch("plan", "clear", "--repo", str(repo_a))
 
+        # 2c. Per-node retry recovery (--retries) & custom timeout enforcement (--timeout-ms)
+        flaky_flag = tmp_path / "flaky_attempt.txt"
+        flaky_cmd = (
+            f"{sys.executable} -c \"from pathlib import Path; import sys; "
+            f"p=Path('{flaky_flag}'); "
+            f"n=int(p.read_text())+1 if p.exists() else 1; p.write_text(str(n)); "
+            f"print('FLAKY_OK' if n>=2 else 'FLAKY_FAIL'); sys.exit(0 if n>=2 else 1)\""
+        )
+        add_retry = run_orch(
+            "plan", "add", "r1:flaky", "repo_a", "Flaky retry node",
+            "--probe", flaky_cmd, "--retries", "2", "--timeout-ms", "5000",
+            "--repo", str(repo_a), "--repo", str(repo_b),
+        )
+        assert add_retry["ok"] is True
+        retry_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert retry_run["ok"] is True and retry_run["succeededCount"] == 1
+        assert retry_run["results"][0]["attempts"] == 2
+        assert "FLAKY_OK" in retry_run["results"][0]["output"]
+        persisted_r = run_orch("plan", "list", "--repo", str(repo_a), "--repo", str(repo_b))
+        r_node = persisted_r["nodes"][0]
+        assert r_node["attemptCount"] == 2 and r_node["maxRetries"] == 2 and r_node["timeoutMs"] == 5000
+
+        run_orch("plan", "clear", "--repo", str(repo_a))
+        timeout_cmd = f"{sys.executable} -c \"import time; time.sleep(2)\""
+        run_orch(
+            "plan", "add", "t1:slow", "repo_a", "Timeout node",
+            "--probe", timeout_cmd, "--timeout-ms", "350",
+            "--repo", str(repo_a), "--repo", str(repo_b),
+        )
+        timeout_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False)
+        assert timeout_run["ok"] is False and timeout_run["failedCount"] == 1
+        t_res = timeout_run["results"][0]
+        assert t_res["state"] == "FAILED" and t_res["attempts"] == 1
+        assert t_res.get("error", "") != ""
+        run_orch("plan", "clear", "--repo", str(repo_a))
+
         # 3. Live stdio MCP NDJSON + Content-Length framed handshake + env forwarding (no secret leak)
         mock_srv = tmp_path / "mock_mcp.py"
         mock_framed = tmp_path / "mock_mcp_framed.py"
@@ -269,13 +334,22 @@ def main():
         assert framed_call["ok"] is True
         assert framed_call["result"]["content"][0]["text"] == "ECHO:framed-你好"
 
+        # Verify MCP resources/list, resources/read, prompts/list via CLI (NDJSON & framed)
+        mcp_res_list = run_orch("mcp", "resources", "mock-mcp", "--repo", str(repo_a))
+        assert mcp_res_list["ok"] is True and mcp_res_list["result"]["resources"][0]["uri"] == "zan://readme"
+        mcp_res_read = run_orch("mcp", "read", "mock-mcp", "zan://readme", "--repo", str(repo_a))
+        assert mcp_res_read["ok"] is True and mcp_res_read["result"]["contents"][0]["text"] == "RESOURCE_BODY:zan://readme"
+        mcp_prompts = run_orch("mcp", "prompts", "mock-mcp-framed", "--repo", str(repo_a))
+        assert mcp_prompts["ok"] is True and mcp_prompts["result"]["prompts"][0]["name"] == "code_review"
+
         # 4. Verify LLM OpenAI Tool Schemas + LlmDriver.DispatchTool end-to-end
         schemas = run_orch("tools", "schema", "general", "--repo", str(repo_a), "--repo", str(repo_b))
-        assert isinstance(schemas, list) and len(schemas) >= 32
+        assert isinstance(schemas, list) and len(schemas) >= 35
         schema_names = {item["function"]["name"] for item in schemas}
         expected_tools = {
             "git_status", "git_diff", "git_log", "git_summary",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
+            "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts",
             "orch_status", "orch_tick", "orch_plan_add", "orch_plan_state",
             "orch_plan_remove", "orch_plan_retry", "orch_plan_clear", "orch_run",
         }
@@ -287,6 +361,12 @@ def main():
 
         llm_mcp = run_orch("tools", "call", "mcp_call_tool", '{"server":"mock-mcp","tool":"echo","arguments":{"msg":"from-llm"}}', "--repo", str(repo_a))
         assert llm_mcp["ok"] is True and llm_mcp["result"]["content"][0]["text"] == "ECHO:from-llm"
+        llm_res = run_orch("tools", "call", "mcp_list_resources", '{"server":"mock-mcp"}', "--repo", str(repo_a))
+        assert llm_res["ok"] is True and llm_res["result"]["resources"][0]["uri"] == "zan://readme"
+        llm_read = run_orch("tools", "call", "mcp_read_resource", '{"server":"mock-mcp","uri":"zan://readme"}', "--repo", str(repo_a))
+        assert llm_read["ok"] is True and llm_read["result"]["contents"][0]["text"] == "RESOURCE_BODY:zan://readme"
+        llm_prm = run_orch("tools", "call", "mcp_list_prompts", '{"server":"mock-mcp"}', "--repo", str(repo_a))
+        assert llm_prm["ok"] is True and llm_prm["result"]["prompts"][0]["name"] == "code_review"
 
         run_orch("tools", "call", "orch_plan_clear", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         add_n1 = run_orch("tools", "call", "orch_plan_add", '{"id":"llm:a","repoId":"repo_a","title":"LLM Node A","probeCommand":"echo LLM_A"}', "--repo", str(repo_a), "--repo", str(repo_b))

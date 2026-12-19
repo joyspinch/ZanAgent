@@ -30,6 +30,8 @@ public class CliOrchestrator {
         string probeArg = "";
         int taskIdArg = 0;
         int timeoutSec = 30;
+        int nodeTimeoutMs = 0;
+        int nodeRetries = 0;
 
         for (int i = 1; i < args.Length; i++) {
             string a = args[i];
@@ -51,6 +53,10 @@ public class CliOrchestrator {
                 taskIdArg = ParseIntSafe(args[++i], 0);
             } else if (a == "--timeout" && i + 1 < args.Length) {
                 timeoutSec = ParseIntSafe(args[++i], 30);
+            } else if (a == "--timeout-ms" && i + 1 < args.Length) {
+                nodeTimeoutMs = ParseIntSafe(args[++i], 0);
+            } else if (a == "--retries" && i + 1 < args.Length) {
+                nodeRetries = ParseIntSafe(args[++i], 0);
             } else {
                 pos.Add(a);
             }
@@ -161,6 +167,22 @@ public class CliOrchestrator {
                 Console.WriteLine(McpClient.CallToolJson(activeRoot, server, tool, argsJson, 15000));
                 return 0;
             }
+            if (action == "resources") {
+                string server = pos.Count > 2 ? pos[2] : "";
+                Console.WriteLine(McpClient.ListResourcesJson(activeRoot, server, 10000));
+                return 0;
+            }
+            if (action == "read") {
+                string server = pos.Count > 2 ? pos[2] : "";
+                string uri = pos.Count > 3 ? pos[3] : "";
+                Console.WriteLine(McpClient.ReadResourceJson(activeRoot, server, uri, 10000));
+                return 0;
+            }
+            if (action == "prompts") {
+                string server = pos.Count > 2 ? pos[2] : "";
+                Console.WriteLine(McpClient.ListPromptsJson(activeRoot, server, 10000));
+                return 0;
+            }
             Console.WriteLine("{\"ok\":false,\"error\":\"Unknown mcp subcommand: " + action + "\"}");
             return 2;
         }
@@ -186,11 +208,13 @@ public class CliOrchestrator {
             }
             if (action == "add") {
                 if (pos.Count < 5) {
-                    Console.WriteLine("{\"ok\":false,\"error\":\"Usage: orch plan add <nodeId> <repoId> <title> [--task <id>] [--deps <a,b>] [--probe <cmd>]\"}");
+                    Console.WriteLine("{\"ok\":false,\"error\":\"Usage: orch plan add <nodeId> <repoId> <title> [--task <id>] [--deps <a,b>] [--probe <cmd>] [--timeout-ms <ms>] [--retries <n>]\"}");
                     return 2;
                 }
                 List<string> deps = SplitDeps(depsArg);
                 CrossRepoNode node = new CrossRepoNode(pos[2], pos[3], taskIdArg, pos[4], deps, probeArg);
+                node.timeoutMs = CrossRepoNode.ClampTimeoutMs(nodeTimeoutMs);
+                node.maxRetries = CrossRepoNode.ClampMaxRetries(nodeRetries);
                 string err = plan.AddNode(node);
                 if (err.Length > 0) {
                     JsonValue errObj = JsonValue.NewObject();
@@ -362,6 +386,9 @@ public class CliOrchestrator {
         Console.WriteLine("  ZanAgent orch mcp list [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp tools <server> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp call <server> <tool> [jsonArgs] [--repo <path>]");
-        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry] [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch mcp resources <server> [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch mcp read <server> <uri> [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch mcp prompts <server> [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry] [--timeout-ms <ms>] [--retries <n>] [--repo <path>]");
     }
 }

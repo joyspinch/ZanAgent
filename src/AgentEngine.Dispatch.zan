@@ -845,6 +845,40 @@ public partial class AgentEngine {
             }
             return McpClient.CallToolJson(root, server, tool, argsJson, 15000);
         }
+        if (action == "orch_mcp_resources") {
+            string server = payload != null ? payload.Trim() : "";
+            if (server.StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(server);
+                    if (req != null && req.IsObject()) server = req.Str("server", "").Trim();
+                } catch (Exception ex) {}
+            }
+            return McpClient.ListResourcesJson(root, server, 10000);
+        }
+        if (action == "orch_mcp_read") {
+            string server = "";
+            string uri = "";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(payload);
+                    if (req != null && req.IsObject()) {
+                        server = req.Str("server", "").Trim();
+                        uri = req.Str("uri", "").Trim();
+                    }
+                } catch (Exception ex) {}
+            }
+            return McpClient.ReadResourceJson(root, server, uri, 10000);
+        }
+        if (action == "orch_mcp_prompts") {
+            string server = payload != null ? payload.Trim() : "";
+            if (server.StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(server);
+                    if (req != null && req.IsObject()) server = req.Str("server", "").Trim();
+                } catch (Exception ex) {}
+            }
+            return McpClient.ListPromptsJson(root, server, 10000);
+        }
         if (action == "orch_plan_status") {
             string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
             CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);

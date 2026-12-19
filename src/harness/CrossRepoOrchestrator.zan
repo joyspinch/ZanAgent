@@ -14,6 +14,7 @@ public class WaveNodeJob {
     public string state;
     public int exitCode;
     public int durationMs;
+    public int attempts;
     public string output;
     public string error;
 
@@ -25,6 +26,7 @@ public class WaveNodeJob {
         this.state = "PENDING";
         this.exitCode = -1;
         this.durationMs = 0;
+        this.attempts = 0;
         this.output = "";
         this.error = "";
     }
@@ -39,11 +41,26 @@ public class CrossRepoNode {
     public string state; // PENDING, READY, RUNNING, COMPLETED, FAILED, BLOCKED
     public List<string> dependsOn;
     public string probeCommand;
+    public int timeoutMs;
+    public int maxRetries;
+    public int attemptCount;
     public int lastExitCode;
     public int lastDurationMs;
     public long lastRunAtMs;
     public string lastError;
     public string lastOutput;
+
+    public static int ClampTimeoutMs(int ms) {
+        if (ms <= 0) return 0;
+        if (ms > 600000) return 600000;
+        return ms;
+    }
+
+    public static int ClampMaxRetries(int retries) {
+        if (retries <= 0) return 0;
+        if (retries > 5) return 5;
+        return retries;
+    }
 
     public CrossRepoNode(string id, string repoId, int taskId, string title, List<string> dependsOn, string probeCommand) {
         this.id = id != null ? id.Trim() : "";
@@ -53,6 +70,9 @@ public class CrossRepoNode {
         this.state = "PENDING";
         this.dependsOn = dependsOn != null ? dependsOn : new List<string>();
         this.probeCommand = probeCommand != null ? probeCommand.Trim() : "";
+        this.timeoutMs = 0;
+        this.maxRetries = 0;
+        this.attemptCount = 0;
         this.lastExitCode = -1;
         this.lastDurationMs = 0;
         this.lastRunAtMs = 0;
@@ -73,6 +93,9 @@ public class CrossRepoNode {
         }
         obj.Put("dependsOn", deps);
         if (this.probeCommand.Length > 0) obj.PutStr("probeCommand", this.probeCommand);
+        if (this.timeoutMs > 0) obj.PutInt("timeoutMs", this.timeoutMs);
+        if (this.maxRetries > 0) obj.PutInt("maxRetries", this.maxRetries);
+        if (this.attemptCount > 0) obj.PutInt("attemptCount", this.attemptCount);
         if (this.lastRunAtMs > 0) {
             obj.PutInt("lastExitCode", this.lastExitCode);
             obj.PutInt("lastDurationMs", this.lastDurationMs);
@@ -104,6 +127,9 @@ public class CrossRepoNode {
         if (st == "PENDING" || st == "READY" || st == "RUNNING" || st == "COMPLETED" || st == "FAILED" || st == "BLOCKED") {
             node.state = st;
         }
+        node.timeoutMs = ClampTimeoutMs(obj.Int("timeoutMs", 0));
+        node.maxRetries = ClampMaxRetries(obj.Int("maxRetries", 0));
+        node.attemptCount = obj.Int("attemptCount", 0);
         node.lastExitCode = obj.Int("lastExitCode", -1);
         node.lastDurationMs = obj.Int("lastDurationMs", 0);
         node.lastRunAtMs = obj.Long("lastRunAtMs", 0);
@@ -547,26 +573,60 @@ public class CrossRepoOrchestrator {
             } else {
                 node.state = "RUNNING";
                 if (node.probeCommand.Length > 0) {
-                    ExecResult er = SafeExec.RunGateProbe(node.probeCommand, proj.rootPath);
-                    bool pass = er.IsSuccess();
-                    node.state = pass ? "COMPLETED" : "FAILED";
-                    job.ok = pass;
-                    job.state = node.state;
-                    job.exitCode = er.exitCode;
-                    job.durationMs = (int)er.durationMs;
-                    string outText = er.stdout != null && er.stdout.Length > 0 ? er.stdout : (er.stderr != null ? er.stderr : "");
-                    if (outText.Length > 800) outText = outText.Substring(0, 800) + "...";
-                    job.output = outText;
+                    int maxAttempts = 1 + CrossRepoNode.ClampMaxRetries(node.maxRetries);
+                    int effectiveTimeout = CrossRepoNode.ClampTimeoutMs(node.timeoutMs);
+                    int totalDuration = 0;
+                    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                        job.attempts = attempt;
+                        ExecResult er = SafeExec.RunGateProbe(node.probeCommand, proj.rootPath, effectiveTimeout);
+                        totalDuration += (int)er.durationMs;
+                        bool pass = er.IsSuccess();
+                        job.exitCode = er.exitCode;
+                        job.durationMs = totalDuration;
+                        string outText = er.stdout != null && er.stdout.Length > 0 ? er.stdout : (er.stderr != null ? er.stderr : "");
+                        if (outText.Length > 800) outText = outText.Substring(0, 800) + "...";
+                        job.output = outText;
+                        if (pass) {
+                            node.state = "COMPLETED";
+                            job.ok = true;
+                            job.state = "COMPLETED";
+                            job.error = "";
+                            break;
+                        }
+                        if (attempt < maxAttempts) {
+                            JsonValue retryEv = JsonValue.NewObject();
+                            retryEv.PutStr("type", "node_retry");
+                            retryEv.PutInt("wave", job.wave);
+                            retryEv.PutStr("id", node.id);
+                            retryEv.PutStr("repoId", node.repoId);
+                            retryEv.PutInt("attempt", attempt);
+                            retryEv.PutInt("maxAttempts", maxAttempts);
+                            retryEv.PutInt("exitCode", er.exitCode);
+                            retryEv.PutBool("timedOut", er.timedOut);
+                            retryEv.PutInt("durationMs", (int)er.durationMs);
+                            EmitOrchEvent(onEvent, eventLock, retryEv);
+                            Thread.Sleep(50);
+                            continue;
+                        }
+                        node.state = "FAILED";
+                        job.ok = false;
+                        job.state = "FAILED";
+                        if (er.timedOut) {
+                            job.error = er.stderr != null && er.stderr.Length > 0 ? er.stderr : "节点命令执行超时";
+                        }
+                    }
                 } else {
                     node.state = "COMPLETED";
                     job.ok = true;
                     job.state = "COMPLETED";
                     job.exitCode = 0;
+                    job.attempts = 1;
                     job.output = "里程碑节点已自动放行";
                 }
             }
         }
 
+        node.attemptCount = job.attempts;
         node.lastExitCode = job.exitCode;
         node.lastDurationMs = job.durationMs;
         node.lastRunAtMs = DateTime.UtcNow().epochMs;
@@ -582,6 +642,7 @@ public class CrossRepoOrchestrator {
         doneEv.PutStr("state", job.state);
         doneEv.PutInt("exitCode", job.exitCode);
         doneEv.PutInt("durationMs", job.durationMs);
+        doneEv.PutInt("attempts", job.attempts);
         if (job.error.Length > 0) doneEv.PutStr("error", job.error);
         if (job.output.Length > 0) doneEv.PutStr("output", job.output);
         EmitOrchEvent(onEvent, eventLock, doneEv);
@@ -712,9 +773,11 @@ public class CrossRepoOrchestrator {
                 row.PutInt("wave", job.wave);
                 row.PutBool("ok", job.ok);
                 row.PutStr("state", job.state);
+                row.PutInt("attempts", job.attempts);
                 if (job.error.Length > 0) {
                     row.PutStr("error", job.error);
-                } else {
+                }
+                if (job.attempts > 0) {
                     row.PutInt("exitCode", job.exitCode);
                     row.PutInt("durationMs", job.durationMs);
                     row.PutStr("output", job.output);

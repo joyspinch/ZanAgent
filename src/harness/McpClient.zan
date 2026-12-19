@@ -194,6 +194,35 @@ public class McpClient {
         return RunSingleSession(cfg, "tools/call", callParams, timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
     }
 
+    public static string ListResourcesJson(string workspaceRoot, string serverName, int timeoutMs) {
+        McpServerConfig cfg = FindServer(workspaceRoot, serverName);
+        if (cfg == null) {
+            return ErrorJson("未找到已配置的 MCP 服务: " + (serverName != null ? serverName : ""));
+        }
+        return RunSingleSession(cfg, "resources/list", null, timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
+    }
+
+    public static string ReadResourceJson(string workspaceRoot, string serverName, string uri, int timeoutMs) {
+        McpServerConfig cfg = FindServer(workspaceRoot, serverName);
+        if (cfg == null) {
+            return ErrorJson("未找到已配置的 MCP 服务: " + (serverName != null ? serverName : ""));
+        }
+        if (uri == null || uri.Trim().Length == 0) {
+            return ErrorJson("缺少 MCP 资源 URI");
+        }
+        JsonValue readParams = JsonValue.NewObject();
+        readParams.PutStr("uri", uri.Trim());
+        return RunSingleSession(cfg, "resources/read", readParams, timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
+    }
+
+    public static string ListPromptsJson(string workspaceRoot, string serverName, int timeoutMs) {
+        McpServerConfig cfg = FindServer(workspaceRoot, serverName);
+        if (cfg == null) {
+            return ErrorJson("未找到已配置的 MCP 服务: " + (serverName != null ? serverName : ""));
+        }
+        return RunSingleSession(cfg, "prompts/list", null, timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
+    }
+
     // Parse a single NDJSON line from an MCP stdio server; returns null for non-JSON log lines.
     public static JsonValue ParseNdjsonLine(string line) {
         if (line == null) return null;

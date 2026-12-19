@@ -403,6 +403,11 @@ public class SafeExec {
     }
 
     public static ExecResult RunGateProbe(string commandLine, string workDir) {
+        return RunGateProbe(commandLine, workDir, DEFAULT_TIMEOUT_MS);
+    }
+
+    public static ExecResult RunGateProbe(string commandLine, string workDir, int timeoutMs) {
+        int effectiveTimeout = timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
         string blocked = WorkspaceBlock(workDir, true);
         if (blocked.Length > 0) return new ExecResult(-3, "", blocked, false, 0);
         if (commandLine == null || commandLine.Trim().Length == 0) {
@@ -451,7 +456,7 @@ public class SafeExec {
                         dir = CreateToolDirectory();
                         string output = EscapeArgument(Path.Combine(dir, Path.GetFileName(executable)));
                         string isolated = build.Substring(0, build.Length - executable.Length) + output + " 2>&1 && " + output;
-                        return Capture(isolated, workDir, startMs, DEFAULT_TIMEOUT_MS, OnOutputChunk, true);
+                        return Capture(isolated, workDir, startMs, effectiveTimeout, OnOutputChunk, true);
                     } catch (Exception ex) {
                         return new ExecResult(-1, "", "创建临时测试目录失败: " + ex.Message, false, Environment.TickCount64 - startMs);
                     } finally {
@@ -479,7 +484,7 @@ public class SafeExec {
             resolvedCmd = resolvedCmd.Substring(0, resolvedCmd.Length - 15) + " --check-only";
         }
 
-        return Capture(resolvedCmd, workDir, startMs, DEFAULT_TIMEOUT_MS, OnOutputChunk, true);
+        return Capture(resolvedCmd, workDir, startMs, effectiveTimeout, OnOutputChunk, true);
     }
 
     // 参数安全转义：POSIX 采用单引号彻底隔离 Shell 元字符，Windows 转义双引号与控制字符

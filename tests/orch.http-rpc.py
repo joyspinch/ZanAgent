@@ -69,6 +69,34 @@ def main():
         init_git_repo(repo_a, "a.txt", "hello A\n")
         init_git_repo(repo_b, "b.txt", "hello B\n")
 
+        mock_mcp = os.path.join(tmp, "mock_http_mcp.py")
+        with open(mock_mcp, "w", encoding="utf-8") as f:
+            f.write(
+                "import json, sys\n"
+                "for raw in sys.stdin:\n"
+                "    line = raw.strip()\n"
+                "    if not line: continue\n"
+                "    req = json.loads(line)\n"
+                "    m, rid = req.get('method', ''), req.get('id')\n"
+                "    if m == 'initialize':\n"
+                "        res = {'protocolVersion': '2024-11-05', 'capabilities': {}}\n"
+                "    elif m == 'notifications/initialized':\n"
+                "        continue\n"
+                "    elif m == 'resources/list':\n"
+                "        res = {'resources': [{'uri': 'zan://spec', 'name': 'Spec'}]}\n"
+                "    elif m == 'resources/read':\n"
+                "        u = req.get('params', {}).get('uri', '')\n"
+                "        res = {'contents': [{'uri': u, 'text': 'HTTP_RES:' + u}]}\n"
+                "    elif m == 'prompts/list':\n"
+                "        res = {'prompts': [{'name': 'triage', 'description': 'Triage issue'}]}\n"
+                "    else:\n"
+                "        res = {}\n"
+                "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+            )
+        with open(os.path.join(repo_a, ".mcp.json"), "w", encoding="utf-8") as f:
+            json.dump({"mcpServers": {"http-mock": {"command": sys.executable, "args": [mock_mcp]}}}, f)
+
         proc = subprocess.Popen(
             [BIN, "orch", "serve", "--repo", repo_a, "--repo", repo_b, "--timeout", "25"],
             cwd=ROOT,
@@ -122,9 +150,15 @@ def main():
         glog = rpc_call(rpc_url, "orch_git", {"mode": "log", "repoId": "repoA", "limit": 3})
         assert glog.get("ok") is True and len(glog.get("commits", [])) >= 1, f"orch_git log failed: {glog}"
 
-        # 4. orch_mcp_list via HTTP RPC
+        # 4. orch_mcp_list + resources/read/prompts via HTTP RPC
         mcp = rpc_call(rpc_url, "orch_mcp_list")
         assert mcp.get("ok") is True, f"orch_mcp_list failed: {mcp}"
+        m_res = rpc_call(rpc_url, "orch_mcp_resources", {"server": "http-mock"})
+        assert m_res.get("ok") is True and m_res["result"]["resources"][0]["uri"] == "zan://spec", m_res
+        m_read = rpc_call(rpc_url, "orch_mcp_read", {"server": "http-mock", "uri": "zan://spec"})
+        assert m_read.get("ok") is True and m_read["result"]["contents"][0]["text"] == "HTTP_RES:zan://spec", m_read
+        m_prm = rpc_call(rpc_url, "orch_mcp_prompts", {"server": "http-mock"})
+        assert m_prm.get("ok") is True and m_prm["result"]["prompts"][0]["name"] == "triage", m_prm
 
         # 5. Build 2-wave cross-repo DAG (Wave 1: nA & nB in parallel; Wave 2: nMerge depends on both)
         rpc_call(rpc_url, "orch_plan_clear")
@@ -189,6 +223,34 @@ def main():
         assert st_fail.get("ok") is True, st_fail
         rt_rpc = rpc_call(rpc_url, "orch_plan_retry")
         assert rt_rpc.get("ok") is True and rt_rpc.get("resetCount") == 1, rt_rpc
+
+        # 6c. Per-node retry recovery & timeout enforcement via HTTP RPC
+        rpc_call(rpc_url, "orch_plan_clear")
+        flaky_flag = os.path.join(tmp, "http_flaky.txt")
+        flaky_cmd = (
+            f"{sys.executable} -c \"from pathlib import Path; import sys; "
+            f"p=Path('{flaky_flag}'); "
+            f"n=int(p.read_text())+1 if p.exists() else 1; p.write_text(str(n)); "
+            f"print('HTTP_FLAKY_OK' if n>=2 else 'FAIL_1'); sys.exit(0 if n>=2 else 1)\""
+        )
+        add_flaky = rpc_call(
+            rpc_url,
+            "orch_plan_add",
+            {"id": "nFlaky", "repoId": "repoA", "title": "Retry Node", "probeCommand": flaky_cmd, "maxRetries": 2, "timeoutMs": 5000},
+        )
+        assert add_flaky.get("ok") is True, add_flaky
+        run_flaky = rpc_call(rpc_url, "orch_run", {"all": True})
+        assert run_flaky.get("ok") is True and run_flaky["results"][0]["attempts"] == 2, run_flaky
+
+        rpc_call(rpc_url, "orch_plan_clear")
+        add_slow = rpc_call(
+            rpc_url,
+            "orch_plan_add",
+            {"id": "nSlow", "repoId": "repoA", "title": "Timeout Node", "probeCommand": f"{sys.executable} -c \"import time; time.sleep(2)\"", "timeoutMs": 350},
+        )
+        assert add_slow.get("ok") is True, add_slow
+        run_slow = rpc_call(rpc_url, "orch_run", {"all": True})
+        assert run_slow.get("ok") is False and run_slow["failedCount"] == 1 and run_slow["results"][0]["state"] == "FAILED", run_slow
 
         # 7. Clear plan
         clr = rpc_call(rpc_url, "orch_plan_clear")

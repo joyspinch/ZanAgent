@@ -27,6 +27,7 @@ public partial class LlmDriver {
         if (toolName == "zan_pkg_search" || toolName == "zan_pkg_download" ||
             toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "git_summary" ||
             toolName == "mcp_list_servers" || toolName == "mcp_list_tools" || toolName == "mcp_call_tool" ||
+            toolName == "mcp_list_resources" || toolName == "mcp_read_resource" || toolName == "mcp_list_prompts" ||
             toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_plan_add" ||
             toolName == "orch_plan_state" || toolName == "orch_plan_remove" || toolName == "orch_plan_retry" ||
             toolName == "orch_plan_clear" || toolName == "orch_run") {
@@ -739,6 +740,26 @@ public partial class LlmDriver {
                 }
             }
             return McpClient.CallToolJson(this.workspaceRoot, server, mcpTool, argsJson, 15000);
+        }
+        if (toolName == "mcp_list_resources") {
+            string server = UnwrapPayloadField(payload, "server", "name").Trim();
+            return McpClient.ListResourcesJson(this.workspaceRoot, server, 10000);
+        }
+        if (toolName == "mcp_read_resource") {
+            string server = "";
+            string uri = "";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    server = req.Str("server", "").Trim();
+                    uri = req.Str("uri", "").Trim();
+                }
+            }
+            return McpClient.ReadResourceJson(this.workspaceRoot, server, uri, 10000);
+        }
+        if (toolName == "mcp_list_prompts") {
+            string server = UnwrapPayloadField(payload, "server", "name").Trim();
+            return McpClient.ListPromptsJson(this.workspaceRoot, server, 10000);
         }
         if (toolName == "orch_status") {
             return CrossRepoOrchestrator.GetStatusJson(AgentEngine.projectMgr);
