@@ -9,6 +9,5 @@
 
 ## 产品能力演进
 
-- [ ] T-26 (P2): 接通 `WebUpdater` 远程更新闭环（manifest 拉取、SHA-256/签名校验、安装包下载与 `App.zan` `checkUpdate` 实装）
 - [ ] T-27 (P2): 放开 `web/zan-workspace.js:338` 方法级语义操作对重载、泛型、继承契约及委托绑定的支持
 - [ ] T-28 (P2): 演进跨仓库自主编排层（多仓任务调度、本地 CLI/Git/MCP 联动）
