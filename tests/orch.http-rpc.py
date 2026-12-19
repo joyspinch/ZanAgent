@@ -279,6 +279,33 @@ def main():
         run_slow = rpc_call(rpc_url, "orch_run", {"all": True})
         assert run_slow.get("ok") is False and run_slow["failedCount"] == 1 and run_slow["results"][0]["state"] == "FAILED", run_slow
 
+        # 6d. workingSubdir + continueOnError via HTTP RPC
+        sub_dir = os.path.join(repo_b, "svc")
+        os.makedirs(sub_dir, exist_ok=True)
+        rpc_call(rpc_url, "orch_plan_clear")
+        bad_sub = rpc_call(
+            rpc_url, "orch_plan_add",
+            {"id": "nBadSub", "repoId": "repoB", "title": "Bad Sub", "probeCommand": "pwd", "workingSubdir": "../outside"},
+        )
+        assert bad_sub.get("ok") is False, bad_sub
+        add_sub = rpc_call(
+            rpc_url, "orch_plan_add",
+            {"id": "nSub", "repoId": "repoB", "title": "Subdir OK", "probeCommand": "pwd", "workingSubdir": "svc"},
+        )
+        add_soft = rpc_call(
+            rpc_url, "orch_plan_add",
+            {"id": "nSoft", "repoId": "repoA", "title": "Soft Fail", "probeCommand": "false", "continueOnError": True},
+        )
+        add_w2 = rpc_call(
+            rpc_url, "orch_plan_add",
+            {"id": "nW2", "repoId": "repoB", "title": "Wave2", "dependsOn": ["nSub"], "probeCommand": "echo HTTP_W2"},
+        )
+        assert add_sub.get("ok") and add_soft.get("ok") and add_w2.get("ok"), (add_sub, add_soft, add_w2)
+        run_soft = rpc_call(rpc_url, "orch_run", {"all": True})
+        assert run_soft.get("ok") is True and run_soft.get("wavesExecuted") == 2 and run_soft.get("softFailedCount") == 1, run_soft
+        soft_map = {r["id"]: r for r in run_soft.get("results", [])}
+        assert soft_map["nSub"]["output"].strip().endswith("/svc") and "HTTP_W2" in soft_map["nW2"]["output"], soft_map
+
         # 7. Clear plan
         clr = rpc_call(rpc_url, "orch_plan_clear")
         assert clr.get("ok") is True and clr.get("cleared") is True, clr

@@ -326,6 +326,46 @@ def main():
         assert "CLEAN_OK" in cg_clean_run["results"][0]["output"]
         run_orch("plan", "clear", "--repo", str(repo_a))
 
+        # 2e. workingSubdir (--cwd) execution, traversal rejection, missing subdir, and continueOnError soft-fail
+        subpkg = repo_b / "packages" / "api"
+        subpkg.mkdir(parents=True, exist_ok=True)
+        bad_cwd = run_orch(
+            "plan", "add", "bad:cwd", "repo_b", "Traversal reject",
+            "--probe", "pwd", "--cwd", "../escape",
+            "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False,
+        )
+        assert bad_cwd["ok"] is False
+
+        add_cwd = run_orch(
+            "plan", "add", "cwd:ok", "repo_b", "Subdir probe",
+            "--probe", "pwd", "--cwd", "packages/api",
+            "--repo", str(repo_a), "--repo", str(repo_b),
+        )
+        assert add_cwd["ok"] is True
+        cwd_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert cwd_run["ok"] is True and cwd_run["results"][0]["output"].strip().endswith("/packages/api")
+        run_orch("plan", "clear", "--repo", str(repo_a))
+
+        run_orch(
+            "plan", "add", "soft:fail", "repo_a", "Advisory lint",
+            "--probe", "false", "--continue-on-error",
+            "--repo", str(repo_a), "--repo", str(repo_b),
+        )
+        run_orch(
+            "plan", "add", "hard:ok", "repo_b", "Core build",
+            "--probe", "echo CORE_OK",
+            "--repo", str(repo_a), "--repo", str(repo_b),
+        )
+        run_orch(
+            "plan", "add", "wave2:after", "repo_b", "Wave 2 after core",
+            "--deps", "hard:ok", "--probe", "echo WAVE2_OK",
+            "--repo", str(repo_a), "--repo", str(repo_b),
+        )
+        soft_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert soft_run["ok"] is True and soft_run["wavesExecuted"] == 2
+        assert soft_run["softFailedCount"] == 1 and soft_run["failedCount"] == 1 and soft_run["succeededCount"] == 2
+        run_orch("plan", "clear", "--repo", str(repo_a))
+
         # 3. Live stdio MCP NDJSON + Content-Length framed handshake + env forwarding (no secret leak)
         mock_srv = tmp_path / "mock_mcp.py"
         mock_framed = tmp_path / "mock_mcp_framed.py"

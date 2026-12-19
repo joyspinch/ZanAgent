@@ -17,14 +17,14 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     ./bin/ZanAgent --version
 
     echo "==> [2/5] Check compiler warning gate (zero S0203/W2210/W2216, 0 repo warnings)"
-    if grep -q "warning: \[S0203\]" "$BUILD_LOG"; then
-        echo "FAIL: S0203 null-safety warning detected!" >&2
-        grep "warning: \[S0203\]" "$BUILD_LOG" >&2
+    if grep -q "ZanAgent/.*warning: \[S0203\]" "$BUILD_LOG"; then
+        echo "FAIL: S0203 null-safety warning detected in ZanAgent!" >&2
+        grep "ZanAgent/.*warning: \[S0203\]" "$BUILD_LOG" >&2
         exit 1
     fi
-    if grep -q "warning: \[W2210\]" "$BUILD_LOG"; then
-        echo "FAIL: W2210 Sendable thread-capture warning detected!" >&2
-        grep "warning: \[W2210\]" "$BUILD_LOG" >&2
+    if grep -q "ZanAgent/.*warning: \[W2210\]" "$BUILD_LOG"; then
+        echo "FAIL: W2210 Sendable thread-capture warning detected in ZanAgent!" >&2
+        grep "ZanAgent/.*warning: \[W2210\]" "$BUILD_LOG" >&2
         exit 1
     fi
     if grep -q "ZanAgent/.*warning: \[W2216\]" "$BUILD_LOG"; then

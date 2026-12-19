@@ -2004,17 +2004,19 @@
 
           <div style="border: 1px dashed var(--border-subtle); border-radius: 6px; padding: 10px 12px; background: var(--bg-panel-tint); display: flex; flex-direction: column; gap: 8px;">
             <div style="font-size: 11.5px; font-weight: 600; color: var(--text-secondary);">+ 添加跨仓编排节点</div>
-            <div style="display: grid; grid-template-columns: 140px 180px 1fr; gap: 8px;">
+            <div style="display: grid; grid-template-columns: 130px 160px 1fr 140px; gap: 8px;">
               <input id="orchNodeId" type="text" class="form-control font-mono" placeholder="节点 ID (如 api-build)" />
               <select id="orchNodeRepoId" class="form-control font-mono"></select>
               <input id="orchNodeTitle" type="text" class="form-control" placeholder="节点说明 (如 编译后端 API)" />
+              <input id="orchNodeSubdir" type="text" class="form-control font-mono" placeholder="子目录 (可选)" title="仓库内相对工作子目录，如 packages/api" />
             </div>
-            <div style="display: grid; grid-template-columns: 160px 1fr 96px 84px auto auto; gap: 8px; align-items: center;">
+            <div style="display: grid; grid-template-columns: 145px 1fr 88px 78px auto auto auto; gap: 8px; align-items: center;">
               <input id="orchNodeDeps" type="text" class="form-control font-mono" placeholder="前置节点 ID，逗号分隔" />
               <input id="orchNodeProbe" type="text" class="form-control font-mono" placeholder="验证/构建命令 (如 bash scripts/verify.sh)" />
               <input id="orchNodeTimeoutMs" type="number" min="0" max="600000" step="500" class="form-control font-mono" placeholder="超时 ms" title="可选自定义超时毫秒数 (0=默认30000ms)" />
               <input id="orchNodeRetries" type="number" min="0" max="5" step="1" class="form-control font-mono" placeholder="重试 0-5" title="可选失败自动重试次数 (0-5)" />
-              <label style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-secondary); white-space: nowrap;" title="执行前检查目标仓库 Git 工作区，若有未提交变更则阻塞节点"><input id="orchNodeCleanGit" type="checkbox" /> 要求 Git 洁净</label>
+              <label style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-secondary); white-space: nowrap;" title="执行前检查目标仓库 Git 工作区，若有未提交变更则阻塞节点"><input id="orchNodeCleanGit" type="checkbox" /> Git 洁净</label>
+              <label style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-secondary); white-space: nowrap;" title="节点失败时仅记录软失败，不阻断后续无关波次执行"><input id="orchNodeContinueErr" type="checkbox" /> 失败不阻断</label>
               <button type="button" id="btnOrchAddNode" class="btn btn-xs btn-primary">添加节点</button>
             </div>
           </div>
@@ -2027,8 +2029,8 @@
           <div id="orchMcpList" style="display: flex; flex-direction: column; gap: 8px;"></div>
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
             <div style="border: 1px solid var(--border-subtle); border-radius: 6px; padding: 10px 12px; background: var(--bg-panel-tint);">
-              <div style="font-size: 12px; font-weight: 600; margin-bottom: 6px;">工具列表 (<span id="orchMcpActiveServer" class="font-mono">-</span>)</div>
-              <div id="orchMcpToolsBox" style="max-height: 220px; overflow-y: auto;"><div class="drawer-empty">点击上方服务的「拉取工具 (tools/list)」</div></div>
+              <div style="font-size: 12px; font-weight: 600; margin-bottom: 6px;"><span id="orchMcpPaneTitle">工具 / 资源 / 提示词</span> (<span id="orchMcpActiveServer" class="font-mono">-</span>)</div>
+              <div id="orchMcpToolsBox" style="max-height: 220px; overflow-y: auto;"><div class="drawer-empty">点击上方服务的「工具 / 资源 / 提示词」按钮查看并交互执行</div></div>
             </div>
             <div style="border: 1px solid var(--border-subtle); border-radius: 6px; padding: 10px 12px; background: var(--bg-panel-tint); display: flex; flex-direction: column; gap: 8px;">
               <div style="font-size: 12px; font-weight: 600;">快捷工具调用 (tools/call)</div>

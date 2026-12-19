@@ -250,9 +250,11 @@
         ? `<span class="meta-badge font-mono" style="${Number(node.lastExitCode) === 0 ? "color: var(--green);" : "color: var(--red);"}">exit=${Number(node.lastExitCode)} · ${Number(node.lastDurationMs || 0)}ms${attStr}</span>`
         : "";
       const policyBadges = [
+        node.workingSubdir ? `<span class="meta-badge font-mono">cwd=${escapeHtml(node.workingSubdir)}</span>` : "",
         Number(node.timeoutMs || 0) > 0 ? `<span class="meta-badge font-mono">timeout=${Number(node.timeoutMs)}ms</span>` : "",
         Number(node.maxRetries || 0) > 0 ? `<span class="meta-badge font-mono">retries=${Number(node.maxRetries)}</span>` : "",
-        node.requireCleanGit ? `<span class="meta-badge font-mono" style="color: var(--amber);">clean-git</span>` : ""
+        node.requireCleanGit ? `<span class="meta-badge font-mono" style="color: var(--amber);">clean-git</span>` : "",
+        node.continueOnError ? `<span class="meta-badge font-mono" style="color: var(--accent);">soft-fail</span>` : ""
       ].filter(Boolean).join("");
       const errLine = node.lastError
         ? `<div class="font-mono" style="font-size: 11px; color: var(--red); margin-top: 4px; word-break: break-word;">错误: ${escapeHtml(node.lastError)}</div>`
@@ -479,16 +481,20 @@
     const titleEl = $("orchNodeTitle");
     const depsEl = $("orchNodeDeps");
     const probeEl = $("orchNodeProbe");
+    const subdirEl = $("orchNodeSubdir");
     const timeoutEl = $("orchNodeTimeoutMs");
     const retriesEl = $("orchNodeRetries");
     const cleanEl = $("orchNodeCleanGit");
+    const contEl = $("orchNodeContinueErr");
     const id = idEl ? idEl.value.trim() : "";
     const repoId = repoEl ? repoEl.value.trim() : "";
     const title = titleEl ? titleEl.value.trim() : "";
     const probeCommand = probeEl ? probeEl.value.trim() : "";
+    const workingSubdir = subdirEl ? subdirEl.value.trim() : "";
     const timeoutMs = timeoutEl && timeoutEl.value.trim() ? Math.max(0, parseInt(timeoutEl.value.trim(), 10) || 0) : 0;
     const maxRetries = retriesEl && retriesEl.value.trim() ? Math.max(0, Math.min(5, parseInt(retriesEl.value.trim(), 10) || 0)) : 0;
     const requireCleanGit = !!(cleanEl && cleanEl.checked);
+    const continueOnError = !!(contEl && contEl.checked);
     const depsRaw = depsEl ? depsEl.value.trim() : "";
     const dependsOn = depsRaw
       ? depsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
@@ -507,9 +513,11 @@
         title: title || id,
         dependsOn,
         probeCommand,
+        workingSubdir,
         timeoutMs,
         maxRetries,
-        requireCleanGit
+        requireCleanGit,
+        continueOnError
       });
       if (!res || !res.ok) {
         setStatusHint((res && res.error) ? res.error : "添加节点失败", true);
@@ -519,9 +527,11 @@
       if (titleEl) titleEl.value = "";
       if (depsEl) depsEl.value = "";
       if (probeEl) probeEl.value = "";
+      if (subdirEl) subdirEl.value = "";
       if (timeoutEl) timeoutEl.value = "";
       if (retriesEl) retriesEl.value = "";
       if (cleanEl) cleanEl.checked = false;
+      if (contEl) contEl.checked = false;
       toast(`已添加跨仓节点 ${id}`, "success");
       await refresh();
     } catch (err) {
@@ -591,10 +601,58 @@
     }
   }
 
+  function renderMcpResources(serverName, resources) {
+    const box = $("orchMcpToolsBox");
+    const srvLabel = $("orchMcpActiveServer");
+    const titleEl = $("orchMcpPaneTitle");
+    if (titleEl) titleEl.textContent = "资源列表";
+    if (srvLabel) srvLabel.textContent = serverName || "-";
+    if (!box) return;
+    const arr = Array.isArray(resources) ? resources : [];
+    if (!arr.length) {
+      box.innerHTML = `<div class="drawer-empty">该 MCP 服务未返回任何资源。</div>`;
+      return;
+    }
+    box.innerHTML = arr.map(r => `
+      <div style="border-bottom: 1px solid var(--border-subtle); padding: 6px 2px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+          <code class="font-mono" style="font-size: 11.5px; color: var(--accent); word-break: break-all;">${escapeHtml(r.uri || r.name || "")}</code>
+          <button type="button" class="btn btn-xs btn-outline" data-orch-read-resource="${escapeHtml(r.uri || "")}">读取</button>
+        </div>
+        ${(r.name || r.mimeType) ? `<div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">${escapeHtml(r.name || "")}${r.mimeType ? ` · ${escapeHtml(r.mimeType)}` : ""}</div>` : ""}
+      </div>
+    `).join("");
+  }
+
+  function renderMcpPrompts(serverName, prompts) {
+    const box = $("orchMcpToolsBox");
+    const srvLabel = $("orchMcpActiveServer");
+    const titleEl = $("orchMcpPaneTitle");
+    if (titleEl) titleEl.textContent = "提示词列表";
+    if (srvLabel) srvLabel.textContent = serverName || "-";
+    if (!box) return;
+    const arr = Array.isArray(prompts) ? prompts : [];
+    if (!arr.length) {
+      box.innerHTML = `<div class="drawer-empty">该 MCP 服务未返回任何提示词模板。</div>`;
+      return;
+    }
+    box.innerHTML = arr.map(p => `
+      <div style="border-bottom: 1px solid var(--border-subtle); padding: 6px 2px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+          <code class="font-mono" style="font-size: 12px; color: var(--accent);">${escapeHtml(p.name || "")}</code>
+          <button type="button" class="btn btn-xs btn-outline" data-orch-get-prompt="${escapeHtml(p.name || "")}">获取</button>
+        </div>
+        ${p.description ? `<div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">${escapeHtml(p.description)}</div>` : ""}
+      </div>
+    `).join("");
+  }
+
   async function inspectMcpTools(serverName) {
     if (!serverName) return;
     state.selectedMcpServer = serverName;
     if (state.lastStatus) renderMcp(state.lastStatus);
+    const titleEl = $("orchMcpPaneTitle");
+    if (titleEl) titleEl.textContent = "工具列表";
     setStatusHint(`正在向 MCP 服务 ${serverName} 拉取 tools/list...`, false);
     try {
       const res = await invokeOrch("orch_mcp_tools", { server: serverName });
@@ -648,9 +706,10 @@
     setStatusHint(`正在向 MCP 服务 ${serverName} 拉取 resources/list...`, false);
     try {
       const res = await invokeOrch("orch_mcp_resources", { server: serverName });
-      setOutput(`MCP resources/list — ${serverName}`, JSON.stringify(res, null, 2));
-      const count = (res && res.result && Array.isArray(res.result.resources)) ? res.result.resources.length : 0;
-      setStatusHint(res && res.ok ? `已从 ${serverName} 加载 ${count} 个资源` : ((res && res.error) || "拉取 MCP 资源失败"), !(res && res.ok));
+      const resources = (res && res.result && Array.isArray(res.result.resources)) ? res.result.resources : [];
+      if (res && res.ok) renderMcpResources(serverName, resources);
+      else setOutput(`MCP resources/list — ${serverName}`, JSON.stringify(res, null, 2));
+      setStatusHint(res && res.ok ? `已从 ${serverName} 加载 ${resources.length} 个资源` : ((res && res.error) || "拉取 MCP 资源失败"), !(res && res.ok));
     } catch (err) {
       setStatusHint("拉取 MCP 资源异常: " + (err && err.message ? err.message : err), true);
     }
@@ -675,9 +734,10 @@
     setStatusHint(`正在向 MCP 服务 ${serverName} 拉取 prompts/list...`, false);
     try {
       const res = await invokeOrch("orch_mcp_prompts", { server: serverName });
-      setOutput(`MCP prompts/list — ${serverName}`, JSON.stringify(res, null, 2));
-      const count = (res && res.result && Array.isArray(res.result.prompts)) ? res.result.prompts.length : 0;
-      setStatusHint(res && res.ok ? `已从 ${serverName} 加载 ${count} 个提示词` : ((res && res.error) || "拉取 MCP 提示词失败"), !(res && res.ok));
+      const prompts = (res && res.result && Array.isArray(res.result.prompts)) ? res.result.prompts : [];
+      if (res && res.ok) renderMcpPrompts(serverName, prompts);
+      else setOutput(`MCP prompts/list — ${serverName}`, JSON.stringify(res, null, 2));
+      setStatusHint(res && res.ok ? `已从 ${serverName} 加载 ${prompts.length} 个提示词` : ((res && res.error) || "拉取 MCP 提示词失败"), !(res && res.ok));
     } catch (err) {
       setStatusHint("拉取 MCP 提示词异常: " + (err && err.message ? err.message : err), true);
     }
@@ -770,6 +830,16 @@
         inspectMcpResources(target.dataset.orchMcpResources);
       } else if (target.dataset.orchMcpPrompts) {
         inspectMcpPrompts(target.dataset.orchMcpPrompts);
+      } else if (target.dataset.orchReadResource) {
+        readMcpResource(state.selectedMcpServer, target.dataset.orchReadResource);
+      } else if (target.dataset.orchGetPrompt) {
+        let argsObj = {};
+        const argsEl = $("orchMcpArgsInput");
+        const rawArgs = argsEl ? argsEl.value.trim() : "";
+        if (rawArgs) {
+          try { argsObj = JSON.parse(rawArgs); } catch (_) { argsObj = {}; }
+        }
+        getMcpPrompt(state.selectedMcpServer, target.dataset.orchGetPrompt, argsObj);
       } else if (target.dataset.orchPickTool) {
         const sel = $("orchMcpToolSelect");
         if (sel) sel.value = target.dataset.orchPickTool;

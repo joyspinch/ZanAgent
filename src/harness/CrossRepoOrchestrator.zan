@@ -41,9 +41,11 @@ public class CrossRepoNode {
     public string state; // PENDING, READY, RUNNING, COMPLETED, FAILED, BLOCKED
     public List<string> dependsOn;
     public string probeCommand;
+    public string workingSubdir;
     public int timeoutMs;
     public int maxRetries;
     public bool requireCleanGit;
+    public bool continueOnError;
     public int attemptCount;
     public int lastExitCode;
     public int lastDurationMs;
@@ -63,6 +65,24 @@ public class CrossRepoNode {
         return retries;
     }
 
+    public static string NormalizeSubdir(string raw) {
+        if (raw == null) return "";
+        string s = raw.Trim().Replace("\\", "/");
+        while (s.StartsWith("./")) s = s.Substring(2);
+        while (s.EndsWith("/")) s = s.Substring(0, s.Length - 1);
+        if (s == ".") return "";
+        return s;
+    }
+
+    public static bool IsSafeSubdir(string subdir) {
+        if (subdir == null || subdir.Length == 0) return true;
+        string s = subdir.Replace("\\", "/");
+        if (s.StartsWith("/") || s.Contains(":") || s == ".." || s.StartsWith("../") || s.EndsWith("/..") || s.Contains("/../")) {
+            return false;
+        }
+        return true;
+    }
+
     public CrossRepoNode(string id, string repoId, int taskId, string title, List<string> dependsOn, string probeCommand) {
         this.id = id != null ? id.Trim() : "";
         this.repoId = repoId != null ? repoId.Trim() : "";
@@ -71,9 +91,11 @@ public class CrossRepoNode {
         this.state = "PENDING";
         this.dependsOn = dependsOn != null ? dependsOn : new List<string>();
         this.probeCommand = probeCommand != null ? probeCommand.Trim() : "";
+        this.workingSubdir = "";
         this.timeoutMs = 0;
         this.maxRetries = 0;
         this.requireCleanGit = false;
+        this.continueOnError = false;
         this.attemptCount = 0;
         this.lastExitCode = -1;
         this.lastDurationMs = 0;
@@ -95,9 +117,11 @@ public class CrossRepoNode {
         }
         obj.Put("dependsOn", deps);
         if (this.probeCommand.Length > 0) obj.PutStr("probeCommand", this.probeCommand);
+        if (this.workingSubdir.Length > 0) obj.PutStr("workingSubdir", this.workingSubdir);
         if (this.timeoutMs > 0) obj.PutInt("timeoutMs", this.timeoutMs);
         if (this.maxRetries > 0) obj.PutInt("maxRetries", this.maxRetries);
         if (this.requireCleanGit) obj.PutBool("requireCleanGit", true);
+        if (this.continueOnError) obj.PutBool("continueOnError", true);
         if (this.attemptCount > 0) obj.PutInt("attemptCount", this.attemptCount);
         if (this.lastRunAtMs > 0) {
             obj.PutInt("lastExitCode", this.lastExitCode);
@@ -130,9 +154,11 @@ public class CrossRepoNode {
         if (st == "PENDING" || st == "READY" || st == "RUNNING" || st == "COMPLETED" || st == "FAILED" || st == "BLOCKED") {
             node.state = st;
         }
+        node.workingSubdir = NormalizeSubdir(obj.Str("workingSubdir", ""));
         node.timeoutMs = ClampTimeoutMs(obj.Int("timeoutMs", 0));
         node.maxRetries = ClampMaxRetries(obj.Int("maxRetries", 0));
         node.requireCleanGit = obj.Bool("requireCleanGit", false);
+        node.continueOnError = obj.Bool("continueOnError", false);
         node.attemptCount = obj.Int("attemptCount", 0);
         node.lastExitCode = obj.Int("lastExitCode", -1);
         node.lastDurationMs = obj.Int("lastDurationMs", 0);
@@ -166,6 +192,9 @@ public class CrossRepoPlan {
         }
         if (FindNode(node.id) != null) {
             return "节点 id 已存在: " + node.id;
+        }
+        if (!CrossRepoNode.IsSafeSubdir(node.workingSubdir)) {
+            return "节点 workingSubdir 必须为仓库内安全相对子目录: " + node.workingSubdir;
         }
         for (int i = 0; i < node.dependsOn.Count; i++) {
             if (node.dependsOn[i] == node.id) {
@@ -587,6 +616,23 @@ public class CrossRepoOrchestrator {
             } else {
                 node.state = "RUNNING";
             }
+            string execDir = proj.rootPath;
+            if (node.state == "RUNNING" && node.workingSubdir.Length > 0) {
+                if (!CrossRepoNode.IsSafeSubdir(node.workingSubdir)) {
+                    node.state = "BLOCKED";
+                    job.ok = false;
+                    job.state = "BLOCKED";
+                    job.error = "节点工作子目录路径不安全: " + node.workingSubdir;
+                } else {
+                    execDir = proj.rootPath.Replace("\\", "/") + "/" + node.workingSubdir;
+                    if (!Directory.Exists(execDir)) {
+                        node.state = "BLOCKED";
+                        job.ok = false;
+                        job.state = "BLOCKED";
+                        job.error = "节点工作子目录不存在: " + node.workingSubdir;
+                    }
+                }
+            }
             if (node.state == "RUNNING") {
                 if (node.probeCommand.Length > 0) {
                     int maxAttempts = 1 + CrossRepoNode.ClampMaxRetries(node.maxRetries);
@@ -594,7 +640,7 @@ public class CrossRepoOrchestrator {
                     int totalDuration = 0;
                     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
                         job.attempts = attempt;
-                        ExecResult er = SafeExec.RunGateProbe(node.probeCommand, proj.rootPath, effectiveTimeout);
+                        ExecResult er = SafeExec.RunGateProbe(node.probeCommand, execDir, effectiveTimeout);
                         totalDuration += (int)er.durationMs;
                         bool pass = er.IsSuccess();
                         job.exitCode = er.exitCode;
@@ -714,6 +760,7 @@ public class CrossRepoOrchestrator {
         int wavesRun = 0;
         int succeeded = 0;
         int failed = 0;
+        int softFailed = 0;
         int maxConcurrency = 0;
         int maxWaves = runAllWaves ? 16 : 1;
 
@@ -778,7 +825,7 @@ public class CrossRepoOrchestrator {
                 }
             }
 
-            bool waveHadFailure = false;
+            bool waveHadHardFailure = false;
             int waveOk = 0;
             int waveFail = 0;
             for (int i = 0; i < jobs.Count; i++) {
@@ -790,6 +837,7 @@ public class CrossRepoOrchestrator {
                 row.PutBool("ok", job.ok);
                 row.PutStr("state", job.state);
                 row.PutInt("attempts", job.attempts);
+                if (job.node.continueOnError) row.PutBool("continueOnError", true);
                 if (job.error.Length > 0) {
                     row.PutStr("error", job.error);
                 }
@@ -799,8 +847,15 @@ public class CrossRepoOrchestrator {
                     row.PutStr("output", job.output);
                 }
                 executed.Append(row);
-                if (job.ok) { succeeded++; waveOk++; }
-                else { failed++; waveFail++; waveHadFailure = true; }
+                if (job.ok) {
+                    succeeded++;
+                    waveOk++;
+                } else {
+                    failed++;
+                    waveFail++;
+                    if (job.node.continueOnError) softFailed++;
+                    else waveHadHardFailure = true;
+                }
             }
 
             JsonValue waveEv = JsonValue.NewObject();
@@ -812,14 +867,15 @@ public class CrossRepoOrchestrator {
             EmitOrchEvent(onEvent, waveEventLock, waveEv);
 
             plan.SaveToFile(planPath);
-            if (!runAllWaves || waveHadFailure) break;
+            if (!runAllWaves || waveHadHardFailure) break;
         }
 
-        res.PutBool("ok", failed == 0);
+        res.PutBool("ok", (failed - softFailed) == 0);
         res.PutInt("wavesExecuted", wavesRun);
         res.PutInt("executedCount", executed.Count());
         res.PutInt("succeededCount", succeeded);
         res.PutInt("failedCount", failed);
+        res.PutInt("softFailedCount", softFailed);
         res.PutBool("parallelWaves", maxConcurrency > 1);
         res.PutInt("maxWaveConcurrency", maxConcurrency);
         res.PutInt("totalDurationMs", (int)(Environment.TickCount64 - totalStart));

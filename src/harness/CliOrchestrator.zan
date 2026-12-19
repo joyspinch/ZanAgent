@@ -28,11 +28,13 @@ public class CliOrchestrator {
         int limitArg = 10;
         string depsArg = "";
         string probeArg = "";
+        string cwdArg = "";
         int taskIdArg = 0;
         int timeoutSec = 30;
         int nodeTimeoutMs = 0;
         int nodeRetries = 0;
         bool requireCleanGit = false;
+        bool continueOnError = false;
 
         for (int i = 1; i < args.Length; i++) {
             string a = args[i];
@@ -50,6 +52,8 @@ public class CliOrchestrator {
                 depsArg = args[++i];
             } else if (a == "--probe" && i + 1 < args.Length) {
                 probeArg = args[++i];
+            } else if ((a == "--cwd" || a == "--subdir") && i + 1 < args.Length) {
+                cwdArg = args[++i];
             } else if (a == "--task" && i + 1 < args.Length) {
                 taskIdArg = ParseIntSafe(args[++i], 0);
             } else if (a == "--timeout" && i + 1 < args.Length) {
@@ -60,6 +64,8 @@ public class CliOrchestrator {
                 nodeRetries = ParseIntSafe(args[++i], 0);
             } else if (a == "--require-clean-git") {
                 requireCleanGit = true;
+            } else if (a == "--continue-on-error") {
+                continueOnError = true;
             } else {
                 pos.Add(a);
             }
@@ -227,9 +233,11 @@ public class CliOrchestrator {
                 }
                 List<string> deps = SplitDeps(depsArg);
                 CrossRepoNode node = new CrossRepoNode(pos[2], pos[3], taskIdArg, pos[4], deps, probeArg);
+                node.workingSubdir = CrossRepoNode.NormalizeSubdir(cwdArg);
                 node.timeoutMs = CrossRepoNode.ClampTimeoutMs(nodeTimeoutMs);
                 node.maxRetries = CrossRepoNode.ClampMaxRetries(nodeRetries);
                 node.requireCleanGit = requireCleanGit;
+                node.continueOnError = continueOnError;
                 string err = plan.AddNode(node);
                 if (err.Length > 0) {
                     JsonValue errObj = JsonValue.NewObject();
@@ -405,6 +413,6 @@ public class CliOrchestrator {
         Console.WriteLine("  ZanAgent orch mcp read <server> <uri> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp prompts <server> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp prompt <server> <name> [jsonArgs] [--repo <path>]");
-        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry] [--timeout-ms <ms>] [--retries <n>] [--require-clean-git] [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry] [--cwd <subdir>] [--timeout-ms <ms>] [--retries <n>] [--require-clean-git] [--continue-on-error] [--repo <path>]");
     }
 }
