@@ -184,9 +184,7 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
 
     void InitNativeBridge() {
         this.webViewBox.View().AddMessageHandler("zan");
-        #if WINDOWS
         InitEditorEdits();
-        #endif
         // Form.Every requests a full native redraw even when no messages arrived.
         // A loop participant gets the same UI-thread affinity without idle repainting.
         nextPoll = BackendWindow.GetTickMs();
@@ -375,9 +373,7 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
         if (raw == null || raw.Length == 0) return;
         // Private WebView channel. Never enter the shared HTTP handler table.
         if (raw.StartsWith("zan-edits\t")) {
-            #if WINDOWS
             try { HandleEditorEdits(raw.Substring(10)); } catch (Exception ex) {}
-            #endif
             return;
         }
 
@@ -528,13 +524,11 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
 
     public string ExecuteHandler(string method, string payload) {
         if (handlers.ContainsKey(method)) {
-            #if WINDOWS
             if (WorkbenchRouter.ChangesEditorRoot(method, payload)) {
                 if (!BeginEditorSwitch()) return "{\"ok\":false,\"error\":\"请先保存未保存的编辑，等待编辑保护更新完成后再切换工程\"}";
                 try { return handlers[method](payload); }
                 finally { EditorRootChanged(true); }
             }
-            #endif
             return handlers[method](payload);
         }
         return "null";
@@ -543,14 +537,10 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     void FlushPendingEvents() {
         // Swap queues in O(1). Never hold the producer lock while invoking WebView.
         if (drainingNames == null) {
-            #if WINDOWS
             Action finish;
-            #endif
             lock (eventQueueLock) {
-                #if WINDOWS
                 finish = pendingEdits;
                 pendingEdits = null;
-                #endif
                 if (pendingEventNames.Count > 0) {
                     drainingNames = pendingEventNames;
                     drainingPayloads = pendingEventPayloads;
@@ -559,9 +549,7 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
                     nextEvent = 0;
                 }
             }
-            #if WINDOWS
             if (finish != null) finish();
-            #endif
             if (drainingNames == null) return;
         }
         long start = Environment.TickCount64;

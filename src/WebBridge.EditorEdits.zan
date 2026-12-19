@@ -5,7 +5,6 @@ using Zan.Gui.WebView;
 using Zan.Json;
 
 public partial class WebBridge {
-    #if WINDOWS
     // Only short state transitions share this lock with HTTP project changes.
     // No WebView calls, file operations or waits under the lock.
     object editGate = new object();
@@ -297,5 +296,4 @@ public partial class WebBridge {
         }
         if (finish != null) finish();
     }
-    #endif
 }

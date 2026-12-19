@@ -592,7 +592,6 @@ public partial class WorkbenchRouter {
             (aiSvc != null && aiSvc.IsRunning()) || (dapClient != null && dapClient.IsRunning()) || (runSvc != null && runSvc.IsBusy());
     }
 
-    #if WINDOWS
     // Covers both transports before AgentEngine changes the active project.
     // Deleting an inactive entry and scaffolding without switching are harmless.
     internal static bool ChangesEditorRoot(string method, string payload) {
@@ -609,14 +608,11 @@ public partial class WorkbenchRouter {
         ProjectInstance project = AgentEngine.projectMgr?.GetActiveProject();
         return project == null || colon < 0 || project.id == payload.Substring(colon + 1).Trim();
     }
-    #endif
 
     public static void OnWorkspaceChanged() {
         EditorRecovery.RootChanged();
         LspHttpQuery.RefreshRoot();
-        #if WINDOWS
         if (WebBridge.Instance != null) WebBridge.Instance.EditorRootChanged();
-        #endif
         SolutionLaunch.Shutdown();
         string root = GetActiveProjectRoot();
         if (dapClient != null) {
@@ -634,9 +630,7 @@ public partial class WorkbenchRouter {
     }
 
     public static void Shutdown() {
-        #if WINDOWS
         if (WebBridge.Instance != null) WebBridge.Instance.CloseEditorEdits();
-        #endif
         SolutionLaunch.Shutdown();
         LspClient stopping;
         lock (lspLock) {
