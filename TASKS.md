@@ -1,23 +1,22 @@
-# 任务清单与交付台账 (TASKS.md)
+# 任务台账 (TASKS.md)
 
-> 本文件与 Zan Harness 状态双向同步，保持团队开发透明度。
+> 本台账仅记录当前未完成项与待治理技术债；闭账即移出台账，摘要归档至 git 提交历史。
+> 历史平账：早期基线 T-01~T-19 已全部完成并移出台账（详见 `c524c96`~`fe0e3bd`）；本轮 macOS 拆包构建、安全启动、`EditorSaveOwner` POSIX 跨进程锁、关窗保护及 `WorkbenchRouter`/`AgentEngine` 初步拆分已闭账（`3a41b38`~`a06031d`）。
 
-- [x] T-01: 工程架构搭建与自研最新编译器构建基线 (P0) (probe: zanc src/App.zan --gen-meta nul)
-- [x] T-02: 内存虚拟文件系统 (MemVfs) 零磁盘 I/O 隔离沙箱 (P0) (probe: zanc src/harness/MemVfs.zan --gen-meta nul)
-- [x] T-03: COW 脏页快照审查与差异提取器 (P0) (probe: zanc src/harness/MemVfs.zan --gen-meta nul)
-- [x] T-04: 定长预写日志持久化账本 (ZanLedger) 与无损崩溃恢复 (P0) (probe: zanc src/harness/ZanLedger.zan --gen-meta nul)
-- [x] T-05: 源码语法树定位与契约边界提取 (P0) (probe: zanc src/harness/RepoMap.zan --gen-meta nul)
-- [x] T-06: 抗缩进语义代码块模糊置换引擎 (ChunkPatch) (P0) (probe: zanc src/harness/ChunkPatch.zan --gen-meta nul)
-- [x] T-07: 差异审查与多文件原子合并引擎 (P1) (deps: 6) (probe: zanc src/harness/ChunkPatch.zan --gen-meta nul)
-- [x] T-08: 依赖入度解算与 DAG 动态调度器 (TaskScheduler) (P1) (deps: 1) (probe: zanc src/harness/TaskScheduler.zan --gen-meta nul)
-- [x] T-09: 空间哈希桶网格 (Spatial Hash Grid) O(1) 瞬时拾取 (P1) (deps: 8) (probe: zanc src/harness/TaskScheduler.zan --gen-meta nul)
-- [x] T-10: 视锥裁剪与 3 级自适应 LOD 视距分层 (P1) (deps: 9) (probe: zanc src/App.zan --gen-meta nul)
-- [x] T-11: 战斗机形顶层发光导引箭头与流光脉冲粒子流 (P1) (deps: 10) (probe: zanc src/App.zan --gen-meta nul)
-- [x] T-12: LLM 流式通信与 Think 深度思考链解析 (P1) (deps: 1) (probe: zanc src/harness/LlmDriver.zan --gen-meta nul)
-- [x] T-13: Genesis 语义上下文注入与精准提示词裁剪 (P1) (deps: 12) (probe: zanc src/harness/TaskContext.zan --gen-meta nul)
-- [x] T-14: 历史对话渐进式摘要压缩与状态还原 (P1) (deps: 13) (probe: zanc src/harness/TaskContext.zan --gen-meta nul)
-- [x] T-15: 核心子系统集成联调与 PathLease 并发防踩踏验证 (P0) (deps: 4,7,11,14) (probe: zanc src/App.zan --gen-meta nul)
-- [x] T-16: 原生多工作区抽屉挂载与跨工程上下文隔离 (P1) (deps: 15) (probe: zanc src/harness/ProjectManager.zan --gen-meta nul)
-- [x] T-17: TASKS.md 自动双向同步与无缝平滑切入攻坚 (P1) (deps: 15) (probe: zanc src/harness/ProjectManager.zan --gen-meta nul)
-- [x] T-18: 自动化客观测试探针 (SafeExec) 门禁沙盒与绿灯原子落盘 (P0) (deps: 16,17) (probe: zanc src/harness/SafeExec.zan --gen-meta nul)
-- [x] T-19: 端到端自动化回归验收与无头原生安装包构建交付 (P2) (deps: 18) (probe: bin/ZanAgent.exe --version)
+## 跨平台与交付闭环
+
+- [ ] T-20 (P1): 解除 `src/WebBridge.EditorEdits.zan` 的 `#if WINDOWS` 限制并接入 macOS/Linux 跨实例编辑租约广播（前提：`EditorSaveOwner` POSIX 锁已就位）
+- [ ] T-21 (P1): 补齐 macOS（`.app`/`.dmg`）与 Linux 便携发布打包脚本（对齐 `scripts/package_windows.py` 产物清单与校验收据）
+- [ ] T-22 (P1): 为 `tests/agent.worker.ps1` 与 `tests/build.safety.py` 提供跨平台 Python/Node 驱动入口，使 macOS/Linux 可直接运行核心回归门禁
+
+## 架构治理与单文件瘦身
+
+- [ ] T-23 (P1): 拆分 `src/AgentEngine.Dispatch.zan`（1,906 行）与 `src/harness/LlmDriver.zan`（2,823 行）至 ≤ 1,200 行门禁内
+- [ ] T-24 (P2): 拆分前端超大单文件：`web/editor.js`（9,483 行）、`web/style.css`（8,916 行）、`web/app.js`（7,407 行）、`web/zan-intellisense.js`（2,705 行）、`web/designer.js`（2,705 行）
+- [ ] T-25 (P2): 精简 422 KB 的 `README.md` 为入口文档，将详细操作手册与冲突恢复规范拆入 `docs/`；评估裁剪 `web/assets/monaco/vs/language/typescript/tsWorker.js`（5.7 MB）
+
+## 产品能力演进
+
+- [ ] T-26 (P2): 接通 `WebUpdater` 远程更新闭环（manifest 拉取、SHA-256/签名校验、安装包下载与 `App.zan` `checkUpdate` 实装）
+- [ ] T-27 (P2): 放开 `web/zan-workspace.js:338` 方法级语义操作对重载、泛型、继承契约及委托绑定的支持
+- [ ] T-28 (P2): 演进跨仓库自主编排层（多仓任务调度、本地 CLI/Git/MCP 联动）
