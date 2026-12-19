@@ -223,6 +223,27 @@ public class McpClient {
         return RunSingleSession(cfg, "prompts/list", null, timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
     }
 
+    public static string GetPromptJson(string workspaceRoot, string serverName, string promptName, string argsJson, int timeoutMs) {
+        McpServerConfig cfg = FindServer(workspaceRoot, serverName);
+        if (cfg == null) {
+            return ErrorJson("未找到已配置的 MCP 服务: " + (serverName != null ? serverName : ""));
+        }
+        if (promptName == null || promptName.Trim().Length == 0) {
+            return ErrorJson("缺少 MCP 提示词名称");
+        }
+        JsonValue pParams = JsonValue.NewObject();
+        pParams.PutStr("name", promptName.Trim());
+        if (argsJson != null && argsJson.Trim().Length > 0 && argsJson.Trim() != "{}") {
+            try {
+                JsonValue tmp = JsonValue.ParseLenient(argsJson.Trim());
+                if (tmp != null && tmp.IsObject()) pParams.Put("arguments", tmp);
+            } catch (Exception ex) {
+                return ErrorJson("MCP 提示词参数必须是合法 JSON 对象: " + ex.Message);
+            }
+        }
+        return RunSingleSession(cfg, "prompts/get", pParams, timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
+    }
+
     // Parse a single NDJSON line from an MCP stdio server; returns null for non-JSON log lines.
     public static JsonValue ParseNdjsonLine(string line) {
         if (line == null) return null;

@@ -251,7 +251,8 @@
         : "";
       const policyBadges = [
         Number(node.timeoutMs || 0) > 0 ? `<span class="meta-badge font-mono">timeout=${Number(node.timeoutMs)}ms</span>` : "",
-        Number(node.maxRetries || 0) > 0 ? `<span class="meta-badge font-mono">retries=${Number(node.maxRetries)}</span>` : ""
+        Number(node.maxRetries || 0) > 0 ? `<span class="meta-badge font-mono">retries=${Number(node.maxRetries)}</span>` : "",
+        node.requireCleanGit ? `<span class="meta-badge font-mono" style="color: var(--amber);">clean-git</span>` : ""
       ].filter(Boolean).join("");
       const errLine = node.lastError
         ? `<div class="font-mono" style="font-size: 11px; color: var(--red); margin-top: 4px; word-break: break-word;">错误: ${escapeHtml(node.lastError)}</div>`
@@ -402,6 +403,36 @@
     }
   }
 
+  async function inspectDiffReport(staged) {
+    setStatusHint("正在生成跨仓 Git Diff 汇总报告...", false);
+    try {
+      const res = await invokeOrch("orch_diff_report", { staged: !!staged });
+      if (!res || !res.ok) {
+        setOutput("跨仓 Git Diff 汇总", (res && res.error) ? res.error : JSON.stringify(res, null, 2));
+        setStatusHint("跨仓 Diff 汇总失败", true);
+        return res;
+      }
+      const repos = Array.isArray(res.repos) ? res.repos : [];
+      const lines = [
+        `跨仓汇总 (${res.staged ? "staged" : "working-tree"}): 仓库 ${Number(res.totalRepos || 0)} (Git ${Number(res.gitRepos || 0)}) · 脏仓库 ${Number(res.dirtyRepos || 0)} · 变更文件 ${Number(res.totalChangedFiles || 0)}`,
+        ""
+      ];
+      repos.forEach(r => {
+        const tag = !r.isRepo ? "[非Git]" : (r.dirty ? "[脏]" : "[洁净]");
+        lines.push(`${tag} ${r.projectName || r.name || r.projectId || r.id} (${r.branch || "-"}@${r.head || "-"})`);
+        if (r.diffStat && String(r.diffStat).trim()) {
+          lines.push("  " + String(r.diffStat).trim().replace(/\n/g, "\n  "));
+        }
+      });
+      setOutput("跨仓 Git Diff 汇总报告", lines.join("\n"));
+      setStatusHint(`跨仓 Diff 汇总完成：脏仓库 ${Number(res.dirtyRepos || 0)} / ${Number(res.gitRepos || 0)}`, false);
+      return res;
+    } catch (err) {
+      setStatusHint("跨仓 Diff 汇总异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
   async function runTick() {
     setStatusHint("正在预演跨仓调度波次 (orch_tick)...", false);
     try {
@@ -450,12 +481,14 @@
     const probeEl = $("orchNodeProbe");
     const timeoutEl = $("orchNodeTimeoutMs");
     const retriesEl = $("orchNodeRetries");
+    const cleanEl = $("orchNodeCleanGit");
     const id = idEl ? idEl.value.trim() : "";
     const repoId = repoEl ? repoEl.value.trim() : "";
     const title = titleEl ? titleEl.value.trim() : "";
     const probeCommand = probeEl ? probeEl.value.trim() : "";
     const timeoutMs = timeoutEl && timeoutEl.value.trim() ? Math.max(0, parseInt(timeoutEl.value.trim(), 10) || 0) : 0;
     const maxRetries = retriesEl && retriesEl.value.trim() ? Math.max(0, Math.min(5, parseInt(retriesEl.value.trim(), 10) || 0)) : 0;
+    const requireCleanGit = !!(cleanEl && cleanEl.checked);
     const depsRaw = depsEl ? depsEl.value.trim() : "";
     const dependsOn = depsRaw
       ? depsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
@@ -475,7 +508,8 @@
         dependsOn,
         probeCommand,
         timeoutMs,
-        maxRetries
+        maxRetries,
+        requireCleanGit
       });
       if (!res || !res.ok) {
         setStatusHint((res && res.error) ? res.error : "添加节点失败", true);
@@ -487,6 +521,7 @@
       if (probeEl) probeEl.value = "";
       if (timeoutEl) timeoutEl.value = "";
       if (retriesEl) retriesEl.value = "";
+      if (cleanEl) cleanEl.checked = false;
       toast(`已添加跨仓节点 ${id}`, "success");
       await refresh();
     } catch (err) {
@@ -648,6 +683,20 @@
     }
   }
 
+  async function getMcpPrompt(serverName, name, argsObj) {
+    if (!serverName || !name) return null;
+    setStatusHint(`正在获取 MCP 提示词 ${serverName}.${name}...`, false);
+    try {
+      const res = await invokeOrch("orch_mcp_prompt", { server: serverName, name, arguments: argsObj || {} });
+      setOutput(`MCP prompts/get — ${serverName}.${name}`, JSON.stringify(res, null, 2));
+      setStatusHint(res && res.ok ? `获取提示词 ${name} 完成` : ((res && res.error) || "获取 MCP 提示词失败"), !(res && res.ok));
+      return res;
+    } catch (err) {
+      setStatusHint("获取 MCP 提示词异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
   function open(initialTab) {
     const modal = $("modalOrchestrator");
     if (!modal) return;
@@ -693,6 +742,7 @@
     });
 
     $("btnOrchRefresh")?.addEventListener("click", refresh);
+    $("btnOrchDiffReport")?.addEventListener("click", () => inspectDiffReport(false));
     $("btnOrchTick")?.addEventListener("click", runTick);
     $("btnOrchRunNext")?.addEventListener("click", () => runWave(false));
     $("btnOrchRunAll")?.addEventListener("click", () => runWave(true));
@@ -741,6 +791,7 @@
     refresh,
     switchTab,
     inspectGit,
+    inspectDiffReport,
     runTick,
     runWave,
     addNode,
@@ -752,6 +803,7 @@
     inspectMcpResources,
     readMcpResource,
     inspectMcpPrompts,
+    getMcpPrompt,
     callMcpTool,
     renderStatus,
     handleOrchEvent,

@@ -134,6 +134,18 @@ def write_mock_mcp_server(script_path: Path, framed: bool = False):
         "                ]\n"
         "            },\n"
         "        })\n"
+        "    elif method == 'prompts/get':\n"
+        "        params = req.get('params', {})\n"
+        "        pname = params.get('name', '')\n"
+        "        pargs = params.get('arguments', {})\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0',\n"
+        "            'id': req_id,\n"
+        "            'result': {\n"
+        "                'description': 'Review prompt',\n"
+        "                'messages': [{'role': 'user', 'content': {'type': 'text', 'text': 'PROMPT:' + pname + ':' + str(pargs.get('target', ''))}}],\n"
+        "            },\n"
+        "        })\n"
     )
     script_path.write_text(script, encoding="utf-8")
     script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR)
@@ -170,6 +182,11 @@ def main():
 
         git_sum = run_orch("git", "summary", "--repo", str(repo_a), "--repo", str(repo_b))
         assert git_sum["ok"] is True and git_sum["gitRepos"] == 2 and git_sum["dirtyRepos"] == 1
+
+        git_rep = run_orch("git", "report", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert git_rep["ok"] is True and git_rep["dirtyRepos"] == 1 and git_rep["totalChangedFiles"] >= 1
+        rep_by_name = {r["projectName"]: r for r in git_rep["repos"]}
+        assert "README.md" in rep_by_name["repo_a"]["diffStat"] and rep_by_name["repo_b"]["dirty"] is False
 
         # 2. Cross-repo DAG plan: add, waves, cycle rejection, state unlock, clear
         add1 = run_orch("plan", "add", "a:1", "repo_a", "Build shared schema", "--repo", str(repo_a), "--repo", str(repo_b))
@@ -286,6 +303,29 @@ def main():
         assert t_res.get("error", "") != ""
         run_orch("plan", "clear", "--repo", str(repo_a))
 
+        # 2d. requireCleanGit guard: dirty repo_a -> BLOCKED, clean repo_b -> COMPLETED
+        add_cg_dirty = run_orch(
+            "plan", "add", "cg:dirty", "repo_a", "Clean git guard dirty",
+            "--probe", "echo SHOULD_NOT_RUN", "--require-clean-git",
+            "--repo", str(repo_a), "--repo", str(repo_b),
+        )
+        assert add_cg_dirty["ok"] is True
+        cg_dirty_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False)
+        assert cg_dirty_run["ok"] is False and cg_dirty_run["results"][0]["state"] == "BLOCKED"
+        assert "requireCleanGit" in cg_dirty_run["results"][0]["error"]
+        run_orch("plan", "clear", "--repo", str(repo_a))
+
+        add_cg_clean = run_orch(
+            "plan", "add", "cg:clean", "repo_b", "Clean git guard clean",
+            "--probe", "echo CLEAN_OK", "--require-clean-git",
+            "--repo", str(repo_a), "--repo", str(repo_b),
+        )
+        assert add_cg_clean["ok"] is True
+        cg_clean_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert cg_clean_run["ok"] is True and cg_clean_run["results"][0]["state"] == "COMPLETED"
+        assert "CLEAN_OK" in cg_clean_run["results"][0]["output"]
+        run_orch("plan", "clear", "--repo", str(repo_a))
+
         # 3. Live stdio MCP NDJSON + Content-Length framed handshake + env forwarding (no secret leak)
         mock_srv = tmp_path / "mock_mcp.py"
         mock_framed = tmp_path / "mock_mcp_framed.py"
@@ -334,30 +374,34 @@ def main():
         assert framed_call["ok"] is True
         assert framed_call["result"]["content"][0]["text"] == "ECHO:framed-你好"
 
-        # Verify MCP resources/list, resources/read, prompts/list via CLI (NDJSON & framed)
+        # Verify MCP resources/list, resources/read, prompts/list, prompts/get via CLI (NDJSON & framed)
         mcp_res_list = run_orch("mcp", "resources", "mock-mcp", "--repo", str(repo_a))
         assert mcp_res_list["ok"] is True and mcp_res_list["result"]["resources"][0]["uri"] == "zan://readme"
         mcp_res_read = run_orch("mcp", "read", "mock-mcp", "zan://readme", "--repo", str(repo_a))
         assert mcp_res_read["ok"] is True and mcp_res_read["result"]["contents"][0]["text"] == "RESOURCE_BODY:zan://readme"
         mcp_prompts = run_orch("mcp", "prompts", "mock-mcp-framed", "--repo", str(repo_a))
         assert mcp_prompts["ok"] is True and mcp_prompts["result"]["prompts"][0]["name"] == "code_review"
+        mcp_prompt_get = run_orch("mcp", "prompt", "mock-mcp", "code_review", '{"target":"src/"}', "--repo", str(repo_a))
+        assert mcp_prompt_get["ok"] is True and mcp_prompt_get["result"]["messages"][0]["content"]["text"] == "PROMPT:code_review:src/"
 
         # 4. Verify LLM OpenAI Tool Schemas + LlmDriver.DispatchTool end-to-end
         schemas = run_orch("tools", "schema", "general", "--repo", str(repo_a), "--repo", str(repo_b))
-        assert isinstance(schemas, list) and len(schemas) >= 35
+        assert isinstance(schemas, list) and len(schemas) >= 37
         schema_names = {item["function"]["name"] for item in schemas}
         expected_tools = {
             "git_status", "git_diff", "git_log", "git_summary",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
-            "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts",
+            "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts", "mcp_get_prompt",
             "orch_status", "orch_tick", "orch_plan_add", "orch_plan_state",
-            "orch_plan_remove", "orch_plan_retry", "orch_plan_clear", "orch_run",
+            "orch_plan_remove", "orch_plan_retry", "orch_plan_clear", "orch_run", "orch_diff_report",
         }
         missing = expected_tools - schema_names
         assert not missing, f"Missing LLM tool schemas: {missing}"
 
         llm_git_sum = run_orch("tools", "call", "git_summary", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_git_sum["ok"] is True and llm_git_sum["gitRepos"] == 2 and llm_git_sum["dirtyRepos"] == 1
+        llm_diff_rep = run_orch("tools", "call", "orch_diff_report", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_diff_rep["ok"] is True and llm_diff_rep["dirtyRepos"] == 1 and llm_diff_rep["totalChangedFiles"] >= 1
 
         llm_mcp = run_orch("tools", "call", "mcp_call_tool", '{"server":"mock-mcp","tool":"echo","arguments":{"msg":"from-llm"}}', "--repo", str(repo_a))
         assert llm_mcp["ok"] is True and llm_mcp["result"]["content"][0]["text"] == "ECHO:from-llm"
@@ -367,6 +411,8 @@ def main():
         assert llm_read["ok"] is True and llm_read["result"]["contents"][0]["text"] == "RESOURCE_BODY:zan://readme"
         llm_prm = run_orch("tools", "call", "mcp_list_prompts", '{"server":"mock-mcp"}', "--repo", str(repo_a))
         assert llm_prm["ok"] is True and llm_prm["result"]["prompts"][0]["name"] == "code_review"
+        llm_pget = run_orch("tools", "call", "mcp_get_prompt", '{"server":"mock-mcp","name":"code_review","arguments":{"target":"harness/"}}', "--repo", str(repo_a))
+        assert llm_pget["ok"] is True and llm_pget["result"]["messages"][0]["content"]["text"] == "PROMPT:code_review:harness/"
 
         run_orch("tools", "call", "orch_plan_clear", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         add_n1 = run_orch("tools", "call", "orch_plan_add", '{"id":"llm:a","repoId":"repo_a","title":"LLM Node A","probeCommand":"echo LLM_A"}', "--repo", str(repo_a), "--repo", str(repo_b))

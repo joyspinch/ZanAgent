@@ -32,6 +32,7 @@ public class CliOrchestrator {
         int timeoutSec = 30;
         int nodeTimeoutMs = 0;
         int nodeRetries = 0;
+        bool requireCleanGit = false;
 
         for (int i = 1; i < args.Length; i++) {
             string a = args[i];
@@ -57,6 +58,8 @@ public class CliOrchestrator {
                 nodeTimeoutMs = ParseIntSafe(args[++i], 0);
             } else if (a == "--retries" && i + 1 < args.Length) {
                 nodeRetries = ParseIntSafe(args[++i], 0);
+            } else if (a == "--require-clean-git") {
+                requireCleanGit = true;
             } else {
                 pos.Add(a);
             }
@@ -145,6 +148,10 @@ public class CliOrchestrator {
                 Console.WriteLine(GitBridge.CrossRepoSummary(pm.projects).ToJson());
                 return 0;
             }
+            if (action == "report") {
+                Console.WriteLine(GitBridge.CrossRepoDiffReport(pm.projects, staged).ToJson());
+                return 0;
+            }
             Console.WriteLine("{\"ok\":false,\"error\":\"Unknown git subcommand: " + action + "\"}");
             return 2;
         }
@@ -183,6 +190,13 @@ public class CliOrchestrator {
                 Console.WriteLine(McpClient.ListPromptsJson(activeRoot, server, 10000));
                 return 0;
             }
+            if (action == "prompt") {
+                string server = pos.Count > 2 ? pos[2] : "";
+                string promptName = pos.Count > 3 ? pos[3] : "";
+                string argsJson = pos.Count > 4 ? pos[4] : "{}";
+                Console.WriteLine(McpClient.GetPromptJson(activeRoot, server, promptName, argsJson, 10000));
+                return 0;
+            }
             Console.WriteLine("{\"ok\":false,\"error\":\"Unknown mcp subcommand: " + action + "\"}");
             return 2;
         }
@@ -215,6 +229,7 @@ public class CliOrchestrator {
                 CrossRepoNode node = new CrossRepoNode(pos[2], pos[3], taskIdArg, pos[4], deps, probeArg);
                 node.timeoutMs = CrossRepoNode.ClampTimeoutMs(nodeTimeoutMs);
                 node.maxRetries = CrossRepoNode.ClampMaxRetries(nodeRetries);
+                node.requireCleanGit = requireCleanGit;
                 string err = plan.AddNode(node);
                 if (err.Length > 0) {
                     JsonValue errObj = JsonValue.NewObject();
@@ -382,13 +397,14 @@ public class CliOrchestrator {
         Console.WriteLine("  ZanAgent orch run [--repo <path> ...] [--all]");
         Console.WriteLine("  ZanAgent orch serve [--repo <path> ...] [--timeout <sec>]");
         Console.WriteLine("  ZanAgent orch tools [schema|call <tool> [jsonPayload]] [--repo <path> ...]");
-        Console.WriteLine("  ZanAgent orch git [status|diff|log|summary] [--repo <path>] [--staged] [--path <file>] [--limit <n>]");
+        Console.WriteLine("  ZanAgent orch git [status|diff|log|summary|report] [--repo <path>] [--staged] [--path <file>] [--limit <n>]");
         Console.WriteLine("  ZanAgent orch mcp list [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp tools <server> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp call <server> <tool> [jsonArgs] [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp resources <server> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp read <server> <uri> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp prompts <server> [--repo <path>]");
-        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry] [--timeout-ms <ms>] [--retries <n>] [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch mcp prompt <server> <name> [jsonArgs] [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry] [--timeout-ms <ms>] [--retries <n>] [--require-clean-git] [--repo <path>]");
     }
 }

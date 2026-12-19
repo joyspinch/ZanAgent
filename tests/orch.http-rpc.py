@@ -27,6 +27,8 @@ def init_git_repo(path: str, filename: str, content: str):
     subprocess.run(["git", "init", "-q"], cwd=path, check=True)
     subprocess.run(["git", "config", "user.email", "test@zan.local"], cwd=path, check=True)
     subprocess.run(["git", "config", "user.name", "ZanTest"], cwd=path, check=True)
+    with open(os.path.join(path, ".gitignore"), "w", encoding="utf-8") as f:
+        f.write(".zan/\n.mcp.json\n")
     with open(os.path.join(path, filename), "w", encoding="utf-8") as f:
         f.write(content)
     subprocess.run(["git", "add", "."], cwd=path, check=True)
@@ -89,6 +91,9 @@ def main():
                 "        res = {'contents': [{'uri': u, 'text': 'HTTP_RES:' + u}]}\n"
                 "    elif m == 'prompts/list':\n"
                 "        res = {'prompts': [{'name': 'triage', 'description': 'Triage issue'}]}\n"
+                "    elif m == 'prompts/get':\n"
+                "        p = req.get('params', {})\n"
+                "        res = {'messages': [{'role': 'user', 'content': {'type': 'text', 'text': 'HTTP_PROMPT:' + p.get('name', '') + ':' + str(p.get('arguments', {}).get('id', ''))}}]}\n"
                 "    else:\n"
                 "        res = {}\n"
                 "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}) + '\\n')\n"
@@ -150,7 +155,7 @@ def main():
         glog = rpc_call(rpc_url, "orch_git", {"mode": "log", "repoId": "repoA", "limit": 3})
         assert glog.get("ok") is True and len(glog.get("commits", [])) >= 1, f"orch_git log failed: {glog}"
 
-        # 4. orch_mcp_list + resources/read/prompts via HTTP RPC
+        # 4. orch_mcp_list + resources/read/prompts/get via HTTP RPC
         mcp = rpc_call(rpc_url, "orch_mcp_list")
         assert mcp.get("ok") is True, f"orch_mcp_list failed: {mcp}"
         m_res = rpc_call(rpc_url, "orch_mcp_resources", {"server": "http-mock"})
@@ -159,6 +164,28 @@ def main():
         assert m_read.get("ok") is True and m_read["result"]["contents"][0]["text"] == "HTTP_RES:zan://spec", m_read
         m_prm = rpc_call(rpc_url, "orch_mcp_prompts", {"server": "http-mock"})
         assert m_prm.get("ok") is True and m_prm["result"]["prompts"][0]["name"] == "triage", m_prm
+        m_pget = rpc_call(rpc_url, "orch_mcp_prompt", {"server": "http-mock", "name": "triage", "arguments": {"id": "42"}})
+        assert m_pget.get("ok") is True and m_pget["result"]["messages"][0]["content"]["text"] == "HTTP_PROMPT:triage:42", m_pget
+
+        # 4b. orch_diff_report + requireCleanGit guard via HTTP RPC
+        with open(os.path.join(repo_a, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("hello A\ndirty line\n")
+        drep = rpc_call(rpc_url, "orch_diff_report", {"staged": False})
+        assert drep.get("ok") is True and drep.get("dirtyRepos") == 1 and drep.get("totalChangedFiles") >= 1, drep
+        drep_map = {r["projectName"]: r for r in drep.get("repos", [])}
+        assert "a.txt" in drep_map["repoA"].get("diffStat", ""), drep_map["repoA"]
+
+        rpc_call(rpc_url, "orch_plan_clear")
+        add_cg = rpc_call(
+            rpc_url,
+            "orch_plan_add",
+            {"id": "nCleanGuard", "repoId": "repoA", "title": "Guard", "probeCommand": "echo NO", "requireCleanGit": True},
+        )
+        assert add_cg.get("ok") is True, add_cg
+        run_cg = rpc_call(rpc_url, "orch_run", {"all": True})
+        assert run_cg.get("ok") is False and run_cg["results"][0]["state"] == "BLOCKED" and "requireCleanGit" in run_cg["results"][0]["error"], run_cg
+        with open(os.path.join(repo_a, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("hello A\n")
 
         # 5. Build 2-wave cross-repo DAG (Wave 1: nA & nB in parallel; Wave 2: nMerge depends on both)
         rpc_call(rpc_url, "orch_plan_clear")

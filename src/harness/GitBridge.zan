@@ -289,6 +289,49 @@ public class GitBridge {
         return outObj;
     }
 
+    public static JsonValue CrossRepoDiffReport(List<ProjectInstance> projects, bool staged) {
+        JsonValue outObj = JsonValue.NewObject();
+        JsonValue repos = JsonValue.NewArray();
+        int gitCount = 0;
+        int dirtyCount = 0;
+        int totalChangedFiles = 0;
+        if (projects != null) {
+            for (int i = 0; i < projects.Count; i++) {
+                ProjectInstance p = projects[i];
+                GitRepoSummary sum = InspectRepo(p.rootPath);
+                if (sum.isRepo) gitCount++;
+                if (sum.dirty) dirtyCount++;
+                totalChangedFiles += sum.changedFiles.Count;
+
+                JsonValue row = sum.ToJson();
+                row.PutStr("projectId", p.id);
+                row.PutStr("projectName", p.name);
+                string diffStat = "";
+                if (sum.isRepo && (sum.dirty || staged)) {
+                    List<string> statArgs = new List<string>();
+                    statArgs.Add("diff");
+                    if (staged) statArgs.Add("--cached");
+                    statArgs.Add("--stat");
+                    ExecResult sr = SafeExec.Run("git", statArgs, sum.rootPath, GIT_TIMEOUT_MS);
+                    if (sr.IsSuccess() && sr.stdout != null) {
+                        diffStat = sr.stdout.Trim();
+                        if (diffStat.Length > 1200) diffStat = diffStat.Substring(0, 1200) + "\n... [truncated]";
+                    }
+                }
+                row.PutStr("diffStat", diffStat);
+                repos.Append(row);
+            }
+        }
+        outObj.PutBool("ok", true);
+        outObj.PutBool("staged", staged);
+        outObj.PutInt("totalRepos", projects != null ? projects.Count : 0);
+        outObj.PutInt("gitRepos", gitCount);
+        outObj.PutInt("dirtyRepos", dirtyCount);
+        outObj.PutInt("totalChangedFiles", totalChangedFiles);
+        outObj.Put("repos", repos);
+        return outObj;
+    }
+
     private static string NormalizeRoot(string path) {
         if (path == null || path.Trim().Length == 0) return "";
         try {

@@ -43,6 +43,7 @@ public class CrossRepoNode {
     public string probeCommand;
     public int timeoutMs;
     public int maxRetries;
+    public bool requireCleanGit;
     public int attemptCount;
     public int lastExitCode;
     public int lastDurationMs;
@@ -72,6 +73,7 @@ public class CrossRepoNode {
         this.probeCommand = probeCommand != null ? probeCommand.Trim() : "";
         this.timeoutMs = 0;
         this.maxRetries = 0;
+        this.requireCleanGit = false;
         this.attemptCount = 0;
         this.lastExitCode = -1;
         this.lastDurationMs = 0;
@@ -95,6 +97,7 @@ public class CrossRepoNode {
         if (this.probeCommand.Length > 0) obj.PutStr("probeCommand", this.probeCommand);
         if (this.timeoutMs > 0) obj.PutInt("timeoutMs", this.timeoutMs);
         if (this.maxRetries > 0) obj.PutInt("maxRetries", this.maxRetries);
+        if (this.requireCleanGit) obj.PutBool("requireCleanGit", true);
         if (this.attemptCount > 0) obj.PutInt("attemptCount", this.attemptCount);
         if (this.lastRunAtMs > 0) {
             obj.PutInt("lastExitCode", this.lastExitCode);
@@ -129,6 +132,7 @@ public class CrossRepoNode {
         }
         node.timeoutMs = ClampTimeoutMs(obj.Int("timeoutMs", 0));
         node.maxRetries = ClampMaxRetries(obj.Int("maxRetries", 0));
+        node.requireCleanGit = obj.Bool("requireCleanGit", false);
         node.attemptCount = obj.Int("attemptCount", 0);
         node.lastExitCode = obj.Int("lastExitCode", -1);
         node.lastDurationMs = obj.Int("lastDurationMs", 0);
@@ -570,8 +574,20 @@ public class CrossRepoOrchestrator {
                 job.ok = false;
                 job.state = "BLOCKED";
                 job.error = "目标仓库工作区被占用";
+            } else if (node.requireCleanGit) {
+                GitRepoSummary gitGuard = GitBridge.InspectRepo(proj.rootPath);
+                if (gitGuard.isRepo && gitGuard.dirty) {
+                    node.state = "BLOCKED";
+                    job.ok = false;
+                    job.state = "BLOCKED";
+                    job.error = "目标仓库工作区存在未提交变更 (requireCleanGit): " + proj.name;
+                } else {
+                    node.state = "RUNNING";
+                }
             } else {
                 node.state = "RUNNING";
+            }
+            if (node.state == "RUNNING") {
                 if (node.probeCommand.Length > 0) {
                     int maxAttempts = 1 + CrossRepoNode.ClampMaxRetries(node.maxRetries);
                     int effectiveTimeout = CrossRepoNode.ClampTimeoutMs(node.timeoutMs);

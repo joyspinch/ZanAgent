@@ -813,7 +813,18 @@ public partial class AgentEngine {
             if (mode == "diff") return GitBridge.DiffJson(root, relPath, staged, 6000);
             if (mode == "log") return GitBridge.RecentLogJson(root, limit);
             if (mode == "summary") return GitBridge.CrossRepoSummary(projectMgr != null ? projectMgr.projects : null).ToJson();
+            if (mode == "report") return GitBridge.CrossRepoDiffReport(projectMgr != null ? projectMgr.projects : null, staged).ToJson();
             return GitBridge.StatusJson(root);
+        }
+        if (action == "orch_diff_report") {
+            bool staged = false;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(payload);
+                    if (req != null && req.IsObject()) staged = req.Bool("staged", false);
+                } catch (Exception ex) {}
+            }
+            return GitBridge.CrossRepoDiffReport(projectMgr != null ? projectMgr.projects : null, staged).ToJson();
         }
         if (action == "orch_mcp_list") {
             return McpClient.ListServersJson(root);
@@ -878,6 +889,23 @@ public partial class AgentEngine {
                 } catch (Exception ex) {}
             }
             return McpClient.ListPromptsJson(root, server, 10000);
+        }
+        if (action == "orch_mcp_prompt") {
+            string server = "";
+            string promptName = "";
+            string argsJson = "{}";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(payload);
+                    if (req != null && req.IsObject()) {
+                        server = req.Str("server", "").Trim();
+                        promptName = req.Str("name", "").Trim();
+                        JsonValue aNode = req.Get("arguments");
+                        if (aNode != null && aNode.IsObject()) argsJson = aNode.ToJson();
+                    }
+                } catch (Exception ex) {}
+            }
+            return McpClient.GetPromptJson(root, server, promptName, argsJson, 10000);
         }
         if (action == "orch_plan_status") {
             string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
