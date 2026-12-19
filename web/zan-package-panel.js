@@ -10,9 +10,39 @@
     const soon = valid && end && !expired && end - Date.now() <= 7 * 86400000;
     const status = expired ? 'expired' : grant.status;
     const date = end ? new Date(end).toLocaleString('zh-CN',{hour12:false}) : '';
-    return {label:labels[status] || '状态未知',warn:!valid || !!soon || !!expired,
+    return {status,label:labels[status] || '状态未知',warn:!valid || !!soon || !!expired,soon:!!soon,
       detail:date ? `${soon?'即将到期 · ':''}${date} ${expired?'已到期':'到期'}` : valid ? '永久有效' : '',
       note:status==='trial'?'仅限开发调试，不能正式发布':status==='module'?'请核对平台、模块签名和授权类型':''};
+  }
+  // Only recognize compiler messages. Never turn log content into a path,
+  // purchase URL, picker request or an automatic action.
+  function advice(message) {
+    const text=typeof message==='string' && message.trim();
+    if (!text || text.length>1024) return;
+    const missing=/^([\w.]+) requires a publisher license\. Place \1@([\w.+-]+)\.license in ZAN_LICENSE_DIR \(absolute path\)$/.exec(text);
+    const invalid=/^invalid publisher license for ([\w.]+)@([\w.+-]+)$/.exec(text);
+    const named=missing || invalid;
+    if (named) return {name:named[1],version:named[2],hint:missing?'缺少开发授权。':'凭证无效，请核对作者和版本。'};
+    for(const [prefix,hint] of [
+      ['expired publisher license for ','授权已过期，请向作者续期。'],
+      ['trial cannot authorize publication or unlimited use of ','试用仅限开发调试，正式发布需要正式授权。'],
+      ['cannot read publisher license for ','无法读取授权，请检查本机目录和访问权限。'],
+      ['encrypted module requires a module license for ','此包需要作者签发的加密模块凭证。'],
+      ['module authentication failed for ','模块认证失败，请核对模块和配套凭证。']
+    ]) {
+      if(text.startsWith(prefix)) {
+        const name=text.slice(prefix.length);
+        if(/^[A-Za-z]\w*(?:\.\w+)*$/.test(name)) return {name,hint};
+      }
+    }
+    const target=/^missing protected module for ([\w.]+) on ([\w-]+)$/.exec(text);
+    if(target) return {hint:`${target[1]} 缺少 ${target[2]} 模块，请更换目标平台或向作者索取该平台版本。`};
+    if(text.startsWith('protected module target mismatch for ')) return {hint:'模块与目标平台不匹配，请检查构建目标。'};
+    if(text.startsWith('AES-GCM acceleration unavailable for ')) return {hint:'当前编译主机不支持模块所需的 AES-GCM 硬件加速。'};
+    if(text==='cannot archive protected module objects in a static library') return {hint:'加密模块不支持归档到静态库，请调整输出类型。'};
+    if(text==='ZAN_LICENSE_DIR requires an absolute path') return {hint:'请将 ZAN_LICENSE_DIR 设为工程外的绝对路径，重启后重试。'};
+    if(/^(invalid protected module|protected module does not match|invalid commercial package|missing commercial manifest|cannot read package or protected module)/.test(text))
+      return {hint:'请核对包清单、模块签名和发行来源，必要时联系作者。'};
   }
   function purchase(pkg) {
     if (pkg?.pricing !== 'paid') return null;
@@ -29,14 +59,71 @@
     const tabs = [el('btnLocalPackages'),el('btnPackageCenter'),el('btnPackageGrants')];
     const query = el('pkgSearchInput'), pricing = el('pkgPricing'), list = el('availablePkgList');
     let mode=0, data, catalog, generation=0, owner, pending, previous, loading=false, busy=false;
-    const current = id => generation===id && owner===project() && modal.style.display!=='none';
+    let diagnosis, workspace, expiryTimer;
+    const root=()=>global.ZanEditor?.workspaceRoot?.()||'';
+    const normalize=path=>{
+      const value=path.replaceAll('\\','/').replace(/\/+$/,'');
+      return /^(?:[a-z]:\/|\/\/)/i.test(value)?value.toLowerCase():value;
+    };
+    const current = id => generation===id && owner===project() && workspace===root() && modal.style.display!=='none';
     const message = text => {el('pkgInstallStatusBox').textContent=text;};
+    const filter=node('select','form-control','');
+    filter.id='pkgGrantFilter';
+    filter.setAttribute('aria-label','授权状态');
+    for(const [value,text] of [['','全部授权'],['warn','需处理'],['soon','七天内到期'],['trial','试用中'],['paid','正式授权']])
+      filter.add(new Option(text,value));
+    pricing.after(filter);
+    filter.hidden=true;
+    function matchesStatus(grant) {
+      const info=state(grant);
+      switch(filter.value) {
+        case 'warn':return info.warn;
+        case 'soon':return info.soon;
+        case 'trial':case 'paid':return grant.ok && info.status===filter.value;
+        default:return true;
+      }
+    }
+    function scheduleExpiry() {
+      clearTimeout(expiryTimer);
+      const now=Date.now(), id=generation;
+      let next=Infinity;
+      for(const grant of data.licenses||[]) {
+        const end=grant.expires*1000;
+        if(!grant.ok || !end || end<=now) continue;
+        const warning=end-7*86400000;
+        next=Math.min(next,warning>now?warning:end);
+      }
+      if(!Number.isFinite(next)) return;
+      expiryTimer=setTimeout(()=>{
+        if(!current(id)) return;
+        if(mode!==1 && !busy) {
+          const focus=document.activeElement;
+          const parent=focus.closest('#installedPkgList,#availablePkgList');
+          const action=parent && focus.closest('.pkg-row')?.querySelector('strong')?.textContent;
+          const scroller=modal.querySelector('.modal-body'),top=scroller.scrollTop;
+          render();
+          scroller.scrollTop=top;
+          if(action && !focus.isConnected) {
+            const row=[...parent.querySelectorAll('.pkg-row')].find(n=>n.querySelector('strong')?.textContent===action);
+            const replacement=row && [...row.querySelectorAll('button,a')].find(n=>n.textContent===focus.textContent);
+            (replacement||query).focus({preventScroll:true});
+          }
+        } else tabs[2].textContent=grantHeading();
+        scheduleExpiry();
+      },Math.min(2147483647,next-now+20));
+    }
+    function grantHeading() {
+      const warnings=(data.licenses||[]).filter(g=>state(g).warn).length;
+      return warnings ? `授权管理 (${warnings})` : '授权管理';
+    }
     function clearPending() {
       clearTimeout(pending?.timer);
       pending=null;
     }
     function manage(name) {
       query.value=name;
+      filter.value='';
+      diagnosis=null;
       select(2);
       query.focus();
     }
@@ -138,6 +225,7 @@
     function render() {
       tabs.forEach((tab,i)=>tab.setAttribute('aria-pressed',String(i===mode)));
       pricing.hidden=mode!==1;
+      filter.hidden=mode!==2;
       el('pkgLocalSection').hidden=mode!==0;
       el('pkgRoots').hidden=mode!==0;
       el('pkgListHeading').textContent=['可直接引用的包','包中心 · 官方包可直接下载','本机开发授权'][mode];
@@ -145,8 +233,8 @@
       const installed=el('installedPkgList');
       list.replaceChildren(); installed.replaceChildren();
       if (!data) { list.textContent='正在读取本地包…'; return; }
-      const grants=data.licenses||[], warnings=grants.filter(g=>state(g).warn).length;
-      tabs[2].textContent=warnings ? `授权管理 (${warnings})` : '授权管理';
+      const grants=data.licenses||[];
+      tabs[2].textContent=grantHeading();
       el('pkgInstalledCountBadge').textContent=`工程内 ${data.installed.length}`;
       el('pkgCurrentProjBadge').textContent=data.projectRoot.split(/[\\/]/).filter(Boolean).pop();
       el('pkgCurrentProjBadge').title=data.projectRoot;
@@ -155,7 +243,8 @@
       if (mode===0) {
         for (const name of data.installed.filter(matches)) {
           const grant=grants.find(g=>g.name===name);
-          const item=row(installed,name,'',grant?state(grant).label:'工程',grant&&state(grant).warn?'warn':'');
+          const info=grant && state(grant);
+          const item=row(installed,name,info?.detail,info?.label||'工程',info?.warn?'warn':'');
           if (grant) button(item,'管理授权',()=>manage(name));
         }
         if (!installed.childElementCount) installed.textContent=data.installed.length?'没有匹配的工程包':'工程内暂无依赖包副本';
@@ -177,7 +266,14 @@
           packageDetails(item,pkg);
         }
       } else {
-        for (const grant of grants.filter(g=>matches(`${g.name} ${g.version||''}`))) {
+        const focused=diagnosis && query.value===diagnosis.name;
+        const relevant=grants.filter(g=>focused?g.name===diagnosis.name &&
+          (!diagnosis.version || g.version===diagnosis.version):matches(`${g.name} ${g.version||''}`));
+        if(focused && !relevant.length) {
+          list.textContent='未找到诊断对应的本机包版本。请核对当前工程、依赖版本和 SDK，或清空搜索后查看全部授权。';
+          return;
+        }
+        for (const grant of relevant.filter(matchesStatus)) {
           const {label,detail,warn,note}=state(grant);
           const item=row(list,grant.name,[grant.version,detail,note].filter(Boolean).join(' · '),label,warn?'warn':'valid');
           const pkg=catalog?.find(p=>p.name===grant.name && p.version===grant.version);
@@ -194,7 +290,10 @@
         const result=await rpc('dispatchAction','zan_pkg_list');
         if (!current(id)) return;
         if (!result?.ok) throw Error(result?.error||'无法读取包目录');
-        data=result;render();
+        if(workspace && normalize(result.projectRoot)!==normalize(workspace)) {
+          data=null;render();throw Error(labels.changed);
+        }
+        data=result;render();scheduleExpiry();
       } catch(err) {if (current(id)) {message(err.message);if(!data)list.textContent='请刷新重试';}}
     }
     async function remote(id) {
@@ -248,17 +347,71 @@
         message('正在验证授权…');
         const result=await rpc('wb_package_license_apply',event.ticket);
         if (!current(id)) return;
-        message(result?.ok?`${name} 授权已导入。`:`未导入。${labels[result?.status]||'请刷新并核对授权状态'}`);
+        message(result?.ok?`${name} 授权已导入。请手动重试之前的构建或发布。`:`未导入。${labels[result?.status]||'请刷新并核对授权状态'}`);
+        if(result?.ok) global.ZanEditor?.recheckPackages?.();
         await local(id);
       } catch {if(current(id))message('没有收到导入结果，请刷新并核对授权状态。');}
       finally {if(current(id)){busy=false;render();}}
     });
-    function close() {generation++;clearPending();modal.style.display='none';previous?.focus();}
-    open.onclick=()=>{
-      generation++;owner=project();previous=document.activeElement;mode=0;clearPending();data=catalog=null;busy=loading=false;
-      query.value=pricing.value='';message('');modal.style.display='flex';
+    function close() {
+      generation++;clearPending();clearTimeout(expiryTimer);modal.style.display='none';
+      if(previous?.isConnected) previous.focus();
+      else (el('problemRecheck')||open).focus();
+    }
+    function show(issue) {
+      generation++;owner=project();workspace=root();previous=document.activeElement;mode=issue?2:0;
+      clearPending();clearTimeout(expiryTimer);data=catalog=null;busy=loading=false;
+      diagnosis=issue;
+      query.value=issue?.name||'';pricing.value=filter.value='';
+      message(issue?.hint||'');modal.style.display='flex';
       el('pkgCurrentProjBadge').textContent=el('pkgInstalledCountBadge').textContent=el('pkgRoots').textContent='';
       tabs[2].textContent='授权管理';render();query.focus();local(generation);
+    }
+    open.onclick=()=>show();
+    function notice(issue) {
+      const row=node('div','pkg-diagnostic',issue.name?`${issue.name}${issue.version?'@'+issue.version:''} · ${issue.hint}`:issue.hint);
+      if(issue.name) {
+        const id=project(), path=root();
+        const action=button(row,'管理授权',()=>{
+          if(id!==project() || path!==root()) {row.textContent=labels.changed;return;}
+          show(issue);
+        });
+        action.disabled=false;
+      }
+      return row;
+    }
+    global.ZanPackagePanel.projectDiagnostics=(box,entries)=>{
+      const issue=entries?.find(d=>d.code==='D0013' && d.severity===1);
+      const detail=issue && advice(issue.message);
+      const prev=el('pkgProjectDiagnostic');
+      if(!detail) {prev?.remove();return;}
+      if(prev && prev.dataset.issue===issue.message && prev.dataset.root===root()) return;
+      prev?.remove();
+      const row=notice(detail);
+      row.id='pkgProjectDiagnostic';row.dataset.issue=issue.message;row.dataset.root=root();
+      box.before(row);
+    };
+    let tail='',last;
+    global.ZanPackagePanel.outputDiagnostics=(chunk,line,pub)=>{
+      // A native stdout event can split a line across consecutive reads.
+      if(typeof chunk!=='string') return;
+      const text=(last?.isConnected && last.nextElementSibling===line?tail:'')+chunk;
+      last=line;
+      tail='';
+      if(!text.includes('D0013')) {
+        const part=text.slice(text.lastIndexOf('\n')+1);
+        if(part && 'error: [D0013]'.startsWith(part)) tail=part;
+        return;
+      }
+      const parts=text.split(/\r?\n/);
+      for(const part of parts) {
+        const match=/^error: \[D0013\] (.+)$/.exec(part.trim());
+        const issue=match && advice(match[1]);
+        if(issue) {
+          line?.append(notice(issue));
+          pub?.append(notice(issue));
+        } else if(part===parts.at(-1) && part.length<1100 && part.startsWith('error: [D0013]')) tail=part;
+      }
     };
     tabs.forEach((tab,i)=>tab.onclick=()=>select(i));
     el('btnClosePkgMgrModal').onclick=el('btnClosePkgMgrModal2').onclick=close;
@@ -269,7 +422,8 @@
         if(document.activeElement===(e.shiftKey?nodes[0]:nodes.at(-1))){e.preventDefault();(e.shiftKey?nodes.at(-1):nodes[0]).focus();}
       }
     });
-    query.oninput=pricing.onchange=render;
+    query.oninput=()=>{if(diagnosis){diagnosis=null;message('');}render();};
+    pricing.onchange=filter.onchange=render;
     el('btnRefreshPackages').onclick=()=>{
       if(busy || loading) return;
       if(!current(generation)){close();return;}

@@ -7,7 +7,10 @@
 #modalPkgMgr nav [aria-pressed=true] {color:var(--accent);border-bottom-color:currentColor;font-weight:600}
 #modalPkgMgr [hidden] {display:none!important}
 #pkgSearchInput {min-width:0;flex:1}
-#pkgPricing {width:auto}
+#pkgPricing,#pkgGrantFilter {width:auto;max-width:48%}
+#modalPkgMgr {z-index:1010}
+.pkg-diagnostic {display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;margin:5px 0;padding:7px 10px;font:12px/1.6 var(--font-sans);background:var(--bg-panel-tint);color:var(--text-primary);border-left:3px solid var(--warning,#cf8d32);overflow-wrap:anywhere;white-space:normal;word-break:normal}
+.pkg-diagnostic button {margin-left:auto;flex-shrink:0}
 #modalPkgMgr .modal-body {flex:1;overflow:auto;padding:0 18px 14px;min-height:0}
 #modalPkgMgr .modal-footer,#pkgInstalledCountBadge,#modalPkgMgr h3,#availablePkgList,#installedPkgList {font-size:12px;color:var(--text-secondary);line-height:1.6}
 #modalPkgMgr h3 {margin:5px 0 8px;font-weight:600}

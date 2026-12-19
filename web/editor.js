@@ -1194,6 +1194,7 @@
   function renderOtherDiagnostics() {
     const box = el('problemExtra'), errorsOnly = el('problemErrorsOnly').checked;
     const entries = projectResult?.extra;
+    global.ZanPackagePanel?.projectDiagnostics?.(box,el('problemCurrentOnly').checked ? null : entries);
     if (!entries?.length || el('problemCurrentOnly').checked) {
       box.hidden = true;
       box.querySelector('div').replaceChildren();
@@ -4070,6 +4071,8 @@
         for (let i=0;i<100;i++) pubLog.firstChild.remove();
       }
     }
+    global.ZanPackagePanel?.outputDiagnostics?.(line,box?.lastElementChild,
+      pubModal?.style.display !== 'none' ? pubLog : null);
     if (!outputScrollFrame) outputScrollFrame = requestAnimationFrame(() => {
       outputScrollFrame = 0;
       if (box) box.scrollTop = box.scrollHeight;
@@ -6916,6 +6919,7 @@
     workflowEdit,
     findChanges:()=>changes?.find(),
     workspaceRoot:()=>state.workspaceRoot,
+    recheckPackages:()=>queueProjectCheck(0),
     refreshTaskDocument:()=>checkTabExternalChange(state.tabs.find(t=>!t.dirty && /^tasks\.md$/i.test(t.path)),true),
     isWorkspaceFile:path=>state.quickOpenFiles.some(f=>f.path===path),
     isFileUnsettled,
