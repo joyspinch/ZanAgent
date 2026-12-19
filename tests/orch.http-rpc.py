@@ -324,6 +324,16 @@ def main():
         )
         assert imp_cyc.get("ok") is False, imp_cyc
 
+        # 6f. orch_plan_history + orch_plan_compare + orch_plan_history_clear via HTTP RPC
+        hist_rpc = rpc_call(rpc_url, "orch_plan_history", {"limit": 10})
+        assert hist_rpc.get("ok") is True and hist_rpc.get("returnedCount", 0) >= 2, hist_rpc
+        cmp_rpc = rpc_call(rpc_url, "orch_plan_compare", {})
+        assert cmp_rpc.get("ok") is True and "diffs" in cmp_rpc and cmp_rpc.get("runIdA") != cmp_rpc.get("runIdB"), cmp_rpc
+        clr_hist_rpc = rpc_call(rpc_url, "orch_plan_history_clear")
+        assert clr_hist_rpc.get("ok") is True and clr_hist_rpc.get("cleared") is True, clr_hist_rpc
+        hist_after = rpc_call(rpc_url, "orch_plan_history", {"limit": 10})
+        assert hist_after.get("ok") is True and hist_after.get("returnedCount") == 0, hist_after
+
         # 7. Clear plan
         clr = rpc_call(rpc_url, "orch_plan_clear")
         assert clr.get("ok") is True and clr.get("cleared") is True, clr

@@ -388,6 +388,16 @@ def main():
         assert imp_cyc["ok"] is False
         run_orch("plan", "clear", "--repo", str(repo_a))
 
+        # 2g. Run history snapshots, diff compare, and history-clear
+        hist = run_orch("plan", "history", "--limit", "10", "--repo", str(repo_a))
+        assert hist["ok"] is True and hist["returnedCount"] >= 2 and hist["totalCount"] >= 2
+        cmp_res = run_orch("plan", "compare", "--repo", str(repo_a))
+        assert cmp_res["ok"] is True and cmp_res["runIdA"] != cmp_res["runIdB"] and "diffs" in cmp_res
+        hist_clr = run_orch("plan", "history-clear", "--repo", str(repo_a))
+        assert hist_clr["ok"] is True and hist_clr["cleared"] is True
+        hist_empty = run_orch("plan", "history", "--limit", "10", "--repo", str(repo_a))
+        assert hist_empty["ok"] is True and hist_empty["returnedCount"] == 0
+
         # 3. Live stdio MCP NDJSON + Content-Length framed handshake + env forwarding (no secret leak)
         mock_srv = tmp_path / "mock_mcp.py"
         mock_framed = tmp_path / "mock_mcp_framed.py"
@@ -448,13 +458,14 @@ def main():
 
         # 4. Verify LLM OpenAI Tool Schemas + LlmDriver.DispatchTool end-to-end
         schemas = run_orch("tools", "schema", "general", "--repo", str(repo_a), "--repo", str(repo_b))
-        assert isinstance(schemas, list) and len(schemas) >= 37
+        assert isinstance(schemas, list) and len(schemas) >= 39
         schema_names = {item["function"]["name"] for item in schemas}
         expected_tools = {
             "git_status", "git_diff", "git_log", "git_summary",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
             "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts", "mcp_get_prompt",
             "orch_status", "orch_tick", "orch_plan_inspect", "orch_plan_export", "orch_plan_import",
+            "orch_plan_history", "orch_plan_compare",
             "orch_plan_add", "orch_plan_state", "orch_plan_remove", "orch_plan_retry", "orch_plan_clear", "orch_run", "orch_diff_report",
         }
         missing = expected_tools - schema_names
@@ -492,6 +503,12 @@ def main():
         assert llm_rm["ok"] is True and llm_rm["removed"] == "llm:a"
         llm_imp = run_orch("tools", "call", "orch_plan_import", json.dumps({"plan": llm_exp, "replace": False, "resetState": True}), "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_imp["ok"] is True and llm_imp["importedCount"] == 1 and llm_imp["skippedCount"] == 1
+        llm_run2 = run_orch("tools", "call", "orch_run", '{"all":true}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_run2["ok"] is True
+        llm_hist = run_orch("tools", "call", "orch_plan_history", '{"limit":5}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_hist["ok"] is True and llm_hist["returnedCount"] >= 2
+        llm_cmp = run_orch("tools", "call", "orch_plan_compare", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_cmp["ok"] is True and "diffs" in llm_cmp
         llm_retry = run_orch("tools", "call", "orch_plan_retry", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_retry["ok"] is True and llm_retry["resetCount"] == 0
         run_orch("tools", "call", "orch_plan_clear", "{}", "--repo", str(repo_a), "--repo", str(repo_b))

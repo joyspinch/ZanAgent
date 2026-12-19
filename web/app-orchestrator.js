@@ -645,6 +645,102 @@
     }
   }
 
+  function renderHistory(runs) {
+    const list = $("orchPlanHistoryList");
+    if (!list) return;
+    const arr = Array.isArray(runs) ? runs : [];
+    if (!arr.length) {
+      list.innerHTML = `<div class="drawer-empty">暂无运行历史快照。执行任意波次（orch_run）后自动记录。</div>`;
+      return;
+    }
+    list.innerHTML = arr.map((r, idx) => {
+      const runId = r.runId || "";
+      const prevId = idx + 1 < arr.length ? (arr[idx + 1].runId || "") : "";
+      const okBadge = r.ok
+        ? `<span class="meta-badge badge-green font-mono">OK</span>`
+        : `<span class="meta-badge font-mono" style="background: rgba(248,81,73,0.16); color: var(--red);">FAIL</span>`;
+      const cmpBtn = prevId
+        ? `<button type="button" class="btn btn-xs btn-ghost" data-orch-compare-a="${escapeHtml(runId)}" data-orch-compare-b="${escapeHtml(prevId)}">对比上次</button>`
+        : "";
+      return `
+        <div style="border: 1px solid var(--border-subtle); border-radius: 5px; padding: 6px 9px; background: var(--bg-surface); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+            <code class="font-mono" style="font-size: 11px; color: var(--text-primary);">${escapeHtml(runId)}</code>
+            ${okBadge}
+            <span class="font-mono" style="font-size: 11px; color: var(--text-secondary);">波次 ${Number(r.wavesExecuted || 0)} · 成功 ${Number(r.succeededCount || 0)} / 失败 ${Number(r.failedCount || 0)} · ${Number(r.totalDurationMs || 0)}ms</span>
+          </div>
+          <div style="display: flex; gap: 4px;">${cmpBtn}</div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  async function loadHistory(limit) {
+    setStatusHint("正在加载跨仓 DAG 运行历史...", false);
+    try {
+      const res = await invokeOrch("orch_plan_history", { limit: Number(limit || 20) });
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) || "加载运行历史失败", true);
+        return res;
+      }
+      renderHistory(res.runs || []);
+      setStatusHint(`已加载 ${Number(res.returnedCount || 0)} / ${Number(res.totalCount || 0)} 条运行历史`, false);
+      return res;
+    } catch (err) {
+      setStatusHint("加载运行历史异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
+  async function compareRuns(runIdA, runIdB) {
+    setStatusHint("正在对比跨仓 DAG 运行快照...", false);
+    try {
+      const payload = {};
+      if (runIdA) payload.runIdA = runIdA;
+      if (runIdB) payload.runIdB = runIdB;
+      const res = await invokeOrch("orch_plan_compare", payload);
+      if (!res || !res.ok) {
+        setOutput("运行快照差异对比失败", (res && res.error) ? res.error : JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) || "快照对比失败", true);
+        return res;
+      }
+      const lines = [
+        `对比: ${res.runIdB} (新) vs ${res.runIdA} (旧)`,
+        `耗时变化: ${Number(res.durationDeltaMs || 0)}ms · 变更节点: ${Number(res.changedCount || 0)} · 回归: ${Number(res.regressedCount || 0)} · 修复: ${Number(res.recoveredCount || 0)}`,
+        ""
+      ];
+      const diffs = Array.isArray(res.diffs) ? res.diffs : [];
+      diffs.forEach(d => {
+        lines.push(`[${d.change}] ${d.id}: ${d.stateA || "-"} -> ${d.stateB || "-"} (Δ${Number(d.durationDeltaMs || 0)}ms)`);
+      });
+      if (!diffs.length) lines.push("(两次运行的节点状态与耗时无差异)");
+      setOutput(`快照对比 — ${res.runIdB} vs ${res.runIdA}`, lines.join("\n"));
+      setStatusHint(`快照对比完成：变更 ${Number(res.changedCount || 0)} 个节点`, false);
+      return res;
+    } catch (err) {
+      setStatusHint("快照对比异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
+  async function clearHistory() {
+    setStatusHint("正在清空跨仓 DAG 运行历史...", false);
+    try {
+      const res = await invokeOrch("orch_plan_history_clear");
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) || "清空历史失败", true);
+        return res;
+      }
+      renderHistory([]);
+      toast("已清空跨仓运行历史快照", "success");
+      setStatusHint("运行历史已清空", false);
+      return res;
+    } catch (err) {
+      setStatusHint("清空历史异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
   async function inspectNode(id) {
     if (!id) return null;
     setStatusHint(`正在获取节点 ${id} 详情...`, false);
@@ -951,6 +1047,15 @@
       if (box) box.style.display = "none";
     });
     $("btnOrchDoImport")?.addEventListener("click", importPlan);
+    $("btnOrchToggleHistory")?.addEventListener("click", () => {
+      const box = $("orchPlanHistoryBox");
+      if (!box) return;
+      const show = box.style.display === "none";
+      box.style.display = show ? "flex" : "none";
+      if (show) loadHistory(20);
+    });
+    $("btnOrchCompareLatest")?.addEventListener("click", () => compareRuns("", ""));
+    $("btnOrchClearHistory")?.addEventListener("click", clearHistory);
     $("btnOrchClearPlan")?.addEventListener("click", clearPlan);
     $("btnOrchAddNode")?.addEventListener("click", addNode);
     $("btnOrchMcpCall")?.addEventListener("click", callMcpTool);
@@ -966,6 +1071,8 @@
         inspectGit(target.dataset.repoId || "", target.dataset.orchGit);
       } else if (target.dataset.orchFilter) {
         setPlanFilter(target.dataset.orchFilter);
+      } else if (target.dataset.orchCompareA) {
+        compareRuns(target.dataset.orchCompareA, target.dataset.orchCompareB || "");
       } else if (target.dataset.orchNodeInspect) {
         inspectNode(target.dataset.orchNodeInspect);
       } else if (target.dataset.orchNodeState) {
@@ -1021,6 +1128,9 @@
     removeNode,
     retryFailed,
     clearPlan,
+    loadHistory,
+    compareRuns,
+    clearHistory,
     inspectMcpTools,
     inspectMcpResources,
     readMcpResource,

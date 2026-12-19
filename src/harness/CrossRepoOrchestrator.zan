@@ -621,6 +621,252 @@ public class CrossRepoOrchestrator {
         return root + "/.zan/orchestration.json";
     }
 
+    public static string HistoryFilePath(ProjectManager pm) {
+        ProjectInstance active = pm != null ? pm.GetActiveProject() : null;
+        string root = active != null && active.rootPath != null && active.rootPath.Length > 0
+            ? active.rootPath.Replace("\\", "/")
+            : Directory.GetCurrentDirectory().Replace("\\", "/");
+        return root + "/.zan/orchestration_history.json";
+    }
+
+    private static JsonValue LoadHistoryArray(string histPath) {
+        JsonValue arr = JsonValue.NewArray();
+        if (histPath == null || histPath.Length == 0 || !File.Exists(histPath)) return arr;
+        try {
+            JsonValue root = JsonValue.ParseLenient(File.ReadAllText(histPath));
+            if (root != null && root.IsObject()) {
+                JsonValue existing = root.Get("runs");
+                if (existing != null && existing.IsArray()) {
+                    for (int i = 0; i < existing.Count(); i++) {
+                        arr.Append(existing.At(i));
+                    }
+                }
+            }
+        } catch (Exception ex) {}
+        return arr;
+    }
+
+    private static void SaveHistoryArray(string histPath, JsonValue runs) {
+        if (histPath == null || histPath.Length == 0 || runs == null) return;
+        try {
+            string dir = Path.GetDirectoryName(histPath);
+            if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+                Directory.CreateDirectory(dir);
+            }
+            JsonValue root = JsonValue.NewObject();
+            root.PutInt("version", 1);
+            root.Put("runs", runs);
+            File.WriteAllText(histPath, root.ToJson());
+        } catch (Exception ex) {}
+    }
+
+    private static string RecordRunSnapshot(ProjectManager pm, JsonValue runRes, JsonValue executed) {
+        long nowMs = DateTime.UtcNow().epochMs;
+        string histPath = HistoryFilePath(pm);
+        JsonValue prev = LoadHistoryArray(histPath);
+        string runId = "run_" + nowMs + "_" + (prev.Count() + 1);
+        JsonValue snap = JsonValue.NewObject();
+        snap.PutStr("runId", runId);
+        snap.PutInt("atMs", nowMs);
+        snap.PutBool("ok", runRes.Bool("ok", false));
+        snap.PutInt("wavesExecuted", runRes.Int("wavesExecuted", 0));
+        snap.PutInt("executedCount", runRes.Int("executedCount", 0));
+        snap.PutInt("succeededCount", runRes.Int("succeededCount", 0));
+        snap.PutInt("failedCount", runRes.Int("failedCount", 0));
+        snap.PutInt("softFailedCount", runRes.Int("softFailedCount", 0));
+        snap.PutBool("parallelWaves", runRes.Bool("parallelWaves", false));
+        snap.PutInt("maxWaveConcurrency", runRes.Int("maxWaveConcurrency", 0));
+        snap.PutInt("totalDurationMs", runRes.Int("totalDurationMs", 0));
+        JsonValue nodeSnaps = JsonValue.NewArray();
+        if (executed != null && executed.IsArray()) {
+            for (int i = 0; i < executed.Count(); i++) {
+                JsonValue r = executed.At(i);
+                if (r == null || !r.IsObject()) continue;
+                JsonValue ns = JsonValue.NewObject();
+                ns.PutStr("id", r.Str("id", ""));
+                ns.PutStr("repoId", r.Str("repoId", ""));
+                ns.PutInt("wave", r.Int("wave", 0));
+                ns.PutBool("ok", r.Bool("ok", false));
+                ns.PutStr("state", r.Str("state", ""));
+                ns.PutInt("attempts", r.Int("attempts", 0));
+                if (r.Has("exitCode")) ns.PutInt("exitCode", r.Int("exitCode", -1));
+                if (r.Has("durationMs")) ns.PutInt("durationMs", r.Int("durationMs", 0));
+                if (r.Has("error")) ns.PutStr("error", r.Str("error", ""));
+                nodeSnaps.Append(ns);
+            }
+        }
+        snap.Put("nodes", nodeSnaps);
+
+        JsonValue nextRuns = JsonValue.NewArray();
+        nextRuns.Append(snap);
+        int keep = prev.Count() < 29 ? prev.Count() : 29;
+        for (int i = 0; i < keep; i++) {
+            nextRuns.Append(prev.At(i));
+        }
+        SaveHistoryArray(histPath, nextRuns);
+        return runId;
+    }
+
+    public static string GetHistoryJson(ProjectManager pm, int limit) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        int effLimit = limit <= 0 ? 15 : (limit > 30 ? 30 : limit);
+        JsonValue allRuns = LoadHistoryArray(HistoryFilePath(pm));
+        JsonValue outRuns = JsonValue.NewArray();
+        int take = allRuns.Count() < effLimit ? allRuns.Count() : effLimit;
+        for (int i = 0; i < take; i++) {
+            outRuns.Append(allRuns.At(i));
+        }
+        res.PutBool("ok", true);
+        res.PutInt("totalCount", allRuns.Count());
+        res.PutInt("returnedCount", outRuns.Count());
+        res.Put("runs", outRuns);
+        return res.ToJson();
+    }
+
+    public static string ClearHistoryJson(ProjectManager pm) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        string histPath = HistoryFilePath(pm);
+        try {
+            if (File.Exists(histPath)) File.Delete(histPath);
+        } catch (Exception ex) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "清空历史失败: " + ex.Message);
+            return res.ToJson();
+        }
+        res.PutBool("ok", true);
+        res.PutBool("cleared", true);
+        return res.ToJson();
+    }
+
+    private static JsonValue FindRunById(JsonValue runs, string runId) {
+        if (runs == null || runId == null || runId.Length == 0) return null;
+        for (int i = 0; i < runs.Count(); i++) {
+            JsonValue r = runs.At(i);
+            if (r != null && r.IsObject() && r.Str("runId", "") == runId) return r;
+        }
+        return null;
+    }
+
+    private static JsonValue FindNodeSnap(JsonValue runObj, string nodeId) {
+        if (runObj == null || !runObj.IsObject()) return null;
+        JsonValue nodes = runObj.Get("nodes");
+        if (nodes == null || !nodes.IsArray()) return null;
+        for (int i = 0; i < nodes.Count(); i++) {
+            JsonValue n = nodes.At(i);
+            if (n != null && n.IsObject() && n.Str("id", "") == nodeId) return n;
+        }
+        return null;
+    }
+
+    public static string CompareRunsJson(ProjectManager pm, string runIdA, string runIdB) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        JsonValue runs = LoadHistoryArray(HistoryFilePath(pm));
+        string idA = runIdA != null ? runIdA.Trim() : "";
+        string idB = runIdB != null ? runIdB.Trim() : "";
+        JsonValue snapA = null;
+        JsonValue snapB = null;
+        if (idA.Length == 0 && idB.Length == 0) {
+            if (runs.Count() < 2) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "历史记录不足 2 次，无法对比");
+                return res.ToJson();
+            }
+            snapB = runs.At(0);
+            snapA = runs.At(1);
+        } else {
+            snapA = FindRunById(runs, idA);
+            snapB = FindRunById(runs, idB);
+        }
+        if (snapA == null || snapB == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "未找到指定的运行快照: " + (snapA == null ? idA : idB));
+            return res.ToJson();
+        }
+        JsonValue runA = snapA;
+        JsonValue runB = snapB;
+
+        List<string> allIds = new List<string>();
+        JsonValue nodesA = runA.Get("nodes");
+        if (nodesA != null && nodesA.IsArray()) {
+            for (int i = 0; i < nodesA.Count(); i++) {
+                string nid = nodesA.At(i).Str("id", "");
+                if (nid.Length > 0 && !allIds.Contains(nid)) allIds.Add(nid);
+            }
+        }
+        JsonValue nodesB = runB.Get("nodes");
+        if (nodesB != null && nodesB.IsArray()) {
+            for (int i = 0; i < nodesB.Count(); i++) {
+                string nid = nodesB.At(i).Str("id", "");
+                if (nid.Length > 0 && !allIds.Contains(nid)) allIds.Add(nid);
+            }
+        }
+
+        JsonValue diffs = JsonValue.NewArray();
+        int changedCount = 0;
+        int regressedCount = 0;
+        int recoveredCount = 0;
+        for (int i = 0; i < allIds.Count; i++) {
+            string nid = allIds[i];
+            JsonValue na = FindNodeSnap(snapA, nid);
+            JsonValue nb = FindNodeSnap(snapB, nid);
+            string stA = na != null ? na.Str("state", "") : "MISSING";
+            string stB = nb != null ? nb.Str("state", "") : "MISSING";
+            int durA = na != null ? na.Int("durationMs", 0) : 0;
+            int durB = nb != null ? nb.Int("durationMs", 0) : 0;
+            int attA = na != null ? na.Int("attempts", 0) : 0;
+            int attB = nb != null ? nb.Int("attempts", 0) : 0;
+            bool stateChanged = (stA != stB);
+            string changeKind = "unchanged";
+            if (na == null) changeKind = "added";
+            else if (nb == null) changeKind = "removed";
+            else if (stA == "COMPLETED" && stB != "COMPLETED") { changeKind = "regressed"; regressedCount++; }
+            else if (stA != "COMPLETED" && stB == "COMPLETED") { changeKind = "recovered"; recoveredCount++; }
+            else if (stateChanged) changeKind = "changed";
+
+            if (changeKind != "unchanged" || durA != durB || attA != attB) {
+                if (changeKind != "unchanged") changedCount++;
+                JsonValue d = JsonValue.NewObject();
+                d.PutStr("id", nid);
+                d.PutStr("change", changeKind);
+                d.PutStr("stateA", stA);
+                d.PutStr("stateB", stB);
+                d.PutInt("durationMsA", durA);
+                d.PutInt("durationMsB", durB);
+                d.PutInt("durationDeltaMs", durB - durA);
+                d.PutInt("attemptsA", attA);
+                d.PutInt("attemptsB", attB);
+                diffs.Append(d);
+            }
+        }
+
+        res.PutBool("ok", true);
+        res.PutStr("runIdA", snapA.Str("runId", ""));
+        res.PutStr("runIdB", snapB.Str("runId", ""));
+        res.PutBool("okA", snapA.Bool("ok", false));
+        res.PutBool("okB", snapB.Bool("ok", false));
+        res.PutInt("durationDeltaMs", snapB.Int("totalDurationMs", 0) - snapA.Int("totalDurationMs", 0));
+        res.PutInt("changedCount", changedCount);
+        res.PutInt("regressedCount", regressedCount);
+        res.PutInt("recoveredCount", recoveredCount);
+        res.Put("diffs", diffs);
+        return res.ToJson();
+    }
+
     public static ProjectInstance FindProject(ProjectManager pm, string repoIdOrName) {
         if (pm == null || pm.projects == null || repoIdOrName == null) return null;
         string key = repoIdOrName.Trim();
@@ -1053,6 +1299,10 @@ public class CrossRepoOrchestrator {
         res.PutBool("parallelWaves", maxConcurrency > 1);
         res.PutInt("maxWaveConcurrency", maxConcurrency);
         res.PutInt("totalDurationMs", (int)(Environment.TickCount64 - totalStart));
+        if (wavesRun > 0) {
+            string runId = RecordRunSnapshot(pm, res, executed);
+            res.PutStr("runId", runId);
+        }
         res.Put("results", executed);
         res.Put("plan", plan.ToJson(pm));
         return res.ToJson();
