@@ -220,6 +220,33 @@ public class CliOrchestrator {
                 Console.WriteLine("{\"ok\":true,\"nodeId\":\"" + pos[2] + "\",\"state\":\"" + pos[3].ToUpper() + "\"}");
                 return 0;
             }
+            if (action == "remove") {
+                if (pos.Count < 3) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"Usage: orch plan remove <nodeId>\"}");
+                    return 2;
+                }
+                bool removed = plan.RemoveNode(pos[2]);
+                if (!removed) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"节点不存在\"}");
+                    return 1;
+                }
+                plan.SaveToFile(planPath);
+                JsonValue okObj = JsonValue.NewObject();
+                okObj.PutBool("ok", true);
+                okObj.PutStr("removed", pos[2]);
+                okObj.PutInt("remaining", plan.nodes.Count);
+                Console.WriteLine(okObj.ToJson());
+                return 0;
+            }
+            if (action == "retry") {
+                int resetCount = plan.ResetFailedNodes();
+                plan.SaveToFile(planPath);
+                JsonValue okObj = JsonValue.NewObject();
+                okObj.PutBool("ok", true);
+                okObj.PutInt("resetCount", resetCount);
+                Console.WriteLine(okObj.ToJson());
+                return 0;
+            }
             Console.WriteLine("{\"ok\":false,\"error\":\"Unknown plan subcommand: " + action + "\"}");
             return 2;
         }
@@ -335,6 +362,6 @@ public class CliOrchestrator {
         Console.WriteLine("  ZanAgent orch mcp list [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp tools <server> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp call <server> <tool> [jsonArgs] [--repo <path>]");
-        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state] [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry] [--repo <path>]");
     }
 }

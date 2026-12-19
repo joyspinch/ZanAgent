@@ -176,6 +176,20 @@ def main():
         assert by_id["nA"]["wave"] == 1 and by_id["nB"]["wave"] == 1 and by_id["nMerge"]["wave"] == 2, by_id
         assert "A_DONE" in by_id["nA"]["output"] and "B_DONE" in by_id["nB"]["output"] and "MERGE_OK" in by_id["nMerge"]["output"], by_id
 
+        # 6b. Verify persisted telemetry + orch_plan_remove + orch_plan_retry via HTTP RPC
+        pst = rpc_call(rpc_url, "orch_plan_status")
+        assert pst.get("ok") is True and pst.get("completedNodes") == 3, pst
+        pnodes = {n["id"]: n for n in pst.get("nodes", [])}
+        assert pnodes["nMerge"]["lastExitCode"] == 0 and pnodes["nMerge"]["lastRunAtMs"] > 0, pnodes["nMerge"]
+        assert "MERGE_OK" in pnodes["nMerge"]["lastOutput"], pnodes["nMerge"]
+
+        rm_rpc = rpc_call(rpc_url, "orch_plan_remove", {"id": "nA"})
+        assert rm_rpc.get("ok") is True and rm_rpc.get("removed") == "nA" and rm_rpc.get("remaining") == 2, rm_rpc
+        st_fail = rpc_call(rpc_url, "orch_plan_state", {"id": "nB", "state": "FAILED"})
+        assert st_fail.get("ok") is True, st_fail
+        rt_rpc = rpc_call(rpc_url, "orch_plan_retry")
+        assert rt_rpc.get("ok") is True and rt_rpc.get("resetCount") == 1, rt_rpc
+
         # 7. Clear plan
         clr = rpc_call(rpc_url, "orch_plan_clear")
         assert clr.get("ok") is True and clr.get("cleared") is True, clr

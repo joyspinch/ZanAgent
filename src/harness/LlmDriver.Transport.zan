@@ -39,7 +39,7 @@ public partial class LlmDriver {
                 "- mem_write: {\"path\":\"...\",\"content\":\"...\"} | zan_build: {\"mode\":\"debug|release|check\"}\n" +
                 "- zan_test: {\"filter\":\"\"} | zan_publish: {\"platforms\":\"win-x64\",\"singleFile\":true} | zan_project_config: {\"action\":\"get|set\",\"key\":\"...\",\"value\":\"...\"}\n" +
                 "- zan_templates_list: {} 查询可用模板，使用返回的 key 调用 zan_project_create: {\"name\":\"MyApp\",\"template\":\"<key>\"}\n" +
-                "- git_status/git_diff/git_log/git_summary | mcp_list_servers/mcp_list_tools/mcp_call_tool | orch_status/orch_tick/orch_plan_add/orch_plan_state/orch_plan_clear/orch_run\n";
+                "- git_status/git_diff/git_log/git_summary | mcp_list_servers/mcp_list_tools/mcp_call_tool | orch_status/orch_tick/orch_plan_add/orch_plan_state/orch_plan_remove/orch_plan_retry/orch_plan_clear/orch_run\n";
         }
 
         if (this.workerMode && toolManual.Length > 0) {
@@ -180,6 +180,8 @@ public partial class LlmDriver {
             "{\"type\":\"function\",\"function\":{\"name\":\"mcp_call_tool\",\"description\":\"调用本地MCP服务器的指定工具\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"server\",\"tool\"]}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_add\",\"description\":\"向跨仓DAG编排计划添加节点\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"repoId\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"dependsOn\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"probeCommand\":{\"type\":\"string\"}},\"required\":[\"id\",\"repoId\"]}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_state\",\"description\":\"更新跨仓DAG节点状态\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"}},\"required\":[\"id\",\"state\"]}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_remove\",\"description\":\"删除指定跨仓DAG节点并清理下游悬空依赖\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_retry\",\"description\":\"将所有FAILED或BLOCKED跨仓DAG节点重置为PENDING以便重新执行\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_clear\",\"description\":\"清空当前跨仓DAG编排计划\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_run\",\"description\":\"按拓扑波次并行执行跨仓就绪节点并流式推送进度\",\"parameters\":{\"type\":\"object\",\"properties\":{\"all\":{\"type\":\"boolean\"}}}}}";
         }

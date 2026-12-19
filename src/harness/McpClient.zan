@@ -13,6 +13,8 @@ public class McpServerConfig {
     public string cwd;
     public string source;
     public bool available;
+    public Dictionary<string, string> env;
+    public List<string> envKeys;
 
     public McpServerConfig(string name, string command, List<string> args, string cwd, string source) {
         this.name = name != null ? name : "";
@@ -21,6 +23,19 @@ public class McpServerConfig {
         this.cwd = cwd != null ? cwd : "";
         this.source = source != null ? source : "";
         this.available = IsCommandAvailable(this.command);
+        this.env = new Dictionary<string, string>();
+        this.envKeys = new List<string>();
+    }
+
+    public McpServerConfig(string name, string command, List<string> args, string cwd, string source, Dictionary<string, string> env, List<string> envKeys) {
+        this.name = name != null ? name : "";
+        this.command = command != null ? command : "";
+        this.args = args != null ? args : new List<string>();
+        this.cwd = cwd != null ? cwd : "";
+        this.source = source != null ? source : "";
+        this.available = IsCommandAvailable(this.command);
+        this.env = env != null ? env : new Dictionary<string, string>();
+        this.envKeys = envKeys != null ? envKeys : new List<string>();
     }
 
     private static bool IsCommandAvailable(string cmd) {
@@ -44,13 +59,20 @@ public class McpServerConfig {
         obj.PutStr("cwd", this.cwd);
         obj.PutStr("source", this.source);
         obj.PutBool("available", this.available);
+        // Only expose configured environment variable keys, never secret values.
+        JsonValue ekArr = JsonValue.NewArray();
+        for (int i = 0; i < this.envKeys.Count; i++) {
+            ekArr.Append(JsonValue.NewStr(this.envKeys[i]));
+        }
+        obj.Put("envKeys", ekArr);
         return obj;
     }
 }
 
-// Local MCP stdio JSON-RPC 2.0 (NDJSON) client & server discovery registry.
+// Local MCP stdio JSON-RPC 2.0 (NDJSON & Content-Length framed) client & server discovery registry.
 public class McpClient {
     private static int DEFAULT_TIMEOUT_MS = 10000;
+    private static object spawnEnvLock = new object();
 
     // Discover configured MCP servers from .zan/mcp-servers.json, .mcp.json, and local SDK zan-mcp.
     public static List<McpServerConfig> DiscoverServers(string workspaceRoot) {
@@ -100,7 +122,19 @@ public class McpClient {
                 }
                 string cwd = entry.Str("cwd", "").Trim();
                 if (cwd.Length == 0) cwd = defaultCwd;
-                outList.Add(new McpServerConfig(name, cmd, args, cwd, sourceTag));
+                Dictionary<string, string> envMap = new Dictionary<string, string>();
+                List<string> envKeys = new List<string>();
+                JsonValue envNode = entry.Get("env");
+                if (envNode != null && envNode.IsObject()) {
+                    for (int ei = 0; ei < envNode.Count(); ei++) {
+                        string ek = envNode.KeyAt(ei);
+                        if (ek == null || ek.Trim().Length == 0) continue;
+                        string ev = envNode.Get(ek).AsString("");
+                        envMap[ek] = ev;
+                        envKeys.Add(ek);
+                    }
+                }
+                outList.Add(new McpServerConfig(name, cmd, args, cwd, sourceTag, envMap, envKeys));
                 seen[name] = true;
             }
         } catch (Exception ex) {}
@@ -180,7 +214,7 @@ public class McpClient {
             return ErrorJson("MCP 服务可执行文件不可用: " + (cfg != null ? cfg.command : ""));
         }
         int limitMs = timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
-        ProcessSpawn? child = ProcessSpawn.SpawnManaged(cfg.command, cfg.args, cfg.cwd);
+        ProcessSpawn? child = SpawnWithConfigEnv(cfg);
         if (child == null) {
             return ErrorJson("无法启动 MCP 服务进程: " + cfg.command);
         }
@@ -281,20 +315,99 @@ public class McpClient {
         return DrainBufferedResponse(expectedStr, ref rxBuf);
     }
 
+    private static ProcessSpawn? SpawnWithConfigEnv(McpServerConfig cfg) {
+        if (cfg.envKeys == null || cfg.envKeys.Count == 0) {
+            return ProcessSpawn.SpawnManaged(cfg.command, cfg.args, cfg.cwd);
+        }
+        lock (spawnEnvLock) {
+            List<string> savedKeys = new List<string>();
+            List<string> savedVals = new List<string>();
+            List<bool> hadPrev = new List<bool>();
+            try {
+                for (int i = 0; i < cfg.envKeys.Count; i++) {
+                    string k = cfg.envKeys[i];
+                    string prev = Environment.GetEnvironmentVariable(k);
+                    savedKeys.Add(k);
+                    savedVals.Add(prev != null ? prev : "");
+                    hadPrev.Add(prev != null);
+                    Environment.SetEnvironmentVariable(k, cfg.env.ContainsKey(k) ? cfg.env[k] : "");
+                }
+                return ProcessSpawn.SpawnManaged(cfg.command, cfg.args, cfg.cwd);
+            } finally {
+                for (int i = savedKeys.Count - 1; i >= 0; i--) {
+                    Environment.SetEnvironmentVariable(savedKeys[i], hadPrev[i] ? savedVals[i] : null);
+                }
+            }
+        }
+    }
+
     private static JsonValue DrainBufferedResponse(string expectedId, ref string rxBuf) {
-        while (true) {
+        while (rxBuf.Length > 0) {
+            // Skip leading blank lines before checking framing.
+            while (rxBuf.StartsWith("\r") || rxBuf.StartsWith("\n")) {
+                rxBuf = rxBuf.Substring(1);
+            }
+            if (rxBuf.Length == 0) return null;
+
+            // Support standard LSP/MCP Content-Length framed JSON-RPC 2.0 responses.
+            if (rxBuf.Length >= 15 && rxBuf.Substring(0, 15).ToLower() == "content-length:") {
+                int sepIdx = rxBuf.IndexOf("\r\n\r\n");
+                int sepLen = 4;
+                int altIdx = rxBuf.IndexOf("\n\n");
+                if (altIdx >= 0 && (sepIdx < 0 || altIdx < sepIdx)) {
+                    sepIdx = altIdx;
+                    sepLen = 2;
+                }
+                if (sepIdx < 0) return null;
+                string headerBlock = rxBuf.Substring(0, sepIdx);
+                int contentLen = ParseContentLength(headerBlock);
+                int bodyStart = sepIdx + sepLen;
+                if (contentLen <= 0) {
+                    rxBuf = rxBuf.Substring(bodyStart);
+                    continue;
+                }
+                if (rxBuf.Length - bodyStart < contentLen) return null;
+                string body = rxBuf.Substring(bodyStart, contentLen);
+                rxBuf = rxBuf.Substring(bodyStart + contentLen);
+                JsonValue framedMsg = ParseNdjsonLine(body);
+                if (framedMsg != null && MatchesResponseId(framedMsg, expectedId)) return framedMsg;
+                continue;
+            }
+
             int nl = rxBuf.IndexOf('\n');
             if (nl < 0) return null;
             string line = rxBuf.Substring(0, nl);
             rxBuf = rxBuf.Substring(nl + 1);
             JsonValue msg = ParseNdjsonLine(line);
-            if (msg == null) continue;
-            if (msg.Has("id") && !msg.Has("method")) {
-                JsonValue idNode = msg.Get("id");
-                string idStr = idNode != null ? idNode.AsString("") : "";
-                if (idStr == expectedId) return msg;
+            if (msg != null && MatchesResponseId(msg, expectedId)) return msg;
+        }
+        return null;
+    }
+
+    private static bool MatchesResponseId(JsonValue msg, string expectedId) {
+        if (msg == null || !msg.Has("id") || msg.Has("method")) return false;
+        JsonValue idNode = msg.Get("id");
+        string idStr = idNode != null ? idNode.AsString("") : "";
+        return idStr == expectedId;
+    }
+
+    private static int ParseContentLength(string headerBlock) {
+        if (headerBlock == null || headerBlock.Length == 0) return 0;
+        List<string> lines = headerBlock.Split('\n');
+        for (int i = 0; i < lines.Count; i++) {
+            string ln = lines[i].Trim();
+            if (ln.Length >= 15 && ln.Substring(0, 15).ToLower() == "content-length:") {
+                string numStr = ln.Substring(15).Trim();
+                int val = 0;
+                for (int k = 0; k < numStr.Length; k++) {
+                    char ch = numStr[k];
+                    if (ch >= '0' && ch <= '9') val = val * 10 + (ch - '0');
+                    else break;
+                }
+                return val;
             }
         }
+        return 0;
     }
 
     private static string NormalizeRoot(string path) {

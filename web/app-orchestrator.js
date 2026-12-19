@@ -141,13 +141,17 @@
     const availMcp = Array.isArray(data.mcpServers)
       ? data.mcpServers.filter(s => s && s.available).length
       : 0;
+    const failedBadge = Number(plan.failedNodes || 0) > 0
+      ? `<span class="meta-badge font-mono" style="background: rgba(248,81,73,0.16); color: var(--red);">失败节点: ${Number(plan.failedNodes)}</span>`
+      : "";
     strip.innerHTML = [
       `<span class="meta-badge badge-blue font-mono">仓库: ${Number(data.repoCount || 0)}</span>`,
       `<span class="meta-badge font-mono" style="${Number(data.dirtyGitRepos || 0) > 0 ? "color: var(--amber);" : "color: var(--green);"}">Git 变更仓: ${Number(data.dirtyGitRepos || 0)}</span>`,
       `<span class="meta-badge font-mono">待办任务: ${Number(data.readyTasks || 0)} / ${Number(data.totalTasks || 0)}</span>`,
       `<span class="meta-badge font-mono">DAG 节点: ${Number(plan.completedNodes || 0)} / ${Number(plan.totalNodes || 0)} (就绪 ${Number(plan.readyCount || 0)})</span>`,
+      failedBadge,
       `<span class="meta-badge font-mono">MCP 服务: ${availMcp} / ${mcpCount}</span>`
-    ].join("");
+    ].filter(Boolean).join("");
   }
 
   function renderRepos(data) {
@@ -235,6 +239,16 @@
     nodesBox.innerHTML = nodes.map(node => {
       const deps = Array.isArray(node.dependsOn) && node.dependsOn.length ? node.dependsOn.join(", ") : "无";
       const probe = node.probeCommand ? `<div class="font-mono" style="font-size: 11px; color: var(--accent); margin-top: 4px; word-break: break-all;">$ ${escapeHtml(node.probeCommand)}</div>` : "";
+      const hasRun = Number(node.lastRunAtMs || 0) > 0;
+      const telemetryBadge = hasRun
+        ? `<span class="meta-badge font-mono" style="${Number(node.lastExitCode) === 0 ? "color: var(--green);" : "color: var(--red);"}">exit=${Number(node.lastExitCode)} · ${Number(node.lastDurationMs || 0)}ms</span>`
+        : "";
+      const errLine = node.lastError
+        ? `<div class="font-mono" style="font-size: 11px; color: var(--red); margin-top: 4px; word-break: break-word;">错误: ${escapeHtml(node.lastError)}</div>`
+        : "";
+      const outLine = node.lastOutput
+        ? `<div class="font-mono" style="font-size: 10.5px; color: var(--text-muted); margin-top: 3px; white-space: pre-wrap; word-break: break-word;">${escapeHtml(String(node.lastOutput).slice(0, 200))}</div>`
+        : "";
       return `
         <div style="border: 1px solid var(--border-subtle); border-radius: 6px; padding: 9px 11px; background: var(--bg-panel-tint); display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;">
           <div style="min-width: 0; flex: 1;">
@@ -243,14 +257,18 @@
               <span class="meta-badge font-mono" style="${stateBadgeStyle(node.state)}">${escapeHtml(node.state || "PENDING")}</span>
               <span class="meta-badge font-mono">repo: ${escapeHtml(node.repoId || "-")}</span>
               ${node.taskId ? `<span class="meta-badge font-mono">#${Number(node.taskId)}</span>` : ""}
+              ${telemetryBadge}
             </div>
             <div style="font-size: 12px; color: var(--text-primary); margin-top: 4px;">${escapeHtml(node.title || "")}</div>
             <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">前置依赖: <span class="font-mono">${escapeHtml(deps)}</span></div>
             ${probe}
+            ${errLine}
+            ${outLine}
           </div>
           <div style="display: flex; gap: 4px; flex-shrink: 0;">
             ${node.state !== "COMPLETED" ? `<button type="button" class="btn btn-xs btn-outline" data-orch-node-state="COMPLETED" data-node-id="${escapeHtml(node.id)}">标记完成</button>` : ""}
             ${node.state !== "READY" && node.state !== "PENDING" ? `<button type="button" class="btn btn-xs btn-ghost" data-orch-node-state="READY" data-node-id="${escapeHtml(node.id)}">重置就绪</button>` : ""}
+            <button type="button" class="btn btn-xs btn-ghost" style="color: var(--red);" data-orch-node-remove="${escapeHtml(node.id)}">删除</button>
           </div>
         </div>
       `;
@@ -468,6 +486,38 @@
     }
   }
 
+  async function removeNode(id) {
+    if (!id) return;
+    setStatusHint(`正在删除节点 ${id}...`, false);
+    try {
+      const res = await invokeOrch("orch_plan_remove", { id });
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : "删除节点失败", true);
+        return;
+      }
+      toast(`已删除节点 ${id}`, "success");
+      await refresh();
+    } catch (err) {
+      setStatusHint("删除节点异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function retryFailed() {
+    setStatusHint("正在重置失败/阻塞节点...", false);
+    try {
+      const res = await invokeOrch("orch_plan_retry");
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : "重置失败节点出错", true);
+        return;
+      }
+      const n = Number(res.resetCount || 0);
+      toast(n > 0 ? `已重置 ${n} 个失败/阻塞节点为待执行` : "当前没有失败或阻塞节点", "success");
+      await refresh();
+    } catch (err) {
+      setStatusHint("重置失败节点异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
   async function clearPlan() {
     setStatusHint("正在清空跨仓 DAG 计划...", false);
     try {
@@ -581,6 +631,7 @@
     $("btnOrchTick")?.addEventListener("click", runTick);
     $("btnOrchRunNext")?.addEventListener("click", () => runWave(false));
     $("btnOrchRunAll")?.addEventListener("click", () => runWave(true));
+    $("btnOrchRetryFailed")?.addEventListener("click", retryFailed);
     $("btnOrchClearPlan")?.addEventListener("click", clearPlan);
     $("btnOrchAddNode")?.addEventListener("click", addNode);
     $("btnOrchMcpCall")?.addEventListener("click", callMcpTool);
@@ -596,6 +647,8 @@
         inspectGit(target.dataset.repoId || "", target.dataset.orchGit);
       } else if (target.dataset.orchNodeState) {
         setNodeState(target.dataset.nodeId || "", target.dataset.orchNodeState);
+      } else if (target.dataset.orchNodeRemove) {
+        removeNode(target.dataset.orchNodeRemove);
       } else if (target.dataset.orchMcpTools) {
         inspectMcpTools(target.dataset.orchMcpTools);
       } else if (target.dataset.orchPickTool) {
@@ -623,6 +676,8 @@
     runWave,
     addNode,
     setNodeState,
+    removeNode,
+    retryFailed,
     clearPlan,
     inspectMcpTools,
     callMcpTool,

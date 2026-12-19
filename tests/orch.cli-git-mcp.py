@@ -39,56 +39,73 @@ def init_git_repo(repo_dir: Path, filename: str, content: str):
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
 
 
-def write_mock_mcp_server(script_path: Path):
-    script = '''#!/usr/bin/env python3
-import json, sys
-
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    method = req.get("method", "")
-    req_id = req.get("id")
-    if method == "initialize":
-        resp = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "mock-mcp", "version": "1.0.0"},
-            },
-        }
-        sys.stdout.write(json.dumps(resp) + "\\n")
-        sys.stdout.flush()
-    elif method == "notifications/initialized":
-        continue
-    elif method == "tools/list":
-        resp = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "tools": [
-                    {"name": "echo", "description": "Echo message back"}
-                ]
-            },
-        }
-        sys.stdout.write(json.dumps(resp) + "\\n")
-        sys.stdout.flush()
-    elif method == "tools/call":
-        params = req.get("params", {})
-        args = params.get("arguments", {})
-        resp = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "content": [{"type": "text", "text": "ECHO:" + str(args.get("msg", ""))}]
-            },
-        }
-        sys.stdout.write(json.dumps(resp) + "\\n")
-        sys.stdout.flush()
-'''
+def write_mock_mcp_server(script_path: Path, framed: bool = False):
+    if framed:
+        emit_fn = (
+            "def send(obj):\n"
+            "    body = json.dumps(obj, ensure_ascii=False).encode('utf-8')\n"
+            "    header = f'Content-Length: {len(body)}\\r\\n\\r\\n'.encode('ascii')\n"
+            "    sys.stdout.buffer.write(header + body)\n"
+            "    sys.stdout.buffer.flush()\n"
+        )
+    else:
+        emit_fn = (
+            "def send(obj):\n"
+            "    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+    script = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n\n"
+        + emit_fn
+        + "\nfor raw in sys.stdin:\n"
+        "    line = raw.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    req = json.loads(line)\n"
+        "    method = req.get('method', '')\n"
+        "    req_id = req.get('id')\n"
+        "    if method == 'initialize':\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0',\n"
+        "            'id': req_id,\n"
+        "            'result': {\n"
+        "                'protocolVersion': '2024-11-05',\n"
+        "                'capabilities': {'tools': {}},\n"
+        "                'serverInfo': {'name': 'mock-mcp', 'version': '1.0.0'},\n"
+        "            },\n"
+        "        })\n"
+        "    elif method == 'notifications/initialized':\n"
+        "        continue\n"
+        "    elif method == 'tools/list':\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0',\n"
+        "            'id': req_id,\n"
+        "            'result': {\n"
+        "                'tools': [\n"
+        "                    {'name': 'echo', 'description': 'Echo message back'},\n"
+        "                    {'name': 'env_check', 'description': 'Read forwarded env var'},\n"
+        "                ]\n"
+        "            },\n"
+        "        })\n"
+        "    elif method == 'tools/call':\n"
+        "        params = req.get('params', {})\n"
+        "        tool_name = params.get('name', '')\n"
+        "        args = params.get('arguments', {})\n"
+        "        if tool_name == 'env_check':\n"
+        "            key = str(args.get('key', ''))\n"
+        "            val = os.environ.get(key, '')\n"
+        "            text = f'ENV:{key}={val}'\n"
+        "        else:\n"
+        "            text = 'ECHO:' + str(args.get('msg', ''))\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0',\n"
+        "            'id': req_id,\n"
+        "            'result': {\n"
+        "                'content': [{'type': 'text', 'text': text}]\n"
+        "            },\n"
+        "        })\n"
+    )
     script_path.write_text(script, encoding="utf-8")
     script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR)
 
@@ -154,7 +171,7 @@ def main():
         cleared = run_orch("plan", "clear", "--repo", str(repo_a))
         assert cleared["ok"] is True and cleared["cleared"] is True
 
-        # 2b. Real multi-repo wave execution (orch run --all) + parallel wave + failure isolation
+        # 2b. Real multi-repo wave execution (orch run --all) + parallel wave + telemetry persistence
         run_orch("plan", "add", "w1:a", "repo_a", "Verify repo_a git", "--probe", "git rev-parse --short HEAD", "--repo", str(repo_a), "--repo", str(repo_b))
         run_orch("plan", "add", "w1:b", "repo_b", "Verify repo_b git", "--probe", "git rev-parse --short HEAD", "--repo", str(repo_a), "--repo", str(repo_b))
         run_orch("plan", "add", "w2:merge", "repo_a", "Downstream merge check", "--deps", "w1:a,w1:b", "--probe", "echo MERGE_OK", "--repo", str(repo_a), "--repo", str(repo_b))
@@ -170,52 +187,97 @@ def main():
         assert by_id["w1:a"]["wave"] == 1 and by_id["w1:b"]["wave"] == 1 and by_id["w2:merge"]["wave"] == 2
         assert "MERGE_OK" in by_id["w2:merge"]["output"]
 
-        # Failing probe must halt downstream wave
+        # Verify persisted per-node telemetry survives reload from .zan/orchestration.json
+        persisted = run_orch("plan", "list", "--repo", str(repo_a), "--repo", str(repo_b))
+        persisted_nodes = {n["id"]: n for n in persisted["nodes"]}
+        assert persisted_nodes["w2:merge"]["lastExitCode"] == 0
+        assert persisted_nodes["w2:merge"]["lastRunAtMs"] > 0
+        assert "MERGE_OK" in persisted_nodes["w2:merge"]["lastOutput"]
+
+        # Failing probe must halt downstream wave, record telemetry, support retry & remove
         run_orch("plan", "clear", "--repo", str(repo_a))
         run_orch("plan", "add", "f1:a", "repo_a", "Failing probe", "--probe", "false", "--repo", str(repo_a), "--repo", str(repo_b))
-        run_orch("plan", "add", "f2:b", "repo_b", "Downstream blocked", "--deps", "f1:a", "--probe", "true", "--repo", str(repo_a), "--repo", str(repo_b))
+        run_orch("plan", "add", "f2:b", "repo_b", "Downstream blocked", "--deps", "f1:a", "--probe", "echo UNBLOCKED_OK", "--repo", str(repo_a), "--repo", str(repo_b))
         fail_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False)
         assert fail_run["ok"] is False
         assert fail_run["failedCount"] == 1
         assert fail_run["wavesExecuted"] == 1
         assert fail_run["plan"]["completedNodes"] == 0
+        assert fail_run["plan"]["failedNodes"] == 1
+
+        # Retry resets FAILED -> PENDING
+        retry_res = run_orch("plan", "retry", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert retry_res["ok"] is True and retry_res["resetCount"] == 1
+        after_retry = run_orch("plan", "list", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert after_retry["failedNodes"] == 0 and after_retry["readyIds"] == ["f1:a"]
+
+        # Remove f1:a strips dangling dependsOn from f2:b so f2:b becomes ready and runs
+        rm_res = run_orch("plan", "remove", "f1:a", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert rm_res["ok"] is True and rm_res["removed"] == "f1:a" and rm_res["remaining"] == 1
+        after_rm = run_orch("plan", "list", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert after_rm["readyIds"] == ["f2:b"]
+        assert after_rm["nodes"][0]["dependsOn"] == []
+        unblocked_run = run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert unblocked_run["ok"] is True and unblocked_run["succeededCount"] == 1
         run_orch("plan", "clear", "--repo", str(repo_a))
 
-        # 3. Live stdio MCP NDJSON handshake + tools/list + tools/call
+        # 3. Live stdio MCP NDJSON + Content-Length framed handshake + env forwarding (no secret leak)
         mock_srv = tmp_path / "mock_mcp.py"
-        write_mock_mcp_server(mock_srv)
+        mock_framed = tmp_path / "mock_mcp_framed.py"
+        write_mock_mcp_server(mock_srv, framed=False)
+        write_mock_mcp_server(mock_framed, framed=True)
         mcp_cfg = {
             "mcpServers": {
                 "mock-mcp": {
                     "command": sys.executable,
                     "args": [str(mock_srv)],
-                }
+                    "env": {"ZAN_MCP_SECRET": "tok_98765_secret"},
+                },
+                "mock-mcp-framed": {
+                    "command": sys.executable,
+                    "args": [str(mock_framed)],
+                },
             }
         }
         (repo_a / ".mcp.json").write_text(json.dumps(mcp_cfg), encoding="utf-8")
 
         mcp_list = run_orch("mcp", "list", "--repo", str(repo_a))
         assert mcp_list["ok"] is True
-        names = [s["name"] for s in mcp_list["servers"]]
-        assert "mock-mcp" in names
+        assert "tok_98765_secret" not in json.dumps(mcp_list), "MCP secret value leaked in mcp list!"
+        srv_by_name = {s["name"]: s for s in mcp_list["servers"]}
+        assert "mock-mcp" in srv_by_name and "mock-mcp-framed" in srv_by_name
+        assert srv_by_name["mock-mcp"]["envKeys"] == ["ZAN_MCP_SECRET"]
 
         mcp_tools = run_orch("mcp", "tools", "mock-mcp", "--repo", str(repo_a))
         assert mcp_tools["ok"] is True
         tools = mcp_tools["result"]["tools"]
-        assert len(tools) == 1 and tools[0]["name"] == "echo"
+        assert len(tools) == 2 and tools[0]["name"] == "echo"
 
         mcp_call = run_orch("mcp", "call", "mock-mcp", "echo", '{"msg":"hello-orch"}', "--repo", str(repo_a))
         assert mcp_call["ok"] is True
         assert mcp_call["result"]["content"][0]["text"] == "ECHO:hello-orch"
 
+        # Verify env map forwarding reaches spawned MCP child process
+        mcp_env = run_orch("mcp", "call", "mock-mcp", "env_check", '{"key":"ZAN_MCP_SECRET"}', "--repo", str(repo_a))
+        assert mcp_env["ok"] is True
+        assert mcp_env["result"]["content"][0]["text"] == "ENV:ZAN_MCP_SECRET=tok_98765_secret"
+
+        # Verify Content-Length framed JSON-RPC 2.0 responses (including UTF-8 byte lengths)
+        framed_tools = run_orch("mcp", "tools", "mock-mcp-framed", "--repo", str(repo_a))
+        assert framed_tools["ok"] is True and len(framed_tools["result"]["tools"]) == 2
+        framed_call = run_orch("mcp", "call", "mock-mcp-framed", "echo", '{"msg":"framed-你好"}', "--repo", str(repo_a))
+        assert framed_call["ok"] is True
+        assert framed_call["result"]["content"][0]["text"] == "ECHO:framed-你好"
+
         # 4. Verify LLM OpenAI Tool Schemas + LlmDriver.DispatchTool end-to-end
         schemas = run_orch("tools", "schema", "general", "--repo", str(repo_a), "--repo", str(repo_b))
-        assert isinstance(schemas, list) and len(schemas) >= 30
+        assert isinstance(schemas, list) and len(schemas) >= 32
         schema_names = {item["function"]["name"] for item in schemas}
         expected_tools = {
             "git_status", "git_diff", "git_log", "git_summary",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
-            "orch_status", "orch_tick", "orch_plan_add", "orch_plan_state", "orch_plan_clear", "orch_run",
+            "orch_status", "orch_tick", "orch_plan_add", "orch_plan_state",
+            "orch_plan_remove", "orch_plan_retry", "orch_plan_clear", "orch_run",
         }
         missing = expected_tools - schema_names
         assert not missing, f"Missing LLM tool schemas: {missing}"
@@ -234,6 +296,10 @@ def main():
         assert llm_tick["ok"] is True and llm_tick["readyPlanNodeCount"] == 2
         llm_run = run_orch("tools", "call", "orch_run", '{"all":true}', "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_run["ok"] is True and llm_run["parallelWaves"] is True and llm_run["maxWaveConcurrency"] == 2
+        llm_rm = run_orch("tools", "call", "orch_plan_remove", '{"id":"llm:a"}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_rm["ok"] is True and llm_rm["removed"] == "llm:a"
+        llm_retry = run_orch("tools", "call", "orch_plan_retry", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_retry["ok"] is True and llm_retry["resetCount"] == 0
         run_orch("tools", "call", "orch_plan_clear", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
 
     print("ORCH CLI/GIT/MCP/DAG/LLM-TOOLS END-TO-END VERIFICATION PASSED!")

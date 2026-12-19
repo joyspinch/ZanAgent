@@ -39,6 +39,11 @@ public class CrossRepoNode {
     public string state; // PENDING, READY, RUNNING, COMPLETED, FAILED, BLOCKED
     public List<string> dependsOn;
     public string probeCommand;
+    public int lastExitCode;
+    public int lastDurationMs;
+    public long lastRunAtMs;
+    public string lastError;
+    public string lastOutput;
 
     public CrossRepoNode(string id, string repoId, int taskId, string title, List<string> dependsOn, string probeCommand) {
         this.id = id != null ? id.Trim() : "";
@@ -48,6 +53,11 @@ public class CrossRepoNode {
         this.state = "PENDING";
         this.dependsOn = dependsOn != null ? dependsOn : new List<string>();
         this.probeCommand = probeCommand != null ? probeCommand.Trim() : "";
+        this.lastExitCode = -1;
+        this.lastDurationMs = 0;
+        this.lastRunAtMs = 0;
+        this.lastError = "";
+        this.lastOutput = "";
     }
 
     public JsonValue ToJson() {
@@ -63,6 +73,13 @@ public class CrossRepoNode {
         }
         obj.Put("dependsOn", deps);
         if (this.probeCommand.Length > 0) obj.PutStr("probeCommand", this.probeCommand);
+        if (this.lastRunAtMs > 0) {
+            obj.PutInt("lastExitCode", this.lastExitCode);
+            obj.PutInt("lastDurationMs", this.lastDurationMs);
+            obj.PutInt("lastRunAtMs", this.lastRunAtMs);
+        }
+        if (this.lastError.Length > 0) obj.PutStr("lastError", this.lastError);
+        if (this.lastOutput.Length > 0) obj.PutStr("lastOutput", this.lastOutput);
         return obj;
     }
 
@@ -87,6 +104,11 @@ public class CrossRepoNode {
         if (st == "PENDING" || st == "READY" || st == "RUNNING" || st == "COMPLETED" || st == "FAILED" || st == "BLOCKED") {
             node.state = st;
         }
+        node.lastExitCode = obj.Int("lastExitCode", -1);
+        node.lastDurationMs = obj.Int("lastDurationMs", 0);
+        node.lastRunAtMs = obj.Long("lastRunAtMs", 0);
+        node.lastError = obj.Str("lastError", "");
+        node.lastOutput = obj.Str("lastOutput", "");
         return node;
     }
 }
@@ -137,6 +159,37 @@ public class CrossRepoPlan {
         }
         n.state = st;
         return true;
+    }
+
+    public bool RemoveNode(string nodeId) {
+        if (nodeId == null || nodeId.Trim().Length == 0) return false;
+        string key = nodeId.Trim();
+        int idx = -1;
+        for (int i = 0; i < this.nodes.Count; i++) {
+            if (this.nodes[i].id == key) { idx = i; break; }
+        }
+        if (idx < 0) return false;
+        this.nodes.RemoveAt(idx);
+        for (int i = 0; i < this.nodes.Count; i++) {
+            List<string> deps = this.nodes[i].dependsOn;
+            for (int d = deps.Count - 1; d >= 0; d--) {
+                if (deps[d] == key) deps.RemoveAt(d);
+            }
+        }
+        return true;
+    }
+
+    public int ResetFailedNodes() {
+        int count = 0;
+        for (int i = 0; i < this.nodes.Count; i++) {
+            CrossRepoNode n = this.nodes[i];
+            if (n.state == "FAILED" || n.state == "BLOCKED") {
+                n.state = "PENDING";
+                n.lastError = "";
+                count++;
+            }
+        }
+        return count;
     }
 
     public void Clear() {
@@ -256,8 +309,11 @@ public class CrossRepoPlan {
         JsonValue obj = JsonValue.NewObject();
         JsonValue arr = JsonValue.NewArray();
         int completed = 0;
+        int failedCount = 0;
         for (int i = 0; i < this.nodes.Count; i++) {
-            if (this.nodes[i].state == "COMPLETED") completed++;
+            string st = this.nodes[i].state;
+            if (st == "COMPLETED") completed++;
+            else if (st == "FAILED" || st == "BLOCKED") failedCount++;
             arr.Append(this.nodes[i].ToJson());
         }
         List<CrossRepoNode> ready = GetReadyNodes(pm);
@@ -276,6 +332,7 @@ public class CrossRepoPlan {
         }
         obj.PutInt("totalNodes", this.nodes.Count);
         obj.PutInt("completedNodes", completed);
+        obj.PutInt("failedNodes", failedCount);
         obj.PutInt("readyCount", ready.Count);
         obj.Put("readyIds", readyArr);
         obj.Put("waves", wavesArr);
@@ -509,6 +566,12 @@ public class CrossRepoOrchestrator {
                 }
             }
         }
+
+        node.lastExitCode = job.exitCode;
+        node.lastDurationMs = job.durationMs;
+        node.lastRunAtMs = DateTime.UtcNow().epochMs;
+        node.lastError = job.error;
+        node.lastOutput = job.output.Length > 400 ? (job.output.Substring(0, 400) + "...") : job.output;
 
         JsonValue doneEv = JsonValue.NewObject();
         doneEv.PutStr("type", "node_done");

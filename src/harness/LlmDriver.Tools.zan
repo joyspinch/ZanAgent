@@ -28,7 +28,8 @@ public partial class LlmDriver {
             toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "git_summary" ||
             toolName == "mcp_list_servers" || toolName == "mcp_list_tools" || toolName == "mcp_call_tool" ||
             toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_plan_add" ||
-            toolName == "orch_plan_state" || toolName == "orch_plan_clear" || toolName == "orch_run") {
+            toolName == "orch_plan_state" || toolName == "orch_plan_remove" || toolName == "orch_plan_retry" ||
+            toolName == "orch_plan_clear" || toolName == "orch_run") {
             JsonValue parsedOut = (output != null && output.StartsWith("{")) ? JsonValue.ParseLenient(output) : null;
             ok = parsedOut != null && parsedOut.Bool("ok", false);
         }
@@ -782,6 +783,29 @@ public partial class LlmDriver {
             } catch (Exception ex) {
                 return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
             }
+        }
+        if (toolName == "orch_plan_remove") {
+            string nodeId = UnwrapPayloadField(payload, "id", "nodeId").Trim();
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_remove 缺少节点 id\"}";
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            if (!plan.RemoveNode(nodeId)) return "{\"ok\":false,\"error\":\"节点不存在\"}";
+            plan.SaveToFile(planPath);
+            JsonValue okObj = JsonValue.NewObject();
+            okObj.PutBool("ok", true);
+            okObj.PutStr("removed", nodeId);
+            okObj.PutInt("remaining", plan.nodes.Count);
+            return okObj.ToJson();
+        }
+        if (toolName == "orch_plan_retry") {
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            int resetCount = plan.ResetFailedNodes();
+            plan.SaveToFile(planPath);
+            JsonValue okObj = JsonValue.NewObject();
+            okObj.PutBool("ok", true);
+            okObj.PutInt("resetCount", resetCount);
+            return okObj.ToJson();
         }
         if (toolName == "orch_plan_clear") {
             string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);

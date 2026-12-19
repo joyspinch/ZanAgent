@@ -898,6 +898,35 @@ public partial class AgentEngine {
                 return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
             }
         }
+        if (action == "orch_plan_remove") {
+            string nodeId = payload != null ? payload.Trim() : "";
+            if (nodeId.StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(nodeId);
+                    if (req != null && req.IsObject()) nodeId = req.Str("id", "").Trim();
+                } catch (Exception ex) {}
+            }
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_remove 缺少节点 id\"}";
+            string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            if (!plan.RemoveNode(nodeId)) return "{\"ok\":false,\"error\":\"节点不存在\"}";
+            plan.SaveToFile(planPath);
+            JsonValue okObj = JsonValue.NewObject();
+            okObj.PutBool("ok", true);
+            okObj.PutStr("removed", nodeId);
+            okObj.PutInt("remaining", plan.nodes.Count);
+            return okObj.ToJson();
+        }
+        if (action == "orch_plan_retry") {
+            string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            int resetCount = plan.ResetFailedNodes();
+            plan.SaveToFile(planPath);
+            JsonValue okObj = JsonValue.NewObject();
+            okObj.PutBool("ok", true);
+            okObj.PutInt("resetCount", resetCount);
+            return okObj.ToJson();
+        }
         return null;
     }
 
