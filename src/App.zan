@@ -116,17 +116,41 @@ class ZanAgentApp {
         });
 
         bridge.Register("checkUpdate", (string payload) => {
-            // 诚实返回版本状态，拒绝假更新画饼
-            return "{\"hasUpdate\":false,\"latestVersion\":\"" + WebUpdater.CURRENT_VERSION + "\",\"message\":\"当前已是最新版本 (v" + WebUpdater.CURRENT_VERSION + ")，或未配置远程发布服务器。\"}";
+            return WebUpdater.CheckForUpdate(payload);
+        });
+
+        bridge.Register("downloadUpdate", (string payload) => {
+            return WebUpdater.DownloadUpdateJson(payload);
         });
 
         bridge.Register("applyUpdate", (string payload) => {
-            string pkgPath = payload != null && payload.Trim().Length > 0 ? payload.Trim() : "update_package.tmp";
-            if (!File.Exists(pkgPath)) {
-                return "{\"success\":false,\"error\":\"未检测到有效更新安装包: " + pkgPath + "\"}";
+            string pkgPath = "";
+            string expectedSha = "";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.Parse(payload);
+                    if (req != null && req.IsObject()) {
+                        pkgPath = req.Str("path", "").Trim();
+                        expectedSha = req.Str("sha256", "").Trim();
+                    }
+                } catch (Exception ignored) {}
+            } else if (payload != null && payload.Trim().Length > 0) {
+                pkgPath = payload.Trim();
             }
-            bool success = WebUpdater.ApplyBinaryUpdate(pkgPath);
-            return "{\"success\":" + (success ? "true" : "false") + "}";
+            if (pkgPath.Length == 0) pkgPath = "update_package.tmp";
+            if (!File.Exists(pkgPath)) {
+                JsonValue err = JsonValue.NewObject();
+                err.PutBool("success", false);
+                err.PutStr("error", "未检测到有效更新安装包: " + pkgPath);
+                return err.ToJson();
+            }
+            bool success = WebUpdater.ApplyBinaryUpdate(pkgPath, expectedSha);
+            JsonValue res = JsonValue.NewObject();
+            res.PutBool("success", success);
+            if (!success && expectedSha.Length > 0) {
+                res.PutStr("error", "安装包 SHA-256 校验失败或替换失败");
+            }
+            return res.ToJson();
         });
 
         bridge.Register("greet", (string payload) => {

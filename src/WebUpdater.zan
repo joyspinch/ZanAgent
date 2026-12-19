@@ -1,12 +1,19 @@
 using System;
 using System.IO;
 using System.Diagnostics;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
 
 // 跨平台应用更新核心 (WebUpdater)
 // 支持：
-// 1. 原生二进制整包自更新 (Windows 重命名接力 / macOS & Linux 原子替换)
-// 2. 静态资源热更新 (webpatch.bin 增量补丁)
-// 3. 启动期自动清理上一版本的 .old 残留文件
+// 1. 远程更新清单拉取 (HTTPS / loopback HTTP) 与 SemVer 版本比较
+// 2. 安装包隔离下载与 SHA-256 完整性校验（校验失败立即清理残片）
+// 3. 原生二进制整包自更新 (Windows 重命名接力 / macOS & Linux 原子替换)
+// 4. 静态资源热更新 (webpatch.bin 增量补丁) 与启动期 .old 清理
 public class WebUpdater {
     public const string CURRENT_VERSION = "1.0.0";
 
@@ -28,7 +35,10 @@ public class WebUpdater {
 
     // 获取当前应用版本与平台信息
     public static string GetVersionInfo() {
-        return "{\"version\":\"" + CURRENT_VERSION + "\",\"platform\":\"" + GetPlatformName() + "\"}";
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutStr("version", CURRENT_VERSION);
+        doc.PutStr("platform", GetPlatformName());
+        return doc.ToJson();
     }
 
     // 获取标准化平台标识 (windows-x64, linux-arm64, macos-arm64 等，
@@ -47,14 +57,453 @@ public class WebUpdater {
         #endif
     }
 
+    public static string UpdaterDataDir() {
+        string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (local != null && local.Length > 0) return local + "/ZanWorkbench";
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home != null && home.Length > 0) return home + "/.zan-workbench";
+        return "";
+    }
+
+    public static string ResolveManifestUrl(string payload) {
+        if (payload != null) {
+            string trimmed = payload.Trim();
+            if (trimmed.StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.Parse(trimmed);
+                    if (req != null && req.IsObject()) {
+                        string m = req.Str("manifestUrl", "").Trim();
+                        if (m.Length > 0) return m;
+                        string u = req.Str("url", "").Trim();
+                        if (u.Length > 0) return u;
+                    }
+                } catch (Exception ignored) {}
+            } else if (trimmed.StartsWith("https://") || trimmed.StartsWith("http://")) {
+                return trimmed;
+            }
+        }
+
+        string envUrl = Environment.GetEnvironmentVariable("ZAN_UPDATE_MANIFEST_URL");
+        if (envUrl != null && envUrl.Trim().Length > 0) {
+            return envUrl.Trim();
+        }
+
+        string dataDir = UpdaterDataDir();
+        if (dataDir.Length > 0) {
+            string cfgPath = dataDir + "/updater.json";
+            if (File.Exists(cfgPath)) {
+                try {
+                    JsonValue cfg = JsonValue.Parse(File.ReadAllText(cfgPath));
+                    if (cfg != null && cfg.IsObject()) {
+                        string cfgUrl = cfg.Str("manifestUrl", "").Trim();
+                        if (cfgUrl.Length > 0) return cfgUrl;
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+        return "";
+    }
+
+    public static bool IsAllowedUpdateUrl(string url) {
+        if (url == null) return false;
+        string u = url.Trim();
+        if (u.StartsWith("https://")) return u.Length > 8;
+        if (u.StartsWith("http://127.0.0.1:") || u.StartsWith("http://127.0.0.1/") ||
+            u.StartsWith("http://localhost:") || u.StartsWith("http://localhost/")) {
+            return true;
+        }
+        return false;
+    }
+
+    public static bool IsValidSha256(string hex) {
+        if (hex == null) return false;
+        string s = hex.Trim();
+        if (s.Length != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = s[i];
+            bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    public static int CompareVersions(string a, string b) {
+        if (a == null) a = "0.0.0";
+        if (b == null) b = "0.0.0";
+        List<string> pa = a.Trim().Split('.');
+        List<string> pb = b.Trim().Split('.');
+        int count = pa.Count > pb.Count ? pa.Count : pb.Count;
+        for (int i = 0; i < count; i++) {
+            int va = i < pa.Count ? ParseLeadingInt(pa[i]) : 0;
+            int vb = i < pb.Count ? ParseLeadingInt(pb[i]) : 0;
+            if (va != vb) return va > vb ? 1 : -1;
+        }
+        return 0;
+    }
+
+    static int ParseLeadingInt(string part) {
+        if (part == null || part.Length == 0) return 0;
+        int val = 0;
+        for (int i = 0; i < part.Length; i++) {
+            char c = part[i];
+            if (c < '0' || c > '9') break;
+            val = val * 10 + (c - '0');
+        }
+        return val;
+    }
+
+    public static bool ParseUrl(string url, out string scheme, out string host, out int port, out string path) {
+        scheme = "https";
+        host = "";
+        port = 443;
+        path = "/";
+        if (url == null || url.Length == 0) return false;
+
+        string rest = url.Trim();
+        if (rest.StartsWith("https://")) {
+            scheme = "https";
+            port = 443;
+            rest = rest.Substring(8);
+        } else if (rest.StartsWith("http://")) {
+            scheme = "http";
+            port = 80;
+            rest = rest.Substring(7);
+        } else {
+            return false;
+        }
+
+        int slashIdx = rest.IndexOf('/');
+        string hostPort = slashIdx >= 0 ? rest.Substring(0, slashIdx) : rest;
+        path = slashIdx >= 0 ? rest.Substring(slashIdx) : "/";
+
+        int colonIdx = hostPort.IndexOf(':');
+        if (colonIdx >= 0) {
+            host = hostPort.Substring(0, colonIdx);
+            int parsed = ParseLeadingInt(hostPort.Substring(colonIdx + 1));
+            if (parsed > 0) port = parsed;
+        } else {
+            host = hostPort;
+        }
+        return host.Length > 0;
+    }
+
+    public static string ComputeFileSha256(string filePath) {
+        if (filePath == null || !File.Exists(filePath)) return "";
+        byte[] data = File.ReadAllBytes(filePath);
+        if (data == null) return "";
+        return Hex.Encode(Sha256.Hash(data)).ToLower();
+    }
+
+    // 拉取并校验远程更新清单
+    public static string CheckForUpdate(string payload) {
+        string platform = GetPlatformName();
+        string manifestUrl = ResolveManifestUrl(payload);
+        if (manifestUrl.Length == 0) {
+            JsonValue uncfg = JsonValue.NewObject();
+            uncfg.PutBool("ok", true);
+            uncfg.PutBool("configured", false);
+            uncfg.PutBool("hasUpdate", false);
+            uncfg.PutStr("currentVersion", CURRENT_VERSION);
+            uncfg.PutStr("latestVersion", CURRENT_VERSION);
+            uncfg.PutStr("platform", platform);
+            uncfg.PutStr("message", "当前已是最新版本 (v" + CURRENT_VERSION + ")，或未配置远程更新清单地址 (ZAN_UPDATE_MANIFEST_URL)。");
+            return uncfg.ToJson();
+        }
+
+        if (!IsAllowedUpdateUrl(manifestUrl)) {
+            JsonValue bad = JsonValue.NewObject();
+            bad.PutBool("ok", false);
+            bad.PutBool("configured", true);
+            bad.PutBool("hasUpdate", false);
+            bad.PutStr("error", "更新清单地址必须使用 HTTPS（或本地 loopback HTTP 镜像）");
+            return bad.ToJson();
+        }
+
+        string scheme = "https";
+        string host = "";
+        int port = 443;
+        string path = "/";
+        if (!ParseUrl(manifestUrl, out scheme, out host, out port, out path)) {
+            JsonValue badUrl = JsonValue.NewObject();
+            badUrl.PutBool("ok", false);
+            badUrl.PutBool("configured", true);
+            badUrl.PutBool("hasUpdate", false);
+            badUrl.PutStr("error", "无法解析更新清单 URL: " + manifestUrl);
+            return badUrl.ToJson();
+        }
+
+        string raw = "";
+        int statusCode = 0;
+        try {
+            Socket.Initialize();
+            using (HttpClient client = scheme == "https" ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port)) {
+                client.SetTimeout(10000);
+                HttpResponse resp = await client.SendAsync("GET", path, "");
+                statusCode = resp != null ? resp.statusCode : 0;
+                raw = resp != null && resp.body != null ? resp.body : "";
+            }
+        } catch (Exception ex) {
+            JsonValue netErr = JsonValue.NewObject();
+            netErr.PutBool("ok", false);
+            netErr.PutBool("configured", true);
+            netErr.PutBool("hasUpdate", false);
+            netErr.PutStr("error", "拉取更新清单失败: " + ex.Message);
+            return netErr.ToJson();
+        }
+
+        if (statusCode < 200 || statusCode >= 300) {
+            JsonValue httpErr = JsonValue.NewObject();
+            httpErr.PutBool("ok", false);
+            httpErr.PutBool("configured", true);
+            httpErr.PutBool("hasUpdate", false);
+            httpErr.PutInt("statusCode", statusCode);
+            httpErr.PutStr("error", "拉取更新清单返回 HTTP " + statusCode.ToString());
+            return httpErr.ToJson();
+        }
+
+        if (raw == null || raw.Trim().Length == 0) {
+            JsonValue emptyErr = JsonValue.NewObject();
+            emptyErr.PutBool("ok", false);
+            emptyErr.PutBool("configured", true);
+            emptyErr.PutBool("hasUpdate", false);
+            emptyErr.PutStr("error", "更新清单返回空内容");
+            return emptyErr.ToJson();
+        }
+
+        JsonValue manifest = null;
+        try { manifest = JsonValue.Parse(raw); } catch (Exception ignored) {}
+        if (manifest == null || !manifest.IsObject()) {
+            JsonValue parseErr = JsonValue.NewObject();
+            parseErr.PutBool("ok", false);
+            parseErr.PutBool("configured", true);
+            parseErr.PutBool("hasUpdate", false);
+            parseErr.PutStr("error", "更新清单不是有效的 JSON 对象");
+            return parseErr.ToJson();
+        }
+
+        string latest = manifest.Str("version", "").Trim();
+        if (latest.Length == 0) {
+            JsonValue verErr = JsonValue.NewObject();
+            verErr.PutBool("ok", false);
+            verErr.PutBool("configured", true);
+            verErr.PutBool("hasUpdate", false);
+            verErr.PutStr("error", "更新清单缺少 version 字段");
+            return verErr.ToJson();
+        }
+
+        string notes = manifest.Str("notes", "");
+        string downloadUrl = "";
+        string sha256 = "";
+        long size = 0;
+
+        JsonValue platforms = manifest.Get("platforms");
+        if (platforms != null && platforms.IsObject()) {
+            JsonValue target = platforms.Get(platform);
+            if (target != null && target.IsObject()) {
+                downloadUrl = target.Str("url", "").Trim();
+                sha256 = target.Str("sha256", "").Trim().ToLower();
+                size = target.Long("size", 0);
+            }
+        } else {
+            downloadUrl = manifest.Str("url", "").Trim();
+            sha256 = manifest.Str("sha256", "").Trim().ToLower();
+            size = manifest.Long("size", 0);
+        }
+
+        bool newer = CompareVersions(latest, CURRENT_VERSION) > 0;
+        if (newer && (!IsAllowedUpdateUrl(downloadUrl) || !IsValidSha256(sha256))) {
+            JsonValue sigErr = JsonValue.NewObject();
+            sigErr.PutBool("ok", false);
+            sigErr.PutBool("configured", true);
+            sigErr.PutBool("hasUpdate", false);
+            sigErr.PutStr("currentVersion", CURRENT_VERSION);
+            sigErr.PutStr("latestVersion", latest);
+            sigErr.PutStr("platform", platform);
+            sigErr.PutStr("error", "更新清单缺少当前平台 (" + platform + ") 的有效 HTTPS 下载地址或 SHA-256 校验值");
+            return sigErr.ToJson();
+        }
+
+        JsonValue res = JsonValue.NewObject();
+        res.PutBool("ok", true);
+        res.PutBool("configured", true);
+        res.PutBool("hasUpdate", newer);
+        res.PutStr("currentVersion", CURRENT_VERSION);
+        res.PutStr("latestVersion", latest);
+        res.PutStr("platform", platform);
+        res.PutStr("downloadUrl", downloadUrl);
+        res.PutStr("sha256", sha256);
+        res.PutInt("size", size);
+        res.PutStr("notes", notes);
+        res.PutStr("message", newer
+            ? ("发现新版本 v" + latest + "（当前 v" + CURRENT_VERSION + "）")
+            : ("当前已是最新版本 (v" + CURRENT_VERSION + ")"));
+        return res.ToJson();
+    }
+
+    // 下载更新安装包并强制执行 SHA-256 校验，校验不通过立即删除残片
+    public static string DownloadAndVerifyUpdate(string url, string expectedSha256, string targetDir = "") {
+        if (!IsAllowedUpdateUrl(url)) {
+            JsonValue bad = JsonValue.NewObject();
+            bad.PutBool("ok", false);
+            bad.PutBool("verified", false);
+            bad.PutStr("error", "下载地址必须使用 HTTPS（或本地 loopback HTTP 镜像）");
+            return bad.ToJson();
+        }
+        if (!IsValidSha256(expectedSha256)) {
+            JsonValue badHash = JsonValue.NewObject();
+            badHash.PutBool("ok", false);
+            badHash.PutBool("verified", false);
+            badHash.PutStr("error", "缺少有效的 64 位 SHA-256 校验摘要，拒绝下载");
+            return badHash.ToJson();
+        }
+
+        string scheme = "https";
+        string host = "";
+        int port = 443;
+        string path = "/";
+        if (!ParseUrl(url, out scheme, out host, out port, out path)) {
+            JsonValue badUrl = JsonValue.NewObject();
+            badUrl.PutBool("ok", false);
+            badUrl.PutBool("verified", false);
+            badUrl.PutStr("error", "无法解析下载地址: " + url);
+            return badUrl.ToJson();
+        }
+
+        string stageDir = targetDir != null && targetDir.Trim().Length > 0 ? targetDir.Trim() : (UpdaterDataDir() + "/updates");
+        if (stageDir.Length == 0 || stageDir == "/updates") {
+            JsonValue dirErr = JsonValue.NewObject();
+            dirErr.PutBool("ok", false);
+            dirErr.PutBool("verified", false);
+            dirErr.PutStr("error", "无法确定本地更新暂存目录");
+            return dirErr.ToJson();
+        }
+
+        try {
+            if (!Directory.Exists(stageDir)) Directory.CreateDirectory(stageDir);
+        } catch (Exception ex) {
+            JsonValue mkErr = JsonValue.NewObject();
+            mkErr.PutBool("ok", false);
+            mkErr.PutBool("verified", false);
+            mkErr.PutStr("error", "创建更新暂存目录失败: " + ex.Message);
+            return mkErr.ToJson();
+        }
+
+        string stamp = DateTime.Now().epochMs.ToString();
+        string partPath = stageDir + "/update_" + stamp + ".part";
+        string verifiedPath = stageDir + "/update_" + stamp + ".bin";
+
+        long downloaded = -1;
+        string dlReason = "";
+        try {
+            Socket.Initialize();
+            using (HttpClient client = scheme == "https" ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port)) {
+                client.SetTimeout(60000);
+                downloaded = await client.DownloadBinaryToFileAsync(path, partPath);
+                if (downloaded < 0) dlReason = client.LastDownloadError();
+            }
+        } catch (Exception ex) {
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch (Exception ignored) {}
+            JsonValue dlErr = JsonValue.NewObject();
+            dlErr.PutBool("ok", false);
+            dlErr.PutBool("verified", false);
+            dlErr.PutStr("error", "下载安装包失败: " + ex.Message);
+            return dlErr.ToJson();
+        }
+
+        if (downloaded < 0) {
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch (Exception ignored) {}
+            JsonValue dlFail = JsonValue.NewObject();
+            dlFail.PutBool("ok", false);
+            dlFail.PutBool("verified", false);
+            dlFail.PutStr("error", "下载安装包失败: " + (dlReason.Length > 0 ? dlReason : "连接中断或响应非 2xx"));
+            return dlFail.ToJson();
+        }
+
+        if (!File.Exists(partPath)) {
+            JsonValue missErr = JsonValue.NewObject();
+            missErr.PutBool("ok", false);
+            missErr.PutBool("verified", false);
+            missErr.PutStr("error", "下载未产出本地文件");
+            return missErr.ToJson();
+        }
+
+        string actualSha = ComputeFileSha256(partPath);
+        string wantSha = expectedSha256.Trim().ToLower();
+        if (actualSha != wantSha) {
+            try { File.Delete(partPath); } catch (Exception ignored) {}
+            JsonValue mismatch = JsonValue.NewObject();
+            mismatch.PutBool("ok", false);
+            mismatch.PutBool("verified", false);
+            mismatch.PutStr("expected", wantSha);
+            mismatch.PutStr("actual", actualSha);
+            mismatch.PutStr("error", "安装包 SHA-256 校验失败，已删除损坏文件");
+            return mismatch.ToJson();
+        }
+
+        long fileSize = File.GetSize64(partPath);
+        try {
+            if (File.Exists(verifiedPath)) File.Delete(verifiedPath);
+            File.Move(partPath, verifiedPath);
+        } catch (Exception ex) {
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch (Exception ignored) {}
+            JsonValue mvErr = JsonValue.NewObject();
+            mvErr.PutBool("ok", false);
+            mvErr.PutBool("verified", false);
+            mvErr.PutStr("error", "暂存安装包落盘失败: " + ex.Message);
+            return mvErr.ToJson();
+        }
+
+        JsonValue ok = JsonValue.NewObject();
+        ok.PutBool("ok", true);
+        ok.PutBool("verified", true);
+        ok.PutStr("path", verifiedPath);
+        ok.PutStr("sha256", actualSha);
+        ok.PutInt("size", fileSize);
+        return ok.ToJson();
+    }
+
+    public static string DownloadUpdateJson(string payload) {
+        string url = "";
+        string sha256 = "";
+        string dir = "";
+        if (payload != null && payload.Trim().StartsWith("{")) {
+            try {
+                JsonValue req = JsonValue.Parse(payload);
+                if (req != null && req.IsObject()) {
+                    url = req.Str("url", "").Trim();
+                    if (url.Length == 0) url = req.Str("downloadUrl", "").Trim();
+                    sha256 = req.Str("sha256", "").Trim();
+                    dir = req.Str("dir", "").Trim();
+                }
+            } catch (Exception ignored) {}
+        }
+
+        if (url.Length == 0 || sha256.Length == 0) {
+            string checkedJson = CheckForUpdate(payload);
+            JsonValue doc = null;
+            try { doc = JsonValue.Parse(checkedJson); } catch (Exception ignored) {}
+            if (doc == null || !doc.Bool("ok", false) || !doc.Bool("hasUpdate", false)) {
+                return checkedJson;
+            }
+            url = doc.Str("downloadUrl", "");
+            sha256 = doc.Str("sha256", "");
+        }
+
+        return DownloadAndVerifyUpdate(url, sha256, dir);
+    }
+
     // 跨平台执行二进制替换并重启应用
     // 核心原理：
     // - Windows：独占锁禁止删除/写入，但支持对运行中文件进行 Move(重命名)。
     // 将 current.exe 重命名为 current.exe.old，再将 new.exe 移至 current.exe，最后拉起新进程并退出。
     // - macOS/Linux：依靠 POSIX inode 特性与原子覆盖，重命名后调用 SetExecutable(true)，拉起新进程并退出。
-    public static bool ApplyBinaryUpdate(string newBinaryPath) {
-        if (!File.Exists(newBinaryPath)) {
+    public static bool ApplyBinaryUpdate(string newBinaryPath, string expectedSha256 = "") {
+        if (newBinaryPath == null || !File.Exists(newBinaryPath)) {
             return false;
+        }
+        if (expectedSha256 != null && expectedSha256.Trim().Length > 0) {
+            if (!IsValidSha256(expectedSha256)) return false;
+            if (ComputeFileSha256(newBinaryPath) != expectedSha256.Trim().ToLower()) return false;
         }
 
         try {
@@ -71,8 +520,13 @@ public class WebUpdater {
             // 1. 将当前正在运行的文件重命名为 .old
             File.Move(currentExe, oldExe);
 
-            // 2. 将新文件移动到正式执行路径
-            File.Move(newBinaryPath, currentExe);
+            // 2. 将新文件移动到正式执行路径（失败则回滚）
+            try {
+                File.Move(newBinaryPath, currentExe);
+            } catch (Exception mvEx) {
+                try { File.Move(oldExe, currentExe); } catch (Exception ignored) {}
+                return false;
+            }
 
             // 3. POSIX 系统赋予可执行权限 (755)
             File.SetExecutable(currentExe, true);
