@@ -324,6 +324,7 @@
           </div>
           <div style="display: flex; gap: 4px; flex-shrink: 0;">
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-inspect="${escapeHtml(node.id)}">详情</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-orch-node-rerun="${escapeHtml(node.id)}">重跑</button>
             ${node.state !== "COMPLETED" ? `<button type="button" class="btn btn-xs btn-outline" data-orch-node-state="COMPLETED" data-node-id="${escapeHtml(node.id)}">标记完成</button>` : ""}
             ${node.state !== "READY" && node.state !== "PENDING" ? `<button type="button" class="btn btn-xs btn-ghost" data-orch-node-state="READY" data-node-id="${escapeHtml(node.id)}">重置就绪</button>` : ""}
             <button type="button" class="btn btn-xs btn-ghost" style="color: var(--red);" data-orch-node-remove="${escapeHtml(node.id)}">删除</button>
@@ -627,6 +628,34 @@
       await refresh();
     } catch (err) {
       setStatusHint("重置失败节点异常: " + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function rerunNode(id) {
+    if (!id) return null;
+    setOutput(`单节点重跑 — ${id}`, `正在重跑节点 ${id}...`);
+    setStatusHint(`正在单独重跑节点 ${id}...`, false);
+    try {
+      const res = await invokeOrch("orch_plan_rerun", { id });
+      if (!res || !res.ok) {
+        setOutput(`单节点重跑失败 — ${id}`, JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) ? res.error : `节点 ${id} 重跑失败`, true);
+        await refresh();
+        return res;
+      }
+      const r = res.result || {};
+      const lines = [
+        `节点: ${r.id || id} (${r.repoId || "-"}) -> ${r.state || "COMPLETED"} (exit=${r.exitCode}, ${Number(r.durationMs || 0)}ms, attempts=${Number(r.attempts || 1)})`,
+        res.runId ? `快照: ${res.runId}` : ""
+      ].filter(Boolean);
+      if (r.output) lines.push("\n[输出]\n" + r.output);
+      setOutput(`单节点重跑完成 — ${id}`, lines.join("\n"));
+      toast(`节点 ${id} 重跑成功`, "success");
+      await refresh();
+      return res;
+    } catch (err) {
+      setStatusHint("单节点重跑异常: " + (err && err.message ? err.message : err), true);
+      return null;
     }
   }
 
@@ -1075,6 +1104,8 @@
         compareRuns(target.dataset.orchCompareA, target.dataset.orchCompareB || "");
       } else if (target.dataset.orchNodeInspect) {
         inspectNode(target.dataset.orchNodeInspect);
+      } else if (target.dataset.orchNodeRerun) {
+        rerunNode(target.dataset.orchNodeRerun);
       } else if (target.dataset.orchNodeState) {
         setNodeState(target.dataset.nodeId || "", target.dataset.orchNodeState);
       } else if (target.dataset.orchNodeRemove) {
@@ -1127,6 +1158,7 @@
     setNodeState,
     removeNode,
     retryFailed,
+    rerunNode,
     clearPlan,
     loadHistory,
     compareRuns,

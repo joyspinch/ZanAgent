@@ -324,7 +324,10 @@ def main():
         )
         assert imp_cyc.get("ok") is False, imp_cyc
 
-        # 6f. orch_plan_history + orch_plan_compare + orch_plan_history_clear via HTTP RPC
+        # 6f. orch_plan_rerun + orch_plan_history + orch_plan_compare + orch_plan_history_clear via HTTP RPC
+        rerun_rpc = rpc_call(rpc_url, "orch_plan_rerun", {"id": "nSub"})
+        assert rerun_rpc.get("ok") is True and rerun_rpc.get("rerunNodeId") == "nSub" and rerun_rpc.get("executedCount") == 1, rerun_rpc
+        assert rerun_rpc.get("runId", "") != "" and "/svc" in rerun_rpc.get("result", {}).get("output", ""), rerun_rpc
         hist_rpc = rpc_call(rpc_url, "orch_plan_history", {"limit": 10})
         assert hist_rpc.get("ok") is True and hist_rpc.get("returnedCount", 0) >= 2, hist_rpc
         cmp_rpc = rpc_call(rpc_url, "orch_plan_compare", {})

@@ -379,6 +379,16 @@ public class CliOrchestrator {
                 Console.WriteLine(cmpJson);
                 return cmpJson.Contains("\"ok\":true") ? 0 : 1;
             }
+            if (action == "rerun") {
+                if (pos.Count < 3) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"Usage: orch plan rerun <nodeId>\"}");
+                    return 2;
+                }
+                string rerunJson = CrossRepoOrchestrator.RerunNodeJson(pm, pos[2]);
+                Console.WriteLine(rerunJson);
+                JsonValue parsedRerun = JsonValue.ParseLenient(rerunJson);
+                return (parsedRerun != null && parsedRerun.Bool("ok", false)) ? 0 : 1;
+            }
             Console.WriteLine("{\"ok\":false,\"error\":\"Unknown plan subcommand: " + action + "\"}");
             return 2;
         }
@@ -498,6 +508,6 @@ public class CliOrchestrator {
         Console.WriteLine("  ZanAgent orch mcp read <server> <uri> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp prompts <server> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp prompt <server> <name> [jsonArgs] [--repo <path>]");
-        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry|inspect|export|import|history|compare|history-clear] [--cwd <subdir>] [--timeout-ms <ms>] [--retries <n>] [--require-clean-git] [--continue-on-error] [--replace] [--keep-state] [--limit <n>] [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state|remove|retry|rerun|inspect|export|import|history|compare|history-clear] [--cwd <subdir>] [--timeout-ms <ms>] [--retries <n>] [--require-clean-git] [--continue-on-error] [--replace] [--keep-state] [--limit <n>] [--repo <path>]");
     }
 }

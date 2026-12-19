@@ -30,7 +30,7 @@ public partial class LlmDriver {
             toolName == "mcp_list_resources" || toolName == "mcp_read_resource" || toolName == "mcp_list_prompts" || toolName == "mcp_get_prompt" ||
             toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_diff_report" || toolName == "orch_plan_add" ||
             toolName == "orch_plan_state" || toolName == "orch_plan_remove" || toolName == "orch_plan_retry" ||
-            toolName == "orch_plan_clear" || toolName == "orch_plan_inspect" || toolName == "orch_plan_export" || toolName == "orch_plan_import" || toolName == "orch_plan_history" || toolName == "orch_plan_compare" || toolName == "orch_run") {
+            toolName == "orch_plan_clear" || toolName == "orch_plan_inspect" || toolName == "orch_plan_export" || toolName == "orch_plan_import" || toolName == "orch_plan_history" || toolName == "orch_plan_compare" || toolName == "orch_plan_rerun" || toolName == "orch_run") {
             JsonValue parsedOut = (output != null && output.StartsWith("{")) ? JsonValue.ParseLenient(output) : null;
             ok = parsedOut != null && parsedOut.Bool("ok", false);
         }
@@ -909,6 +909,13 @@ public partial class LlmDriver {
                 }
             }
             return CrossRepoOrchestrator.CompareRunsJson(AgentEngine.projectMgr, runIdA, runIdB);
+        }
+        if (toolName == "orch_plan_rerun") {
+            string nodeId = UnwrapPayloadField(payload, "id", "nodeId").Trim();
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_rerun 缺少节点 id\"}";
+            return CrossRepoOrchestrator.RerunNodeJson(AgentEngine.projectMgr, nodeId, (string evJson) => {
+                AgentEngine.Broadcast("orch_event", evJson);
+            });
         }
         if (toolName == "orch_run") {
             bool runAll = false;

@@ -1075,6 +1075,19 @@ public partial class AgentEngine {
             }
             return CrossRepoOrchestrator.CompareRunsJson(projectMgr, idA, idB);
         }
+        if (action == "orch_plan_rerun") {
+            string nodeId = payload != null ? payload.Trim() : "";
+            if (nodeId.StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(nodeId);
+                    if (req != null && req.IsObject()) nodeId = req.Str("id", "").Trim();
+                } catch (Exception ex) {}
+            }
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_rerun 缺少节点 id\"}";
+            return CrossRepoOrchestrator.RerunNodeJson(projectMgr, nodeId, (string evJson) => {
+                Broadcast("orch_event", evJson);
+            });
+        }
         return null;
     }
 

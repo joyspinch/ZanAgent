@@ -1307,4 +1307,85 @@ public class CrossRepoOrchestrator {
         res.Put("plan", plan.ToJson(pm));
         return res.ToJson();
     }
+
+    // Re-execute a single named node without clearing unrelated/downstream node states.
+    public static string RerunNodeJson(ProjectManager pm, string nodeId) {
+        return RerunNodeJson(pm, nodeId, null);
+    }
+
+    public static string RerunNodeJson(ProjectManager pm, string nodeId, OrchEventHandler onEvent) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        string key = nodeId != null ? nodeId.Trim() : "";
+        if (key.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "缺少节点 id");
+            return res.ToJson();
+        }
+        long totalStart = Environment.TickCount64;
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        plan.SyncFromLedgers(pm);
+
+        CrossRepoNode found = plan.FindNode(key);
+        if (found == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "节点不存在: " + key);
+            return res.ToJson();
+        }
+        CrossRepoNode node = found;
+        ProjectInstance proj = FindProject(pm, node.repoId);
+        WaveNodeJob job = new WaveNodeJob(node, proj, 1);
+        ExecuteSingleNode(job, onEvent, waveEventLock);
+
+        JsonValue executed = JsonValue.NewArray();
+        JsonValue row = JsonValue.NewObject();
+        row.PutStr("id", job.node.id);
+        row.PutStr("repoId", job.node.repoId);
+        row.PutInt("wave", job.wave);
+        row.PutBool("ok", job.ok);
+        row.PutStr("state", job.state);
+        row.PutInt("attempts", job.attempts);
+        if (job.node.continueOnError) row.PutBool("continueOnError", true);
+        if (job.error.Length > 0) row.PutStr("error", job.error);
+        if (job.attempts > 0) {
+            row.PutInt("exitCode", job.exitCode);
+            row.PutInt("durationMs", job.durationMs);
+            row.PutStr("output", job.output);
+        }
+        executed.Append(row);
+
+        JsonValue waveEv = JsonValue.NewObject();
+        waveEv.PutStr("type", "wave_done");
+        waveEv.PutInt("wave", 1);
+        waveEv.PutInt("succeeded", job.ok ? 1 : 0);
+        waveEv.PutInt("failed", job.ok ? 0 : 1);
+        waveEv.PutInt("concurrency", 1);
+        EmitOrchEvent(onEvent, waveEventLock, waveEv);
+
+        plan.SaveToFile(planPath);
+
+        int failed = job.ok ? 0 : 1;
+        int softFailed = (!job.ok && job.node.continueOnError) ? 1 : 0;
+        res.PutBool("ok", (failed - softFailed) == 0);
+        res.PutStr("rerunNodeId", node.id);
+        res.PutInt("wavesExecuted", 1);
+        res.PutInt("executedCount", 1);
+        res.PutInt("succeededCount", job.ok ? 1 : 0);
+        res.PutInt("failedCount", failed);
+        res.PutInt("softFailedCount", softFailed);
+        res.PutBool("parallelWaves", false);
+        res.PutInt("maxWaveConcurrency", 1);
+        res.PutInt("totalDurationMs", (int)(Environment.TickCount64 - totalStart));
+        string runId = RecordRunSnapshot(pm, res, executed);
+        res.PutStr("runId", runId);
+        res.Put("result", row);
+        res.Put("results", executed);
+        res.Put("plan", plan.ToJson(pm));
+        return res.ToJson();
+    }
 }
