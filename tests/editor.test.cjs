@@ -4529,6 +4529,93 @@ test('offline workspace refuses entry points, name capture and unresolved call s
   assert.throws(()=>w.appendParameter(at('Twice'),'flag','bool','true'),/未确认/);
 });
 
+test('appendParameter supports overloads, generics, inheritance contracts and delegate bindings',t=>{
+  intel.clearWorkspaceIndex();t.after(()=>intel.clearWorkspaceIndex());
+  const w=window.ZanWorkspace;
+  const apply=plan=>{
+    const lines=plan.source.split(/\r?\n/), byLine=new Map();
+    for(const e of plan.edits){
+      const l=e.range.start.line;
+      if(!byLine.has(l)) byLine.set(l,[]);
+      byLine.get(l).push(e);
+    }
+    for(const [l,edits] of byLine){
+      let s=lines[l];
+      for(const e of edits.sort((a,b)=>b.range.start.character-a.range.start.character))
+        s=s.slice(0,e.range.start.character)+e.newText+s.slice(e.range.end.character);
+      lines[l]=s;
+    }
+    return lines.join('\n');
+  };
+  // 1. Overloads: updates only target overload and rejects signature collisions or ambiguous calls
+  const svc='class Svc {\n  public static void Work(int n) {}\n  public static void Work(string s) {}\n  public static void Work(int n, int extra) {}\n}';
+  const app='class App {\n  void Run() { Svc.Work(1); Svc.Work("hi"); Svc.Work(2, 3); }\n}';
+  intel.indexWorkspaceFile('Svc.zan',svc);
+  intel.indexWorkspaceFile('App.zan',app);
+  const workAt={path:'Svc.zan',line:2,column:svc.split('\n')[1].indexOf('Work')+1};
+  assert.throws(()=>w.appendParameter(workAt,'more','int','9'),/重载签名冲突/);
+  const overloadPlans=w.appendParameter(workAt,'flag','bool','true');
+  assert.equal(overloadPlans.length,2);
+  assert.match(apply(overloadPlans.find(p=>p.path==='Svc.zan')),/Work\(int n, bool flag\)[\s\S]*Work\(string s\)/);
+  assert.match(apply(overloadPlans.find(p=>p.path==='App.zan')),/Svc\.Work\(1, true\); Svc\.Work\("hi"\); Svc\.Work\(2, 3\);/);
+  intel.indexWorkspaceFile('App.zan','class App { void Run() { Svc.Work(unknown); } }');
+  assert.throws(()=>w.appendParameter(workAt,'flag','bool','true'),/未确定重载|歧义|未确认/);
+
+  // 2. Generics: generic class and generic method with inferred & explicit type arguments
+  intel.clearWorkspaceIndex();
+  const box='class Box<T> {\n  public T Put(T item) { return item; }\n  public static U Pick<U>(U val) { return val; }\n}';
+  const gApp='class App {\n  void Run(Box<int> b) { b.Put(7); Box<int>.Pick(1); Box<int>.Pick<string>("ok"); }\n}';
+  intel.indexWorkspaceFile('Box.zan',box);
+  intel.indexWorkspaceFile('App.zan',gApp);
+  const putAt={path:'Box.zan',line:2,column:box.split('\n')[1].indexOf('Put')+1};
+  assert.throws(()=>w.appendParameter(putAt,'T','int','0'),/冲突/);
+  const putPlans=w.appendParameter(putAt,'count','int','1');
+  assert.match(apply(putPlans.find(p=>p.path==='Box.zan')),/Put\(T item, int count\)/);
+  assert.match(apply(putPlans.find(p=>p.path==='App.zan')),/b\.Put\(7, 1\);/);
+  const pickAt={path:'Box.zan',line:3,column:box.split('\n')[2].indexOf('Pick')+1};
+  assert.throws(()=>w.appendParameter(pickAt,'U','int','0'),/冲突/);
+  const pickPlans=w.appendParameter(pickAt,'tag','string','"v1"');
+  assert.match(apply(pickPlans.find(p=>p.path==='Box.zan')),/Pick<U>\(U val, string tag\)/);
+  assert.match(apply(pickPlans.find(p=>p.path==='App.zan')),/Box<int>\.Pick\(1, "v1"\); Box<int>\.Pick<string>\("ok", "v1"\);/);
+
+  // 3. Inheritance contracts: interface + abstract base + concrete override
+  intel.clearWorkspaceIndex();
+  const iface='interface IWorker { int Run(int x); }';
+  const base='abstract class BaseWorker : IWorker { public abstract int Run(int x); }';
+  const impl='class FastWorker : BaseWorker { public override int Run(int v) { int local = v; return local; } }';
+  const cApp='class App { int Go(IWorker iw, BaseWorker bw, FastWorker fw) { return iw.Run(1) + bw.Run(2) + fw.Run(3); } }';
+  intel.indexWorkspaceFile('IWorker.zan',iface);
+  intel.indexWorkspaceFile('BaseWorker.zan',base);
+  intel.indexWorkspaceFile('FastWorker.zan',impl);
+  intel.indexWorkspaceFile('App.zan',cApp);
+  const runAt={path:'IWorker.zan',line:1,column:iface.indexOf('Run')+1};
+  assert.throws(()=>w.appendParameter(runAt,'local','int','0'),/同名/);
+  const cPlans=w.appendParameter(runAt,'fast','bool','true');
+  assert.equal(cPlans.length,4);
+  assert.match(apply(cPlans.find(p=>p.path==='IWorker.zan')),/Run\(int x, bool fast\);/);
+  assert.match(apply(cPlans.find(p=>p.path==='BaseWorker.zan')),/Run\(int x, bool fast\);/);
+  assert.match(apply(cPlans.find(p=>p.path==='FastWorker.zan')),/Run\(int v, bool fast\)/);
+  assert.match(apply(cPlans.find(p=>p.path==='App.zan')),/iw\.Run\(1, true\) \+ bw\.Run\(2, true\) \+ fw\.Run\(3, true\)/);
+
+  // 4. Delegate bindings: lambda calls, method-group forwarding lambdas, receiver shadowing & -= rejection
+  intel.clearWorkspaceIndex();
+  intel.indexWorkspaceFile('Clock.zan','public delegate void Notice(int value);\nclass Clock { public event Notice Tick; public Notice Done; public void On(Notice cb) {} }');
+  const listener='class Listener {\n  public static void Show(int value) {}\n  public void Print(int listener) {}\n  static void Setup(Clock c, Listener listener) {\n    c.Tick += Listener.Show;\n    c.Tick += (int n) => { Show(n); };\n    c.Done = Show;\n    c.On(listener.Print);\n  }\n}';
+  intel.indexWorkspaceFile('Listener.zan',listener);
+  const showAt={path:'Listener.zan',line:2,column:listener.split('\n')[1].indexOf('Show')+1};
+  const dPlans=w.appendParameter(showAt,'verbose','bool','true');
+  const newListener=apply(dPlans.find(p=>p.path==='Listener.zan'));
+  assert.match(newListener,/Show\(int value, bool verbose\)/);
+  assert.match(newListener,/c\.Tick \+= \(value\) => Listener\.Show\(value, true\);/);
+  assert.match(newListener,/c\.Tick \+= \(int n\) => \{ Show\(n, true\); \};/);
+  assert.match(newListener,/c\.Done = \(value\) => Show\(value, true\);/);
+  const printAt={path:'Listener.zan',line:3,column:listener.split('\n')[2].indexOf('Print')+1};
+  const pPlans=w.appendParameter(printAt,'level','int','2');
+  assert.match(apply(pPlans.find(p=>p.path==='Listener.zan')),/c\.On\(\(_p1\) => listener\.Print\(_p1, 2\)\);/);
+  intel.indexWorkspaceFile('Listener.zan',listener.replace('c.Done = Show;','c.Tick -= Show;'));
+  assert.throws(()=>w.appendParameter(showAt,'verbose','bool','true'),/退订/);
+});
+
 test('workspace replacement respects Unicode word edges, UTF-16 columns, CRLF, filters and literal text',()=>{
   const docs=[{path:'src/App.zan',source:'// 标题\r\n"🌱"; Foo(); /* Foo */ Foo();\r\n"Foo"; // Foo\r\n中文Foo文 FooBar Foo'},
     {path:'test/App.zan',source:'Foo'}, {path:'src/App.txt',source:'Foo'}];

@@ -326,48 +326,129 @@
     });
   }
 
-  // A change of signature is only valid when every use can be edited. Accept
-  // one new scalar and a matching literal, so no caller-dependent names or side effects enter the edit.
+  // A change of signature is only valid when every use in the full overload/contract
+  // group can be edited. Accept one new scalar and a matching literal, so no
+  // caller-dependent names or side effects enter the edit.
   function appendParameter(origin,name,type,value){
-    const info=rel.at(origin), m=info?.symbol, owner=m && rel.uniqueType(m.owner);
-    if(!m || m.kind!=='method' || !owner || !m.concrete || m.ctor || m.name==='Main' ||
-        m.parameters?.length || m.params.some(p=>p.name===name) || owner.parameters.length || owner.kind!=='class' || owner.modifiers.includes('partial') ||
-        m.modifiers.some(k=>['extern','override','virtual','abstract','partial'].includes(k)) ||
-        info.callbackRefs.length || info.implementations.length || info.bases.length ||
-        !rel.hierarchy(owner).complete || rel.hierarchy(owner).entries.some(e=>e.type.methods.some(s=>s!==m && s.name===m.name)))
-      throw Error('请定位到普通工程方法。重载、泛型、入口、继承契约及委托绑定暂不支持');
-    if(!global.ZanRefactor.validName(name) || name===m.name || rel.uniqueType(name) ||
-        rel.hierarchy(owner).entries.some(e=>e.type.fields.has(name) || e.type.methods.some(s=>s.name===name))) throw Error('参数名无效或与成员冲突');
+    if(rel.ambiguityAt(origin)) throw Error('当前调用存在重载歧义，请先核对候选声明');
+    const info=rel.at(origin), m=info?.symbol;
+    if(!m || m.kind!=='method' || m.ctor || m.name==='Main' ||
+        m.modifiers.some(k=>['extern','partial'].includes(k)))
+      throw Error('请定位到工程方法声明或调用处（入口、构造函数、extern 及 partial 方法暂不支持）');
+    const group=rel.renameGroup(m);
+    if(!group.length) throw Error('无法确认完整的继承契约或声明不唯一，暂不支持');
+    const normType=t=>(t||'').replace(/\s+/g,'');
+    const memberSet=new Set(group.map(d=>d.symbol));
+    const owners=new Map();
+    for(const data of group){
+      const member=data.symbol, owner=rel.uniqueType(member.owner);
+      if(!owner || owner.modifiers.includes('partial') || member.kind!=='method' || member.ctor || member.name==='Main' ||
+          member.modifiers.some(k=>['extern','partial'].includes(k)) || member.params.length!==m.params.length ||
+          !rel.hierarchy(owner).complete)
+        throw Error('继承契约包含不完整或不支持的声明，已停止修改');
+      if(data.ambiguous?.length) throw Error('存在未确定重载的调用，请先核对候选声明');
+      const pending=data.unconfirmedCalls?.find(site=>!rel.libraryAt(site));
+      if(pending) throw Error(`${pending.path} 第 ${pending.line} 行存在未确认的同名引用，已停止修改`);
+      owners.set(member,owner);
+    }
+    if(!global.ZanRefactor.validName(name) || name===m.name || rel.uniqueType(name))
+      throw Error('参数名无效或与成员冲突');
+    for(const data of group){
+      const member=data.symbol, owner=owners.get(member);
+      if(member.params.some(p=>p.name===name) || owner.parameters.includes(name) || member.parameters?.includes(name) ||
+          rel.hierarchy(owner).entries.some(e=>e.type.fields.has(name) || e.type.methods.some(s=>s.name===name)))
+        throw Error('参数名无效或与成员冲突');
+      const targetSig=[...member.params.map(p=>normType(p.type)),normType(type)].join(',');
+      const genericArity=member.parameters?.length || 0;
+      if(rel.hierarchy(owner).entries.some(e=>e.type.methods.some(s=>
+          s.name===member.name && !memberSet.has(s) && (s.parameters?.length||0)===genericArity &&
+          s.params.length===member.params.length+1 && s.params.map(p=>normType(p.type)).join(',')===targetSig)))
+        throw Error('追加参数后会与现有重载签名冲突');
+    }
     const allowed={int:/^(?:0|[1-9]\d{0,9})$/,bool:/^(?:true|false)$/,string:/^"[^"\\\r\n]*"$/};
     if(!Object.hasOwn(allowed,type) || !allowed[type].test(value) || (type==='int' && Number(value)>2147483647))
       throw Error('请填写与参数类型一致的字面量，例如 1、true 或 "文本"');
-    const sites=new Map([m,...info.incoming.map(e=>e.site)].map(site=>[location(site),site]));
+    const sites=new Map();
+    for(const data of group){
+      const member=data.symbol;
+      sites.set(location(member),{site:member,kind:'decl',member});
+      for(const {site} of data.incoming) sites.set(location(site),{site,kind:'call',member});
+      for(const ref of data.callbackRefs){
+        if(ref.lambda){
+          sites.set(location(ref.site),{site:ref.site,kind:'call',member});
+        }else{
+          if(ref.kind==='退订') throw Error('事件退订使用委托方法组（-=），无法自动包装为 Lambda，请先手动调整');
+          if(member.parameters?.length) throw Error('泛型方法组委托绑定暂不支持自动包装为 Lambda');
+          sites.set(location(ref.site),{site:ref.site,kind:'delegate',refKind:ref.kind,member});
+        }
+      }
+    }
+    const memberBodies=group.map(d=>d.symbol).filter(s=>s.concrete && s.begin!=null && s.end!=null);
     const plans=[];
     for(const {path,source} of rel.documents()){
       if(!source.includes(m.name)) continue;
       const {text,positions,pair,parts}=rel.tokenize(path,source), edits=[], rows=new Map(), lines=source.split(/\r?\n/);
+      const fileBodies=memberBodies.filter(s=>key(s.path)===key(path));
       for(let i=0;i<text.length;i++){
         const point=positions[i];
-        if(path===m.path && point.offset>=m.begin && point.offset<m.end && text[i]===name) throw Error('方法中已有同名标识符');
+        if(text[i]===name && fileBodies.some(s=>point.offset>=s.begin && point.offset<s.end))
+          throw Error('方法中已有同名标识符');
         if(text[i]!==m.name) continue;
-        const id=location(point), site=sites.get(id);
-        if(!site){
+        const id=location(point), entry=sites.get(id);
+        if(!entry){
+          if(rel.localAtPoint(point)) continue;
           const other=rel.at(point)?.symbol;
-          if(other && other!==m && other.owner!==m.owner) continue;
+          if(other && !memberSet.has(other)) continue;
           throw Error(`${path} 第 ${point.line} 行存在未确认的同名引用，已停止修改`);
         }
-        const open=i+1,close=pair[open];
-        if(text[open]!=='(' || !close || text[close-1]===',' || parts(open+1,close,site===m).length!==m.params.length ||
-            (site===m && text.slice(open+1,close).some(t=>['=','params','ref','out','in'].includes(t))) ||
-            (site!==m && text.slice(open+1,close).includes(':'))) throw Error('不支持命名实参、可选参数或不完整调用');
+        const {kind,member}=entry;
+        if(kind==='delegate'){
+          let start=i;
+          while(start>=2 && text[start-1]==='.'){
+            if(/^[A-Za-z_]\w*$/.test(text[start-2])){start-=2;continue;}
+            if(text[start-2]==='>'){
+              const lt=rel.anglePair(text,start-2);
+              if(lt>0 && /^[A-Za-z_]\w*$/.test(text[lt-1])){start=lt-1;continue;}
+            }
+            throw Error(`${path} 第 ${point.line} 行委托方法组包含复杂接收者表达式，无法安全包装为 Lambda`);
+          }
+          if(start>=1 && text[start-1]==='.') throw Error(`${path} 第 ${point.line} 行委托方法组包含复杂接收者表达式，无法安全包装为 Lambda`);
+          if(positions[start].line!==point.line) throw Error(`${path} 第 ${point.line} 行委托方法组跨行，暂不支持自动包装为 Lambda`);
+          const rootId=start<i?text[start]:'';
+          const used=new Set(rootId?[rootId]:[]);
+          const fwdParams=member.params.map((p,idx)=>{
+            let pname=p.name && /^[A-Za-z_]\w*$/.test(p.name) ? p.name : 'p'+(idx+1);
+            if(used.has(pname)){
+              let n=1;
+              pname='_p'+(idx+1);
+              while(used.has(pname)) pname='_p'+(idx+1)+'_'+(++n);
+            }
+            used.add(pname);
+            return pname;
+          });
+          const targetExpr=source.slice(positions[start].offset,point.offset+text[i].length);
+          const fwdArgs=[...fwdParams,value].join(', ');
+          const lambdaText=`(${fwdParams.join(', ')}) => ${targetExpr}(${fwdArgs})`;
+          const spanLen=point.offset+text[i].length-positions[start].offset;
+          edits.push(edit(point.line-1,positions[start].column-1,spanLen,lambdaText));
+          sites.delete(id);
+          if(!rows.has(point.line))rows.set(point.line,{line:point.line,before:lines[point.line-1],after:lines[point.line-1]});
+          continue;
+        }
+        const open=text[i+1]==='<'?rel.anglePair(text,i+1)+1:i+1;
+        const close=open>i?pair[open]:0;
+        const isDecl=kind==='decl';
+        if(open<=i || text[open]!=='(' || !close || text[close-1]===',' || parts(open+1,close,isDecl).length!==member.params.length ||
+            (isDecl && text.slice(open+1,close).some(t=>['=','params','ref','out','in'].includes(t))) ||
+            (!isDecl && text.slice(open+1,close).includes(':'))) throw Error('不支持命名实参、可选参数或不完整调用');
         const {line,column}=positions[close];
-        const inserted=(m.params.length?', ':'')+(site===m?type+' '+name:value);
+        const inserted=(member.params.length?', ':'')+(isDecl?type+' '+name:value);
         edits.push(edit(line-1,column-1,0,inserted));sites.delete(id);
         if(!rows.has(line))rows.set(line,{line,before:lines[line-1],after:lines[line-1]});
       }
       for(const e of [...edits].sort((a,b)=>b.range.start.character-a.range.start.character)){
-        const {line,character}=e.range.start, row=rows.get(line+1);
-        row.after=row.after.slice(0,character)+e.newText+row.after.slice(character);
+        const {line,character}=e.range.start, endCol=e.range.end.character, row=rows.get(line+1);
+        row.after=row.after.slice(0,character)+e.newText+row.after.slice(endCol);
       }
       if(edits.length)plans.push({path,source,edits,rows:[...rows.values()]});
     }
