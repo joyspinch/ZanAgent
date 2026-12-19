@@ -19,8 +19,13 @@ public partial class LlmDriver {
             !output.StartsWith("[BATCH ABORTED]") && !output.StartsWith("[GOVERNANCE_BLOCKED]") &&
             !output.StartsWith("[CLI_DETERMINISM_GUARD]") && !output.StartsWith("[CONFIRM_SUSPENDED]");
         if (toolName == "mem_read") ok = this.readSucceeded;
-        if (toolName == "zan_pkg_search" || toolName == "zan_pkg_download") {
-            ok = output != null && output.StartsWith("{") && JsonValue.Parse(output).Bool("ok", false);
+        if (toolName == "zan_pkg_search" || toolName == "zan_pkg_download" ||
+            toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "git_summary" ||
+            toolName == "mcp_list_servers" || toolName == "mcp_list_tools" || toolName == "mcp_call_tool" ||
+            toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_plan_add" ||
+            toolName == "orch_plan_state" || toolName == "orch_plan_clear" || toolName == "orch_run") {
+            JsonValue parsedOut = (output != null && output.StartsWith("{")) ? JsonValue.ParseLenient(output) : null;
+            ok = parsedOut != null && parsedOut.Bool("ok", false);
         }
         if (toolName == "batch_patch" || toolName == "multi_chunk_patch") ok = output != null && output.StartsWith("BATCH_PATCH SUCCESS:");
         if (toolName == "chunk_patch" || toolName == "mem_write") ok = ok && !output.Contains("Auto-Check Fail") && !output.Contains("\nFAIL:");
@@ -49,7 +54,7 @@ public partial class LlmDriver {
             toolName == "zan_api" || toolName == "zan_pkg_list" || toolName == "zan_pkg_search" || toolName == "zan_pkg_download" || toolName == "zan_lsp_hover" || toolName == "zan_check" ||
             toolName == "zan_build" || toolName == "zan_test" || toolName == "gate_probe" || toolName == "ask_user_confirm" ||
             toolName == "zan_check_leaks" || toolName == "zan_emit_ir" || toolName == "zan_debug_bt" || toolName == "zan_ui_test" || toolName == "zan_web_test" ||
-            toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "mcp_list_servers" || toolName == "orch_status")) {
+            toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "git_summary" || toolName == "mcp_list_servers" || toolName == "orch_status" || toolName == "orch_tick")) {
             return "ERROR: 托管任务只允许工作区工具和内存编辑，发布和配置请在工作台执行。";
         }
         if (toolName == "zan_diff") {
@@ -703,6 +708,10 @@ public partial class LlmDriver {
             int limit = ParseIntField(payload, "limit", 10);
             return GitBridge.RecentLogJson(this.workspaceRoot, limit);
         }
+        if (toolName == "git_summary") {
+            ProjectManager pm = AgentEngine.projectMgr;
+            return GitBridge.CrossRepoSummary(pm != null ? pm.projects : null).ToJson();
+        }
         if (toolName == "mcp_list_servers") {
             return McpClient.ListServersJson(this.workspaceRoot);
         }
@@ -727,6 +736,66 @@ public partial class LlmDriver {
         }
         if (toolName == "orch_status") {
             return CrossRepoOrchestrator.GetStatusJson(AgentEngine.projectMgr);
+        }
+        if (toolName == "orch_tick") {
+            return CrossRepoOrchestrator.TickMultiRepoJson(AgentEngine.projectMgr);
+        }
+        if (toolName == "orch_plan_add") {
+            if (payload == null || !payload.Trim().StartsWith("{")) {
+                return "{\"ok\":false,\"error\":\"orch_plan_add 需要 JSON 节点参数\"}";
+            }
+            try {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                CrossRepoNode node = CrossRepoNode.FromJson(req);
+                if (node == null) return "{\"ok\":false,\"error\":\"节点缺少 id 或 repoId\"}";
+                string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+                CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+                string err = plan.AddNode(node);
+                if (err.Length > 0) return "{\"ok\":false,\"error\":\"" + EscapeJson(err) + "\"}";
+                plan.SaveToFile(planPath);
+                JsonValue okObj = JsonValue.NewObject();
+                okObj.PutBool("ok", true);
+                okObj.Put("node", node.ToJson());
+                return okObj.ToJson();
+            } catch (Exception ex) {
+                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+            }
+        }
+        if (toolName == "orch_plan_state") {
+            if (payload == null || !payload.Trim().StartsWith("{")) {
+                return "{\"ok\":false,\"error\":\"orch_plan_state 需要 JSON 参数\"}";
+            }
+            try {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                string nodeId = req != null ? req.Str("id", "").Trim() : "";
+                string st = req != null ? req.Str("state", "").Trim() : "";
+                string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+                CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+                if (!plan.UpdateState(nodeId, st)) return "{\"ok\":false,\"error\":\"节点不存在或状态无效\"}";
+                plan.SaveToFile(planPath);
+                return "{\"ok\":true,\"id\":\"" + EscapeJson(nodeId) + "\",\"state\":\"" + EscapeJson(st.ToUpper()) + "\"}";
+            } catch (Exception ex) {
+                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+            }
+        }
+        if (toolName == "orch_plan_clear") {
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.Clear();
+            plan.SaveToFile(planPath);
+            return "{\"ok\":true,\"cleared\":true}";
+        }
+        if (toolName == "orch_run") {
+            bool runAll = false;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) runAll = req.Bool("all", false);
+            } else if (payload != null && payload.Trim().ToLower() == "all") {
+                runAll = true;
+            }
+            return CrossRepoOrchestrator.RunWaveJson(AgentEngine.projectMgr, runAll, (string evJson) => {
+                AgentEngine.Broadcast("orch_event", evJson);
+            });
         }
 
         return "ERROR: Unknown tool: " + toolName;

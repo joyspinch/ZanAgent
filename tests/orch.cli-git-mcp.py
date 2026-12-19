@@ -208,7 +208,35 @@ def main():
         assert mcp_call["ok"] is True
         assert mcp_call["result"]["content"][0]["text"] == "ECHO:hello-orch"
 
-    print("ORCH CLI/GIT/MCP/DAG END-TO-END VERIFICATION PASSED!")
+        # 4. Verify LLM OpenAI Tool Schemas + LlmDriver.DispatchTool end-to-end
+        schemas = run_orch("tools", "schema", "general", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert isinstance(schemas, list) and len(schemas) >= 30
+        schema_names = {item["function"]["name"] for item in schemas}
+        expected_tools = {
+            "git_status", "git_diff", "git_log", "git_summary",
+            "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
+            "orch_status", "orch_tick", "orch_plan_add", "orch_plan_state", "orch_plan_clear", "orch_run",
+        }
+        missing = expected_tools - schema_names
+        assert not missing, f"Missing LLM tool schemas: {missing}"
+
+        llm_git_sum = run_orch("tools", "call", "git_summary", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_git_sum["ok"] is True and llm_git_sum["gitRepos"] == 2 and llm_git_sum["dirtyRepos"] == 1
+
+        llm_mcp = run_orch("tools", "call", "mcp_call_tool", '{"server":"mock-mcp","tool":"echo","arguments":{"msg":"from-llm"}}', "--repo", str(repo_a))
+        assert llm_mcp["ok"] is True and llm_mcp["result"]["content"][0]["text"] == "ECHO:from-llm"
+
+        run_orch("tools", "call", "orch_plan_clear", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
+        add_n1 = run_orch("tools", "call", "orch_plan_add", '{"id":"llm:a","repoId":"repo_a","title":"LLM Node A","probeCommand":"echo LLM_A"}', "--repo", str(repo_a), "--repo", str(repo_b))
+        add_n2 = run_orch("tools", "call", "orch_plan_add", '{"id":"llm:b","repoId":"repo_b","title":"LLM Node B","probeCommand":"echo LLM_B"}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert add_n1["ok"] is True and add_n2["ok"] is True
+        llm_tick = run_orch("tools", "call", "orch_tick", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_tick["ok"] is True and llm_tick["readyPlanNodeCount"] == 2
+        llm_run = run_orch("tools", "call", "orch_run", '{"all":true}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_run["ok"] is True and llm_run["parallelWaves"] is True and llm_run["maxWaveConcurrency"] == 2
+        run_orch("tools", "call", "orch_plan_clear", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
+
+    print("ORCH CLI/GIT/MCP/DAG/LLM-TOOLS END-TO-END VERIFICATION PASSED!")
 
 
 if __name__ == "__main__":

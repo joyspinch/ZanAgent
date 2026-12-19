@@ -89,6 +89,38 @@ public class CliOrchestrator {
             return RunHeadlessRpcServer(repos, timeoutSec);
         }
 
+        if (sub == "tools") {
+            string action = pos.Count > 1 ? pos[1] : "schema";
+            AgentEngine.projectMgr = pm;
+            LlmDriver drv = new LlmDriver(activeProj != null ? activeProj.vfs : new MemVfs(activeRoot), activeRoot);
+            if (action == "schema") {
+                string domain = pos.Count > 2 ? pos[2] : "general";
+                Console.WriteLine(drv.BuildOpenAiToolsJson(domain));
+                return 0;
+            }
+            if (action == "call") {
+                string toolName = pos.Count > 2 ? pos[2] : "";
+                string toolPayload = pos.Count > 3 ? pos[3] : "{}";
+                try {
+                    string res = drv.DispatchTool(toolName, toolPayload);
+                    Console.WriteLine(res);
+                    if (res != null && res.Trim().StartsWith("{")) {
+                        JsonValue parsed = JsonValue.ParseLenient(res);
+                        return (parsed != null && parsed.Bool("ok", false)) ? 0 : 1;
+                    }
+                    return (res != null && !res.StartsWith("ERROR:") && !res.StartsWith("FAIL:")) ? 0 : 1;
+                } catch (Exception ex) {
+                    JsonValue err = JsonValue.NewObject();
+                    err.PutBool("ok", false);
+                    err.PutStr("error", ex.Message);
+                    Console.WriteLine(err.ToJson());
+                    return 1;
+                }
+            }
+            Console.WriteLine("{\"ok\":false,\"error\":\"Unknown tools subcommand: " + action + "\"}");
+            return 2;
+        }
+
         if (sub == "git") {
             string action = pos.Count > 1 ? pos[1] : "status";
             if (action == "status") {
@@ -298,6 +330,7 @@ public class CliOrchestrator {
         Console.WriteLine("  ZanAgent orch tick [--repo <path> ...]");
         Console.WriteLine("  ZanAgent orch run [--repo <path> ...] [--all]");
         Console.WriteLine("  ZanAgent orch serve [--repo <path> ...] [--timeout <sec>]");
+        Console.WriteLine("  ZanAgent orch tools [schema|call <tool> [jsonPayload]] [--repo <path> ...]");
         Console.WriteLine("  ZanAgent orch git [status|diff|log|summary] [--repo <path>] [--staged] [--path <file>] [--limit <n>]");
         Console.WriteLine("  ZanAgent orch mcp list [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp tools <server> [--repo <path>]");
