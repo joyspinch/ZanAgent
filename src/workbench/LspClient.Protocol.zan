@@ -1,0 +1,690 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+public partial class LspClient {
+    internal static string StaleTarget() { return "{\"ok\":false,\"staleTarget\":true}"; }
+    internal static string StaleDocument() { return "{\"ok\":false,\"staleDocument\":true}"; }
+
+    // -1 is the old untagged protocol. A partial or malformed tag must never
+    // fall back to legacy activation, especially after a workspace round trip.
+    int RequestSeq(JsonValue req) {
+        if (!req.Has("lspSession") && !req.Has("targetSeq")) return req.Has("openVersion") ? -2 : -1;
+        JsonValue generation = req.Get("lspSession");
+        JsonValue ticket = req.Get("targetSeq");
+        int seq = req.Int("targetSeq", -1);
+        if (generation == null || !generation.IsNumber() || generation.ToJson() != this.session.ToString() ||
+            ticket == null || !ticket.IsNumber() || ticket.ToJson() != seq.ToString() ||
+            seq < 0 || (seq > 0) != this.single) return -2;
+        return seq;
+    }
+
+    bool AcceptsLocked(string full, int seq) {
+        if (this.retired || this.workspaceRoot != WorkbenchRouter.GetActiveProjectRoot() || !InTarget(full)) return false;
+        return seq == this.targetSeq || (seq == -1 && !this.tagged && !this.scopedPaths.Contains(Key(full)));
+    }
+
+    bool SameOpenLocked(string full, JsonValue req) {
+        if (!req.Has("openVersion")) return true;
+        string uri = PathToUri(full);
+        return this.openedVersions.ContainsKey(uri) && req.Int("openVersion", 0) == this.openedVersions[uri];
+    }
+
+    string CheckOwnershipLocked(string full, bool force) {
+        int state = OwnershipLocked(full, null, force);
+        if (state == Unknown) return WorkbenchRouter.SourceRetry();
+        return state == Local ? "" : WorkbenchRouter.OutsideProject();
+    }
+
+    internal string CheckRequest(string full, JsonValue req, ref int seq) {
+        lock (this.updateLock) {
+            int requested = RequestSeq(req);
+            if (requested != -1 && !AcceptsLocked(full, requested)) return StaleTarget();
+            string blocked = CheckOwnershipLocked(full, false);
+            if (blocked != "") return blocked;
+            if (!AcceptsLocked(full, requested)) return requested == -1 && !this.tagged && !InTarget(full) ? StaleDocument() : StaleTarget();
+            seq = this.targetSeq;
+            if (!this.warmed) return SlotStatusLocked();
+            if (!SameOpenLocked(full, req)) return StaleTarget();
+            if ((this.single || requested >= 0) && DocumentVersion(full) <= 0) return StaleTarget();
+            return "";
+        }
+    }
+
+    string SlotStatusLocked(bool draining = false) {
+        JsonValue reply = JsonValue.NewObject();
+        reply.PutBool("ok", false);
+        reply.PutBool("warming", draining || this.warming);
+        Stamp(reply, this.targetSeq);
+        if (!draining && !this.warming) reply.PutStr("error", this.lastError != "" ? this.lastError : "语言服务不可用");
+        return reply.ToJson();
+    }
+
+    // Only an open can reserve the single-file transport. A retry while it
+    // initializes may repeat the ticket, never after a successful didOpen.
+    string ActivateLocked(string full, JsonValue req, int requested) {
+        if (requested == -1) {
+            if (this.tagged || (req.Has("active") && !req.Bool("active", false))) return StaleTarget();
+            requested = this.singleFile == full && DocumentVersion(full) == 0 ? this.targetSeq : this.targetSeq + 1;
+        } else {
+            JsonValue active = req.Get("active");
+            if (active == null || !active.IsBool() || !req.Bool("active", false)) return StaleTarget();
+            if (requested == this.targetSeq && (!this.tagged || DocumentVersion(full) > 0)) return StaleTarget();
+        }
+        if (requested <= this.closedThrough || requested < this.targetSeq ||
+            (requested == this.targetSeq && full != this.singleFile)) return StaleTarget();
+        if (requested > this.targetSeq) {
+            if (this.singleFile != "") SendClose(this.singleFile);
+            lock (docLock) {
+                if (this.retired) return StaleTarget();
+                this.singleFile = full;
+                this.targetSeq = requested;
+                this.tagged = req.Has("targetSeq");
+            }
+        }
+        if (this.activeReads > 0) return SlotStatusLocked(true);
+        if (this.auxiliary) {
+            bool launch = false;
+            lock (docLock) {
+                if (this.retired) return StaleTarget();
+                if (!this.warming && !IsReady() && this.launchSeq != requested) {
+                    this.warming = true;
+                    this.warmed = false;
+                    this.launchSeq = requested;
+                    this.lastError = "";
+                    launch = true;
+                }
+            }
+            if (launch && !Thread.Start(() => { RunWarmWorker(""); })) {
+                lock (docLock) {
+                    this.warming = false;
+                    this.lastError = "无法启动单文件语言服务";
+                }
+            }
+        }
+        lock (docLock) {
+            if (this.retired) return StaleTarget();
+            return this.warmed && IsReady() ? "" : SlotStatusLocked();
+        }
+    }
+
+    // Serialize version allocation with writes, but keep the diagnostics reader
+    // free to acquire docLock while a large document is being sent.
+    internal string OpenRequest(string full, string text, JsonValue req, ref int seq, ref int version) {
+        lock (this.updateLock) {
+            int requested = RequestSeq(req);
+            if (requested == -2 || this.retired) return StaleTarget();
+            if (requested == -1 && this.scopedPaths.Contains(Key(full))) return StaleTarget();
+            string blocked = CheckOwnershipLocked(full, true);
+            if (blocked != "") return blocked;
+            if (this.single) {
+                blocked = ActivateLocked(full, req, requested);
+                if (blocked != "") return blocked;
+            }
+            if (!InTarget(full)) return StaleTarget();
+            seq = this.targetSeq;
+            version = SendOpen(full, text, requested >= 0);
+            return version > 0 ? "" : WorkbenchRouter.SourceRetry();
+        }
+    }
+
+    int SendOpen(string filePath, string text, bool scoped = false) {
+        if (!IsReady() || !InTarget(filePath) || OwnershipLocked(filePath) != Local) return 0;
+        string uri = PathToUri(filePath);
+        string wire = uri;
+        int ver = 0;
+        lock (docLock) {
+            if (this.retired) return 0;
+            if (this.single) {
+                if (this.singleUri != "") return 0;
+                wire = "untitled:Single-" + this.session.ToString() + "-" + this.targetSeq.ToString() + ".zan";
+                this.singleUri = wire;
+            }
+            nextDocumentVersion = nextDocumentVersion + 1;
+            ver = nextDocumentVersion;
+            this.docVersions[uri] = ver;
+            this.openedVersions[uri] = ver;
+            // Keep the fence after close as well. A delayed legacy full write
+            // can otherwise implicitly reopen this path through SendChange.
+            if (scoped && !this.single) this.scopedPaths.Add(Key(filePath));
+            this.latestDiagnostics.Remove(uri.ToLower());
+        }
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", wire);
+        td.PutStr("languageId", "zan");
+        td.PutInt("version", ver);
+        td.PutStr("text", text != null ? text : "");
+
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+
+        JsonValue msg = JsonValue.NewObject();
+        msg.PutStr("jsonrpc", "2.0");
+        msg.PutStr("method", "textDocument/didOpen");
+        msg.Put("params", p);
+        if (this.rpc.SendJson(msg)) return ver;
+        SendClose(filePath);
+        return 0;
+    }
+
+    public int DocumentVersion(string filePath) {
+        string uri = PathToUri(filePath);
+        lock (docLock) {
+            if (this.docVersions.ContainsKey(uri)) return this.docVersions[uri];
+        }
+        return 0;
+    }
+
+    // docVersions and the editor always use the real project file. Only the
+    // stdio boundary knows about the opaque, non-reusable standalone URI.
+    JsonValue DocumentId(string filePath) {
+        JsonValue td = JsonValue.NewObject();
+        if (!this.single) {
+            td.PutStr("uri", PathToUri(filePath));
+            return td;
+        }
+        lock (docLock) {
+            if (this.retired || filePath != this.singleFile || this.singleUri == "") return null;
+            td.PutStr("uri", this.singleUri);
+        }
+        return td;
+    }
+
+    // Snapshot before queuing, without acquiring updateLock (possibly held
+    // across a pipe write), starting a slot or probing the filesystem.
+    internal static void CaptureLegacyQuery(LspHttpQuery job) {
+        lock (docLock) {
+            job.session = nextSession;
+            job.versionCeiling = nextDocumentVersion;
+            job.closeCeiling = nextClose;
+        }
+    }
+
+    // A range is valid only against the exact snapshot acknowledged by the client.
+    internal int ChangeVersion(string filePath, JsonValue req, int seq, bool legacyQuery = false, LspHttpQuery pending = null) {
+        lock (this.updateLock) {
+            // Recheck the original ticket here, not just the resolved seq.
+            // A tagged open can run between routing and acquiring this lock.
+            int requested = RequestSeq(req);
+            if (seq != this.targetSeq || !AcceptsLocked(filePath, requested)) return 0;
+            if (legacyQuery && requested != -1) return 0;
+            int current = DocumentVersion(filePath);
+            // Every open/change allocates a fresh process-wide version. A
+            // missing model has no version, so refuse implicit reopen after
+            // any intervening close on this slot, including open-close ABA.
+            if (pending != null && (pending.session != this.session || current > pending.versionCeiling ||
+                (current == 0 && this.lastClose > pending.closeCeiling) || !pending.CanRun())) return 0;
+            int baseVersion = legacyQuery ? 0 : req.Int("baseVersion", 0);
+            if (baseVersion > 0 && current != baseVersion) return 0;
+            if (requested >= 0) {
+                if (current <= 0 || !SameOpenLocked(filePath, req)) return 0;
+                if (!this.single) this.scopedPaths.Add(Key(filePath));
+            }
+            return SendChange(filePath, req.Str("content", ""), legacyQuery ? null : req.Get("range"), baseVersion);
+        }
+    }
+
+    int SendChange(string filePath, string text, JsonValue editRange, int baseVersion) {
+        if (!IsReady() || !InTarget(filePath) || OwnershipLocked(filePath) != Local) return 0;
+        string uri = PathToUri(filePath);
+        int ver = 0;
+        lock (docLock) {
+            if (this.docVersions.ContainsKey(uri)) {
+                int current = this.docVersions[uri];
+                if (editRange != null && (!this.incrementalSync || current != baseVersion)) return 0;
+                nextDocumentVersion = nextDocumentVersion + 1;
+                ver = nextDocumentVersion;
+                this.docVersions[uri] = ver;
+            }
+        }
+        if (ver == 0) {
+            if (editRange != null) return 0;
+            return SendOpen(filePath, text);
+        }
+
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return 0;
+        td.PutInt("version", ver);
+
+        JsonValue ch = JsonValue.NewObject();
+        ch.PutStr("text", text != null ? text : "");
+        if (editRange != null) ch.Put("range", editRange);
+        JsonValue changes = JsonValue.NewArray();
+        changes.Append(ch);
+
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("contentChanges", changes);
+
+        JsonValue msg = JsonValue.NewObject();
+        msg.PutStr("jsonrpc", "2.0");
+        msg.PutStr("method", "textDocument/didChange");
+        msg.Put("params", p);
+        return this.rpc.SendJson(msg) ? ver : 0;
+    }
+
+    internal void Saved(string filePath, int baseVersion, JsonValue entry, bool batch) {
+        lock (this.updateLock) {
+            int seq = RequestSeq(entry);
+            if (!IsWarmed() || !AcceptsLocked(filePath, seq) || !SameOpenLocked(filePath, entry)) return;
+            int current = DocumentVersion(filePath);
+            if ((batch || seq >= 0 || this.single) && (current <= 0 || current != baseVersion)) return;
+            if (OwnershipLocked(filePath, null, true) != Local) return;
+            if (!batch && entry.Has("content") && (baseVersion == 0 || current != baseVersion)) {
+                if (SendChange(filePath, entry.Str("content", ""), null, 0) <= 0) return;
+            }
+            DidSave(filePath);
+        }
+    }
+
+    bool DidSave(string filePath) {
+        if (!IsReady()) return false;
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return false;
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue msg = JsonValue.NewObject();
+        msg.PutStr("jsonrpc", "2.0");
+        msg.PutStr("method", "textDocument/didSave");
+        msg.Put("params", p);
+        return this.rpc.SendJson(msg);
+    }
+
+    public bool DidClose(string filePath) {
+        lock (this.updateLock) {
+            return SendClose(filePath);
+        }
+    }
+
+    internal string CloseRequest(string full, JsonValue req, ref bool sent) {
+        lock (this.updateLock) {
+            int seq = RequestSeq(req);
+            // A close may overtake the first open on the HTTP bridge. Fence
+            // that ticket without evicting a different, still-live document.
+            if (this.single && seq > this.targetSeq && !this.retired) {
+                lock (docLock) {
+                    if (seq > this.closedThrough) this.closedThrough = seq;
+                }
+                return "";
+            }
+            if (!AcceptsLocked(full, seq)) return seq == -1 && !this.tagged && !InTarget(full) ? "" : StaleTarget();
+            int version = req.Int("documentVersion", 0);
+            int current = DocumentVersion(full);
+            if (current > 0) {
+                int first = this.openedVersions[PathToUri(full)];
+                if (!SameOpenLocked(full, req)) return StaleDocument();
+                if (version > 0 && (version < first || version > current)) return StaleDocument();
+                if (seq == 0 && version <= 0 && !req.Has("openVersion")) return StaleDocument();
+            }
+            sent = SendClose(full);
+            return "";
+        }
+    }
+
+    bool SendClose(string filePath) {
+        string uri = PathToUri(filePath);
+        string wire = uri;
+        lock (docLock) {
+            if (this.single) {
+                if (this.singleFile != filePath) return false;
+                wire = this.singleUri;
+                this.singleFile = "";
+                this.singleUri = "";
+            }
+            if (!this.docVersions.ContainsKey(uri)) return false;
+            this.docVersions.Remove(uri);
+            nextClose++;
+            this.lastClose = nextClose;
+            this.openedVersions.Remove(uri);
+            this.suspended.Remove(uri);
+            string dkey = uri.ToLower();
+            if (this.latestDiagnostics.ContainsKey(dkey)) this.latestDiagnostics.Remove(dkey);
+        }
+        if (!IsReady()) return false;
+        JsonValue td = JsonValue.NewObject();
+        td.PutStr("uri", wire);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue msg = JsonValue.NewObject();
+        msg.PutStr("jsonrpc", "2.0");
+        msg.PutStr("method", "textDocument/didClose");
+        msg.Put("params", p);
+        bool sent = this.rpc.SendJson(msg);
+        if (!sent && this.single) {
+            // Never reuse a server that might still contain the old fragment.
+            this.warmed = false;
+            this.rpc.Stop();
+        }
+        return sent;
+    }
+
+    public JsonValue RequestAtPosition(string method, string filePath, int line, int character, int timeoutMs) {
+        if (!IsReady() || !Owns(filePath)) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
+        JsonValue pos = JsonValue.NewObject();
+        pos.PutInt("line", line);
+        pos.PutInt("character", character);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("position", pos);
+
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", method);
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, timeoutMs);
+    }
+
+    int EffectiveInteractiveTimeout() {
+        return this.warmed ? 6000 : 120000;
+    }
+
+    public JsonValue Complete(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/completion", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue Hover(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/hover", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue SignatureHelp(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/signatureHelp", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue Definition(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/definition", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue References(string filePath, int line, int character, bool includeDeclaration) {
+        if (!IsReady() || !Owns(filePath)) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
+        JsonValue pos = JsonValue.NewObject();
+        pos.PutInt("line", line);
+        pos.PutInt("character", character);
+        JsonValue ctx = JsonValue.NewObject();
+        ctx.PutBool("includeDeclaration", includeDeclaration);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("position", pos);
+        p.Put("context", ctx);
+
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/references");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue DocumentSymbols(string filePath) {
+        return RequestDocumentSymbols(filePath, EffectiveInteractiveTimeout());
+    }
+
+    JsonValue RequestDocumentSymbols(string filePath, int timeoutMs) {
+        if (!IsReady() || !Owns(filePath)) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/documentSymbol");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, timeoutMs);
+    }
+
+    public JsonValue Format(string filePath) {
+        if (!IsReady() || !Owns(filePath)) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
+        JsonValue opts = JsonValue.NewObject();
+        opts.PutInt("tabSize", 4);
+        opts.PutBool("insertSpaces", true);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("options", opts);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/formatting");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue SemanticTokenTypes() {
+        return this.semanticTokenTypes;
+    }
+
+    public JsonValue SemanticTokensFull(string filePath) {
+        if (!IsReady() || !Owns(filePath)) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/semanticTokens/full");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue InlayHint(string filePath, int startLine, int startChar, int endLine, int endChar) {
+        if (!IsReady() || !Owns(filePath)) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
+        JsonValue st = JsonValue.NewObject();
+        st.PutInt("line", startLine);
+        st.PutInt("character", startChar);
+        JsonValue ed = JsonValue.NewObject();
+        ed.PutInt("line", endLine);
+        ed.PutInt("character", endChar);
+        JsonValue range = JsonValue.NewObject();
+        range.Put("start", st);
+        range.Put("end", ed);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("range", range);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/inlayHint");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue PrepareRename(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/prepareRename", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue Rename(string filePath, int line, int character, string newName) {
+        if (!IsReady() || !Owns(filePath)) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
+        JsonValue pos = JsonValue.NewObject();
+        pos.PutInt("line", line);
+        pos.PutInt("character", character);
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("position", pos);
+        p.PutStr("newName", newName != null ? newName : "");
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/rename");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue CodeAction(string filePath, int startLine, int startChar, int endLine, int endChar, JsonValue diagnostics) {
+        if (!IsReady() || !Owns(filePath)) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
+        JsonValue st = JsonValue.NewObject();
+        st.PutInt("line", startLine);
+        st.PutInt("character", startChar);
+        JsonValue ed = JsonValue.NewObject();
+        ed.PutInt("line", endLine);
+        ed.PutInt("character", endChar);
+        JsonValue range = JsonValue.NewObject();
+        range.Put("start", st);
+        range.Put("end", ed);
+        JsonValue ctx = JsonValue.NewObject();
+        if (this.single && diagnostics != null && diagnostics.IsArray() && diagnostics.Count() > 0) {
+            // The client may be reusing the published snapshot. Do not mutate
+            // that snapshot or send its real related-location URI on the wire.
+            diagnostics = JsonValue.Parse(diagnostics.ToJson());
+            MapRelated(diagnostics, PathToUri(filePath), td.Str("uri", ""));
+        }
+        ctx.Put("diagnostics", (diagnostics != null && diagnostics.IsArray()) ? diagnostics : JsonValue.NewArray());
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        p.Put("range", range);
+        p.Put("context", ctx);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/codeAction");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue DocumentHighlight(string filePath, int line, int character) {
+        return RequestAtPosition("textDocument/documentHighlight", filePath, line, character, EffectiveInteractiveTimeout());
+    }
+
+    public JsonValue FoldingRange(string filePath) {
+        if (!IsReady() || !Owns(filePath)) return null;
+        int id = this.rpc.NextId();
+        JsonValue td = DocumentId(filePath);
+        if (td == null) return null;
+        JsonValue p = JsonValue.NewObject();
+        p.Put("textDocument", td);
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", "textDocument/foldingRange");
+        req.Put("params", p);
+        return this.rpc.Request("lsp:" + id, req, EffectiveInteractiveTimeout());
+    }
+
+    // The array and its version are published together. An absent snapshot
+    // means analysis is pending, not that a document is free of diagnostics.
+    public JsonValue DiagnosticSnapshot(string filePath) {
+        if (!Owns(filePath)) return null;
+        string uri = PathToUri(filePath);
+        string key = uri.ToLower();
+        lock (docLock) {
+            if (!this.retired && !this.suspended.Contains(uri) && this.latestDiagnostics.ContainsKey(key) && this.docVersions.ContainsKey(uri)) {
+                JsonValue snapshot = this.latestDiagnostics[key];
+                if (snapshot.Int("version", 0) == this.docVersions[uri]) return snapshot;
+            }
+        }
+        return null;
+    }
+
+    public JsonValue GetDiagnostics(string filePath) {
+        JsonValue snapshot = DiagnosticSnapshot(filePath);
+        if (snapshot != null) return snapshot.Get("diagnostics");
+        return JsonValue.NewArray();
+    }
+
+    static void MapRelated(JsonValue diags, string fromUri, string toUri) {
+        for (int i = 0; i < diags.Count(); i++) {
+            JsonValue related = diags.At(i).Get("relatedInformation");
+            if (related == null || !related.IsArray()) continue;
+            for (int j = related.Count() - 1; j >= 0; j--) {
+                JsonValue loc = related.At(j).Get("location");
+                if (loc == null || loc.Str("uri", "") != fromUri) related.RemoveAt(j);
+                else if (fromUri != toUri) loc.Set("uri", JsonValue.NewStr(toUri));
+            }
+        }
+    }
+
+    void HandleServerMessage(JsonValue msg) {
+        string method = msg.Str("method", "");
+        if (method == "textDocument/publishDiagnostics") {
+            JsonValue p = msg.Get("params");
+            if (p == null || !p.IsObject()) return;
+            string wire = p.Str("uri", "");
+            string uri = wire;
+            if (this.single) {
+                lock (docLock) {
+                    if (this.retired || wire == "" || wire != this.singleUri) return;
+                    uri = PathToUri(this.singleFile);
+                }
+            }
+            JsonValue diags = p.Get("diagnostics");
+            if (diags == null || !diags.IsArray()) diags = JsonValue.NewArray();
+
+            // The transport reader cannot wait on updateLock while a writer
+            // may be filling the pipe. Keep related positions in this document.
+            MapRelated(diags, wire, uri);
+            int version = p.Int("version", 0);
+            JsonValue snapshot = JsonValue.NewObject();
+            snapshot.PutInt("version", version);
+            snapshot.Put("diagnostics", diags);
+            lock (docLock) {
+                if (this.retired || (this.single && wire != this.singleUri) ||
+                    this.workspaceRoot != WorkbenchRouter.GetActiveProjectRoot() ||
+                    !this.docVersions.ContainsKey(uri) || version != this.docVersions[uri]) return;
+                Stamp(snapshot, this.targetSeq);
+                diagnosticSequence = diagnosticSequence + 1;
+                snapshot.PutInt("sequence", diagnosticSequence);
+                this.latestDiagnostics[uri.ToLower()] = snapshot;
+                // Preserve the versioned snapshot for a retry. A confirmed
+                // boundary closes the document and discards it instead.
+                if (!this.suspended.Contains(uri) && this.OnDiagnostics != null) this.OnDiagnostics(UriToPath(uri), snapshot);
+            }
+        }
+    }
+
+    public static string NormalizePath(string p) {
+        if (p == null || p.Length == 0) return "";
+        string norm = p.Replace("\\", "/");
+        if (norm == "." || norm == "..") {
+            try { norm = Path.GetFullPath(norm).Replace("\\", "/"); } catch (Exception ex) {}
+        }
+        while (norm.EndsWith("/") && norm.Length > 3) {
+            norm = norm.Substring(0, norm.Length - 1);
+        }
+        return norm;
+    }
+
+    public static string PathToUri(string path) {
+        string norm = NormalizePath(path);
+        if (norm.StartsWith("file://")) return norm;
+        if (norm.Length >= 2 && norm[1] == ':') {
+            return "file:///" + norm;
+        }
+        if (norm.StartsWith("/")) {
+            return "file://" + norm;
+        }
+        return "file:///" + norm;
+    }
+
+    public static string UriToPath(string uri) {
+        if (uri == null) return "";
+        if (!uri.StartsWith("file://")) return uri.Replace("\\", "/");
+        string rest = uri.Substring(7);
+        if (rest.Length >= 3 && rest[0] == '/' && rest[2] == ':') {
+            rest = rest.Substring(1);
+        }
+        return rest.Replace("\\", "/");
+    }
+}
