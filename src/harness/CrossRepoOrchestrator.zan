@@ -1,0 +1,430 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Single node in a cross-repository DAG execution plan.
+public class CrossRepoNode {
+    public string id;
+    public string repoId;
+    public int taskId;
+    public string title;
+    public string state; // PENDING, READY, RUNNING, COMPLETED, FAILED, BLOCKED
+    public List<string> dependsOn;
+    public string probeCommand;
+
+    public CrossRepoNode(string id, string repoId, int taskId, string title, List<string> dependsOn, string probeCommand) {
+        this.id = id != null ? id.Trim() : "";
+        this.repoId = repoId != null ? repoId.Trim() : "";
+        this.taskId = taskId;
+        this.title = title != null ? title.Trim() : "";
+        this.state = "PENDING";
+        this.dependsOn = dependsOn != null ? dependsOn : new List<string>();
+        this.probeCommand = probeCommand != null ? probeCommand.Trim() : "";
+    }
+
+    public JsonValue ToJson() {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("id", this.id);
+        obj.PutStr("repoId", this.repoId);
+        obj.PutInt("taskId", this.taskId);
+        obj.PutStr("title", this.title);
+        obj.PutStr("state", this.state);
+        JsonValue deps = JsonValue.NewArray();
+        for (int i = 0; i < this.dependsOn.Count; i++) {
+            deps.Append(JsonValue.NewStr(this.dependsOn[i]));
+        }
+        obj.Put("dependsOn", deps);
+        if (this.probeCommand.Length > 0) obj.PutStr("probeCommand", this.probeCommand);
+        return obj;
+    }
+
+    public static CrossRepoNode FromJson(JsonValue obj) {
+        if (obj == null || !obj.IsObject()) return null;
+        string id = obj.Str("id", "").Trim();
+        string repoId = obj.Str("repoId", "").Trim();
+        if (id.Length == 0 || repoId.Length == 0) return null;
+        int taskId = obj.Int("taskId", 0);
+        string title = obj.Str("title", "");
+        string probe = obj.Str("probeCommand", "");
+        List<string> deps = new List<string>();
+        JsonValue depsArr = obj.Get("dependsOn");
+        if (depsArr != null && depsArr.IsArray()) {
+            for (int i = 0; i < depsArr.Count(); i++) {
+                string d = depsArr.At(i).AsString("").Trim();
+                if (d.Length > 0) deps.Add(d);
+            }
+        }
+        CrossRepoNode node = new CrossRepoNode(id, repoId, taskId, title, deps, probe);
+        string st = obj.Str("state", "PENDING").Trim().ToUpper();
+        if (st == "PENDING" || st == "READY" || st == "RUNNING" || st == "COMPLETED" || st == "FAILED" || st == "BLOCKED") {
+            node.state = st;
+        }
+        return node;
+    }
+}
+
+// Persistent cross-repository DAG plan with cycle detection, ledger sync, and topological wave planning.
+public class CrossRepoPlan {
+    public List<CrossRepoNode> nodes;
+
+    public CrossRepoPlan() {
+        this.nodes = new List<CrossRepoNode>();
+    }
+
+    public CrossRepoNode FindNode(string nodeId) {
+        if (nodeId == null) return null;
+        for (int i = 0; i < this.nodes.Count; i++) {
+            if (this.nodes[i].id == nodeId) return this.nodes[i];
+        }
+        return null;
+    }
+
+    // Returns empty string on success, or validation error message on rejection.
+    public string AddNode(CrossRepoNode node) {
+        if (node == null || node.id.Length == 0 || node.repoId.Length == 0) {
+            return "跨仓节点缺少 id 或 repoId";
+        }
+        if (FindNode(node.id) != null) {
+            return "节点 id 已存在: " + node.id;
+        }
+        for (int i = 0; i < node.dependsOn.Count; i++) {
+            if (node.dependsOn[i] == node.id) {
+                return "节点不能依赖自身: " + node.id;
+            }
+        }
+        this.nodes.Add(node);
+        if (HasCycle()) {
+            this.nodes.RemoveAt(this.nodes.Count - 1);
+            return "检测到跨仓依赖环，已拒绝添加节点: " + node.id;
+        }
+        return "";
+    }
+
+    public bool UpdateState(string nodeId, string newState) {
+        CrossRepoNode n = FindNode(nodeId);
+        if (n == null || newState == null) return false;
+        string st = newState.Trim().ToUpper();
+        if (st != "PENDING" && st != "READY" && st != "RUNNING" && st != "COMPLETED" && st != "FAILED" && st != "BLOCKED") {
+            return false;
+        }
+        n.state = st;
+        return true;
+    }
+
+    public void Clear() {
+        this.nodes.Clear();
+    }
+
+    public bool HasCycle() {
+        Dictionary<string, int> color = new Dictionary<string, int>(); // 0=unvisited, 1=visiting, 2=visited
+        for (int i = 0; i < this.nodes.Count; i++) {
+            color[this.nodes[i].id] = 0;
+        }
+        for (int i = 0; i < this.nodes.Count; i++) {
+            string id = this.nodes[i].id;
+            if (color[id] == 0 && DfsCycle(id, color)) return true;
+        }
+        return false;
+    }
+
+    private bool DfsCycle(string id, Dictionary<string, int> color) {
+        color[id] = 1;
+        CrossRepoNode node = FindNode(id);
+        if (node != null) {
+            for (int i = 0; i < node.dependsOn.Count; i++) {
+                string dep = node.dependsOn[i];
+                if (!color.ContainsKey(dep)) continue;
+                int c = color[dep];
+                if (c == 1) return true;
+                if (c == 0 && DfsCycle(dep, color)) return true;
+            }
+        }
+        color[id] = 2;
+        return false;
+    }
+
+    // Sync node state from mounted ProjectManager ledgers when taskId > 0.
+    public void SyncFromLedgers(ProjectManager pm) {
+        if (pm == null || pm.projects == null) return;
+        for (int i = 0; i < this.nodes.Count; i++) {
+            CrossRepoNode n = this.nodes[i];
+            if (n.taskId <= 0) continue;
+            ProjectInstance proj = CrossRepoOrchestrator.FindProject(pm, n.repoId);
+            if (proj == null || proj.ledger == null) continue;
+            TaskRecord tr = proj.ledger.GetTask(n.taskId);
+            if (tr == null) continue;
+            if (tr.state == 3) n.state = "COMPLETED";
+            else if (tr.state == 2) n.state = "RUNNING";
+            else if (tr.state == 4) n.state = "BLOCKED";
+            else if (tr.state == 5) n.state = "FAILED";
+        }
+    }
+
+    // Compute ready nodes: all dependencies COMPLETED, node is PENDING/READY, target repo mounted & unblocked.
+    public List<CrossRepoNode> GetReadyNodes(ProjectManager pm) {
+        List<CrossRepoNode> ready = new List<CrossRepoNode>();
+        for (int i = 0; i < this.nodes.Count; i++) {
+            CrossRepoNode n = this.nodes[i];
+            if (n.state != "PENDING" && n.state != "READY") continue;
+            if (pm != null) {
+                ProjectInstance proj = CrossRepoOrchestrator.FindProject(pm, n.repoId);
+                if (proj == null) continue;
+                if (SafeExec.WorkspaceBlock(proj.rootPath).Length > 0) continue;
+            }
+            bool depsOk = true;
+            for (int d = 0; d < n.dependsOn.Count; d++) {
+                CrossRepoNode depNode = FindNode(n.dependsOn[d]);
+                if (depNode == null || depNode.state != "COMPLETED") {
+                    depsOk = false;
+                    break;
+                }
+            }
+            if (depsOk) ready.Add(n);
+        }
+        return ready;
+    }
+
+    // Compute topological execution waves over remaining (non-COMPLETED) nodes.
+    public List<List<CrossRepoNode>> ComputeWaves() {
+        List<List<CrossRepoNode>> waves = new List<List<CrossRepoNode>>();
+        Dictionary<string, bool> done = new Dictionary<string, bool>();
+        int remaining = 0;
+        for (int i = 0; i < this.nodes.Count; i++) {
+            if (this.nodes[i].state == "COMPLETED") {
+                done[this.nodes[i].id] = true;
+            } else {
+                done[this.nodes[i].id] = false;
+                remaining++;
+            }
+        }
+        int guard = this.nodes.Count + 1;
+        while (remaining > 0 && guard > 0) {
+            guard--;
+            List<CrossRepoNode> wave = new List<CrossRepoNode>();
+            for (int i = 0; i < this.nodes.Count; i++) {
+                CrossRepoNode n = this.nodes[i];
+                if (done[n.id]) continue;
+                bool ok = true;
+                for (int d = 0; d < n.dependsOn.Count; d++) {
+                    string depId = n.dependsOn[d];
+                    if (done.ContainsKey(depId) && !done[depId]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) wave.Add(n);
+            }
+            if (wave.Count == 0) break;
+            for (int w = 0; w < wave.Count; w++) {
+                done[wave[w].id] = true;
+                remaining--;
+            }
+            waves.Add(wave);
+        }
+        return waves;
+    }
+
+    public JsonValue ToJson(ProjectManager pm) {
+        JsonValue obj = JsonValue.NewObject();
+        JsonValue arr = JsonValue.NewArray();
+        int completed = 0;
+        for (int i = 0; i < this.nodes.Count; i++) {
+            if (this.nodes[i].state == "COMPLETED") completed++;
+            arr.Append(this.nodes[i].ToJson());
+        }
+        List<CrossRepoNode> ready = GetReadyNodes(pm);
+        JsonValue readyArr = JsonValue.NewArray();
+        for (int i = 0; i < ready.Count; i++) {
+            readyArr.Append(JsonValue.NewStr(ready[i].id));
+        }
+        List<List<CrossRepoNode>> waves = ComputeWaves();
+        JsonValue wavesArr = JsonValue.NewArray();
+        for (int w = 0; w < waves.Count; w++) {
+            JsonValue wArr = JsonValue.NewArray();
+            for (int k = 0; k < waves[w].Count; k++) {
+                wArr.Append(JsonValue.NewStr(waves[w][k].id));
+            }
+            wavesArr.Append(wArr);
+        }
+        obj.PutInt("totalNodes", this.nodes.Count);
+        obj.PutInt("completedNodes", completed);
+        obj.PutInt("readyCount", ready.Count);
+        obj.Put("readyIds", readyArr);
+        obj.Put("waves", wavesArr);
+        obj.Put("nodes", arr);
+        return obj;
+    }
+
+    public bool SaveToFile(string filePath) {
+        if (filePath == null || filePath.Length == 0) return false;
+        try {
+            string dir = Path.GetDirectoryName(filePath);
+            if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+                Directory.CreateDirectory(dir);
+            }
+            JsonValue root = JsonValue.NewObject();
+            root.PutInt("version", 1);
+            JsonValue arr = JsonValue.NewArray();
+            for (int i = 0; i < this.nodes.Count; i++) {
+                arr.Append(this.nodes[i].ToJson());
+            }
+            root.Put("nodes", arr);
+            File.WriteAllText(filePath, root.ToJson());
+            return true;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    public static CrossRepoPlan LoadFromFile(string filePath) {
+        CrossRepoPlan plan = new CrossRepoPlan();
+        if (filePath == null || filePath.Length == 0 || !File.Exists(filePath)) return plan;
+        try {
+            JsonValue root = JsonValue.ParseLenient(File.ReadAllText(filePath));
+            if (root == null || !root.IsObject()) return plan;
+            JsonValue arr = root.Get("nodes");
+            if (arr == null || !arr.IsArray()) return plan;
+            for (int i = 0; i < arr.Count(); i++) {
+                CrossRepoNode n = CrossRepoNode.FromJson(arr.At(i));
+                if (n != null) plan.AddNode(n);
+            }
+        } catch (Exception ex) {}
+        return plan;
+    }
+}
+
+// Multi-repository orchestration engine combining ProjectManager, TaskScheduler, GitBridge, and McpClient.
+public class CrossRepoOrchestrator {
+    public static string PlanFilePath(ProjectManager pm) {
+        ProjectInstance active = pm != null ? pm.GetActiveProject() : null;
+        string root = active != null && active.rootPath != null && active.rootPath.Length > 0
+            ? active.rootPath.Replace("\\", "/")
+            : Directory.GetCurrentDirectory().Replace("\\", "/");
+        return root + "/.zan/orchestration.json";
+    }
+
+    public static ProjectInstance FindProject(ProjectManager pm, string repoIdOrName) {
+        if (pm == null || pm.projects == null || repoIdOrName == null) return null;
+        string key = repoIdOrName.Trim();
+        for (int i = 0; i < pm.projects.Count; i++) {
+            ProjectInstance p = pm.projects[i];
+            if (p.id == key || p.name == key) return p;
+        }
+        return null;
+    }
+
+    public static string GetStatusJson(ProjectManager pm) {
+        JsonValue res = JsonValue.NewObject();
+        res.PutBool("ok", true);
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+
+        ProjectInstance active = pm.GetActiveProject();
+        res.PutStr("activeProjectId", active != null ? active.id : "");
+
+        JsonValue reposArr = JsonValue.NewArray();
+        int totalTasks = 0;
+        int readyTasks = 0;
+        int dirtyGitRepos = 0;
+        for (int i = 0; i < pm.projects.Count; i++) {
+            ProjectInstance p = pm.projects[i];
+            p.scheduler.RefreshDag();
+            List<TaskRecord> tasks = p.ledger.GetAllTasks();
+            int pReady = 0;
+            int pDone = 0;
+            for (int t = 0; t < tasks.Count; t++) {
+                if (tasks[t].state == 1) pReady++;
+                else if (tasks[t].state == 3) pDone++;
+            }
+            totalTasks += tasks.Count;
+            readyTasks += pReady;
+
+            GitRepoSummary git = GitBridge.InspectRepo(p.rootPath);
+            if (git.dirty) dirtyGitRepos++;
+
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("id", p.id);
+            row.PutStr("name", p.name);
+            row.PutStr("rootPath", p.rootPath);
+            row.PutBool("active", active == p);
+            row.PutInt("totalTasks", tasks.Count);
+            row.PutInt("readyTasks", pReady);
+            row.PutInt("completedTasks", pDone);
+            row.PutInt("vfsDirtyFiles", p.vfs.GetDirtyPaths().Count);
+            row.Put("git", git.ToJson());
+            reposArr.Append(row);
+        }
+
+        string activeRoot = active != null ? active.rootPath : "";
+        List<McpServerConfig> mcpServers = McpClient.DiscoverServers(activeRoot);
+        JsonValue mcpArr = JsonValue.NewArray();
+        for (int m = 0; m < mcpServers.Count; m++) {
+            mcpArr.Append(mcpServers[m].ToJson());
+        }
+
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(PlanFilePath(pm));
+        plan.SyncFromLedgers(pm);
+
+        res.PutInt("repoCount", pm.projects.Count);
+        res.PutInt("totalTasks", totalTasks);
+        res.PutInt("readyTasks", readyTasks);
+        res.PutInt("dirtyGitRepos", dirtyGitRepos);
+        res.Put("repos", reposArr);
+        res.Put("mcpServers", mcpArr);
+        res.Put("plan", plan.ToJson(pm));
+        return res.ToJson();
+    }
+
+    // Evaluate the next dispatchable cross-repo wave across all mounted repos (non-destructive dry-run preview).
+    public static string TickMultiRepoJson(ProjectManager pm) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(PlanFilePath(pm));
+        plan.SyncFromLedgers(pm);
+        List<CrossRepoNode> readyPlanNodes = plan.GetReadyNodes(pm);
+
+        JsonValue planReadyArr = JsonValue.NewArray();
+        for (int i = 0; i < readyPlanNodes.Count; i++) {
+            planReadyArr.Append(readyPlanNodes[i].ToJson());
+        }
+
+        JsonValue repoReadyArr = JsonValue.NewArray();
+        for (int i = 0; i < pm.projects.Count; i++) {
+            ProjectInstance p = pm.projects[i];
+            p.scheduler.RefreshDag();
+            string blocked = SafeExec.WorkspaceBlock(p.rootPath);
+            List<TaskRecord> tasks = p.ledger.GetAllTasks();
+            JsonValue readyIds = JsonValue.NewArray();
+            for (int t = 0; t < tasks.Count; t++) {
+                if (tasks[t].state == 1 && blocked.Length == 0) {
+                    JsonValue tObj = JsonValue.NewObject();
+                    tObj.PutInt("taskId", tasks[t].id);
+                    tObj.PutStr("title", tasks[t].title);
+                    tObj.PutInt("priority", tasks[t].priority);
+                    readyIds.Append(tObj);
+                }
+            }
+            JsonValue rObj = JsonValue.NewObject();
+            rObj.PutStr("repoId", p.id);
+            rObj.PutStr("repoName", p.name);
+            rObj.PutBool("workspaceBlocked", blocked.Length > 0);
+            rObj.PutInt("readyCount", readyIds.Count());
+            rObj.Put("readyTasks", readyIds);
+            repoReadyArr.Append(rObj);
+        }
+
+        res.PutBool("ok", true);
+        res.PutInt("readyPlanNodeCount", readyPlanNodes.Count);
+        res.Put("readyPlanNodes", planReadyArr);
+        res.Put("repoQueues", repoReadyArr);
+        return res.ToJson();
+    }
+}

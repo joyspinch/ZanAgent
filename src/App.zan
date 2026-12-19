@@ -20,6 +20,11 @@ class ZanAgentApp {
                 (isDevMode ? " development" : " publish"));
             return;
         }
+        if (CliOrchestrator.IsCliCommand(args)) {
+            int exitCode = CliOrchestrator.Run(args);
+            if (exitCode != 0) Environment.Exit(exitCode);
+            return;
+        }
         try {
             ZanSdkLocator.Initialize();
             // Finish disk-backed startup before creating an HWND that must pump messages.

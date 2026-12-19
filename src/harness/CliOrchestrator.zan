@@ -1,0 +1,231 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Headless CLI router for cross-repository orchestration, Git inspection, and MCP tool linkage.
+// Invoked before GUI/WebView startup: ./bin/ZanAgent orch <subcommand> [options]
+public class CliOrchestrator {
+    public static bool IsCliCommand(string[] args) {
+        if (args == null || args.Length == 0) return false;
+        string cmd = args[0];
+        return cmd == "orch" || cmd == "cli" || cmd == "--help" || cmd == "-h";
+    }
+
+    public static int Run(string[] args) {
+        if (args == null || args.Length == 0 || args[0] == "--help" || args[0] == "-h") {
+            PrintUsage();
+            return 0;
+        }
+        ZanSdkLocator.Initialize();
+
+        List<string> pos = new List<string>();
+        List<string> repos = new List<string>();
+        bool staged = false;
+        string pathArg = "";
+        int limitArg = 10;
+        string depsArg = "";
+        string probeArg = "";
+        int taskIdArg = 0;
+
+        for (int i = 1; i < args.Length; i++) {
+            string a = args[i];
+            if (a == "--repo" && i + 1 < args.Length) {
+                repos.Add(args[++i]);
+            } else if (a == "--staged") {
+                staged = true;
+            } else if (a == "--path" && i + 1 < args.Length) {
+                pathArg = args[++i];
+            } else if (a == "--limit" && i + 1 < args.Length) {
+                limitArg = ParseIntSafe(args[++i], 10);
+            } else if (a == "--deps" && i + 1 < args.Length) {
+                depsArg = args[++i];
+            } else if (a == "--probe" && i + 1 < args.Length) {
+                probeArg = args[++i];
+            } else if (a == "--task" && i + 1 < args.Length) {
+                taskIdArg = ParseIntSafe(args[++i], 0);
+            } else {
+                pos.Add(a);
+            }
+        }
+
+        string sub = pos.Count > 0 ? pos[0] : "help";
+        if (sub == "help" || sub == "--help" || sub == "-h") {
+            PrintUsage();
+            return 0;
+        }
+
+        ProjectManager pm = BuildProjectManager(repos);
+        ProjectInstance activeProj = pm.GetActiveProject();
+        string activeRoot = activeProj != null
+            ? activeProj.rootPath
+            : Directory.GetCurrentDirectory().Replace("\\", "/");
+
+        if (sub == "status") {
+            Console.WriteLine(CrossRepoOrchestrator.GetStatusJson(pm));
+            return 0;
+        }
+
+        if (sub == "tick") {
+            Console.WriteLine(CrossRepoOrchestrator.TickMultiRepoJson(pm));
+            return 0;
+        }
+
+        if (sub == "git") {
+            string action = pos.Count > 1 ? pos[1] : "status";
+            if (action == "status") {
+                Console.WriteLine(GitBridge.StatusJson(activeRoot));
+                return 0;
+            }
+            if (action == "diff") {
+                Console.WriteLine(GitBridge.DiffJson(activeRoot, pathArg, staged, 6000));
+                return 0;
+            }
+            if (action == "log") {
+                Console.WriteLine(GitBridge.RecentLogJson(activeRoot, limitArg));
+                return 0;
+            }
+            if (action == "summary") {
+                Console.WriteLine(GitBridge.CrossRepoSummary(pm.projects).ToJson());
+                return 0;
+            }
+            Console.WriteLine("{\"ok\":false,\"error\":\"Unknown git subcommand: " + action + "\"}");
+            return 2;
+        }
+
+        if (sub == "mcp") {
+            string action = pos.Count > 1 ? pos[1] : "list";
+            if (action == "list") {
+                Console.WriteLine(McpClient.ListServersJson(activeRoot));
+                return 0;
+            }
+            if (action == "tools") {
+                string server = pos.Count > 2 ? pos[2] : "";
+                Console.WriteLine(McpClient.ListToolsJson(activeRoot, server, 10000));
+                return 0;
+            }
+            if (action == "call") {
+                string server = pos.Count > 2 ? pos[2] : "";
+                string tool = pos.Count > 3 ? pos[3] : "";
+                string argsJson = pos.Count > 4 ? pos[4] : "{}";
+                Console.WriteLine(McpClient.CallToolJson(activeRoot, server, tool, argsJson, 15000));
+                return 0;
+            }
+            Console.WriteLine("{\"ok\":false,\"error\":\"Unknown mcp subcommand: " + action + "\"}");
+            return 2;
+        }
+
+        if (sub == "plan") {
+            string action = pos.Count > 1 ? pos[1] : "list";
+            string planPath = CrossRepoOrchestrator.PlanFilePath(pm);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.SyncFromLedgers(pm);
+
+            if (action == "list" || action == "ready") {
+                JsonValue outObj = plan.ToJson(pm);
+                outObj.PutBool("ok", true);
+                outObj.PutStr("planPath", planPath);
+                Console.WriteLine(outObj.ToJson());
+                return 0;
+            }
+            if (action == "clear") {
+                plan.Clear();
+                plan.SaveToFile(planPath);
+                Console.WriteLine("{\"ok\":true,\"cleared\":true}");
+                return 0;
+            }
+            if (action == "add") {
+                if (pos.Count < 5) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"Usage: orch plan add <nodeId> <repoId> <title> [--task <id>] [--deps <a,b>] [--probe <cmd>]\"}");
+                    return 2;
+                }
+                List<string> deps = SplitDeps(depsArg);
+                CrossRepoNode node = new CrossRepoNode(pos[2], pos[3], taskIdArg, pos[4], deps, probeArg);
+                string err = plan.AddNode(node);
+                if (err.Length > 0) {
+                    JsonValue errObj = JsonValue.NewObject();
+                    errObj.PutBool("ok", false);
+                    errObj.PutStr("error", err);
+                    Console.WriteLine(errObj.ToJson());
+                    return 1;
+                }
+                plan.SaveToFile(planPath);
+                JsonValue okObj = JsonValue.NewObject();
+                okObj.PutBool("ok", true);
+                okObj.Put("node", node.ToJson());
+                Console.WriteLine(okObj.ToJson());
+                return 0;
+            }
+            if (action == "state") {
+                if (pos.Count < 4) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"Usage: orch plan state <nodeId> <PENDING|READY|RUNNING|COMPLETED|FAILED|BLOCKED>\"}");
+                    return 2;
+                }
+                bool updated = plan.UpdateState(pos[2], pos[3]);
+                if (!updated) {
+                    Console.WriteLine("{\"ok\":false,\"error\":\"节点不存在或状态无效\"}");
+                    return 1;
+                }
+                plan.SaveToFile(planPath);
+                Console.WriteLine("{\"ok\":true,\"nodeId\":\"" + pos[2] + "\",\"state\":\"" + pos[3].ToUpper() + "\"}");
+                return 0;
+            }
+            Console.WriteLine("{\"ok\":false,\"error\":\"Unknown plan subcommand: " + action + "\"}");
+            return 2;
+        }
+
+        Console.WriteLine("{\"ok\":false,\"error\":\"Unknown orch subcommand: " + sub + "\"}");
+        return 2;
+    }
+
+    private static ProjectManager BuildProjectManager(List<string> repos) {
+        ProjectManager pm = new ProjectManager();
+        if (repos == null || repos.Count == 0) {
+            if (pm.projects.Count == 0) {
+                string cwd = Directory.GetCurrentDirectory().Replace("\\", "/");
+                string name = Path.GetFileName(cwd);
+                if (name == null || name.Length == 0) name = "workspace";
+                pm.RegisterProject(name, cwd);
+            }
+            return pm;
+        }
+        pm.projects.Clear();
+        pm.activeProjectIndex = 0;
+        for (int i = 0; i < repos.Count; i++) {
+            string full = Path.GetFullPath(repos[i]).Replace("\\", "/");
+            string name = Path.GetFileName(full);
+            if (name == null || name.Length == 0) name = "repo_" + (i + 1);
+            pm.RegisterProject(name, full);
+        }
+        return pm;
+    }
+
+    private static List<string> SplitDeps(string raw) {
+        List<string> list = new List<string>();
+        if (raw == null || raw.Trim().Length == 0) return list;
+        List<string> parts = raw.Split(',');
+        for (int i = 0; i < parts.Count; i++) {
+            string p = parts[i].Trim();
+            if (p.Length > 0) list.Add(p);
+        }
+        return list;
+    }
+
+    private static int ParseIntSafe(string s, int defVal) {
+        if (s == null) return defVal;
+        try { return int.Parse(s.Trim()); } catch (Exception ex) { return defVal; }
+    }
+
+    private static void PrintUsage() {
+        Console.WriteLine("ZanAgent Cross-Repository Orchestrator CLI");
+        Console.WriteLine("Usage:");
+        Console.WriteLine("  ZanAgent --version");
+        Console.WriteLine("  ZanAgent orch status [--repo <path> ...]");
+        Console.WriteLine("  ZanAgent orch tick [--repo <path> ...]");
+        Console.WriteLine("  ZanAgent orch git [status|diff|log|summary] [--repo <path>] [--staged] [--path <file>] [--limit <n>]");
+        Console.WriteLine("  ZanAgent orch mcp list [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch mcp tools <server> [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch mcp call <server> <tool> [jsonArgs] [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|state] [--repo <path>]");
+    }
+}

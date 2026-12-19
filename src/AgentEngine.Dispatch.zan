@@ -757,7 +757,134 @@ public partial class AgentEngine {
         string zanRes = DispatchZan(action, payload, proj);
         if (zanRes != null) return zanRes;
 
+        string orchRes = DispatchOrch(action, payload, proj);
+        if (orchRes != null) return orchRes;
+
         return "{\"ok\":false,\"error\":\"Unknown action: " + action + "\"}";
+    }
+
+    private static string DispatchOrch(string action, string payload, ProjectInstance proj) {
+        if (action == null || !action.StartsWith("orch_")) return null;
+        string root = proj != null ? proj.rootPath : "";
+
+        if (action == "orch_status") {
+            return CrossRepoOrchestrator.GetStatusJson(projectMgr);
+        }
+        if (action == "orch_tick") {
+            return CrossRepoOrchestrator.TickMultiRepoJson(projectMgr);
+        }
+        if (action == "orch_git") {
+            string mode = "status";
+            string relPath = "";
+            bool staged = false;
+            int limit = 10;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(payload);
+                    if (req != null && req.IsObject()) {
+                        mode = req.Str("mode", "status").Trim().ToLower();
+                        relPath = req.Str("path", "");
+                        staged = req.Bool("staged", false);
+                        limit = req.Int("limit", 10);
+                        string targetRepo = req.Str("repoId", "").Trim();
+                        if (targetRepo.Length > 0) {
+                            ProjectInstance matched = CrossRepoOrchestrator.FindProject(projectMgr, targetRepo);
+                            if (matched != null) root = matched.rootPath;
+                        }
+                    }
+                } catch (Exception ex) {}
+            } else if (payload != null && payload.Trim().Length > 0) {
+                mode = payload.Trim().ToLower();
+            }
+            if (mode == "diff") return GitBridge.DiffJson(root, relPath, staged, 6000);
+            if (mode == "log") return GitBridge.RecentLogJson(root, limit);
+            if (mode == "summary") return GitBridge.CrossRepoSummary(projectMgr != null ? projectMgr.projects : null).ToJson();
+            return GitBridge.StatusJson(root);
+        }
+        if (action == "orch_mcp_list") {
+            return McpClient.ListServersJson(root);
+        }
+        if (action == "orch_mcp_tools") {
+            string server = payload != null ? payload.Trim() : "";
+            if (server.StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(server);
+                    if (req != null && req.IsObject()) server = req.Str("server", "").Trim();
+                } catch (Exception ex) {}
+            }
+            return McpClient.ListToolsJson(root, server, 10000);
+        }
+        if (action == "orch_mcp_call") {
+            string server = "";
+            string tool = "";
+            string argsJson = "{}";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(payload);
+                    if (req != null && req.IsObject()) {
+                        server = req.Str("server", "").Trim();
+                        tool = req.Str("tool", "").Trim();
+                        JsonValue aNode = req.Get("arguments");
+                        if (aNode != null && aNode.IsObject()) argsJson = aNode.ToJson();
+                    }
+                } catch (Exception ex) {}
+            }
+            return McpClient.CallToolJson(root, server, tool, argsJson, 15000);
+        }
+        if (action == "orch_plan_status") {
+            string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.SyncFromLedgers(projectMgr);
+            JsonValue outObj = plan.ToJson(projectMgr);
+            outObj.PutBool("ok", true);
+            return outObj.ToJson();
+        }
+        if (action == "orch_plan_clear") {
+            string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.Clear();
+            plan.SaveToFile(planPath);
+            return "{\"ok\":true,\"cleared\":true}";
+        }
+        if (action == "orch_plan_add") {
+            if (payload == null || !payload.Trim().StartsWith("{")) {
+                return "{\"ok\":false,\"error\":\"orch_plan_add 需要 JSON 节点参数\"}";
+            }
+            try {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                CrossRepoNode node = CrossRepoNode.FromJson(req);
+                if (node == null) return "{\"ok\":false,\"error\":\"节点缺少 id 或 repoId\"}";
+                string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
+                CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+                string err = plan.AddNode(node);
+                if (err.Length > 0) return "{\"ok\":false,\"error\":\"" + EscapeJson(err) + "\"}";
+                plan.SaveToFile(planPath);
+                JsonValue okObj = JsonValue.NewObject();
+                okObj.PutBool("ok", true);
+                okObj.Put("node", node.ToJson());
+                return okObj.ToJson();
+            } catch (Exception ex) {
+                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+            }
+        }
+        if (action == "orch_plan_state") {
+            if (payload == null || !payload.Trim().StartsWith("{")) {
+                return "{\"ok\":false,\"error\":\"orch_plan_state 需要 JSON 参数\"}";
+            }
+            try {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                string nodeId = req != null ? req.Str("id", "").Trim() : "";
+                string st = req != null ? req.Str("state", "").Trim() : "";
+                string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
+                CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+                if (!plan.UpdateState(nodeId, st)) return "{\"ok\":false,\"error\":\"节点不存在或状态无效\"}";
+                plan.SaveToFile(planPath);
+                return "{\"ok\":true,\"id\":\"" + EscapeJson(nodeId) + "\",\"state\":\"" + EscapeJson(st.ToUpper()) + "\"}";
+            } catch (Exception ex) {
+                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+            }
+        }
+        return null;
     }
 
 }

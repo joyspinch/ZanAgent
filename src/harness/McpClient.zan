@@ -1,0 +1,315 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using Zan.Json;
+
+// Configuration entry for a local stdio MCP server.
+public class McpServerConfig {
+    public string name;
+    public string command;
+    public List<string> args;
+    public string cwd;
+    public string source;
+    public bool available;
+
+    public McpServerConfig(string name, string command, List<string> args, string cwd, string source) {
+        this.name = name != null ? name : "";
+        this.command = command != null ? command : "";
+        this.args = args != null ? args : new List<string>();
+        this.cwd = cwd != null ? cwd : "";
+        this.source = source != null ? source : "";
+        this.available = IsCommandAvailable(this.command);
+    }
+
+    private static bool IsCommandAvailable(string cmd) {
+        if (cmd == null || cmd.Trim().Length == 0) return false;
+        string c = cmd.Trim();
+        if (File.Exists(c)) return true;
+        // Bare command names on PATH (e.g., "npx", "node", "python3") are treated as potentially available.
+        if (!c.Contains("/") && !c.Contains("\\")) return true;
+        return false;
+    }
+
+    public JsonValue ToJson() {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("name", this.name);
+        obj.PutStr("command", this.command);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < this.args.Count; i++) {
+            arr.Append(JsonValue.NewStr(this.args[i]));
+        }
+        obj.Put("args", arr);
+        obj.PutStr("cwd", this.cwd);
+        obj.PutStr("source", this.source);
+        obj.PutBool("available", this.available);
+        return obj;
+    }
+}
+
+// Local MCP stdio JSON-RPC 2.0 (NDJSON) client & server discovery registry.
+public class McpClient {
+    private static int DEFAULT_TIMEOUT_MS = 10000;
+
+    // Discover configured MCP servers from .zan/mcp-servers.json, .mcp.json, and local SDK zan-mcp.
+    public static List<McpServerConfig> DiscoverServers(string workspaceRoot) {
+        List<McpServerConfig> list = new List<McpServerConfig>();
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        string root = NormalizeRoot(workspaceRoot);
+
+        if (root.Length > 0) {
+            LoadConfigFile(root + "/.zan/mcp-servers.json", root, ".zan/mcp-servers.json", list, seen);
+            LoadConfigFile(root + "/.mcp.json", root, ".mcp.json", list, seen);
+        }
+
+        string sdkMcp = ZanSdkLocator.ResolveMcpPath();
+        if (sdkMcp != null && sdkMcp.Length > 0 && File.Exists(sdkMcp) && !seen.ContainsKey("zan-mcp")) {
+            List<string> args = new List<string>();
+            args.Add("--stdio");
+            args.Add(root.Length > 0 ? root : ".");
+            list.Add(new McpServerConfig("zan-mcp", sdkMcp, args, root, "sdk"));
+            seen["zan-mcp"] = true;
+        }
+        return list;
+    }
+
+    private static void LoadConfigFile(string filePath, string defaultCwd, string sourceTag, List<McpServerConfig> outList, Dictionary<string, bool> seen) {
+        if (!File.Exists(filePath)) return;
+        try {
+            string raw = File.ReadAllText(filePath);
+            JsonValue doc = JsonValue.ParseLenient(raw);
+            if (doc == null || !doc.IsObject()) return;
+            JsonValue servers = doc.Has("mcpServers") ? doc.Get("mcpServers") : doc.Get("servers");
+            if (servers == null || !servers.IsObject()) return;
+
+            for (int i = 0; i < servers.Count(); i++) {
+                string name = servers.KeyAt(i);
+                if (name == null || name.Length == 0 || seen.ContainsKey(name)) continue;
+                JsonValue entry = servers.Get(name);
+                if (entry == null || !entry.IsObject()) continue;
+                string cmd = entry.Str("command", "").Trim();
+                if (cmd.Length == 0) continue;
+
+                List<string> args = new List<string>();
+                JsonValue argsNode = entry.Get("args");
+                if (argsNode != null && argsNode.IsArray()) {
+                    for (int k = 0; k < argsNode.Count(); k++) {
+                        args.Add(argsNode.At(k).AsString(""));
+                    }
+                }
+                string cwd = entry.Str("cwd", "").Trim();
+                if (cwd.Length == 0) cwd = defaultCwd;
+                outList.Add(new McpServerConfig(name, cmd, args, cwd, sourceTag));
+                seen[name] = true;
+            }
+        } catch (Exception ex) {}
+    }
+
+    public static McpServerConfig FindServer(string workspaceRoot, string serverName) {
+        if (serverName == null || serverName.Trim().Length == 0) return null;
+        string target = serverName.Trim();
+        List<McpServerConfig> servers = DiscoverServers(workspaceRoot);
+        for (int i = 0; i < servers.Count; i++) {
+            if (servers[i].name == target) return servers[i];
+        }
+        return null;
+    }
+
+    public static string ListServersJson(string workspaceRoot) {
+        List<McpServerConfig> servers = DiscoverServers(workspaceRoot);
+        JsonValue res = JsonValue.NewObject();
+        res.PutBool("ok", true);
+        res.PutInt("count", servers.Count);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < servers.Count; i++) {
+            arr.Append(servers[i].ToJson());
+        }
+        res.Put("servers", arr);
+        return res.ToJson();
+    }
+
+    public static string ListToolsJson(string workspaceRoot, string serverName, int timeoutMs) {
+        McpServerConfig cfg = FindServer(workspaceRoot, serverName);
+        if (cfg == null) {
+            return ErrorJson("未找到已配置的 MCP 服务: " + (serverName != null ? serverName : ""));
+        }
+        return RunSingleSession(cfg, "tools/list", null, timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
+    }
+
+    public static string CallToolJson(string workspaceRoot, string serverName, string toolName, string argsJson, int timeoutMs) {
+        McpServerConfig cfg = FindServer(workspaceRoot, serverName);
+        if (cfg == null) {
+            return ErrorJson("未找到已配置的 MCP 服务: " + (serverName != null ? serverName : ""));
+        }
+        if (toolName == null || toolName.Trim().Length == 0) {
+            return ErrorJson("缺少 MCP 工具名称");
+        }
+        JsonValue callParams = JsonValue.NewObject();
+        callParams.PutStr("name", toolName.Trim());
+        JsonValue parsedArgs = JsonValue.NewObject();
+        if (argsJson != null && argsJson.Trim().Length > 0) {
+            try {
+                JsonValue tmp = JsonValue.ParseLenient(argsJson.Trim());
+                if (tmp != null && tmp.IsObject()) parsedArgs = tmp;
+            } catch (Exception ex) {
+                return ErrorJson("MCP 工具参数必须是合法 JSON 对象: " + ex.Message);
+            }
+        }
+        callParams.Put("arguments", parsedArgs);
+        return RunSingleSession(cfg, "tools/call", callParams, timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
+    }
+
+    // Parse a single NDJSON line from an MCP stdio server; returns null for non-JSON log lines.
+    public static JsonValue ParseNdjsonLine(string line) {
+        if (line == null) return null;
+        string trimmed = line.Trim();
+        if (trimmed.Length < 2 || !trimmed.StartsWith("{")) return null;
+        try {
+            JsonValue obj = JsonValue.ParseLenient(trimmed);
+            if (obj != null && obj.IsObject() && obj.Str("jsonrpc", "") == "2.0") {
+                return obj;
+            }
+        } catch (Exception ex) {}
+        return null;
+    }
+
+    // Spawn a stdio MCP server, perform MCP initialize handshake, execute one RPC method, and cleanly shut down.
+    public static string RunSingleSession(McpServerConfig cfg, string method, JsonValue rpcParams, int timeoutMs) {
+        if (cfg == null || !cfg.available) {
+            return ErrorJson("MCP 服务可执行文件不可用: " + (cfg != null ? cfg.command : ""));
+        }
+        int limitMs = timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
+        ProcessSpawn? child = ProcessSpawn.SpawnManaged(cfg.command, cfg.args, cfg.cwd);
+        if (child == null) {
+            return ErrorJson("无法启动 MCP 服务进程: " + cfg.command);
+        }
+
+        string rxBuf = "";
+        try {
+            // 1. initialize handshake
+            JsonValue initReq = BuildRequest(1, "initialize", BuildInitializeParams());
+            if (!child.WriteLine(initReq.ToJson())) {
+                return ErrorJson("向 MCP 服务发送 initialize 失败");
+            }
+            JsonValue initResp = ReadResponseById(child, 1, limitMs, ref rxBuf);
+            if (initResp == null) {
+                return ErrorJson("等待 MCP 服务 initialize 响应超时");
+            }
+            if (initResp.Has("error")) {
+                return ErrorJson("MCP initialize 返回错误: " + initResp.Get("error").ToJson());
+            }
+
+            // 2. notifications/initialized
+            JsonValue notif = JsonValue.NewObject();
+            notif.PutStr("jsonrpc", "2.0");
+            notif.PutStr("method", "notifications/initialized");
+            child.WriteLine(notif.ToJson());
+
+            // 3. target method call
+            JsonValue callReq = BuildRequest(2, method, rpcParams);
+            if (!child.WriteLine(callReq.ToJson())) {
+                return ErrorJson("向 MCP 服务发送 " + method + " 失败");
+            }
+            JsonValue callResp = ReadResponseById(child, 2, limitMs, ref rxBuf);
+            if (callResp == null) {
+                return ErrorJson("等待 MCP 服务 " + method + " 响应超时");
+            }
+
+            JsonValue outObj = JsonValue.NewObject();
+            outObj.PutStr("server", cfg.name);
+            outObj.PutStr("method", method);
+            if (callResp.Has("error")) {
+                outObj.PutBool("ok", false);
+                outObj.Put("error", callResp.Get("error"));
+            } else {
+                outObj.PutBool("ok", true);
+                outObj.Put("result", callResp.Has("result") ? callResp.Get("result") : JsonValue.NewObject());
+            }
+            return outObj.ToJson();
+        } finally {
+            try {
+                if (!child.HasExitCode()) {
+                    child.Kill();
+                    child.WaitExitCode(300);
+                }
+            } catch (Exception ex) {}
+            try { child.Close(); } catch (Exception ex) {}
+        }
+    }
+
+    private static JsonValue BuildInitializeParams() {
+        JsonValue p = JsonValue.NewObject();
+        p.PutStr("protocolVersion", "2024-11-05");
+        p.Put("capabilities", JsonValue.NewObject());
+        JsonValue clientInfo = JsonValue.NewObject();
+        clientInfo.PutStr("name", "ZanAgent");
+        clientInfo.PutStr("version", WebUpdater.CURRENT_VERSION);
+        p.Put("clientInfo", clientInfo);
+        return p;
+    }
+
+    private static JsonValue BuildRequest(int id, string method, JsonValue rpcParams) {
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("jsonrpc", "2.0");
+        req.PutInt("id", id);
+        req.PutStr("method", method);
+        if (rpcParams != null) req.Put("params", rpcParams);
+        return req;
+    }
+
+    private static JsonValue ReadResponseById(ProcessSpawn child, int expectedId, int timeoutMs, ref string rxBuf) {
+        long deadline = Stopwatch.GetMilliseconds() + (long)timeoutMs;
+        string expectedStr = expectedId.ToString();
+        bool dead = false;
+        while (Stopwatch.GetMilliseconds() < deadline) {
+            JsonValue hit = DrainBufferedResponse(expectedStr, ref rxBuf);
+            if (hit != null) return hit;
+
+            string chunk = child.ReadAvailable(65536);
+            if (chunk != null && chunk.Length > 0) {
+                rxBuf = rxBuf + chunk;
+                hit = DrainBufferedResponse(expectedStr, ref rxBuf);
+                if (hit != null) return hit;
+                continue;
+            }
+            if (dead) break;
+            int code = child.WaitExitCode(10);
+            if (child.HasExitCode()) dead = true;
+            else if (code != (0 - 258)) break;
+        }
+        return DrainBufferedResponse(expectedStr, ref rxBuf);
+    }
+
+    private static JsonValue DrainBufferedResponse(string expectedId, ref string rxBuf) {
+        while (true) {
+            int nl = rxBuf.IndexOf('\n');
+            if (nl < 0) return null;
+            string line = rxBuf.Substring(0, nl);
+            rxBuf = rxBuf.Substring(nl + 1);
+            JsonValue msg = ParseNdjsonLine(line);
+            if (msg == null) continue;
+            if (msg.Has("id") && !msg.Has("method")) {
+                JsonValue idNode = msg.Get("id");
+                string idStr = idNode != null ? idNode.AsString("") : "";
+                if (idStr == expectedId) return msg;
+            }
+        }
+    }
+
+    private static string NormalizeRoot(string path) {
+        if (path == null || path.Trim().Length == 0) return "";
+        try {
+            return Path.GetFullPath(path.Trim()).Replace("\\", "/");
+        } catch (Exception ex) {
+            return path.Trim().Replace("\\", "/");
+        }
+    }
+
+    private static string ErrorJson(string msg) {
+        JsonValue err = JsonValue.NewObject();
+        err.PutBool("ok", false);
+        err.PutStr("error", msg != null ? msg : "MCP 调用失败");
+        return err.ToJson();
+    }
+}

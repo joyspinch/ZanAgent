@@ -1,0 +1,300 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Structured Git inspection snapshot for a single local repository.
+public class GitRepoSummary {
+    public bool isRepo;
+    public string rootPath;
+    public string branch;
+    public string headShort;
+    public int ahead;
+    public int behind;
+    public int stagedCount;
+    public int unstagedCount;
+    public int untrackedCount;
+    public bool dirty;
+    public List<string> changedFiles;
+    public string error;
+
+    public GitRepoSummary(string root) {
+        this.isRepo = false;
+        this.rootPath = root != null ? root.Replace("\\", "/") : "";
+        this.branch = "";
+        this.headShort = "";
+        this.ahead = 0;
+        this.behind = 0;
+        this.stagedCount = 0;
+        this.unstagedCount = 0;
+        this.untrackedCount = 0;
+        this.dirty = false;
+        this.changedFiles = new List<string>();
+        this.error = "";
+    }
+
+    public JsonValue ToJson() {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutBool("isRepo", this.isRepo);
+        obj.PutStr("rootPath", this.rootPath);
+        obj.PutStr("branch", this.branch);
+        obj.PutStr("head", this.headShort);
+        obj.PutInt("ahead", this.ahead);
+        obj.PutInt("behind", this.behind);
+        obj.PutInt("staged", this.stagedCount);
+        obj.PutInt("unstaged", this.unstagedCount);
+        obj.PutInt("untracked", this.untrackedCount);
+        obj.PutBool("dirty", this.dirty);
+        JsonValue files = JsonValue.NewArray();
+        for (int i = 0; i < this.changedFiles.Count; i++) {
+            files.Append(JsonValue.NewStr(this.changedFiles[i]));
+        }
+        obj.Put("changedFiles", files);
+        if (this.error.Length > 0) obj.PutStr("error", this.error);
+        return obj;
+    }
+}
+
+// Parameterized local Git bridge backed by SafeExec (cross-platform, read-only by default).
+public class GitBridge {
+    private static int GIT_TIMEOUT_MS = 10000;
+
+    public static GitRepoSummary InspectRepo(string repoPath) {
+        string norm = NormalizeRoot(repoPath);
+        GitRepoSummary sum = new GitRepoSummary(norm);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            sum.error = "目录不存在: " + norm;
+            return sum;
+        }
+
+        List<string> statusArgs = new List<string>();
+        statusArgs.Add("status");
+        statusArgs.Add("--porcelain=v1");
+        statusArgs.Add("-b");
+        ExecResult statusRes = SafeExec.Run("git", statusArgs, norm, GIT_TIMEOUT_MS);
+        if (!statusRes.IsSuccess()) {
+            string err = statusRes.stderr != null && statusRes.stderr.Trim().Length > 0
+                ? statusRes.stderr.Trim()
+                : (statusRes.stdout != null ? statusRes.stdout.Trim() : "非 Git 仓库或 git 不可用");
+            sum.error = err;
+            return sum;
+        }
+
+        sum.isRepo = true;
+        ParsePorcelainStatus(statusRes.stdout != null ? statusRes.stdout : "", sum);
+
+        List<string> revArgs = new List<string>();
+        revArgs.Add("rev-parse");
+        revArgs.Add("--short");
+        revArgs.Add("HEAD");
+        ExecResult revRes = SafeExec.Run("git", revArgs, norm, GIT_TIMEOUT_MS);
+        if (revRes.IsSuccess() && revRes.stdout != null) {
+            sum.headShort = revRes.stdout.Trim();
+        }
+        return sum;
+    }
+
+    public static void ParsePorcelainStatus(string output, GitRepoSummary sum) {
+        if (output == null || sum == null) return;
+        List<string> lines = output.Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i < lines.Count; i++) {
+            string line = lines[i];
+            if (line == null || line.Length == 0) continue;
+            if (line.StartsWith("## ")) {
+                ParseBranchHeader(line.Substring(3), sum);
+                continue;
+            }
+            if (line.Length < 3) continue;
+            char x = line[0];
+            char y = line[1];
+            string path = line.Substring(3).Trim();
+            if (x == '?' && y == '?') {
+                sum.untrackedCount++;
+            } else {
+                if (x != ' ' && x != '?') sum.stagedCount++;
+                if (y != ' ' && y != '?') sum.unstagedCount++;
+            }
+            if (path.Length > 0 && sum.changedFiles.Count < 100) {
+                sum.changedFiles.Add(path);
+            }
+        }
+        sum.dirty = (sum.stagedCount + sum.unstagedCount + sum.untrackedCount) > 0;
+    }
+
+    private static void ParseBranchHeader(string header, GitRepoSummary sum) {
+        if (header == null) return;
+        string h = header.Trim();
+        string branchPart = h;
+        int dots = h.IndexOf("...");
+        if (dots >= 0) {
+            branchPart = h.Substring(0, dots);
+        } else {
+            int sp = h.IndexOf(' ');
+            if (sp >= 0) branchPart = h.Substring(0, sp);
+        }
+        if (branchPart.StartsWith("No commits yet on ")) {
+            branchPart = branchPart.Substring(18);
+        }
+        sum.branch = branchPart.Trim();
+
+        int lb = h.IndexOf('[');
+        int rb = lb >= 0 ? h.IndexOf(']', lb) : -1;
+        if (lb >= 0 && rb > lb) {
+            string track = h.Substring(lb + 1, rb - lb - 1);
+            sum.ahead = ExtractNumberAfter(track, "ahead ");
+            sum.behind = ExtractNumberAfter(track, "behind ");
+        }
+    }
+
+    private static int ExtractNumberAfter(string text, string key) {
+        if (text == null || key == null) return 0;
+        int idx = text.IndexOf(key);
+        if (idx < 0) return 0;
+        int p = idx + key.Length;
+        int val = 0;
+        while (p < text.Length && text[p] >= '0' && text[p] <= '9') {
+            val = val * 10 + (int)(text[p] - '0');
+            p++;
+        }
+        return val;
+    }
+
+    public static string StatusJson(string repoPath) {
+        GitRepoSummary sum = InspectRepo(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutBool("ok", sum.isRepo);
+        res.Put("git", sum.ToJson());
+        if (!sum.isRepo && sum.error.Length > 0) res.PutStr("error", sum.error);
+        return res.ToJson();
+    }
+
+    public static string DiffJson(string repoPath, string relPath, bool staged, int maxChars) {
+        string norm = NormalizeRoot(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("rootPath", norm);
+        res.PutBool("staged", staged);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目录不存在: " + norm);
+            return res.ToJson();
+        }
+        if (relPath != null && (relPath.Contains("..") || Path.IsPathRooted(relPath))) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "diff 路径必须为仓库内相对路径");
+            return res.ToJson();
+        }
+        int cap = maxChars > 0 ? maxChars : 6000;
+
+        List<string> statArgs = new List<string>();
+        statArgs.Add("diff");
+        if (staged) statArgs.Add("--cached");
+        statArgs.Add("--stat");
+        if (relPath != null && relPath.Trim().Length > 0) {
+            statArgs.Add("--");
+            statArgs.Add(relPath.Trim());
+        }
+        ExecResult statRes = SafeExec.Run("git", statArgs, norm, GIT_TIMEOUT_MS);
+        if (!statRes.IsSuccess()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", statRes.stderr != null && statRes.stderr.Length > 0 ? statRes.stderr.Trim() : "git diff 失败");
+            return res.ToJson();
+        }
+
+        List<string> diffArgs = new List<string>();
+        diffArgs.Add("diff");
+        if (staged) diffArgs.Add("--cached");
+        diffArgs.Add("--no-color");
+        if (relPath != null && relPath.Trim().Length > 0) {
+            diffArgs.Add("--");
+            diffArgs.Add(relPath.Trim());
+        }
+        ExecResult diffRes = SafeExec.Run("git", diffArgs, norm, GIT_TIMEOUT_MS);
+        string body = diffRes.stdout != null ? diffRes.stdout : "";
+        bool truncated = body.Length > cap;
+        if (truncated) body = body.Substring(0, cap) + "\n... [truncated]";
+
+        res.PutBool("ok", true);
+        res.PutStr("path", relPath != null ? relPath.Trim() : "");
+        res.PutStr("stat", statRes.stdout != null ? statRes.stdout.Trim() : "");
+        res.PutStr("diff", body);
+        res.PutBool("truncated", truncated);
+        return res.ToJson();
+    }
+
+    public static string RecentLogJson(string repoPath, int limit) {
+        string norm = NormalizeRoot(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("rootPath", norm);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目录不存在: " + norm);
+            return res.ToJson();
+        }
+        int n = limit > 0 && limit <= 50 ? limit : 10;
+        List<string> args = new List<string>();
+        args.Add("log");
+        args.Add("-n");
+        args.Add(n.ToString());
+        args.Add("--pretty=format:%h%x09%an%x09%ad%x09%s");
+        args.Add("--date=short");
+        ExecResult logRes = SafeExec.Run("git", args, norm, GIT_TIMEOUT_MS);
+        if (!logRes.IsSuccess()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", logRes.stderr != null && logRes.stderr.Length > 0 ? logRes.stderr.Trim() : "git log 失败");
+            return res.ToJson();
+        }
+
+        JsonValue commits = JsonValue.NewArray();
+        string raw = logRes.stdout != null ? logRes.stdout : "";
+        List<string> lines = raw.Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i < lines.Count; i++) {
+            string ln = lines[i].Trim();
+            if (ln.Length == 0) continue;
+            List<string> cols = ln.Split('\t');
+            JsonValue c = JsonValue.NewObject();
+            c.PutStr("hash", cols.Count > 0 ? cols[0] : "");
+            c.PutStr("author", cols.Count > 1 ? cols[1] : "");
+            c.PutStr("date", cols.Count > 2 ? cols[2] : "");
+            c.PutStr("subject", cols.Count > 3 ? cols[3] : "");
+            commits.Append(c);
+        }
+        res.PutBool("ok", true);
+        res.PutInt("count", commits.Count());
+        res.Put("commits", commits);
+        return res.ToJson();
+    }
+
+    public static JsonValue CrossRepoSummary(List<ProjectInstance> projects) {
+        JsonValue outObj = JsonValue.NewObject();
+        JsonValue repos = JsonValue.NewArray();
+        int gitCount = 0;
+        int dirtyCount = 0;
+        if (projects != null) {
+            for (int i = 0; i < projects.Count; i++) {
+                ProjectInstance p = projects[i];
+                GitRepoSummary sum = InspectRepo(p.rootPath);
+                if (sum.isRepo) gitCount++;
+                if (sum.dirty) dirtyCount++;
+                JsonValue row = sum.ToJson();
+                row.PutStr("projectId", p.id);
+                row.PutStr("projectName", p.name);
+                repos.Append(row);
+            }
+        }
+        outObj.PutBool("ok", true);
+        outObj.PutInt("totalRepos", projects != null ? projects.Count : 0);
+        outObj.PutInt("gitRepos", gitCount);
+        outObj.PutInt("dirtyRepos", dirtyCount);
+        outObj.Put("repos", repos);
+        return outObj;
+    }
+
+    private static string NormalizeRoot(string path) {
+        if (path == null || path.Trim().Length == 0) return "";
+        try {
+            return Path.GetFullPath(path.Trim()).Replace("\\", "/");
+        } catch (Exception ex) {
+            return path.Trim().Replace("\\", "/");
+        }
+    }
+}

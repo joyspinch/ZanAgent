@@ -126,6 +126,7 @@ public class ZanSdkLocator {
     public static string ResolvePmPath() { return Tool("ZAN_PM_PATH", "zan-pm"); }
     public static string ResolveLspPath() { return Tool("ZAN_LSP_PATH", "zan-lsp"); }
     public static string ResolveDapPath() { return Tool("ZAN_DAP_PATH", "zan-dap"); }
+    public static string ResolveMcpPath() { return Tool("ZAN_MCP_PATH", "zan-mcp"); }
 
     private static string Folder(string key, string name) {
         string root = ResolveSdkRoot();

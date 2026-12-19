@@ -48,7 +48,8 @@ public partial class LlmDriver {
             toolName == "chunk_patch" || toolName == "batch_patch" || toolName == "mem_write" || toolName == "zan_diff" ||
             toolName == "zan_api" || toolName == "zan_pkg_list" || toolName == "zan_pkg_search" || toolName == "zan_pkg_download" || toolName == "zan_lsp_hover" || toolName == "zan_check" ||
             toolName == "zan_build" || toolName == "zan_test" || toolName == "gate_probe" || toolName == "ask_user_confirm" ||
-            toolName == "zan_check_leaks" || toolName == "zan_emit_ir" || toolName == "zan_debug_bt" || toolName == "zan_ui_test" || toolName == "zan_web_test")) {
+            toolName == "zan_check_leaks" || toolName == "zan_emit_ir" || toolName == "zan_debug_bt" || toolName == "zan_ui_test" || toolName == "zan_web_test" ||
+            toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "mcp_list_servers" || toolName == "orch_status")) {
             return "ERROR: 托管任务只允许工作区工具和内存编辑，发布和配置请在工作台执行。";
         }
         if (toolName == "zan_diff") {
@@ -687,6 +688,45 @@ public partial class LlmDriver {
                 prompt = payload.Trim();
             }
             return GenerateImage(this.imageModelName, prompt, size, outPath);
+        }
+
+        // 🔀 跨仓库自主编排与本地 Git / MCP 联动工具
+        if (toolName == "git_status") {
+            return GitBridge.StatusJson(this.workspaceRoot);
+        }
+        if (toolName == "git_diff") {
+            string relPath = UnwrapPayloadField(payload, "path", "file").Trim();
+            bool staged = payload != null && payload.Trim().StartsWith("{") && JsonValue.ParseLenient(payload).Bool("staged", false);
+            return GitBridge.DiffJson(this.workspaceRoot, relPath, staged, 6000);
+        }
+        if (toolName == "git_log") {
+            int limit = ParseIntField(payload, "limit", 10);
+            return GitBridge.RecentLogJson(this.workspaceRoot, limit);
+        }
+        if (toolName == "mcp_list_servers") {
+            return McpClient.ListServersJson(this.workspaceRoot);
+        }
+        if (toolName == "mcp_list_tools") {
+            string server = UnwrapPayloadField(payload, "server", "name").Trim();
+            return McpClient.ListToolsJson(this.workspaceRoot, server, 10000);
+        }
+        if (toolName == "mcp_call_tool") {
+            string server = "";
+            string mcpTool = "";
+            string argsJson = "{}";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    server = req.Str("server", "").Trim();
+                    mcpTool = req.Str("tool", "").Trim();
+                    JsonValue aNode = req.Get("arguments");
+                    if (aNode != null && aNode.IsObject()) argsJson = aNode.ToJson();
+                }
+            }
+            return McpClient.CallToolJson(this.workspaceRoot, server, mcpTool, argsJson, 15000);
+        }
+        if (toolName == "orch_status") {
+            return CrossRepoOrchestrator.GetStatusJson(AgentEngine.projectMgr);
         }
 
         return "ERROR: Unknown tool: " + toolName;
