@@ -5581,7 +5581,11 @@ function previewDesigner() {
   const timers=new Set(),nodes={},element=id=>nodes[id]??={style:{}};
   window.ZanEditor={workspaceRoot:()=>previewRequest.expectedRoot};
   // Bind the real preview handlers without mounting the unrelated canvas and inspector.
-  const js=fs.readFileSync(path.join(__dirname,'../web/designer.js'),'utf8');
+  const js=[
+    '../web/designer-catalog.js',
+    '../web/designer-render.js',
+    '../web/designer.js'
+  ].map(p=>fs.readFileSync(path.join(__dirname,p),'utf8')).join('\n');
   require('node:vm').runInNewContext(js.replace('global.ZanDesigner = {',
     `state.mounted=true;renderAll=renderPreviewStatusBar;
      global.designState=state;global.writeDesign=syncDesignFilesToWorkspace;
