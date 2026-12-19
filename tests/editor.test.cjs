@@ -3525,8 +3525,10 @@ function tabWindow(clock={}) {
   }});
   const win={location:{href:'https://fixture.invalid/'},addEventListener(){},ZanWorkspace:{setup:opts=>opts.commands},
     ZanMarkdown:{create:()=>({changed(){},activate(){}})},ZanHistory:{create:()=>({bind(){},detach(){},removeIf(){}})}};
+  const editorParts=['editor-publish.js','editor-lsp.js','editor-language.js','editor-relations.js','editor-debug.js','editor-ai.js']
+    .map(name=>fs.readFileSync(path.join(__dirname,'../web',name),'utf8')).join('\n');
   const js=fs.readFileSync(path.join(__dirname,'../web/editor.js'),'utf8');
-  require('node:vm').runInNewContext(js.replace('global.ZanEditor = {',
+  require('node:vm').runInNewContext(editorParts+'\n'+js.replace('global.ZanEditor = {',
     `global.mount=()=>{openTabs=bindOpenTabs();renderTabs();return setupCommands(state.editor);};
      global.bindModel=getOrCreateModel;global.discard=tab=>disposeTabs([tab],false);global.useBatch=()=>{saveMode='batch';};
      global.state=state;global.bumpWorkspace=()=>++workspaceRevision;global.ZanEditor = {`),
