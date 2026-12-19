@@ -81,11 +81,50 @@ internal class EditorSaveOwner {
 
     internal static int Status(string key) { return EventStatus(key, ""); }
     #else
-    // Without the Windows event, status readers still need the local leaf lock.
+    // POSIX (macOS/Linux): use kernel-managed flock files under ~/.zan-workbench/locks.
+    // The OS releases all locks automatically if a process exits or crashes.
     static object activity = new object();
+    static Dictionary<string, int> editCounts = new Dictionary<string, int>();
+    static Dictionary<string, long> editHandles = new Dictionary<string, long>();
+    static string cachedLockDir = "";
+
+    long lockHandle;
+    long purposeHandle;
+    string operation;
+    bool isEditLease;
+
+    static string LockDir() {
+        if (cachedLockDir.Length > 0 && Directory.ExistsOnDisk(cachedLockDir)) return cachedLockDir;
+        string home = Environment.GetEnvironmentVariable("HOME");
+        string dir = (home != null && home.Length > 0) ? (home + "/.zan-workbench/locks") : "/tmp/zan-workbench-locks";
+        try {
+            if (!Directory.ExistsOnDisk(dir)) Directory.CreateDirectoryRecursive(dir);
+        } catch (Exception ex) {}
+        cachedLockDir = dir;
+        return dir;
+    }
+
+    static string LockFile(string key, string prefix) {
+        return LockDir() + "/" + prefix + Hex.Encode(Sha256.Hash(key)) + ".lock";
+    }
+
+    static long TryLockFile(string key, string prefix) {
+        string path = LockFile(key, prefix);
+        return File.TryLock(path);
+    }
+
+    static int ProbeFileStatus(string key, string prefix) {
+        long h = TryLockFile(key, prefix);
+        if (h == 0) return EditorSaveBatch.Occupied;
+        File.Unlock(h);
+        return EditorSaveBatch.Idle;
+    }
 
     internal static int Status(string key) {
-        lock (activity) { return owners.ContainsKey(key) ? EditorSaveBatch.Occupied : EditorSaveBatch.Idle; }
+        lock (activity) {
+            if (owners.ContainsKey(key)) return EditorSaveBatch.Occupied;
+        }
+        return ProbeFileStatus(key, "save_");
     }
     #endif
 
@@ -101,6 +140,9 @@ internal class EditorSaveOwner {
         #if WINDOWS
         owner.handle = Create(dirKey + "/" + id, "draft:");
         if (owner.handle == 0) return null;
+        #else
+        owner.lockHandle = TryLockFile(dirKey + "/" + id, "draft_");
+        if (owner.lockHandle == 0) return null;
         #endif
         return owner;
     }
@@ -109,7 +151,7 @@ internal class EditorSaveOwner {
         #if WINDOWS
         return EventStatus(dirKey + "/" + id, "draft:") != EditorSaveBatch.Idle;
         #else
-        return false;
+        return ProbeFileStatus(dirKey + "/" + id, "draft_") != EditorSaveBatch.Idle;
         #endif
     }
 
@@ -121,6 +163,9 @@ internal class EditorSaveOwner {
         #if WINDOWS
         owner.handle = Create(dirKey, "draft-dir:");
         if (owner.handle == 0) return null;
+        #else
+        owner.lockHandle = TryLockFile(dirKey, "draft_dir_");
+        if (owner.lockHandle == 0) return null;
         #endif
         return owner;
     }
@@ -134,7 +179,20 @@ internal class EditorSaveOwner {
         owner.handle = Create(key, "edit:", true);
         return owner;
         #else
-        throw new IOException("此平台不支持跨实例编辑保护");
+        EditorSaveOwner owner = new EditorSaveOwner();
+        owner.key = key;
+        owner.fileLease = true;
+        owner.isEditLease = true;
+        lock (activity) {
+            int count = 0;
+            if (editCounts.ContainsKey(key)) count = editCounts[key];
+            if (count == 0) {
+                long h = TryLockFile(key, "edit_");
+                editHandles[key] = h;
+            }
+            editCounts[key] = count + 1;
+        }
+        return owner;
         #endif
     }
 
@@ -142,7 +200,7 @@ internal class EditorSaveOwner {
         #if WINDOWS
         return EventStatus(key, "commit:");
         #else
-        return EditorSaveBatch.Unknown;
+        return ProbeFileStatus(key, "commit_");
         #endif
     }
 
@@ -156,18 +214,21 @@ internal class EditorSaveOwner {
         if (restore == EditorSaveBatch.Occupied) return "正在手动还原文件";
         if (probe == EditorSaveBatch.Unknown || restore == EditorSaveBatch.Unknown || CommitStatus(key) != EditorSaveBatch.Occupied)
             return "检测到并发写入文件";
+        #else
+        if (ProbeFileStatus(key, "probe_") == EditorSaveBatch.Occupied) return "Agent 正在临时验证文件";
+        if (ProbeFileStatus(key, "restore_") == EditorSaveBatch.Occupied) return "正在手动还原文件";
+        if (CommitStatus(key) != EditorSaveBatch.Occupied) return "检测到并发写入文件";
         #endif
         return "Agent 正在提交文件";
     }
 
-    // Publish the entire write set before checking any edit event. Platforms
-    // without Windows named events retain their existing save behaviour.
+    // Publish the entire write set before checking any edit event.
     internal static EditorSaveOwner ClaimCommit(string key, string kind = "commit") {
         EditorSaveOwner owner = new EditorSaveOwner();
         owner.key = key;
         owner.fileLease = true;
-        #if WINDOWS
         owner.operation = kind == "probe" ? "运行临时验证" : (kind == "restore" ? "手动还原" : "提交");
+        #if WINDOWS
         owner.handle = Create(key, "commit:");
         if (owner.handle == 0) throw new IOException("目标文件正在写入，请稍后重试" + owner.operation);
         if (kind == "probe" || kind == "restore") {
@@ -178,6 +239,12 @@ internal class EditorSaveOwner {
                 owner.Release();
                 throw new IOException(ex.Message);
             }
+        }
+        #else
+        owner.lockHandle = TryLockFile(key, "commit_");
+        if (owner.lockHandle == 0) throw new IOException("目标文件正在写入，请稍后重试" + owner.operation);
+        if (kind == "probe" || kind == "restore") {
+            owner.purposeHandle = TryLockFile(key, kind + "_");
         }
         #endif
         return owner;
@@ -190,6 +257,13 @@ internal class EditorSaveOwner {
             throw new IOException(relative + " 有未保存的编辑，请先处理后再" + this.operation);
         if (state != EditorSaveBatch.Idle)
             throw new IOException("无法核对 " + relative + " 的编辑状态，请稍后重试" + this.operation);
+        #else
+        bool localEdited = false;
+        lock (activity) {
+            localEdited = editCounts.ContainsKey(this.key) && editCounts[this.key] > 0;
+        }
+        if (localEdited || ProbeFileStatus(this.key, "edit_") == EditorSaveBatch.Occupied)
+            throw new IOException(relative + " 有未保存的编辑，请先处理后再" + this.operation);
         #endif
     }
 
@@ -234,7 +308,16 @@ internal class EditorSaveOwner {
             throw new IOException(ex.Message);
         }
         #else
-        lock (activity) { owners.Add(key, owner); }
+        long h = TryLockFile(key, "save_");
+        if (h == 0) return null;
+        owner.lockHandle = h;
+        lock (activity) {
+            if (owners.ContainsKey(key)) {
+                File.Unlock(h);
+                return null;
+            }
+            owners.Add(key, owner);
+        }
         #endif
         return owner;
     }
@@ -249,7 +332,34 @@ internal class EditorSaveOwner {
         WinCloseHandle(this.handle);
         this.handle = 0;
         #else
+        if (this.isEditLease) {
+            this.isEditLease = false;
+            lock (activity) {
+                if (editCounts.ContainsKey(this.key)) {
+                    int next = editCounts[this.key] - 1;
+                    if (next <= 0) {
+                        editCounts.Remove(this.key);
+                        if (editHandles.ContainsKey(this.key)) {
+                            long h = editHandles[this.key];
+                            editHandles.Remove(this.key);
+                            if (h != 0) File.Unlock(h);
+                        }
+                    } else {
+                        editCounts[this.key] = next;
+                    }
+                }
+            }
+            return;
+        }
         if (!this.reader && !this.fileLease) { lock (activity) { owners.Remove(this.key); } }
+        if (this.purposeHandle != 0) {
+            File.Unlock(this.purposeHandle);
+            this.purposeHandle = 0;
+        }
+        if (this.lockHandle != 0) {
+            File.Unlock(this.lockHandle);
+            this.lockHandle = 0;
+        }
         #endif
     }
 }

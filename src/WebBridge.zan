@@ -444,7 +444,6 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     void HandleWindowAction(string json) {
         if (this.win == null) return;
 
-        #if WINDOWS
         // Register only after the page can answer. Never wait for JavaScript on the UI thread.
         if (json.Contains("\"guardClose\"")) {
             if (!closeGuardReady) {
@@ -457,7 +456,6 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
             }
             return;
         }
-        #endif
 
         // 拖拽窗口
         if (json.Contains("\"drag\"")) {
