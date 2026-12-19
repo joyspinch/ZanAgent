@@ -1,0 +1,341 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+
+public partial class WorkbenchRouter {
+    // Logpoints run unattended. Accept only local names inside placeholders.
+    static bool ValidLogMessage(string text) {
+        if (text.Length > 1024 || text.Contains("\n") || text.Contains("\r")) return false;
+        int start = -1;
+        for (int i = 0; i < text.Length; i++) {
+            char c = text[i];
+            if (c == '{') {
+                if (start >= 0) return false;
+                start = i + 1;
+            } else if (c == '}') {
+                if (start < 0 || start == i) return false;
+                start = -1;
+            } else if (start >= 0 && !(c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (i > start && c >= '0' && c <= '9'))) return false;
+        }
+        return start < 0;
+    }
+
+    static JsonValue ParseBreakpointSpecs(JsonValue arr) {
+        JsonValue specs = JsonValue.NewArray();
+        if (arr == null || !arr.IsArray()) return specs;
+        for (int i = 0; i < arr.Count(); i++) {
+            JsonValue src = arr.At(i);
+            if (src == null) continue;
+            int line = src.IsObject() ? src.Int("line", 0) : src.AsInt(0);
+            if (line <= 0) continue;
+            JsonValue spec = JsonValue.NewObject();
+            spec.PutInt("line", line);
+            string condition = src.IsObject() ? src.Str("condition", "").Trim() : "";
+            if (condition.Length > 0) spec.PutStr("condition", condition);
+            string message = src.IsObject() ? src.Str("logMessage", "").Trim() : "";
+            if (message.Length > 0) {
+                if (!ValidLogMessage(message)) continue;
+                spec.PutStr("logMessage", message);
+            }
+            specs.Append(spec);
+        }
+        return specs;
+    }
+
+    internal static string HandleDapStart(string payload, bool grouped = false) {
+        string root = GetActiveProjectRoot();
+        string blocked = EditorSaveBatch.LaunchBlock(root);
+        if (blocked != "") return blocked;
+        if (Rechecking()) return TaskRecheck.BusyReply();
+        if (!grouped && SolutionLaunch.Busy() && ParseJsonObj(payload).Int("restartStop", -1) < 0) return "{\"error\":\"请先停止联合启动\"}";
+        JsonValue req = ParseJsonObj(payload);
+        if (root != GetActiveProjectRoot()) return SourceRetry();
+        string entry = req.Str("entry", "");
+        if (entry.Length > 0) entry = ResolveSafeProjectFile(entry);
+        string progArgs = req.Str("args", "");
+        bool stopOnEntry = req.Bool("stopOnEntry", false);
+
+        DapClient dap = EnsureDapInstance();
+        int restartStop = req.Int("restartStop", -1);
+        if (restartStop >= 0 && LspClient.NormalizePath(req.Str("workspaceRoot", "")) != LspClient.NormalizePath(root)) {
+            return "{\"ok\":false,\"error\":\"调试工程已变化\"}";
+        }
+        Dictionary<string, JsonValue> points = new Dictionary<string, JsonValue>();
+        JsonValue bpsObj = req.Get("breakpoints");
+        if (bpsObj != null && bpsObj.IsObject() && bpsObj.keys != null) {
+            List<string> keys = bpsObj.keys;
+            for (int i = 0; i < keys.Count; i++) {
+                string rel = keys[i];
+                string full = ResolveSafeProjectFile(rel);
+                if (full.Length == 0) continue;
+                points[LspClient.NormalizePath(full)] = ParseBreakpointSpecs(bpsObj.Get(rel));
+            }
+        }
+        if (!dap.StartDebugAsync(root, entry, progArgs, stopOnEntry, points, restartStop)) {
+            return "{\"ok\":false,\"error\":\"调试状态已变化，请在当前断点暂停后重试\"}";
+        }
+        return dap.GetStatusJson();
+    }
+
+    static string HandleDapBreakpoints(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string rel = req.Str("path", "");
+        string full = ResolveSafeProjectFile(rel);
+        if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
+        JsonValue specs = ParseBreakpointSpecs(req.Get("lines"));
+        if (req.Get("pauseRef") != null) {
+            return EnsureDapInstance().AddSuggestedBreakpoint(full, specs, req.Get("pauseRef"), req.Int("line", 0));
+        }
+        JsonValue res = EnsureDapInstance().SetBreakpointsLive(full, specs);
+        return res != null ? res.ToJson() : "{\"ok\":false}";
+    }
+
+    static string HandleDapEval(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string expr = req.Str("expression", "");
+        int frameId = req.Int("frameId", -1);
+        return EnsureDapInstance().Evaluate(expr, frameId, req.Int("stopId", -1), req.Int("frameVersion", -1)).ToJson();
+    }
+
+    static string HandleDesignerPreview(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string root = GetActiveProjectRoot();
+        string className = req.Str("className", "MainForm");
+        string html = req.Str("html", "");
+        string zan = req.Str("zan", "");
+        RunPublishService svc = EnsureRunInstance();
+        string expected = req.Str("expectedRoot", "");
+        if (expected.Length > 0 && expected != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        return svc.preview.Start(root, req.Str("ticket", ""), className, html, zan);
+    }
+
+    static string HandleRunStart(string payload, string mode) {
+        if (Rechecking()) return TaskRecheck.BusyReply();
+        if (SolutionLaunch.Busy()) return "{\"ok\":false,\"error\":\"请先停止联合启动\"}";
+        JsonValue req = ParseJsonObj(payload);
+        string root = GetActiveProjectRoot();
+        string blocked = EditorSaveBatch.LaunchBlock(root);
+        if (blocked != "") return blocked;
+        string expected = req.Str("expectedRoot", "");
+        if (expected.Length > 0 && expected != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        string entry = ResolveProjectFileAt(root, req.Str("entry", ""));
+        if (req.Str("entry", "").Length > 0 && entry.Length == 0) return "{\"ok\":false,\"error\":\"无效的工程入口\"}";
+        string output = mode == "publish" ? req.Str("outExe", "") : "";
+        string outExe = ResolveProjectFileAt(root, output);
+        if (output.Length > 0 && outExe.Length == 0) return "{\"ok\":false,\"error\":\"无效的发布路径\"}";
+
+        List<string> targets = new List<string>();
+        JsonValue tArr = req.Get("targets");
+        if (mode == "publish" && tArr != null && tArr.IsArray()) {
+            List<string> allowed = PublishConfigService.PublishTargetIds();
+            for (int i = 0; i < tArr.Count(); i = i + 1) {
+                string tid = tArr.At(i).AsString("");
+                if (!allowed.Contains(tid) || targets.Contains(tid)) return "{\"ok\":false,\"error\":\"未知或重复的发布平台\"}";
+                targets.Add(tid);
+            }
+        }
+        return EnsureRunInstance().Start(mode, root, entry, req.Str("args", ""), targets, outExe);
+    }
+
+    static string HandleRunLogs(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        int sinceSeq = req.Int("since", 0);
+        JsonValue doc = JsonValue.NewObject();
+        JsonValue linesArr = JsonValue.NewArray();
+        lock (outputLogLock) {
+            int total = outputLogSeq;
+            int count = outputLogRing.Count;
+            int baseSeq = total - count;
+            int startIdx = sinceSeq > baseSeq ? (sinceSeq - baseSeq) : 0;
+            if (startIdx < 0) startIdx = 0;
+            for (int i = startIdx; i < count; i++) {
+                linesArr.Append(JsonValue.NewStr(outputLogRing[i]));
+            }
+            doc.PutInt("seq", total);
+        }
+        doc.Put("lines", linesArr);
+        return doc.ToJson();
+    }
+
+    public static string HandleKnowledgeSearch(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string q = req.Str("query", "");
+        if (q.Length == 0 && payload != null && !payload.Trim().StartsWith("{")) {
+            q = payload.Trim();
+        }
+        int maxSym = req.Int("maxSymbols", 12);
+        int maxGal = req.Int("maxGallery", 6);
+        return EnsureKnowledgeInstance().Search(q, maxSym, maxGal).ToJson();
+    }
+
+    public static string ReviewPause(JsonValue request, JsonValue pauseRef = null) {
+        if (dapClient == null) return "";
+        return dapClient.ReviewPause(request, GetActiveProjectRoot(), pauseRef);
+    }
+
+    public static ArchitectureIndex ChatArchitecture(string payload) {
+        if (payload == null || !payload.StartsWith("{") || !payload.Contains("\"architecture\":")) return null;
+        return new ArchitectureIndex(ParseJsonObj(payload));
+    }
+
+    public static string HandleAiAssist(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string action = req.Str("action", "ask");
+        string prompt = req.Str("prompt", "");
+        string reqPath = req.Str("path", "");
+        string selection = req.Str("selection", "");
+        int cursorLine = req.Int("line", 1);
+
+        string root = GetActiveProjectRoot();
+        string fullPath = reqPath.Length > 0 ? ResolveProjectFileAt(root, reqPath) : "";
+        string content = req.Has("content") ? req.Str("content", "") : "";
+        if (content.Length == 0 && fullPath.Length > 0) {
+            string blocked = EditorSaveBatch.ReadText(root, fullPath, ref content);
+            if (blocked != "") return blocked;
+        }
+        if (root != GetActiveProjectRoot()) return SourceRetry();
+
+        JsonValue diags = JsonValue.NewArray();
+        if (fullPath.Length > 0) {
+            diags = EnsureLspInstance().TargetFor(fullPath).GetDiagnostics(fullPath);
+        }
+
+        return EnsureAiInstance().StartAssist(
+            EnsureKnowledgeInstance(),
+            action,
+            prompt,
+            reqPath,
+            content,
+            cursorLine,
+            selection,
+            diags,
+            new ArchitectureIndex(req)
+        );
+    }
+
+    public static string ExtractParamStr(string payload, string key) {
+        if (payload == null) return "";
+        string trimmed = payload.Trim();
+        if (trimmed.Length == 0) return "";
+        if (trimmed.StartsWith("{")) {
+            try {
+                JsonValue v = JsonValue.ParseLenient(trimmed);
+                if (v != null && v.IsObject()) return v.Str(key, "");
+            } catch (Exception ex) {}
+        }
+        return trimmed;
+    }
+
+    static string PackageSourcesJson(string requested, int offset) {
+        string root = GetActiveProjectRoot();
+        List<string> names = new List<string>();
+        string source = ZanPackageCatalog.FindSource(root, requested, names);
+        if (requested.Length == 0) {
+            JsonValue result = JsonValue.NewObject();
+            result.PutBool("ok", true);
+            result.Put("packages", ZanPackageCatalog.ToArray(names));
+            result.PutStr("rootPath", root);
+            return result.ToJson();
+        }
+        if (source.Length == 0) return "{\"ok\":false}";
+        return SourceBatchJson(source, offset, root);
+    }
+
+    static void CollectSdkPaths(string dir, List<string> paths, int depth) {
+        if (depth > 32 || Pal.FileSystem.IsReparsePoint(dir)) return;
+        List<string> files = Directory.GetFileNames(dir);
+        if (files != null) {
+            for (int i = 0; i < files.Count; i++) {
+                if (files[i].EndsWith(".zan")) paths.Add(dir + "/" + files[i]);
+            }
+        }
+        List<string> dirs = Directory.GetDirectories(dir);
+        if (dirs != null) {
+            for (int i = 0; i < dirs.Count; i++) {
+                if (!ShouldIgnoreDir(dirs[i])) CollectSdkPaths(dir + "/" + dirs[i], paths, depth + 1);
+            }
+        }
+    }
+
+    static string SdkSourcesJson(int offset) {
+        string stdlib = ZanSdkLocator.ResolveStdlibDir();
+        if (stdlib.Length == 0 || !Directory.ExistsOnDisk(stdlib)) return "{\"ok\":false}";
+        return SourceBatchJson(stdlib, offset, "");
+    }
+
+    // Keep only the last immutable manifest. Offset zero always refreshes it.
+    static object sourceListLock = new object();
+    static string sourceListDir = "";
+    static List<string> sourceList;
+
+    static List<string> SourcePaths(string dir, int offset) {
+        if (offset > 0) {
+            lock (sourceListLock) {
+                if (sourceListDir == dir && sourceList != null) return sourceList;
+            }
+        }
+        List<string> paths = new List<string>();
+        CollectSdkPaths(dir, paths, 0);
+        paths.Sort();
+        lock (sourceListLock) {
+            sourceListDir = dir;
+            sourceList = paths;
+        }
+        return paths;
+    }
+
+    // An ancestor in a cached listing could have been replaced since the last batch.
+    static bool IsLibraryFile(string dir, string path) {
+        if (!path.StartsWith(dir + "/")) return false;
+        string current = path;
+        while (current.Length > dir.Length) {
+            if (Pal.FileSystem.IsReparsePoint(current)) return false;
+            string parent = Path.GetDirectoryName(current);
+            if (parent == null || parent.Length >= current.Length) return false;
+            current = parent;
+        }
+        return current == dir && !Pal.FileSystem.IsReparsePoint(dir);
+    }
+
+    static string SourceBatchJson(string sourceDir, int offset, string root) {
+        List<string> paths = SourcePaths(sourceDir, offset);
+        JsonValue files = JsonValue.NewArray();
+        int next = offset;
+        int size = 0;
+        if (next < 0 || next > paths.Count) next = paths.Count;
+        while (next < paths.Count && next - offset < 64 && size < 256000) {
+            string path = paths[next];
+            next++;
+            if (!IsLibraryFile(sourceDir, path)) continue;
+            try {
+                if (File.GetSize(path) > 1048576) continue;
+                string source = File.ReadAllText(path);
+                if (source == null) continue;
+                JsonValue entry = JsonValue.NewObject();
+                entry.PutStr("path", path);
+                entry.PutStr("source", source);
+                files.Append(entry);
+                size += source.Length;
+            } catch (Exception ex) { continue; }
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", true);
+        result.Put("files", files);
+        result.PutInt("next", next);
+        result.PutInt("total", paths.Count);
+        result.PutStr("rootPath", root);
+        result.PutStr("sourceDir", sourceDir);
+        result.PutStr("host", PublishConfigService.HostTargetId());
+        return result.ToJson();
+    }
+
+    static string JsonEscapeSafe(string s) {
+        if (s == null) return "";
+        return System.Text.Encoding.JsonEscape(s);
+    }
+}

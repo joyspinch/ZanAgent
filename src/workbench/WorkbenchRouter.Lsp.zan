@@ -1,0 +1,692 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+
+public partial class WorkbenchRouter {
+    static JsonValue ParseJsonObj(string payload) {
+        if (payload == null || payload.Trim().Length == 0) return JsonValue.NewObject();
+        try {
+            JsonValue v = JsonValue.ParseLenient(payload);
+            if (v != null && v.IsObject()) return v;
+        } catch (Exception ex) {}
+        return JsonValue.NewObject();
+    }
+
+    static string MakeWarmingJson() {
+        JsonValue res = JsonValue.NewObject();
+        res.PutBool("ok", false);
+        res.PutBool("warming", true);
+        res.PutStr("error", "zan-lsp 正在后台预热索引，完成后自动启用");
+        return res.ToJson();
+    }
+
+    internal static string OutsideProject() {
+        return "{\"ok\":false,\"outsideProject\":true,\"error\":\"请先切换到文件所属工程\"}";
+    }
+
+    // Resolve once before dispatch. Retiring a workspace also retires its
+    // single-file client, so an old request can never follow a replacement.
+    static string RouteDocument(string root, string full, JsonValue req, ref LspClient client, ref int seq) {
+        LspClient service = EnsureLspInstance();
+        if (req.Has("lspSession") && !service.CurrentSession(req.Int("lspSession", -1))) return LspClient.StaleTarget();
+        if (!service.IsWarmed()) return MakeWarmingJson();
+        if (service.GetWorkspaceRoot() != root) return SourceRetry();
+        client = service.TargetFor(full);
+        return client.CheckRequest(full, req, ref seq);
+    }
+
+    static string HandleLspStart(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string root = GetActiveProjectRoot();
+        string reqRoot = req.Str("rootPath", "");
+        if (reqRoot != "" && LspClient.NormalizePath(reqRoot).ToLower() != root.ToLower()) return EnsureLspInstance().GetStatusJson();
+        string warmFile = ResolveProjectFileAt(root, req.Str("warmFile", ""));
+        LspClient lsp = StartLanguageService(root, warmFile, req.Get("packages"));
+        return lsp != null ? lsp.GetStatusJson() : SourceRetry();
+    }
+
+    static string HandleLspOpen(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string reqPath = req.Str("path", "");
+        string root = GetActiveProjectRoot();
+        string full = ResolveProjectFileAt(root, reqPath);
+        if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
+
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        // A delayed activation must not start a replacement for an unrelated
+        // generation, even if its current process has just exited.
+        if ((req.Has("lspSession") || req.Has("targetSeq") || req.Has("openVersion")) &&
+            (!req.Has("targetSeq") || !EnsureLspInstance().CurrentSession(req.Int("lspSession", -1)))) return LspClient.StaleTarget();
+        LspClient service = StartLanguageService(root, full);
+        if (service == null) return SourceRetry();
+        if (req.Has("lspSession") && !service.CurrentSession(req.Int("lspSession", -1))) return LspClient.StaleTarget();
+        if (!service.IsWarmed()) return MakeWarmingJson();
+        LspClient lsp = service.TargetFor(full);
+
+        string text = req.Has("content") ? req.Str("content", "") : "";
+        if (!req.Has("content")) {
+            string blocked = EditorSaveBatch.ReadText(root, full, ref text);
+            if (blocked != "") return blocked;
+        }
+        if (root != GetActiveProjectRoot()) return SourceRetry();
+        int version = 0;
+        int seq = 0;
+        string error = lsp.OpenRequest(full, text != null ? text : "", req, ref seq, ref version);
+        if (error != "") return error;
+        JsonValue doc = JsonValue.NewObject();
+        lsp.Stamp(doc, seq);
+        doc.PutBool("ok", true);
+        doc.PutStr("path", reqPath);
+        doc.PutStr("fullPath", full);
+        doc.Put("diagnostics", lsp.GetDiagnostics(full));
+        error = lsp.CheckReply(full, seq, version);
+        if (error != "") return error;
+        doc.PutInt("version", version);
+        doc.PutInt("openVersion", version);
+        return doc.ToJson();
+    }
+
+    static string HandleLspChange(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string reqPath = req.Str("path", "");
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        string full = ResolveProjectFileAt(root, reqPath);
+        if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
+
+        LspClient lsp = null;
+        int seq = 0;
+        string blocked = RouteDocument(root, full, req, ref lsp, ref seq);
+        if (blocked != "") return blocked;
+        int version = lsp.ChangeVersion(full, req, seq);
+        blocked = lsp.CheckReply(full, seq, version);
+        if (blocked != "") return blocked;
+        if (version <= 0) return LspClient.StaleDocument();
+        JsonValue doc = JsonValue.NewObject();
+        lsp.Stamp(doc, seq);
+        doc.PutBool("ok", true);
+        doc.PutInt("version", version);
+        return doc.ToJson();
+    }
+
+    internal static string AgentActiveReply() {
+        return "{\"ok\":false,\"agentActive\":true,\"error\":\"工程文件暂时被占用，请稍后重试\"}";
+    }
+
+    static void RequireActiveRoot(string root) {
+        if (root != GetActiveProjectRoot()) throw new IOException("工程已切换");
+    }
+
+    // A live probe must never look like a missing file or an overwrite conflict.
+    internal static string SourceBlock(string root, bool allowed = false) {
+        int state = EditorSaveBatch.Status(root, allowed);
+        if (state == EditorSaveBatch.Idle) return "";
+        if (state == EditorSaveBatch.Occupied) return AgentActiveReply();
+        if (state == EditorSaveBatch.Recorded) return PendingSaveReply();
+        return SourceRetry();
+    }
+
+    internal static string PendingSaveReply() {
+        return "{\"ok\":false,\"pendingSave\":true,\"error\":\"工程有未完成的保存，请按 Ctrl+Q 查找“处理未完成的保存”\"}";
+    }
+
+    static string EditorDiskBlock(string root, bool allowed = false) {
+        if (root != GetActiveProjectRoot()) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        return SourceBlock(root, allowed);
+    }
+
+    internal static string HandleSaveBatch(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string expected = req.Str("expectedRoot", "");
+        if (expected != GetActiveProjectRoot()) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        string op = req.Str("op", "");
+        string blocked = SourceBlock(expected, op != "save");
+        if (blocked != "") return blocked;
+        if (op == "restore" && IsWorkspaceBusy()) return "{\"ok\":false,\"error\":\"请先停止任务或调试，再还原文件\"}";
+        string result = EditorSaveBatch.Handle(req);
+        if (op == "inspect") {
+            blocked = SourceBlock(expected, true);
+            if (blocked != "") return blocked;
+            return result;
+        }
+        if (!ParseJsonObj(result).Bool("ok", false)) return result;
+        if (op == "restore" || op == "keep") RefreshLspBoundaries(expected);
+        if (op != "save") return result;
+        // The files are committed. A language-service failure cannot undo that fact.
+        try {
+            JsonValue files = req.Get("files");
+            string root = expected;
+            HashSet<string> affected = new HashSet<string>();
+            for (int i = 0; i < files.Count(); i++) {
+                string path = files.At(i).Str("path", "");
+                if (BoundaryFile(path)) affected.Add(Path.GetDirectoryName(ResolveProjectFileAt(root, path)));
+            }
+            if (affected.Count() > 0) RefreshLspBoundaries(root, affected);
+            LspClient lsp = EnsureLspInstance();
+            if (lsp.GetWorkspaceRoot() == root && lsp.IsWarmed() && req.Bool("editor", false)) {
+                for (int i = 0; i < files.Count() && GetActiveProjectRoot() == root; i++) {
+                    JsonValue entry = files.At(i);
+                    string full = ResolveProjectFileAt(root, entry.Str("path", ""));
+                    if (full.ToLower().EndsWith(".zan")) lsp.TargetFor(full).Saved(full, entry.Int("baseVersion", -1), entry, true);
+                }
+            }
+        } catch (Exception ex) { AppendLogLine("文件已保存，语言服务同步失败 " + ex.Message); }
+        return result;
+    }
+
+    // Stage beside the target. Recheck the original snapshot immediately before replacement.
+    static string SaveEditorText(string root, string full, JsonValue req, JsonValue doc, bool allowEditorJournal) {
+        string expected = req.Str("expectedDigest", "");
+        string time = req.Str("expectedMtime", "");
+        bool force = req.Bool("force", false);
+        bool checkTime = expected.Length == 0 && !req.Has("expectedRaw") && time.Length > 0;
+        string path = req.Str("path", "");
+        string temp = "";
+        EditorFileSnapshot saved = null;
+        bool staging = false;
+        EditorSaveBatch scope = new EditorSaveBatch();
+        try {
+            lock (EditorSaveBatch.Gate) {
+                RequireActiveRoot(root);
+                string blocked = scope.OpenFile(root, full, true, allowEditorJournal);
+                if (blocked.Length > 0) return blocked;
+            }
+            // Ownership spans the off-Gate read and staging. Validate even a
+            // legacy unconditional write before it can replace binary data.
+            JsonValue content = req.Get("content");
+            if (content == null || !content.IsString()) throw new IOException("缺少文件内容 " + path);
+            temp = EditorSaveBatch.SingleStage(full);
+            EditorFileSnapshot disk = scope.ReadProjectFile(full);
+            string actual = disk.Digest();
+            RequireActiveRoot(root);
+            if ((expected.Length > 0 && actual != expected) || !disk.MatchesRaw(req))
+                return disk.Conflict(path, full);
+            string before = disk.rawDigest;
+            bool bom = disk.bom;
+            disk = null;
+            saved = EditorFileSnapshot.Encode(content.AsString(""), bom);
+            if (before == "missing") {
+                lock (EditorSaveBatch.Gate) {
+                    RequireActiveRoot(root);
+                    string blocked = scope.Cover(full);
+                    if (blocked != "") return blocked;
+                    EditorSaveBatch.EnsureSaveDirectory(Path.GetDirectoryName(full));
+                }
+            }
+            EditorSaveBatch.WriteNew(temp, saved.bytes);
+            staging = true;
+            if (!EditorSaveBatch.MatchesStage(temp, saved, true)) throw new IOException("写入未完成");
+            lock (EditorSaveBatch.Gate) {
+                if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+                string blocked = scope.Cover(full);
+                if (blocked != "") return blocked;
+                if (!EditorSaveBatch.MatchesStage(temp, saved, false)) throw new IOException("暂存文件已变化");
+                EditorFileSnapshot current = scope.ReadProjectFile(full);
+                bool exists = current.rawDigest != "missing";
+                if (current.rawDigest != before ||
+                    (checkTime && (force || time != (exists ? "" + FileInfo.GetLastWriteTime(full) : "0"))))
+                    return current.Conflict(path, full);
+                if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+                File.Move(temp, full, exists);
+                staging = false;
+                doc.PutStr("mtime", "" + FileInfo.GetLastWriteTime(full));
+                saved.PutVersion(doc);
+            }
+            return "";
+        } finally {
+            try { if (staging && EditorSaveBatch.MatchesStage(temp, saved, true)) File.Delete(temp); }
+            finally { lock (EditorSaveBatch.Gate) { scope.Close(); } }
+        }
+    }
+
+    internal static string HandleLspSave(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string root = GetActiveProjectRoot();
+        string expectedRoot = req.Str("expectedRoot", "");
+        if (expectedRoot.Length > 0 && expectedRoot != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        string reqPath = req.Str("path", "");
+        string full = ResolveProjectFileAt(root, reqPath);
+        if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
+
+        JsonValue doc = JsonValue.NewObject();
+        if (req.Has("content")) {
+            try {
+                string error = SaveEditorText(root, full, req, doc, false);
+                if (error.Length > 0) return error;
+            } catch (Exception ex) {
+                JsonValue err = JsonValue.NewObject();
+                err.PutBool("ok", false);
+                err.PutStr("error", "保存失败: " + ex.Message);
+                return err.ToJson();
+            }
+        } else {
+            lock (EditorSaveBatch.Gate) {
+                EditorSaveBatch scope = new EditorSaveBatch();
+                try {
+                    string blocked = GuardPath(scope, root, full, false);
+                    if (blocked.Length > 0) return blocked;
+                    EditorFileSnapshot disk = scope.ReadProjectFile(full);
+                    disk.PutVersion(doc);
+                    doc.PutStr("mtime", disk.rawDigest == "missing" ? "0" : "" + FileInfo.GetLastWriteTime(full));
+                    if (!scope.Unchanged()) return SourceRetry();
+                } catch (Exception ex) { return SourceRetry(); }
+                finally { scope.Close(); }
+            }
+        }
+
+        try {
+            if (BoundaryFile(full)) RefreshLspPath(root, Path.GetDirectoryName(full));
+            LspClient lsp = EnsureLspInstance();
+            if (lsp.GetWorkspaceRoot() == root && full.ToLower().EndsWith(".zan")) {
+                lsp.TargetFor(full).Saved(full, req.Int("baseVersion", 0), req, false);
+            }
+        } catch (Exception ex) { AppendLogLine("文件已保存，语言服务同步失败 " + ex.Message); }
+        doc.PutBool("ok", true);
+        doc.PutStr("path", reqPath);
+        doc.PutStr("fullPath", full);
+        return doc.ToJson();
+    }
+
+    static string HandleLspClose(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string reqPath = req.Str("path", "");
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        string full = ResolveProjectFileAt(root, reqPath);
+        if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
+        LspClient lsp = EnsureLspInstance();
+        if (lsp.GetWorkspaceRoot() != root) return SourceRetry();
+        bool sent = false;
+        string error = lsp.TargetFor(full).CloseRequest(full, req, ref sent);
+        if (error != "") return error;
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("ok", true);
+        doc.PutBool("sent", sent);
+        return doc.ToJson();
+    }
+
+    // Every position-based query is bound to the version the editor sent.
+    // Check again after the stdio round trip, without blocking edits on analysis.
+    internal static string QueryDocument(string payload, LspDocumentQuery query, LspHttpQuery pending = null) {
+        JsonValue req = ParseJsonObj(payload);
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        string full = ResolveProjectFileAt(root, req.Str("path", ""));
+        if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
+        LspClient lsp = null;
+        int seq = 0;
+        string blocked = RouteDocument(root, full, req, ref lsp, ref seq);
+        if (blocked != "") return blocked;
+        int revision = lsp.BoundaryRevision();
+        int version = req.Int("documentVersion", 0);
+        string stale = LspClient.StaleDocument();
+        if (version > 0) {
+            if (lsp.DocumentVersion(full) != version) return stale;
+        } else if (req.Has("content")) {
+            // Legacy clients can still submit a full document with a query.
+            version = lsp.ChangeVersion(full, req, seq, true, pending);
+            if (version <= 0) {
+                blocked = lsp.CheckRequest(full, req, ref seq);
+                return blocked != "" ? blocked : stale;
+            }
+        } else {
+            version = lsp.DocumentVersion(full);
+        }
+        if (!lsp.BeginQuery(full, seq)) return LspClient.StaleTarget();
+        try {
+            string answer = query(lsp, full, req);
+            blocked = lsp.CheckReply(full, seq, version, revision);
+            return blocked != "" ? blocked : answer;
+        } finally { lsp.EndQuery(); }
+    }
+
+    static string HandleLspComplete(LspClient lsp, string full, JsonValue req) {
+        int line = req.Int("line", 0);
+        int ch = req.Int("character", 0);
+        JsonValue resp = lsp.Complete(full, line, ch);
+        if (resp == null) return "{\"ok\":false,\"error\":\"completion 请求超时\"}";
+
+        JsonValue result = resp.Get("result");
+        JsonValue items = JsonValue.NewArray();
+        if (result != null) {
+            if (result.IsArray()) {
+                items = result;
+            } else if (result.IsObject()) {
+                JsonValue sub = result.Get("items");
+                if (sub != null && sub.IsArray()) items = sub;
+            }
+        }
+
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("items", items);
+        return outObj.ToJson();
+    }
+
+    static string HandleLspHover(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.Hover(full, req.Int("line", 0), req.Int("character", 0));
+        if (resp == null) return "{\"ok\":false,\"error\":\"hover 请求超时\"}";
+
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        JsonValue result = resp.Get("result");
+        outObj.Put("result", result != null ? result : JsonValue.NewNull());
+        return outObj.ToJson();
+    }
+
+    static string HandleLspSignature(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.SignatureHelp(full, req.Int("line", 0), req.Int("character", 0));
+        if (resp == null) return "{\"ok\":false,\"error\":\"signatureHelp 请求超时\"}";
+
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        JsonValue result = resp.Get("result");
+        outObj.Put("result", result != null ? result : JsonValue.NewNull());
+        return outObj.ToJson();
+    }
+
+    static string HandleLspDefinition(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.Definition(full, req.Int("line", 0), req.Int("character", 0));
+        if (resp == null) return "{\"ok\":false,\"error\":\"definition 请求超时\"}";
+
+        Dictionary<string, int> batch = new Dictionary<string, int>();
+        JsonValue locations = JsonValue.NewArray();
+        JsonValue result = resp.Get("result");
+        if (result != null) {
+            if (result.IsArray()) {
+                for (int i = 0; i < result.Count(); i++) {
+                    if (!AppendNormalizedLocation(lsp, batch, locations, result.At(i))) return SourceRetry();
+                }
+            } else if (result.IsObject()) {
+                if (!AppendNormalizedLocation(lsp, batch, locations, result)) return SourceRetry();
+            }
+        }
+
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("locations", locations);
+        return outObj.ToJson();
+    }
+
+    static string HandleLspReferences(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.References(full, req.Int("line", 0), req.Int("character", 0), req.Bool("includeDeclaration", true));
+        if (resp == null) return "{\"ok\":false,\"error\":\"references 请求超时\"}";
+
+        Dictionary<string, int> batch = new Dictionary<string, int>();
+        JsonValue locations = JsonValue.NewArray();
+        JsonValue result = resp.Get("result");
+        if (result != null && result.IsArray()) {
+            for (int i = 0; i < result.Count(); i++) {
+                if (!AppendNormalizedLocation(lsp, batch, locations, result.At(i))) return SourceRetry();
+            }
+        }
+
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("locations", locations);
+        return outObj.ToJson();
+    }
+
+    static bool AppendNormalizedLocation(LspClient lsp, Dictionary<string, int> batch, JsonValue outArr, JsonValue loc) {
+        if (loc == null || !loc.IsObject()) return true;
+        string uri = loc.Str("uri", "");
+        if (uri.Length == 0) uri = loc.Str("targetUri", "");
+        string fPath = lsp.LocationPath(uri);
+        int state = lsp.LocationState(fPath, batch, true);
+        if (state != LspClient.Local) return state == LspClient.Foreign;
+        JsonValue range = loc.Get("range");
+        if (range == null) range = loc.Get("targetSelectionRange");
+        if (range == null) range = loc.Get("targetRange");
+
+        JsonValue item = JsonValue.NewObject();
+        item.PutStr("fullPath", fPath);
+        item.PutStr("path", ToRelativeProjectPath(fPath));
+        item.Put("range", range != null ? range : JsonValue.NewObject());
+        outArr.Append(item);
+        return true;
+    }
+
+    static string HandleLspSymbols(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.DocumentSymbols(full);
+        if (resp == null) return "{\"ok\":false,\"error\":\"documentSymbol 请求超时\"}";
+
+        JsonValue result = resp.Get("result");
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        Dictionary<string, int> batch = new Dictionary<string, int>();
+        // SymbolInformation carries a location, DocumentSymbol has only local ranges.
+        if (result != null && result.IsArray()) {
+            for (int i = result.Count() - 1; i >= 0; i--) {
+                JsonValue loc = result.At(i).Get("location");
+                if (loc == null) continue;
+                string path = lsp.LocationPath(loc.Str("uri", ""));
+                int state = lsp.LocationState(path, batch, false);
+                if (state == LspClient.Unknown) return SourceRetry();
+                if (state == LspClient.Foreign) result.RemoveAt(i);
+                else loc.Set("uri", JsonValue.NewStr(LspClient.PathToUri(path)));
+            }
+        }
+        outObj.Put("symbols", (result != null && result.IsArray()) ? result : JsonValue.NewArray());
+        return outObj.ToJson();
+    }
+
+    static string HandleLspFormat(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.Format(full);
+        if (resp == null) return "{\"ok\":false,\"error\":\"formatting 请求超时\"}";
+
+        JsonValue result = resp.Get("result");
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("edits", (result != null && result.IsArray()) ? result : JsonValue.NewArray());
+        return outObj.ToJson();
+    }
+
+    // Never expose a partial rename or fix. The client advertises only changes,
+    // without versioned documentChanges or file-system operations.
+    static JsonValue NormalizeWorkspaceChanges(LspClient lsp, JsonValue edit, Dictionary<string, int> batch, ref bool retry) {
+        JsonValue outArr = JsonValue.NewArray();
+        if (edit == null || !edit.IsObject()) return outArr;
+        if (edit.Has("documentChanges")) return null;
+        JsonValue changesObj = edit.Get("changes");
+        if (changesObj == null) return outArr;
+        if (!changesObj.IsObject() || changesObj.keys == null) return null;
+        for (int i = 0; i < changesObj.Count(); i++) {
+            string uri = changesObj.KeyAt(i);
+            JsonValue arr = changesObj.ValAt(i);
+            string fPath = lsp.LocationPath(uri);
+            if (arr == null || !arr.IsArray()) return null;
+            int state = lsp.LocationState(fPath, batch, false);
+            if (state == LspClient.Unknown) retry = true;
+            if (state != LspClient.Local) return null;
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("uri", LspClient.PathToUri(fPath));
+            item.PutStr("fullPath", fPath);
+            item.PutStr("path", ToRelativeProjectPath(fPath));
+            item.Put("edits", arr);
+            outArr.Append(item);
+        }
+        return outArr;
+    }
+
+    static string HandleLspSemanticTokens(LspClient lsp, string full, JsonValue req) {
+        JsonValue tokenTypes = lsp.SemanticTokenTypes();
+        JsonValue resp = lsp.SemanticTokensFull(full);
+        if (resp == null) return "{\"ok\":false,\"error\":\"semanticTokens 请求超时\"}";
+
+        JsonValue result = resp.Get("result");
+        JsonValue data = (result != null && result.IsObject() && result.Get("data") != null)
+            ? result.Get("data")
+            : JsonValue.NewArray();
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("data", data);
+        if (tokenTypes != null && tokenTypes.IsArray()) outObj.Put("tokenTypes", tokenTypes);
+        return outObj.ToJson();
+    }
+
+    static string HandleLspInlayHints(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.InlayHint(
+            full,
+            req.Int("startLine", 0),
+            req.Int("startCharacter", 0),
+            req.Int("endLine", 10000),
+            req.Int("endCharacter", 0)
+        );
+        if (resp == null) return "{\"ok\":false,\"error\":\"inlayHint 请求超时\"}";
+        Dictionary<string, int> batch = new Dictionary<string, int>();
+
+        JsonValue result = resp.Get("result");
+        if (result != null && result.IsArray()) {
+            for (int i = 0; i < result.Count(); i++) {
+                JsonValue label = result.At(i).Get("label");
+                if (label == null || !label.IsArray()) continue;
+                for (int j = 0; j < label.Count(); j++) {
+                    JsonValue part = label.At(j);
+                    JsonValue loc = part.Get("location");
+                    if (loc == null) continue;
+                    string path = lsp.LocationPath(loc.Str("uri", ""));
+                    int state = lsp.LocationState(path, batch, true);
+                    if (state == LspClient.Unknown) return SourceRetry();
+                    if (state == LspClient.Foreign) part.Remove("location");
+                    else loc.Set("uri", JsonValue.NewStr(LspClient.PathToUri(path)));
+                }
+            }
+        }
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("hints", (result != null && result.IsArray()) ? result : JsonValue.NewArray());
+        return outObj.ToJson();
+    }
+
+    static string HandleLspPrepareRename(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.PrepareRename(full, req.Int("line", 0), req.Int("character", 0));
+        if (resp == null) return "{\"ok\":false,\"error\":\"prepareRename 请求超时\"}";
+
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        JsonValue result = resp.Get("result");
+        outObj.Put("result", result != null ? result : JsonValue.NewNull());
+        return outObj.ToJson();
+    }
+
+    static string HandleLspRename(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.Rename(full, req.Int("line", 0), req.Int("character", 0), req.Str("newName", ""));
+        if (resp == null) return "{\"ok\":false,\"error\":\"rename 请求超时\"}";
+
+        JsonValue errObj = resp.Get("error");
+        if (errObj != null && errObj.IsObject()) {
+            JsonValue errOut = JsonValue.NewObject();
+            errOut.PutBool("ok", false);
+            errOut.PutStr("error", errObj.Str("message", "重命名失败"));
+            return errOut.ToJson();
+        }
+
+        JsonValue result = resp.Get("result");
+        bool retry = false;
+        Dictionary<string, int> batch = new Dictionary<string, int>();
+        JsonValue changes = NormalizeWorkspaceChanges(lsp, result, batch, ref retry);
+        if (retry) return SourceRetry();
+        if (changes == null) return OutsideProject();
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("files", changes);
+        return outObj.ToJson();
+    }
+
+    static string HandleLspCodeActions(LspClient lsp, string full, JsonValue req) {
+        JsonValue diags = req.Get("diagnostics");
+        if (diags == null || !diags.IsArray()) {
+            diags = lsp.GetDiagnostics(full);
+        }
+        JsonValue resp = lsp.CodeAction(
+            full,
+            req.Int("startLine", 0),
+            req.Int("startCharacter", 0),
+            req.Int("endLine", 0),
+            req.Int("endCharacter", 0),
+            diags
+        );
+        if (resp == null) return "{\"ok\":false,\"error\":\"codeAction 请求超时\"}";
+
+        JsonValue result = resp.Get("result");
+        JsonValue actionsOut = JsonValue.NewArray();
+        Dictionary<string, int> batch = new Dictionary<string, int>();
+        bool retry = false;
+        if (result != null && result.IsArray()) {
+            for (int i = 0; i < result.Count(); i++) {
+                JsonValue act = result.At(i);
+                if (act == null || !act.IsObject()) continue;
+                JsonValue normAct = JsonValue.NewObject();
+                normAct.PutStr("title", act.Str("title", ""));
+                normAct.PutStr("kind", act.Str("kind", "quickfix"));
+                normAct.PutBool("isPreferred", act.Bool("isPreferred", false));
+                JsonValue changes = NormalizeWorkspaceChanges(lsp, act.Get("edit"), batch, ref retry);
+                if (retry) return SourceRetry();
+                if (changes == null) continue;
+                normAct.Put("files", changes);
+                actionsOut.Append(normAct);
+            }
+        }
+
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("actions", actionsOut);
+        return outObj.ToJson();
+    }
+
+    static string HandleLspHighlight(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.DocumentHighlight(full, req.Int("line", 0), req.Int("character", 0));
+        if (resp == null) return "{\"ok\":false,\"error\":\"documentHighlight 请求超时\"}";
+
+        JsonValue result = resp.Get("result");
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("highlights", (result != null && result.IsArray()) ? result : JsonValue.NewArray());
+        return outObj.ToJson();
+    }
+
+    static string HandleLspFolding(LspClient lsp, string full, JsonValue req) {
+        JsonValue resp = lsp.FoldingRange(full);
+        if (resp == null) return "{\"ok\":false,\"error\":\"foldingRange 请求超时\"}";
+
+        JsonValue result = resp.Get("result");
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.Put("ranges", (result != null && result.IsArray()) ? result : JsonValue.NewArray());
+        return outObj.ToJson();
+    }
+
+    static string HandleLspDiagnostics(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string reqPath = req.Str("path", "");
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return SourceRetry();
+        string full = ResolveProjectFileAt(root, reqPath);
+        if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
+        LspClient lsp = null;
+        int seq = 0;
+        string blocked = RouteDocument(root, full, req, ref lsp, ref seq);
+        if (blocked != "") return blocked;
+        int version = lsp.DocumentVersion(full);
+        if (req.Has("documentVersion") && req.Int("documentVersion", -1) != version) return LspClient.StaleDocument();
+        int revision = lsp.BoundaryRevision();
+        JsonValue outObj = JsonValue.NewObject();
+        outObj.PutBool("ok", true);
+        outObj.PutStr("path", reqPath);
+        lsp.Stamp(outObj, seq);
+        JsonValue snapshot = lsp.DiagnosticSnapshot(full);
+        outObj.PutBool("pending", snapshot == null);
+        if (snapshot != null) {
+            outObj.PutInt("version", snapshot.Int("version", 0));
+            outObj.PutInt("sequence", snapshot.Int("sequence", 0));
+            outObj.Put("diagnostics", snapshot.Get("diagnostics"));
+        }
+        blocked = lsp.CheckReply(full, seq, version, revision);
+        return blocked != "" ? blocked : outObj.ToJson();
+    }
+
+}

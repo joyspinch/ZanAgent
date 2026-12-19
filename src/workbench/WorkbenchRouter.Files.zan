@@ -1,0 +1,918 @@
+using System;
+using System.IO;
+using System.Platform;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+
+public partial class WorkbenchRouter {
+    static string GetWorkspaceInfoJson() {
+        ProjectInstance proj = AgentEngine.projectMgr != null ? AgentEngine.projectMgr.GetActiveProject() : null;
+        string root = GetActiveProjectRoot();
+        string name = proj != null ? proj.name : Path.GetFileName(root);
+        if (name == null || name.Length == 0) name = "Zan Workspace";
+
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("ok", true);
+        doc.PutStr("id", proj != null ? proj.id : "proj_1");
+        doc.PutStr("name", name);
+        doc.PutStr("rootPath", root);
+        doc.PutStr("sdkRoot", ZanSdkLocator.ResolveSdkRoot());
+        doc.PutStr("sdkVersion", ZanSdkLocator.SdkVersion());
+        doc.PutStr("gdbPath", ZanSdkLocator.ResolveGdbPath());
+        doc.PutStr("zancPath", ZanSdkLocator.ResolveZancPath());
+        doc.PutStr("lspPath", ZanSdkLocator.ResolveLspPath());
+        doc.PutStr("dapPath", ZanSdkLocator.ResolveDapPath());
+        doc.PutStr("sharedPackagesDir", ZanSdkLocator.SharedPackagesDir());
+        doc.PutStr("stdlibDir", ZanSdkLocator.ResolveStdlibDir());
+        doc.PutStr("templatesDir", ZanSdkLocator.ResolveTemplatesDir());
+        doc.PutStr("packagesDir", ZanSdkLocator.ResolvePackagesDir());
+        doc.PutStr("knowledgePath", ZanSdkLocator.ResolveKnowledgePath());
+        doc.PutBool("hasZanProj", File.Exists(root + "/zan.proj"));
+        return doc.ToJson();
+    }
+
+    static string ListProjectFilesJson() {
+        try {
+            string root = GetActiveProjectRoot();
+            // Write the large files array in traversal order. Only the two
+            // following sections need to be held back until the walk finishes.
+            JsonWriter doc = new JsonWriter();
+            List<string> directories = new List<string>();
+            JsonWriter projects = new JsonWriter();
+            doc.WriteStartObject();
+            doc.WriteProperty("ok", true);
+            doc.WriteProperty("rootPath", root);
+            doc.WritePropertyName("files");
+            doc.WriteStartArray();
+            projects.WriteStartArray();
+            HashSet<string> boundaries = new HashSet<string>();
+            CollectFiles(root, "", doc, directories, projects, boundaries, 0);
+            doc.WriteEndArray();
+            projects.WriteEndArray();
+            doc.WritePropertyName("directories");
+            doc.WriteStartArray();
+            foreach (string path in directories) doc.WriteString(path);
+            doc.WriteEndArray();
+            doc.WriteRawProperty("projects", projects.ToJson());
+            doc.WriteProperty("restoreChildTabs", true);
+            doc.WriteProperty("indexSources", true);
+            doc.WriteProperty("editorRecovery", true);
+            doc.WriteProperty("saveBatch", true);
+
+            int state;
+            lock (EditorSaveBatch.Gate) { state = EditorSaveBatch.Status(root); }
+            if (state == EditorSaveBatch.Unknown) {
+                RefreshLspBoundaries(root, new HashSet<string>());
+                return SourceRetry();
+            }
+            doc.WriteProperty("agentActive", state == EditorSaveBatch.Occupied);
+            doc.WriteProperty("pendingSave", state == EditorSaveBatch.Recorded);
+            doc.WriteProperty("sdkSources", true);
+            doc.WriteProperty("packageSources", true);
+            doc.WriteEndObject();
+            string result = doc.ToJson();
+            if (!Directory.ExistsOnDisk(root)) throw new IOException("工程目录不可用");
+            if (state == EditorSaveBatch.Idle) RefreshLspBoundaries(root, boundaries, true);
+            else RefreshLspBoundaries(root, new HashSet<string>());
+            if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+            return result;
+        } catch (Exception ex) {
+            JsonValue error = JsonValue.NewObject();
+            error.PutBool("ok", false);
+            error.PutStr("error", "读取工程文件清单失败 " + ex.Message);
+            return error.ToJson();
+        }
+    }
+
+    static void CollectFiles(string root, string relDir, JsonWriter doc, List<string> directories, JsonWriter projects, HashSet<string> boundaries, int depth) {
+        if (depth > 32) return;
+        string fullDir = relDir.Length > 0 ? (root + "/" + relDir) : root;
+        if (!Directory.ExistsOnDisk(fullDir)) {
+            if (depth == 0) throw new IOException("工程目录不可用");
+            return;
+        }
+
+        // Match Directory.ListEntryNames for both kinds using one disk scan.
+        List<string> files = new List<string>();
+        List<string> dirs = new List<string>();
+        Pal.EnumerateNames(Directory.ReadPath(fullDir), true, files, dirs);
+        Directory.MergeEmbed(files, fullDir, false);
+        string manifest = depth > 0 ? ProjectManager.Manifest(files) : "";
+        if (manifest.Length > 0) {
+            boundaries.Add(LspClient.Key(fullDir));
+            projects.WriteStartObject();
+            projects.WriteProperty("path", relDir);
+            projects.WriteProperty("manifest", manifest);
+            if (manifest == "zan.proj") projects.WriteProperty("type", LspClient.ReadZanProjField(fullDir, "type", root));
+            projects.WriteEndObject();
+            return;
+        }
+        if (depth > 0) directories.Add(relDir);
+        Directory.MergeEmbed(dirs, fullDir, true);
+        dirs.Sort();
+        for (int i = 0; i < dirs.Count; i++) {
+            string dn = dirs[i];
+            if (ShouldIgnoreDir(dn)) continue;
+            string subRel = relDir.Length > 0 ? (relDir + "/" + dn) : dn;
+            if (Pal.FileSystem.IsReparsePoint(root + "/" + subRel)) continue;
+            // Installed packages have a separate read-only source index.
+            if (relDir == "packages" && ZanPackageCatalog.PackageSourceDir(root + "/" + subRel).Length > 0) {
+                boundaries.Add(LspClient.Key(root + "/" + subRel));
+                continue;
+            }
+            CollectFiles(root, subRel, doc, directories, projects, boundaries, depth + 1);
+        }
+
+        files.Sort();
+        for (int i = 0; i < files.Count; i++) {
+            string fn = files[i];
+            if (!IsEditableFile(fn)) continue;
+            string fRel = relDir.Length > 0 ? (relDir + "/" + fn) : fn;
+            doc.WriteStartObject();
+            doc.WriteProperty("path", fRel);
+            doc.WriteProperty("name", fn);
+            doc.WriteProperty("fullPath", fullDir + "/" + fn);
+            doc.WriteProperty("isZan", fn.EndsWith(".zan"));
+            doc.WriteEndObject();
+        }
+    }
+
+    internal static bool ShouldIgnoreDir(string name) {
+        if (name == null || name.Length == 0) return true;
+        if (name.StartsWith(".")) return true;
+        return name == "bin" || name == "build" || name == "dist" || name == "node_modules" ||
+               name == "_scratch" || name == "target" || name == "obj";
+    }
+
+    static bool IsEditableFile(string name) {
+        if (name == null || name.Length == 0) return false;
+        if (name == "zan.proj" || name == "TASKS.md" || name == "README.md") return true;
+        return name.EndsWith(".ts") || name.EndsWith(".tsx") || name.EndsWith(".jsx") || name.EndsWith(".vue") ||
+               name.EndsWith(".go") || name.EndsWith(".rs") || name.EndsWith(".py") || name.EndsWith(".toml") || name == "go.mod" ||
+               name.EndsWith(".zan") || name.EndsWith(".json") || name.EndsWith(".html") ||
+               name.EndsWith(".css") || name.EndsWith(".js") || name.ToLower().EndsWith(".md") || name.ToLower().EndsWith(".markdown") ||
+               name.EndsWith(".sh") || name.EndsWith(".ps1") || name.EndsWith(".sql") || name.EndsWith(".proto") || name.EndsWith(".txt");
+    }
+
+    public static string ResolveSafeProjectFile(string relOrAbs) {
+        return ResolveProjectFileAt(GetActiveProjectRoot(), relOrAbs);
+    }
+
+    static string ResolveProjectFileAt(string workspace, string relOrAbs) {
+        if (relOrAbs == null || relOrAbs.Trim().Length == 0) return "";
+        string p = relOrAbs.Trim().Replace("\\", "/");
+        if (p.Contains("..")) return "";
+        string root = workspace.Replace("\\", "/");
+        if (root.EndsWith("/") && root.Length > 1) root = root.Substring(0, root.Length - 1);
+
+        // 绝对路径必须位于当前工程根目录下
+        if (p.StartsWith("/") || (p.Length >= 2 && p[1] == ':')) {
+            string pLow = p.ToLower();
+            string rLow = root.ToLower();
+            if (!pLow.StartsWith(rLow + "/") && pLow != rLow) return "";
+            return p;
+        }
+        while (p.StartsWith("./")) p = p.Substring(2);
+        return root + "/" + p;
+    }
+
+    // Call under Gate. The scope stays live through IO, including any off-Gate
+    // copying. A blocked child never inherits the editor root's review exception.
+    static string GuardPath(EditorSaveBatch scope, string root, string full, bool write, bool folder = false, string other = "") {
+        if (root != GetActiveProjectRoot()) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        string blocked = scope.Begin(root, write);
+        if (blocked == "") blocked = scope.Cover(full, folder);
+        if (blocked == "" && other != "") blocked = scope.Cover(other, folder);
+        return blocked;
+    }
+
+    // No persistent cache. A matching digest refers to text already held by this editor.
+    // Return a prefix when the byte budget runs out, so foreground opens can run next.
+    static string IndexSourcesJson(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string root = GetActiveProjectRoot();
+        JsonValue files = req.Get("files");
+        if (req.Str("rootPath", "") != root || files == null || !files.IsArray() || files.Count() < 1 || files.Count() > 32) {
+            return "{\"ok\":false,\"error\":\"索引请求无效或工程已切换\"}";
+        }
+        EditorSaveBatch scope = new EditorSaveBatch();
+        try {
+            string blocked = scope.Begin(root, false);
+            if (blocked != "") return blocked;
+            string result = IndexFiles(scope, root, files, req.Bool("documents", false));
+            return scope.Unchanged() ? result : SourceRetry();
+        } catch (Exception ex) { return SourceRetry(); }
+        finally { scope.Close(); }
+    }
+
+    static string IndexFiles(EditorSaveBatch scope, string root, JsonValue files, bool documents) {
+        JsonValue items = JsonValue.NewArray();
+        long remaining = 393216;
+        for (int i = 0; i < files.Count(); i++) {
+            JsonValue file = files.At(i);
+            string rel = file != null && file.IsObject() ? file.Str("path", "") : "";
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("path", rel);
+            try {
+                bool markdown = documents && (rel.ToLower().EndsWith(".md") || rel.ToLower().EndsWith(".markdown"));
+                if (rel.Contains("\\") || (!markdown && !rel.EndsWith(".zan") && !rel.EndsWith(".html"))) throw new IOException("无效源码路径");
+                ValidateProjectItemPath(root, rel, false);
+                string full = root + "/" + rel;
+                string content = "";
+                long size = 0;
+                lock (EditorSaveBatch.Gate) {
+                    if (root != GetActiveProjectRoot()) return SourceRetry();
+                    string blocked = scope.Cover(full);
+                    if (blocked.Length > 0) return blocked;
+                    if (!File.Exists(full)) throw new IOException("文件不存在");
+                    size = FileInfo.GetLength(full);
+                    if (size <= remaining) content = File.ReadAllText(full);
+                }
+                if (size > remaining && i > 0) break;
+                if (size > remaining) {
+                    item.PutBool("large", true);
+                    items.Append(item);
+                    break;
+                }
+                if (content == null) throw new IOException("读取失败");
+                if (content.Length > remaining) {
+                    item.PutBool("large", true);
+                    items.Append(item);
+                    break;
+                }
+                remaining = remaining - content.Length;
+                string digest = Hex.Encode(Sha256.Hash(content));
+                item.PutStr("digest", digest);
+                if (file.Str("digest", "") != digest) item.PutStr("content", content);
+                item.PutBool("ok", true);
+            } catch (Exception ex) {
+                item.PutBool("ok", false);
+                item.PutStr("error", ex.Message);
+            }
+            items.Append(item);
+        }
+        if (root != GetActiveProjectRoot()) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("ok", true);
+        doc.Put("items", items);
+        return doc.ToJson();
+    }
+
+    static string RestoreExcluded() {
+        return "{\"ok\":false,\"restoreExcluded\":true,\"error\":\"文件不符合子项目标签自动恢复条件\"}";
+    }
+
+    // Local tab history is not a file list. Require the literal relative path
+    // from a search hit, before the ordinary open can normalize an alias.
+    static bool ChildTabPath(string root, string child, string rel) {
+        if (!Path.IsPathRooted(root) || child == "" || !rel.StartsWith(child + "/") || rel.Contains("\\")) return false;
+        #if WINDOWS
+        string full = root + (root.EndsWith("/") ? "" : "/") + rel;
+        if (full.Length > 259) {
+            int units = Wide.ToWide(Wide.Utf8(), 8, (nint)full, full.Length, 0, 0);
+            if (units <= 0 || units > 259) return false;
+        }
+        if (rel.Contains("*") || rel.Contains("?") || rel.Contains("\"") || rel.Contains("<") || rel.Contains(">") || rel.Contains("|")) return false;
+        #endif
+        for (int i = 0; i < rel.Length; i++) {
+            if ((rel[i] & 255) < 32) return false;
+        }
+        List<string> parts = rel.Split('/');
+        if (parts.Count < 2 || parts.Count > 9) return false;
+        string name = parts[parts.Count - 1];
+        if (name.StartsWith(".") || name.ToLower() == "webassets.zan" || !IsEditableFile(name)) return false;
+        if (Pal.FileSystem.IsReparsePoint(root)) return false;
+        try { ValidateProjectItemPath(root, rel, false); }
+        catch (Exception ex) { return false; }
+        return true;
+    }
+
+    // The first manifest must still be the one the parent tree exposes.
+    // Below it, match actual entry names and stop at any deeper manifest.
+    static bool ChildTabOnDisk(string root, string child, string rel) {
+        string marker = SolutionProjects.Manifest(root, child);
+        if (marker == "") return false;
+        List<string> parts = rel.Split('/');
+        string dir = root;
+        string boundary = root + "/" + child;
+        bool inside = false;
+        for (int i = 0; i < parts.Count; i++) {
+            string part = parts[i];
+            bool file = i + 1 == parts.Count;
+            if (inside) {
+                List<string> files = new List<string>();
+                List<string> dirs = new List<string>();
+                Pal.EnumerateNames(dir, true, files, dirs);
+                if (file ? !files.Contains(part) : !dirs.Contains(part)) return false;
+                if (ProjectManager.Manifest(files) != (dir == boundary ? marker : "")) return false;
+            }
+            dir = dir + "/" + part;
+            long attrs = FileInfo.GetAttributes(dir);
+            if (attrs < 0) throw new IOException("无法核对工程文件");
+            if ((attrs & 2L) != 0 || Pal.FileSystem.IsReparsePoint(dir)) return false;
+            if (!file && (part.ToLower() == "packages" || (i > 0 && parts[i - 1].ToLower() == "packages")) &&
+                ZanPackageCatalog.PackageSourceDir(dir) != "") return false;
+            if (dir == boundary) inside = true;
+        }
+        return inside;
+    }
+
+    internal static string ReadProjectFileJson(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string root = GetActiveProjectRoot();
+        string expected = req.Str("expectedRoot", "");
+        if (expected.Length > 0 && expected != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        string reqPath = req.Str("path", payload.Trim().StartsWith("{") ? "" : payload.Trim());
+        bool restore = req.Has("restoreChild");
+        string child = "";
+        if (restore) {
+            JsonValue field = req.Get("restoreChild");
+            if (field == null || !field.IsString() || expected == "" || !req.Get("expectedRoot").IsString() ||
+                !req.Has("path") || !req.Get("path").IsString()) return RestoreExcluded();
+            child = field.AsString("");
+            if (!ChildTabPath(root, child, reqPath)) return RestoreExcluded();
+        }
+        string full = ResolveProjectFileAt(root, reqPath);
+        try {
+            byte[] data = null;
+            long mtime = 0;
+            if (full.Length == 0) return "{\"ok\":false,\"error\":\"非法文件路径\"}";
+            lock (EditorSaveBatch.Gate) {
+                EditorSaveBatch scope = new EditorSaveBatch();
+                try {
+                    if (root != GetActiveProjectRoot()) return SourceRetry();
+                    // Automatic restore has no interrupted-editor review exception.
+                    string blocked = restore ? GuardPath(scope, root, full, false) : scope.OpenFile(root, full, false, true);
+                    if (blocked.Length > 0) return blocked;
+                    if (restore && Directory.ExistsOnDisk(full)) return RestoreExcluded();
+                    if (!scope.ProjectFileExists(full)) {
+                        JsonValue err = JsonValue.NewObject();
+                        err.PutBool("ok", false);
+                        err.PutBool("missing", true);
+                        err.PutStr("path", reqPath);
+                        err.PutStr("error", "文件不存在或超出工作区边界: " + reqPath);
+                        if (!scope.Unchanged() || root != GetActiveProjectRoot()) return SourceRetry();
+                        return err.ToJson();
+                    }
+                    if (restore) {
+                        bool allowed = ChildTabOnDisk(root, child, reqPath);
+                        if (!scope.Unchanged() || root != GetActiveProjectRoot()) return SourceRetry();
+                        if (!allowed) return RestoreExcluded();
+                        // Same byte budget as search. Bound the read itself even
+                        // if another program grows the file after the size check.
+                        long size = FileInfo.GetLength(full);
+                        if (size < 0) return SourceRetry();
+                        if (size > 400003) return RestoreExcluded();
+                        // A zero-count SDK read skips open. Probe one byte so
+                        // only a successful empty read can restore an empty tab.
+                        data = File.ReadBytes(full, 0, size == 0 ? 1 : (int)size);
+                        if (data.Length != size || FileInfo.GetLength(full) != size) return SourceRetry();
+                    } else data = EditorFileSnapshot.ReadBytes(full);
+                    mtime = FileInfo.GetLastWriteTime(full);
+                    if (!scope.Unchanged()) return SourceRetry();
+                } finally { scope.Close(); }
+            }
+            JsonValue doc = JsonValue.NewObject();
+            string content = "";
+            try {
+                content = EditorFileSnapshot.ReadContent(data, req.Bool("withDigest", false), doc);
+            } catch (Exception ex) {
+                if (restore) return RestoreExcluded();
+                JsonValue err = JsonValue.NewObject();
+                err.PutBool("ok", false);
+                err.PutStr("error", ex.Message);
+                return err.ToJson();
+            }
+            if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+            if (restore) {
+                if (content.Length > 400000) return RestoreExcluded();
+                doc.PutBool("restoredChild", true);
+            }
+            doc.PutBool("ok", true);
+            doc.PutStr("path", reqPath);
+            doc.PutStr("fullPath", full);
+            doc.PutStr("content", content);
+            doc.PutStr("mtime", "" + mtime);
+            doc.PutStr("size", "" + data.Length);
+            return doc.ToJson();
+        } catch (Exception ex) { return SourceRetry(); }
+    }
+
+    // Publish each new file with a non-replacing move. Never use the save/overwrite path for Add Item.
+    static void CreateNewFile(string full, string content) {
+        string temp = full + "." + WebSecurity.GenerateToken() + ".tmp";
+        try {
+            File.WriteAllText(temp, content);
+            if (!File.Exists(temp) || File.ReadAllText(temp) != content) throw new IOException("写入未完成");
+            File.Move(temp, full, false);
+        } finally {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    internal static void ValidateProjectItemPath(string root, string rel, bool folder) {
+        if (rel.Length == 0 || rel.StartsWith("/") || rel.Contains(":") || rel.Contains("..") || rel.Contains("//") || rel.EndsWith("/")) throw new IOException("请使用工程内相对路径");
+        List<string> parts = rel.Split('/');
+        if (parts.Count > (folder ? 32 : 33)) throw new IOException("目录层级超过工作区索引范围");
+        string parent = root;
+        for (int i = 0; i < parts.Count; i++) {
+            string part = parts[i];
+            parent = parent + "/" + part;
+            if (Pal.FileSystem.IsReparsePoint(parent)) throw new IOException("请选择工程内的实际文件和目录");
+            if (part.Trim() != part || part.EndsWith(".") || part.Length == 0) throw new IOException("名称无效");
+            if ((folder || i + 1 < parts.Count) && ShouldIgnoreDir(part.ToLower())) throw new IOException("不能使用隐藏目录或构建输出目录");
+        }
+    }
+
+    static string CreateProjectItemJson(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("ok", false);
+        try {
+            string root = GetActiveProjectRoot();
+            string rel = req.Str("path", "").Replace("\\", "/");
+            string kind = req.Str("kind", "");
+            bool folder = kind == "folder";
+            bool windowItem = kind == "window";
+            if (root != req.Str("rootPath", "")) throw new IOException("工程已切换，请重新选择目录");
+            if (!folder && !windowItem && kind != "file") throw new IOException("未知项目项类型");
+            ValidateProjectItemPath(root, rel, folder);
+            if (windowItem && !rel.EndsWith(".zan")) throw new IOException("窗口类文件应以 .zan 结尾");
+            string full = root + "/" + rel;
+            string dir = folder ? full : Path.GetDirectoryName(full);
+            lock (EditorSaveBatch.Gate) {
+                if (windowItem) {
+                    string saved = EditorSaveBatch.CreateWindow(root, rel, req.Str("content", ""), req.Str("html", ""));
+                    if (!ParseJsonObj(saved).Bool("ok", false)) return saved;
+                } else {
+                    EditorSaveBatch scope = new EditorSaveBatch();
+                    try {
+                        string blocked = GuardPath(scope, root, full, true, folder);
+                        if (blocked != "") return blocked;
+                        if (File.Exists(full) || Directory.ExistsOnDisk(full)) throw new IOException("已存在同名项目项 " + rel);
+                        if (!Directory.ExistsOnDisk(dir)) Directory.CreateDirectoryRecursive(dir);
+                        if (!Directory.ExistsOnDisk(dir)) throw new IOException("无法创建目录");
+                        if (!folder) CreateNewFile(full, req.Str("content", ""));
+                    } finally { scope.Close(); }
+                }
+            }
+            if (folder || BoundaryFile(rel)) RefreshLspPath(root, dir);
+            result.PutBool("ok", true);
+            result.PutStr("path", rel);
+        } catch (Exception ex) {
+            result.PutStr("error", ex.Message);
+        }
+        return result.ToJson();
+    }
+
+    internal static string WriteProjectFileJson(string payload) {
+        if (payload == null || payload.Trim().Length == 0) {
+            return "{\"ok\":false,\"error\":\"请求载荷为空\"}";
+        }
+        try {
+            JsonValue req = ParseJsonObj(payload);
+            string root = GetActiveProjectRoot();
+            string expectedRoot = req.Str("expectedRoot", "");
+            if (expectedRoot.Length > 0 && expectedRoot != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+            string reqPath = req.Str("path", "");
+            string full = ResolveProjectFileAt(root, reqPath);
+            if (full.Length == 0) {
+                return "{\"ok\":false,\"error\":\"非法文件路径或越界访问\"}";
+            }
+            JsonValue doc = JsonValue.NewObject();
+            string error = SaveEditorText(root, full, req, doc, true);
+            if (error.Length > 0) return error;
+            if (BoundaryFile(full)) RefreshLspPath(root, Path.GetDirectoryName(full));
+
+            doc.PutBool("ok", true);
+            doc.PutStr("path", reqPath);
+            doc.PutStr("fullPath", full);
+            return doc.ToJson();
+        } catch (Exception ex) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "保存失败: " + ex.Message);
+            return err.ToJson();
+        }
+    }
+
+    public static string StatProjectFileJson(string payload) {
+        try { return StatProjectFile(payload); }
+        catch (Exception ex) { return SourceRetry(); }
+    }
+
+    static string StatProjectFile(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        string reqPath = ExtractParamStr(payload, "path");
+        string full = ResolveProjectFileAt(root, reqPath);
+        if (full.Length == 0) {
+            return "{\"ok\":false,\"error\":\"非法文件路径\"}";
+        }
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("ok", true);
+        doc.PutStr("path", reqPath);
+        lock (EditorSaveBatch.Gate) {
+            EditorSaveBatch scope = new EditorSaveBatch();
+            try {
+                if (root != GetActiveProjectRoot()) return SourceRetry();
+                string blocked = scope.OpenFile(root, full, false, true);
+                if (blocked.Length > 0) return blocked;
+                bool exists = scope.ProjectFileExists(full);
+                doc.PutBool("exists", exists);
+                doc.PutStr("mtime", exists ? ("" + FileInfo.GetLastWriteTime(full)) : "0");
+                long size = exists ? FileInfo.GetLength(full) : 0L;
+                if (size < 0) return SourceRetry();
+                doc.PutStr("size", "" + size);
+                if (!scope.Unchanged() || root != GetActiveProjectRoot()) return SourceRetry();
+            } finally { scope.Close(); }
+        }
+        return doc.ToJson();
+    }
+
+    public static string RenameProjectFileJson(string payload) {
+        return TransferProjectFileJson(payload, false);
+    }
+
+    // File.Copy opens the destination for writing. Only publish a complete copy, without replacing anything.
+    static void CopyNewFile(string root, string source, string target) {
+        string temp = target + "." + WebSecurity.GenerateToken() + ".tmp";
+        RequireActiveRoot(root);
+        long size = FileInfo.GetLength(source);
+        long modified = FileInfo.GetLastWriteTime(source);
+        try {
+            File.Copy(source, temp);
+            lock (EditorSaveBatch.Gate) {
+                RequireActiveRoot(root);
+                if (!File.Exists(temp) || FileInfo.GetLength(temp) != size || FileInfo.GetLength(source) != size ||
+                    FileInfo.GetLastWriteTime(source) != modified) throw new IOException("复制未完成或源文件已更改");
+                File.Move(temp, target, false);
+            }
+        } finally {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    // Inspect actual disk entries, including resources which the source tree does not display.
+    // A blank staging path is a move preflight. Moving the directory itself preserves its contents.
+    static void WalkProjectDirectory(EditorSaveBatch scope, string root, string source, string target, string staging, int depth) {
+        if (depth > 32) throw new IOException("目标目录层级超过工作区索引范围");
+        if (Pal.FileSystem.IsReparsePoint(source) || !Directory.ExistsOnDisk(source)) throw new IOException("目录不可用或包含链接: " + source);
+        List<string> files = new List<string>();
+        List<string> dirs = new List<string>();
+        Pal.EnumerateNames(source, true, files, dirs);
+        if (staging.Length > 0) {
+            if (Pal.FileSystem.IsReparsePoint(staging) || Directory.ExistsOnDisk(staging) || File.Exists(staging)) throw new IOException("复制目录发生冲突");
+            Directory.CreateDirectory(staging);
+            if (!Directory.ExistsOnDisk(staging)) throw new IOException("无法创建副本目录");
+        }
+        for (int i = 0; i < files.Count; i++) {
+            string src = source + "/" + files[i];
+            if (Pal.FileSystem.IsReparsePoint(src)) throw new IOException("目录中包含链接: " + files[i]);
+            if (staging.Length > 0) CopyNewFile(root, src, staging + "/" + files[i]);
+        }
+        for (int j = 0; j < dirs.Count; j++) {
+            string name = dirs[j];
+            if (name.ToLower() == ".git") throw new IOException("目录中包含独立的 Git 仓库，请单独处理");
+            string child = source + "/" + name;
+            string dest = target + "/" + name;
+            lock (EditorSaveBatch.Gate) {
+                RequireActiveRoot(root);
+                string blocked = scope.Cover(child, true);
+                if (blocked == "") blocked = scope.Cover(dest, true);
+                if (blocked != "") throw new IOException(ParseJsonObj(blocked).Str("error", "目录正在使用"));
+            }
+            WalkProjectDirectory(scope, root, child, dest, staging.Length > 0 ? staging + "/" + name : "", depth + 1);
+        }
+    }
+
+    internal static string ProjectDirectoryActionJson(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("ok", false);
+        EditorSaveBatch scope = new EditorSaveBatch();
+        try {
+            string root = GetActiveProjectRoot();
+            if (req.Str("rootPath", "") != root) throw new IOException("工程已切换，请重新选择目录");
+            string action = req.Str("action", "");
+            string oldPath = req.Str("oldPath", "").Replace("\\", "/");
+            string newPath = req.Str("newPath", "").Replace("\\", "/");
+            ValidateProjectItemPath(root, oldPath, true);
+            string source = root + "/" + oldPath;
+            if (action == "deleteEmpty") {
+                // RemoveDirectory/rmdir refuses non-empty directories, even if an entry appeared after the dialog opened.
+                lock (EditorSaveBatch.Gate) {
+                    string blocked = GuardPath(scope, root, source, true, true);
+                    if (blocked != "") return blocked;
+                    if (!Directory.ExistsOnDisk(source)) throw new IOException("源目录不存在");
+                    Directory.Delete(source);
+                    if (Directory.ExistsOnDisk(source)) throw new IOException("仅可删除空目录，请检查隐藏文件、其他资源或目录权限");
+                }
+            } else {
+                if (action != "move" && action != "copy") throw new IOException("无效的目录操作");
+                ValidateProjectItemPath(root, newPath, true);
+                if ((newPath.ToLower() + "/").StartsWith(oldPath.ToLower() + "/")) throw new IOException("不能将目录放入自身或其子目录");
+                string target = root + "/" + newPath;
+                lock (EditorSaveBatch.Gate) {
+                    string blocked = GuardPath(scope, root, source, true, true, target);
+                    if (blocked != "") return blocked;
+                }
+                if (!Directory.ExistsOnDisk(source)) throw new IOException("源目录不存在");
+                if (File.Exists(target) || Directory.ExistsOnDisk(target)) throw new IOException("目标已存在，请换一个名称");
+                string parent = Path.GetDirectoryName(target);
+                string staging = action == "copy" ? root + "/.zan-copy-" + WebSecurity.GenerateToken() : "";
+                if (staging.Length > 0 && (Directory.ExistsOnDisk(staging) || File.Exists(staging) || Pal.FileSystem.IsReparsePoint(staging))) throw new IOException("临时目录冲突");
+                try {
+                    WalkProjectDirectory(scope, root, source, target, staging, newPath.Split('/').Count);
+                    lock (EditorSaveBatch.Gate) {
+                        RequireActiveRoot(root);
+                        if (!Directory.ExistsOnDisk(parent)) Directory.CreateDirectoryRecursive(parent);
+                        if (!Directory.ExistsOnDisk(parent)) throw new IOException("无法创建目标目录");
+                        try {
+                            File.Move(action == "copy" ? staging : source, target, false);
+                        } catch (Exception moveError) {
+                            // Retry a transient sharing failure only, never a rejected write.
+                            if (action == "move" && GetActiveProjectRoot() == root && Directory.ExistsOnDisk(source) &&
+                                !File.Exists(target) && !Directory.ExistsOnDisk(target) && !Pal.FileSystem.IsReparsePoint(source)) {
+                                doc.PutBool("retryMove", true);
+                            }
+                            throw new IOException(moveError.Message);
+                        }
+                    }
+                } finally {
+                    if (staging.Length > 0 && Directory.ExistsOnDisk(staging) && !Pal.FileSystem.IsReparsePoint(staging)) Directory.DeleteRecursive(staging);
+                }
+            }
+            doc.PutBool("ok", true);
+        } catch (Exception ex) {
+            doc.PutStr("error", ex.Message);
+        } finally { lock (EditorSaveBatch.Gate) { scope.Close(); } }
+        if (doc.Bool("ok", false)) RefreshLspBoundaries(req.Str("rootPath", ""));
+        return doc.ToJson();
+    }
+
+    internal static string TransferProjectFileJson(string payload, bool copy) {
+        JsonValue req = ParseJsonObj(payload);
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("ok", false);
+        try {
+            string oldPath = req.Str("oldPath", "");
+            string newPath = req.Str("newPath", "");
+            string root = GetActiveProjectRoot();
+            if (req.Str("rootPath", copy ? "" : root) != root) throw new IOException("工程已切换，请重新选择文件");
+            string baseDir = root.EndsWith("/") && root.Length > 1 ? root.Substring(0, root.Length - 1) : root;
+            string fullOld = ResolveProjectFileAt(root, oldPath);
+            string fullNew = ResolveProjectFileAt(root, newPath);
+            if (fullOld.Length <= baseDir.Length + 1 || fullNew.Length <= baseDir.Length + 1) throw new IOException("非法文件路径或越界访问");
+            ValidateProjectItemPath(baseDir, fullOld.Substring(baseDir.Length + 1), false);
+            ValidateProjectItemPath(baseDir, fullNew.Substring(baseDir.Length + 1), false);
+            string parentDir = Path.GetDirectoryName(fullNew);
+            EditorSaveBatch scope = new EditorSaveBatch();
+            try {
+                lock (EditorSaveBatch.Gate) {
+                    string blocked = GuardPath(scope, root, fullOld, true, false, fullNew);
+                    if (blocked != "") return blocked;
+                    if (!File.Exists(fullOld) || Directory.ExistsOnDisk(fullOld)) throw new IOException("源文件不存在: " + oldPath);
+                    if (File.Exists(fullNew) || Directory.ExistsOnDisk(fullNew)) throw new IOException("目标已存在，请换一个名称: " + newPath);
+                    if (!Directory.ExistsOnDisk(parentDir)) Directory.CreateDirectoryRecursive(parentDir);
+                    if (!Directory.ExistsOnDisk(parentDir)) throw new IOException("无法创建目标目录");
+                    if (!copy) File.Move(fullOld, fullNew, false);
+                }
+                if (copy) CopyNewFile(root, fullOld, fullNew);
+            } finally { lock (EditorSaveBatch.Gate) { scope.Close(); } }
+            if (BoundaryFile(fullOld) || BoundaryFile(fullNew)) {
+                RefreshLspPath(root, Path.GetDirectoryName(fullOld), Path.GetDirectoryName(fullNew));
+            }
+            if (!copy) EnsureLspInstance().TargetFor(fullOld).DidClose(fullOld);
+            doc.PutBool("ok", true);
+            doc.PutStr("oldPath", oldPath);
+            doc.PutStr("newPath", newPath);
+            doc.PutStr("fullPath", fullNew);
+        } catch (Exception ex) {
+            doc.PutStr("error", ex.Message);
+        }
+        return doc.ToJson();
+    }
+
+    public static string DeleteProjectFileJson(string payload) {
+        string reqPath = ExtractParamStr(payload, "path");
+        string root = GetActiveProjectRoot().Replace("\\", "/");
+        string full = ResolveProjectFileAt(root, reqPath);
+        if (ParseJsonObj(payload).Str("rootPath", root) != root) return "{\"ok\":false,\"error\":\"工程已切换，请重新选择文件\"}";
+        string baseDir = root.EndsWith("/") && root.Length > 1 ? root.Substring(0, root.Length - 1) : root;
+        if (full.Length == 0 || full.ToLower() == baseDir.ToLower()) {
+            return "{\"ok\":false,\"error\":\"非法文件路径或越界删除被拒绝\"}";
+        }
+        try {
+            lock (EditorSaveBatch.Gate) {
+                EditorSaveBatch scope = new EditorSaveBatch();
+                try {
+                    string blocked = GuardPath(scope, root, full, true);
+                    if (blocked != "") return blocked;
+                    if (!File.Exists(full)) return "{\"ok\":false,\"error\":\"文件不存在\"}";
+                    File.Delete(full);
+                } finally { scope.Close(); }
+            }
+            if (BoundaryFile(full)) RefreshLspPath(root, Path.GetDirectoryName(full));
+            EnsureLspInstance().TargetFor(full).DidClose(full);
+            JsonValue doc = JsonValue.NewObject();
+            doc.PutBool("ok", true);
+            doc.PutStr("path", reqPath);
+            return doc.ToJson();
+        } catch (Exception ex) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "删除失败: " + ex.Message);
+            return err.ToJson();
+        }
+    }
+
+    internal static string SourceRetry() {
+        return "{\"ok\":false,\"retry\":true,\"error\":\"暂时无法核对工程文件，请稍后重试\"}";
+    }
+
+    // ChangeImpact's ordinary MemVfs disk fallback waits for the worker probe.
+    // Give it only the bounded in-memory candidates, with no disk root to rescan.
+    static string ChangeImpactJson(JsonValue request) {
+        EditorSaveBatch scope = new EditorSaveBatch();
+        try {
+            string root = GetActiveProjectRoot();
+            if (root.Length == 0 || request.Str("expectedRoot", "") != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+            string blocked = scope.Begin(root, false);
+            if (blocked.Length > 0) return blocked;
+            bool field = request.Bool("field", false);
+            WorkspaceSources candidates = WorkspaceSources.Enumerate(null, root, "", "", true, field);
+            MemVfs snapshot = new MemVfs("");
+            int skipped = 0;
+            int remaining = 16777216;
+            foreach (string path in candidates.files) {
+                if (remaining <= 0) { candidates.limited = true; break; }
+                string full = root + "/" + path;
+                string text = null;
+                lock (EditorSaveBatch.Gate) {
+                    if (root != GetActiveProjectRoot()) return SourceRetry();
+                    blocked = scope.Cover(full);
+                    if (blocked.Length > 0) return blocked;
+                    if (!Pal.FileSystem.IsReparsePoint(full) && File.Exists(full) && FileInfo.GetLength(full) <= 1048576) {
+                        text = File.ReadAllText(full);
+                    }
+                }
+                if (text == null || text.Length > 1048576) { skipped++; continue; }
+                if (text.Length > remaining) { candidates.limited = true; break; }
+                remaining -= text.Length;
+                snapshot.WriteText(path, text);
+            }
+            if (!scope.Unchanged()) return SourceRetry();
+            JsonValue result = ChangeImpact.Scan(snapshot, request.Str("terms", ""), false, "", "", field);
+            blocked = EditorDiskBlock(root);
+            if (blocked.Length > 0) return blocked;
+            if (result.Bool("ok", false)) {
+                result.PutInt("skipped", result.Int("skipped", 0) + skipped);
+                if (candidates.limited) result.PutBool("limited", true);
+            }
+            return result.ToJson();
+        } catch (Exception ex) { return SourceRetry(); }
+        finally { scope.Close(); }
+    }
+
+    public static string SearchProjectTextJson(string payload) {
+        try { return SearchProjectText(payload); }
+        catch (Exception ex) { return SourceRetry(); }
+    }
+
+    static string SearchProjectText(string payload) {
+        JsonValue req = ParseJsonObj(payload);
+        string query = req.Str("query", "");
+        if (query.Length == 0 && payload != null && !payload.Trim().StartsWith("{")) {
+            query = payload.Trim();
+        }
+        bool caseSensitive = req.Bool("caseSensitive", false);
+        int maxHits = req.Int("maxHits", 200);
+        if (maxHits <= 0 || maxHits > 500) maxHits = 200;
+
+        JsonValue hits = JsonValue.NewArray();
+        if (query.Length == 0) {
+            JsonValue emptyRes = JsonValue.NewObject();
+            emptyRes.PutBool("ok", true);
+            emptyRes.PutStr("query", "");
+            emptyRes.PutInt("totalHits", 0);
+            emptyRes.PutBool("truncated", false);
+            emptyRes.Put("hits", hits);
+            return emptyRes.ToJson();
+        }
+
+        string root = GetActiveProjectRoot();
+        if (req.Str("expectedRoot", root) != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
+        string needle = caseSensitive ? query : query.ToLower();
+        bool truncated = false;
+        EditorSaveBatch scope = new EditorSaveBatch();
+        try {
+            string blocked = scope.Begin(root, false);
+            if (blocked != "") return blocked;
+            SearchDirRecursive(scope, root, "", needle, caseSensitive, maxHits, hits, ref truncated, 0);
+            if (!scope.Unchanged() || root != GetActiveProjectRoot()) return SourceRetry();
+        } finally { scope.Close(); }
+
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutBool("ok", true);
+        doc.PutStr("query", query);
+        doc.PutInt("totalHits", hits.Count());
+        doc.PutBool("truncated", truncated);
+        doc.Put("hits", hits);
+        return doc.ToJson();
+    }
+
+    static void SearchDirRecursive(EditorSaveBatch scope, string root, string relDir, string needle, bool caseSensitive, int maxHits, JsonValue hits, ref bool truncated, int depth) {
+        if (depth > 8 || hits.Count() >= maxHits) {
+            if (hits.Count() >= maxHits) truncated = true;
+            return;
+        }
+        string fullDir = relDir.Length > 0 ? (root + "/" + relDir) : root;
+        if (!Directory.ExistsOnDisk(fullDir) || Pal.FileSystem.IsReparsePoint(fullDir)) return;
+
+        if (depth > 0 && scope.Cover(fullDir, true) != "") throw new IOException("工程文件正在变化");
+        List<string> files = Directory.GetFileNames(fullDir);
+        List<string> dirs = Directory.GetDirectories(fullDir);
+        if (dirs != null) {
+            dirs.Sort();
+            for (int i = 0; i < dirs.Count; i++) {
+                string dn = dirs[i];
+                if (ShouldIgnoreDir(dn)) continue;
+                string subRel = relDir.Length > 0 ? (relDir + "/" + dn) : dn;
+                SearchDirRecursive(scope, root, subRel, needle, caseSensitive, maxHits, hits, ref truncated, depth + 1);
+                if (hits.Count() >= maxHits) { truncated = true; return; }
+            }
+        }
+
+        if (files != null) {
+            files.Sort();
+            for (int i = 0; i < files.Count; i++) {
+                string fn = files[i];
+                if (!IsEditableFile(fn)) continue;
+                if (fn == "WebAssets.zan") continue;
+                string fullFile = fullDir + "/" + fn;
+                string fRel = relDir.Length > 0 ? (relDir + "/" + fn) : fn;
+                string text = null;
+                lock (EditorSaveBatch.Gate) {
+                    RequireActiveRoot(root);
+                    if (!Pal.FileSystem.IsReparsePoint(fullFile) && FileInfo.GetLength(fullFile) <= 400003)
+                        text = File.ReadAllText(fullFile);
+                }
+                if (text == null || text.Length == 0 || text.Length > 400000) continue;
+                // Matching and line splitting must stay outside the file gate.
+                string searchable = caseSensitive ? text : text.ToLower();
+                if (!searchable.Contains(needle)) continue;
+                List<string> lines = text.Split('\n');
+                for (int ln = 0; ln < lines.Count; ln++) {
+                    string rawLine = lines[ln];
+                    if (rawLine.EndsWith("\r")) rawLine = rawLine.Substring(0, rawLine.Length - 1);
+                    string hay = caseSensitive ? rawLine : rawLine.ToLower();
+                    int col = hay.IndexOf(needle);
+                    if (col < 0) continue;
+                    JsonValue hit = JsonValue.NewObject();
+                    hit.PutStr("path", fRel);
+                    hit.PutInt("line", ln + 1);
+                    hit.PutInt("column", col + 1);
+                    string snippet = rawLine.Trim();
+                    if (snippet.Length > 180) snippet = snippet.Substring(0, 180) + "...";
+                    hit.PutStr("text", snippet);
+                    hits.Append(hit);
+                    if (hits.Count() >= maxHits) { truncated = true; return; }
+                }
+            }
+        }
+    }
+
+    static string SetProjectJson(string payload) {
+        string dirPath = ExtractParamStr(payload, "path");
+        if (dirPath.Length == 0 || !Directory.ExistsOnDisk(dirPath)) {
+            return "{\"ok\":false,\"error\":\"目录不存在: " + JsonEscapeSafe(dirPath) + "\"}";
+        }
+        string norm = dirPath.Replace("\\", "/");
+        string name = Path.GetFileName(norm);
+        if (name == null || name.Length == 0) name = norm;
+        string expected = ExtractParamStr(payload, "expectedRoot");
+        if (expected.Length > 0 && expected != GetActiveProjectRoot()) return "{\"ok\":false,\"error\":\"工程已切换，请刷新\"}";
+        if (IsWorkspaceBusy()) return "{\"ok\":false,\"error\":\"请先结束正在运行的任务或调试\"}";
+        if (AgentEngine.projectMgr == null) return "{\"ok\":false}";
+        ProjectInstance p = AgentEngine.projectMgr.RegisterProject(name, norm);
+        string changed = AgentEngine.DispatchAction("switch_project", p.id);
+        if (AgentEngine.projectMgr.GetActiveProject() != p) return changed;
+        return GetWorkspaceInfoJson();
+    }
+
+    static string ToRelativeProjectPath(string fullPath) {
+        if (fullPath == null || fullPath.Length == 0) return "";
+        string norm = fullPath.Replace("\\", "/");
+        string root = GetActiveProjectRoot().Replace("\\", "/");
+        if (root.EndsWith("/") && root.Length > 1) root = root.Substring(0, root.Length - 1);
+        if (norm.ToLower().StartsWith(root.ToLower() + "/")) {
+            return norm.Substring(root.Length + 1);
+        }
+        return norm;
+    }
+
+}
