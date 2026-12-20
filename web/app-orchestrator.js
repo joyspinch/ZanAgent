@@ -789,6 +789,27 @@
     }
   }
 
+  async function copyOutput() {
+    const pre = $("orchOutputPre");
+    const content = pre ? String(pre.textContent || "") : "";
+    if (!content.trim()) {
+      setStatusHint("当前没有可复制的输出内容", true);
+      return false;
+    }
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(content);
+        toast("已复制输出内容到剪贴板", "success");
+        setStatusHint("已复制到剪贴板", false);
+        return true;
+      }
+    } catch (_) {
+      // Fallback below
+    }
+    setStatusHint("当前环境不支持自动剪贴板，请手动选择复制", true);
+    return false;
+  }
+
   async function clearPlan() {
     setStatusHint("正在清空跨仓 DAG 计划...", false);
     try {
@@ -1198,6 +1219,7 @@
     $("btnOrchRetryFailed")?.addEventListener("click", retryFailed);
     $("btnOrchResume")?.addEventListener("click", () => resumePlan(true));
     $("btnOrchValidate")?.addEventListener("click", validatePlan);
+    $("btnOrchSummary")?.addEventListener("click", loadSummary);
     $("btnOrchExportPlan")?.addEventListener("click", () => exportPlan(false));
     $("btnOrchToggleImport")?.addEventListener("click", () => {
       const box = $("orchPlanImportBox");
@@ -1220,6 +1242,7 @@
     $("btnOrchClearPlan")?.addEventListener("click", clearPlan);
     $("btnOrchAddNode")?.addEventListener("click", addNode);
     $("btnOrchMcpCall")?.addEventListener("click", callMcpTool);
+    $("btnOrchCopyOutput")?.addEventListener("click", copyOutput);
     $("btnOrchClearOutput")?.addEventListener("click", () => {
       const box = $("orchOutputBox");
       if (box) box.style.display = "none";
@@ -1298,6 +1321,7 @@
     validatePlan,
     updateNode,
     loadSummary,
+    copyOutput,
     clearPlan,
     loadHistory,
     compareRuns,
