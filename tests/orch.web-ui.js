@@ -313,7 +313,83 @@
       view.renderMcpPrompts("srv1", [{ name: "review", description: "Code review" }]);
       assert(getEl("orchMcpToolsBox").innerHTML.indexOf("review") >= 0, "renderMcpPrompts rendered prompt");
 
-      print("PASS: orch.web-ui.js behavior assertions passed");
+      // 10. ZanOrchestratorMcp operations (export/import/MCP tools/resources/prompts)
+      mockResponses["orch_plan_export"] = JSON.stringify({ ok: true, totalNodes: 2, nodes: [{ id: "n1" }, { id: "n2" }] });
+      mockResponses["orch_plan_import"] = JSON.stringify({ ok: true, importedCount: 2, skippedCount: 0 });
+      mockResponses["orch_mcp_tools"] = JSON.stringify({ ok: true, result: { tools: [{ name: "echo", description: "Echo tool" }] } });
+      mockResponses["orch_mcp_call"] = JSON.stringify({ ok: true, result: { content: [{ type: "text", text: "pong" }] } });
+      mockResponses["orch_mcp_resources"] = JSON.stringify({ ok: true, result: { resources: [{ uri: "file:///r.zan", name: "r.zan", mimeType: "text/plain" }] } });
+      mockResponses["orch_mcp_read"] = JSON.stringify({ ok: true, result: { contents: [{ uri: "file:///r.zan", text: "hello" }] } });
+      mockResponses["orch_mcp_prompts"] = JSON.stringify({ ok: true, result: { prompts: [{ name: "summarize", description: "Summarize" }] } });
+      mockResponses["orch_mcp_prompt"] = JSON.stringify({ ok: true, result: { messages: [{ role: "user", content: { text: "ok" } }] } });
+
+      var mcpMod = globalThis.ZanOrchestratorMcp;
+      var mcpStatus = "";
+      var mcpOut = "";
+      var mcpToolsRendered = "";
+      var mcpResRendered = "";
+      var mcpPromptsRendered = "";
+      var mcpState = { selectedMcpServer: "", lastStatus: sampleStatus, mcpToolsCache: new Map() };
+      var mcpOps = mcpMod.createOps({
+        $: getEl,
+        state: mcpState,
+        invokeOrch: function (action, payload) {
+          var raw = mockResponses[action] || JSON.stringify({ ok: true });
+          return Promise.resolve(JSON.parse(raw));
+        },
+        setStatusHint: function (msg) { mcpStatus = msg; },
+        setOutput: function (title, body) { mcpOut = title + "\n" + body; },
+        toast: function () {},
+        refresh: function () { return Promise.resolve(); },
+        renderMcp: function () {},
+        renderMcpTools: function (srv, list) { mcpToolsRendered = srv + ":" + list[0].name; },
+        renderMcpResources: function (srv, list) { mcpResRendered = srv + ":" + list[0].uri; },
+        renderMcpPrompts: function (srv, list) { mcpPromptsRendered = srv + ":" + list[0].name; }
+      });
+
+      getEl("orchPlanImportInput").value = "";
+      return mcpOps.exportPlan(false)
+        .then(function (exRes) {
+          assert(exRes && exRes.ok === true && exRes.totalNodes === 2, "exportPlan ok");
+          assert(getEl("orchPlanImportInput").value.indexOf('"totalNodes": 2') >= 0, "exportPlan prefilled import box");
+          return mcpOps.importPlan();
+        })
+        .then(function (imRes) {
+          assert(imRes && imRes.ok === true && imRes.importedCount === 2, "importPlan ok");
+          return mcpOps.inspectMcpTools("srv1");
+        })
+        .then(function () {
+          assert(mcpToolsRendered === "srv1:echo", "inspectMcpTools rendered echo");
+          assert(mcpState.mcpToolsCache.get("srv1").length === 1, "inspectMcpTools cached tools");
+          getEl("orchMcpToolSelect").value = "echo";
+          getEl("orchMcpArgsInput").value = "{bad-json";
+          return mcpOps.callMcpTool();
+        })
+        .then(function () {
+          assert(mcpStatus.indexOf("JSON") >= 0, "callMcpTool rejects invalid JSON args");
+          getEl("orchMcpArgsInput").value = '{"msg":"hi"}';
+          return mcpOps.callMcpTool();
+        })
+        .then(function () {
+          assert(mcpOut.indexOf("pong") >= 0, "callMcpTool rendered response");
+          return mcpOps.inspectMcpResources("srv1");
+        })
+        .then(function () {
+          assert(mcpResRendered === "srv1:file:///r.zan", "inspectMcpResources rendered uri");
+          return mcpOps.readMcpResource("srv1", "file:///r.zan");
+        })
+        .then(function () {
+          assert(mcpOut.indexOf("hello") >= 0, "readMcpResource rendered content");
+          return mcpOps.inspectMcpPrompts("srv1");
+        })
+        .then(function () {
+          assert(mcpPromptsRendered === "srv1:summarize", "inspectMcpPrompts rendered prompt");
+          return mcpOps.getMcpPrompt("srv1", "summarize", {});
+        })
+        .then(function (prRes) {
+          assert(prRes && prRes.ok === true && mcpOut.indexOf("summarize") >= 0, "getMcpPrompt ok");
+          print("PASS: orch.web-ui.js behavior assertions passed");
+        });
     })
     .catch(function (err) {
       failed = err;
