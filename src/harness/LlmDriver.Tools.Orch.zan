@@ -22,6 +22,105 @@ public partial class LlmDriver {
             ProjectManager pm = AgentEngine.projectMgr;
             return GitBridge.CrossRepoSummary(pm != null ? pm.projects : null).ToJson();
         }
+        if (toolName == "git_branches") {
+            return GitBridge.BranchesJson(this.workspaceRoot);
+        }
+        if (toolName == "git_blame") {
+            string relPath = UnwrapPayloadField(payload, "path", "file").Trim();
+            int startLine = ParseIntField(payload, "startLine", 1);
+            int endLine = ParseIntField(payload, "endLine", startLine + 49);
+            return GitBridge.BlameJson(this.workspaceRoot, relPath, startLine, endLine);
+        }
+        if (toolName == "git_stage") {
+            List<string> paths = new List<string>();
+            bool all = false;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    all = req.Bool("all", false);
+                    JsonValue arr = req.Get("paths");
+                    if (arr != null && arr.IsArray()) {
+                        for (int i = 0; i < arr.Count(); i++) paths.Add(arr.At(i).AsString(""));
+                    } else if (req.Has("path")) {
+                        paths.Add(req.Str("path", ""));
+                    }
+                }
+            }
+            return GitBridge.StageJson(this.workspaceRoot, paths, all);
+        }
+        if (toolName == "git_unstage") {
+            List<string> paths = new List<string>();
+            bool all = false;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    all = req.Bool("all", false);
+                    JsonValue arr = req.Get("paths");
+                    if (arr != null && arr.IsArray()) {
+                        for (int i = 0; i < arr.Count(); i++) paths.Add(arr.At(i).AsString(""));
+                    } else if (req.Has("path")) {
+                        paths.Add(req.Str("path", ""));
+                    }
+                }
+            }
+            return GitBridge.UnstageJson(this.workspaceRoot, paths, all);
+        }
+        if (toolName == "git_commit") {
+            string msg = UnwrapPayloadField(payload, "message", "msg").Trim();
+            return GitBridge.CommitJson(this.workspaceRoot, msg);
+        }
+        if (toolName == "git_checkout") {
+            string branch = UnwrapPayloadField(payload, "branch", "name").Trim();
+            bool createNew = payload != null && payload.Trim().StartsWith("{") && JsonValue.ParseLenient(payload).Bool("create", false);
+            return GitBridge.CheckoutJson(this.workspaceRoot, branch, createNew);
+        }
+        if (toolName == "git_stash") {
+            string act = UnwrapPayloadField(payload, "action", "op").Trim();
+            string msg = (payload != null && payload.Trim().StartsWith("{")) ? JsonValue.ParseLenient(payload).Str("message", "") : "";
+            return GitBridge.StashJson(this.workspaceRoot, act, msg);
+        }
+        if (toolName == "memory_list") {
+            string cat = (payload != null && payload.Trim().StartsWith("{")) ? JsonValue.ParseLenient(payload).Str("category", "") : "";
+            int limit = ParseIntField(payload, "limit", 50);
+            return ProjectMemory.ListJson(this.workspaceRoot, cat, limit);
+        }
+        if (toolName == "memory_search") {
+            string q = UnwrapPayloadField(payload, "query", "text").Trim();
+            string cat = (payload != null && payload.Trim().StartsWith("{")) ? JsonValue.ParseLenient(payload).Str("category", "") : "";
+            int limit = ParseIntField(payload, "limit", 12);
+            return ProjectMemory.SearchJson(this.workspaceRoot, q, cat, limit);
+        }
+        if (toolName == "memory_save") {
+            string id = "";
+            string cat = "architecture";
+            string title = "";
+            string content = "";
+            List<string> tags = new List<string>();
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    id = req.Str("id", "");
+                    cat = req.Str("category", "architecture");
+                    title = req.Str("title", "");
+                    content = req.Str("content", "");
+                    JsonValue tArr = req.Get("tags");
+                    if (tArr != null && tArr.IsArray()) {
+                        for (int i = 0; i < tArr.Count(); i++) tags.Add(tArr.At(i).AsString(""));
+                    }
+                }
+            }
+            return ProjectMemory.SaveJson(this.workspaceRoot, id, cat, title, content, tags);
+        }
+        if (toolName == "memory_delete") {
+            string id = UnwrapPayloadField(payload, "id", "memoryId").Trim();
+            return ProjectMemory.DeleteJson(this.workspaceRoot, id);
+        }
+        if (toolName == "term_exec") {
+            string cmd = UnwrapPayloadField(payload, "command", "cmd").Trim();
+            string sessId = (payload != null && payload.Trim().StartsWith("{")) ? JsonValue.ParseLenient(payload).Str("sessionId", "default") : "default";
+            int timeoutMs = ParseIntField(payload, "timeoutMs", 30000);
+            return TerminalSessionService.ExecJson(this.workspaceRoot, sessId, cmd, timeoutMs);
+        }
         if (toolName == "mcp_list_servers") {
             return McpClient.ListServersJson(this.workspaceRoot);
         }

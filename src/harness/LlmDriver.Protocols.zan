@@ -1,0 +1,591 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Net.Sockets;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
+
+public partial class LlmDriver {
+    // Auto-detect wire protocol from endpoint URL or model naming convention.
+    public static string DetectProtocol(string baseUrl, string modelName) {
+        string u = baseUrl != null ? baseUrl.Trim().ToLower() : "";
+        if (u.Contains("anthropic.com") || u.EndsWith("/v1/messages") || u.EndsWith("/messages")) {
+            return "anthropic";
+        }
+        if (u.Contains("generativelanguage.googleapis.com") || u.Contains(":generatecontent") || u.Contains(":streamgeneratecontent")) {
+            return "gemini";
+        }
+        return "openai";
+    }
+
+    public static string ResolveProtocolEndpoint(string baseUrl, string modelName, string proto) {
+        string ep = baseUrl != null ? baseUrl.Trim() : "";
+        if (proto == "anthropic") {
+            if (ep.EndsWith("/messages")) return ep;
+            if (ep.EndsWith("/v1") || ep.EndsWith("/v1/")) {
+                return ep.EndsWith("/") ? (ep + "messages") : (ep + "/messages");
+            }
+            return ep.EndsWith("/") ? (ep + "v1/messages") : (ep + "/v1/messages");
+        }
+        if (proto == "gemini") {
+            if (ep.Contains(":streamGenerateContent") || ep.Contains(":generateContent")) return ep;
+            string m = modelName != null && modelName.Trim().Length > 0 ? modelName.Trim() : "gemini-2.5-pro";
+            string trimmed = ep.EndsWith("/") ? ep.Substring(0, ep.Length - 1) : ep;
+            if (!trimmed.Contains("/models")) {
+                trimmed = trimmed + "/models";
+            }
+            return trimmed + "/" + m + ":streamGenerateContent?alt=sse";
+        }
+        if (!ep.EndsWith("/chat/completions")) {
+            return ep.EndsWith("/") ? (ep + "chat/completions") : (ep + "/chat/completions");
+        }
+        return ep;
+    }
+
+    public static string ResolveModelsListEndpoint(string baseUrl, string proto) {
+        string ep = baseUrl != null ? baseUrl.Trim() : "";
+        while (ep.EndsWith("/")) ep = ep.Substring(0, ep.Length - 1);
+        if (proto == "anthropic") {
+            if (ep.EndsWith("/models")) return ep;
+            if (ep.EndsWith("/v1")) return ep + "/models";
+            return ep + "/v1/models";
+        }
+        if (proto == "gemini") {
+            if (ep.EndsWith("/models")) return ep;
+            return ep + "/models";
+        }
+        if (ep.EndsWith("/models") || ep.EndsWith("/tags")) return ep;
+        if (ep.Contains(":11434") && !ep.EndsWith("/v1")) return ep + "/api/tags";
+        return ep + "/models";
+    }
+
+    public static bool ParseDataUrl(string dataUrl, out string mimeType, out string base64Data) {
+        mimeType = "image/png";
+        base64Data = "";
+        if (dataUrl == null) return false;
+        string s = dataUrl.Trim();
+        if (!s.StartsWith("data:")) return false;
+        int comma = s.IndexOf(',');
+        if (comma < 0 || comma + 1 >= s.Length) return false;
+        string meta = s.Substring(5, comma - 5);
+        int semi = meta.IndexOf(';');
+        string mt = semi >= 0 ? meta.Substring(0, semi).Trim() : meta.Trim();
+        if (mt.Length > 0) mimeType = mt;
+        base64Data = s.Substring(comma + 1).Trim();
+        return base64Data.Length > 0;
+    }
+
+    // Parse remote /models or /api/tags response across OpenAI / Anthropic / Gemini / Ollama,
+    // preferring API-returned metadata (inputTokenLimit, context_length, modality) over heuristics.
+    public static string ParseRemoteModelsResponse(string raw, string proto) {
+        JsonValue res = JsonValue.NewObject();
+        if (raw == null || raw.Trim().Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "远程端点返回空响应");
+            return res.ToJson();
+        }
+        JsonValue doc = JsonValue.ParseLenient(raw);
+        if (doc == null || !doc.IsObject()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "未能解析远程模型列表 JSON");
+            return res.ToJson();
+        }
+        JsonValue errObj = doc.Get("error");
+        if (errObj != null && !doc.Has("data") && !doc.Has("models")) {
+            string errMsg = errObj.IsObject() ? errObj.Str("message", "远程端点返回错误响应") : errObj.ToJson();
+            res.PutBool("ok", false);
+            res.PutStr("error", errMsg);
+            return res.ToJson();
+        }
+
+        JsonValue arr = doc.Get("data");
+        if (arr == null || !arr.IsArray()) arr = doc.Get("models");
+        if (arr == null || !arr.IsArray() || arr.Count() == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "未能从端点解析出模型列表，请确认端点协议与凭据");
+            return res.ToJson();
+        }
+
+        JsonValue outModels = JsonValue.NewArray();
+        List<string> seen = new List<string>();
+        for (int i = 0; i < arr.Count(); i++) {
+            JsonValue item = arr.At(i);
+            if (item == null || !item.IsObject()) continue;
+
+            // Gemini: skip models that cannot generateContent (e.g. embedding-only)
+            if (proto == "gemini") {
+                JsonValue methods = item.Get("supportedGenerationMethods");
+                if (methods != null && methods.IsArray() && methods.Count() > 0) {
+                    bool canGen = false;
+                    for (int j = 0; j < methods.Count(); j++) {
+                        JsonValue mv = methods.At(j);
+                        if (mv != null && mv.IsString() && mv.ToJson() == "\"generateContent\"") {
+                            canGen = true;
+                            break;
+                        }
+                    }
+                    if (!canGen) continue;
+                }
+            }
+
+            string id = item.Str("id", "");
+            if (id.Length == 0) id = item.Str("name", "");
+            id = id.Trim();
+            if (id.StartsWith("models/")) id = id.Substring(7);
+            if (id.Length == 0 || seen.Contains(id)) continue;
+            seen.Add(id);
+
+            string displayName = item.Str("display_name", "");
+            if (displayName.Length == 0) displayName = item.Str("displayName", "");
+            if (displayName.Length == 0) displayName = id;
+
+            string lower = id.ToLower();
+            string cat = "dev";
+            string caps = "chat";
+            bool isVision = false;
+            int ctx = 0;
+            int maxTok = 8192;
+
+            // 1. Prefer real API-provided context window & output limits
+            int apiCtx = item.Int("inputTokenLimit", 0);
+            if (apiCtx <= 0) apiCtx = item.Int("context_length", 0);
+            if (apiCtx <= 0) apiCtx = item.Int("context_window", 0);
+            if (apiCtx <= 0) apiCtx = item.Int("max_context_length", 0);
+            if (apiCtx <= 0) {
+                JsonValue tp = item.Get("top_provider");
+                if (tp != null && tp.IsObject()) apiCtx = tp.Int("context_length", 0);
+            }
+            if (apiCtx > 0) ctx = apiCtx;
+
+            int apiOut = item.Int("outputTokenLimit", 0);
+            if (apiOut <= 0) apiOut = item.Int("max_tokens", 0);
+            if (apiOut > 0) maxTok = apiOut;
+
+            // Check API-provided modality / vision hints (OpenRouter / OneAPI)
+            JsonValue arch = item.Get("architecture");
+            if (arch != null && arch.IsObject()) {
+                string mod = arch.Str("modality", "").ToLower();
+                if (mod.Contains("image")) isVision = true;
+            }
+            JsonValue capObj = item.Get("capabilities");
+            if (capObj != null && capObj.IsObject() && capObj.Bool("vision", false)) {
+                isVision = true;
+            }
+
+            // 2. Fallback classification & metadata heuristics
+            if (lower.Contains("dall-e") || lower.Contains("imagen") || lower.Contains("image-gen") || lower.Contains("gpt-image") || lower.Contains("flux") || lower.Contains("stable-diffusion") || lower.Contains("wanx")) {
+                cat = "image_gen";
+                caps = "image_gen";
+                if (ctx <= 0) ctx = 4096;
+            } else {
+                if (!isVision && (lower.Contains("vl") || lower.Contains("vision") || lower.Contains("4o") || lower.Contains("gpt-4.1") || lower.Contains("gpt-5") || lower.Contains("sonnet") || lower.Contains("opus") || lower.Contains("haiku") || lower.Contains("claude-3") || lower.Contains("claude-4") || lower.Contains("gemini") || lower.Contains("qvq") || lower.Contains("pixtral") || lower.Contains("omni"))) {
+                    isVision = true;
+                }
+                caps = isVision ? "chat,vision" : "chat";
+                if (lower.Contains("r1") || lower.Contains("reasoner") || lower.Contains("o1") || lower.Contains("o3") || lower.Contains("o4") || lower.Contains("qwq") || lower.Contains("thinking") || lower.Contains("sonnet-4") || lower.Contains("3-7-sonnet") || lower.Contains("gemini-2.5")) {
+                    caps += ",reasoning";
+                }
+                if (ctx <= 0) {
+                    if (lower.Contains("1m") || lower.Contains("1000k") || lower.Contains("gemini-2.5") || lower.Contains("gemini-2.0") || lower.Contains("gemini-1.5") || lower.Contains("gpt-4.1")) ctx = 1000000;
+                    else if (lower.Contains("200k") || lower.Contains("claude-4") || lower.Contains("claude-sonnet-4") || lower.Contains("claude-opus-4") || lower.Contains("claude-3") || lower.Contains("o1") || lower.Contains("o3") || lower.Contains("o4")) ctx = 200000;
+                    else if (lower.Contains("128k") || lower.Contains("deepseek") || lower.Contains("qwen") || lower.Contains("gpt-4") || lower.Contains("gpt-5")) ctx = 131072;
+                    else if (lower.Contains("64k") || lower.Contains("glm")) ctx = 65536;
+                    else if (lower.Contains("32k") || lower.Contains("ollama") || lower.Contains("llama")) ctx = 32768;
+                    else ctx = 131072;
+                }
+            }
+
+            JsonValue mObj = JsonValue.NewObject();
+            mObj.PutStr("id", id);
+            mObj.PutStr("name", displayName);
+            mObj.PutStr("category", cat);
+            mObj.PutStr("capabilities", caps);
+            mObj.PutBool("supportsVision", isVision);
+            mObj.PutInt("contextWindow", ctx);
+            mObj.PutInt("maxTokens", maxTok);
+            mObj.PutBool("enabled", true);
+            outModels.Append(mObj);
+        }
+
+        if (outModels.Count() == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "远程端点未返回可用对话模型");
+            return res.ToJson();
+        }
+        res.PutBool("ok", true);
+        res.PutStr("protocol", proto);
+        res.PutInt("count", outModels.Count());
+        res.Put("models", outModels);
+        return res.ToJson();
+    }
+
+    // Convert OpenAI-format messages & tools JSON into Anthropic /v1/messages request JSON (including multimodal image blocks).
+    public string BuildAnthropicRequestBody(string messagesJson, string toolsJson, bool stream) {
+        JsonValue msgs = JsonValue.ParseLenient(messagesJson);
+        string systemText = "";
+        JsonValue outMsgs = JsonValue.NewArray();
+        if (msgs != null && msgs.IsArray()) {
+            for (int i = 0; i < msgs.Count(); i++) {
+                JsonValue m = msgs.At(i);
+                if (m == null || !m.IsObject()) continue;
+                string role = m.Str("role", "user");
+                JsonValue contentVal = m.Get("content");
+                if (role == "system") {
+                    string content = m.Str("content", "");
+                    systemText = systemText.Length > 0 ? (systemText + "\n\n" + content) : content;
+                } else {
+                    JsonValue nm = JsonValue.NewObject();
+                    nm.PutStr("role", role == "assistant" ? "assistant" : "user");
+                    if (contentVal != null && contentVal.IsArray()) {
+                        JsonValue blocks = JsonValue.NewArray();
+                        for (int j = 0; j < contentVal.Count(); j++) {
+                            JsonValue part = contentVal.At(j);
+                            if (part == null || !part.IsObject()) continue;
+                            string ptype = part.Str("type", "");
+                            if (ptype == "text") {
+                                JsonValue tb = JsonValue.NewObject();
+                                tb.PutStr("type", "text");
+                                tb.PutStr("text", part.Str("text", ""));
+                                blocks.Append(tb);
+                            } else if (ptype == "image_url") {
+                                JsonValue imgObj = part.Get("image_url");
+                                string url = imgObj != null && imgObj.IsObject() ? imgObj.Str("url", "") : "";
+                                string mime = "image/png";
+                                string b64 = "";
+                                if (ParseDataUrl(url, out mime, out b64)) {
+                                    JsonValue src = JsonValue.NewObject();
+                                    src.PutStr("type", "base64");
+                                    src.PutStr("media_type", mime);
+                                    src.PutStr("data", b64);
+                                    JsonValue ib = JsonValue.NewObject();
+                                    ib.PutStr("type", "image");
+                                    ib.Put("source", src);
+                                    blocks.Append(ib);
+                                }
+                            }
+                        }
+                        nm.Put("content", blocks);
+                    } else {
+                        nm.PutStr("content", m.Str("content", ""));
+                    }
+                    outMsgs.Append(nm);
+                }
+            }
+        }
+        JsonValue req = JsonValue.NewObject();
+        req.PutStr("model", this.modelName != null ? this.modelName : "claude-sonnet-4-20250514");
+        req.PutInt("max_tokens", 8192);
+        req.PutBool("stream", stream);
+        if (systemText.Length > 0) req.PutStr("system", systemText);
+        req.Put("messages", outMsgs);
+
+        if (toolsJson != null && toolsJson.Trim().StartsWith("[")) {
+            JsonValue oaTools = JsonValue.ParseLenient(toolsJson);
+            if (oaTools != null && oaTools.IsArray() && oaTools.Count() > 0) {
+                JsonValue anthTools = JsonValue.NewArray();
+                for (int i = 0; i < oaTools.Count(); i++) {
+                    JsonValue t = oaTools.At(i);
+                    JsonValue fn = t != null ? t.Get("function") : null;
+                    if (fn == null || !fn.IsObject()) continue;
+                    JsonValue at = JsonValue.NewObject();
+                    at.PutStr("name", fn.Str("name", ""));
+                    at.PutStr("description", fn.Str("description", ""));
+                    JsonValue schema = fn.Get("parameters");
+                    if (schema != null && schema.IsObject()) at.Put("input_schema", schema);
+                    else {
+                        JsonValue emptySchema = JsonValue.NewObject();
+                        emptySchema.PutStr("type", "object");
+                        emptySchema.Put("properties", JsonValue.NewObject());
+                        at.Put("input_schema", emptySchema);
+                    }
+                    anthTools.Append(at);
+                }
+                if (anthTools.Count() > 0) req.Put("tools", anthTools);
+            }
+        }
+        return req.ToJson();
+    }
+
+    // Convert OpenAI-format messages & tools JSON into Google Gemini generateContent request JSON (including multimodal inlineData).
+    public string BuildGeminiRequestBody(string messagesJson, string toolsJson) {
+        JsonValue msgs = JsonValue.ParseLenient(messagesJson);
+        string systemText = "";
+        JsonValue contents = JsonValue.NewArray();
+        if (msgs != null && msgs.IsArray()) {
+            for (int i = 0; i < msgs.Count(); i++) {
+                JsonValue m = msgs.At(i);
+                if (m == null || !m.IsObject()) continue;
+                string role = m.Str("role", "user");
+                JsonValue contentVal = m.Get("content");
+                if (role == "system") {
+                    string content = m.Str("content", "");
+                    systemText = systemText.Length > 0 ? (systemText + "\n\n" + content) : content;
+                } else {
+                    JsonValue parts = JsonValue.NewArray();
+                    if (contentVal != null && contentVal.IsArray()) {
+                        for (int j = 0; j < contentVal.Count(); j++) {
+                            JsonValue p = contentVal.At(j);
+                            if (p == null || !p.IsObject()) continue;
+                            string ptype = p.Str("type", "");
+                            if (ptype == "text") {
+                                JsonValue tp = JsonValue.NewObject();
+                                tp.PutStr("text", p.Str("text", ""));
+                                parts.Append(tp);
+                            } else if (ptype == "image_url") {
+                                JsonValue imgObj = p.Get("image_url");
+                                string url = imgObj != null && imgObj.IsObject() ? imgObj.Str("url", "") : "";
+                                string mime = "image/png";
+                                string b64 = "";
+                                if (ParseDataUrl(url, out mime, out b64)) {
+                                    JsonValue inlineObj = JsonValue.NewObject();
+                                    inlineObj.PutStr("mimeType", mime);
+                                    inlineObj.PutStr("data", b64);
+                                    JsonValue ip = JsonValue.NewObject();
+                                    ip.Put("inlineData", inlineObj);
+                                    parts.Append(ip);
+                                }
+                            }
+                        }
+                    } else {
+                        JsonValue part = JsonValue.NewObject();
+                        part.PutStr("text", m.Str("content", ""));
+                        parts.Append(part);
+                    }
+                    JsonValue turn = JsonValue.NewObject();
+                    turn.PutStr("role", role == "assistant" ? "model" : "user");
+                    turn.Put("parts", parts);
+                    contents.Append(turn);
+                }
+            }
+        }
+        JsonValue req = JsonValue.NewObject();
+        if (systemText.Length > 0) {
+            JsonValue sp = JsonValue.NewObject();
+            sp.PutStr("text", systemText);
+            JsonValue spArr = JsonValue.NewArray();
+            spArr.Append(sp);
+            JsonValue sysObj = JsonValue.NewObject();
+            sysObj.Put("parts", spArr);
+            req.Put("systemInstruction", sysObj);
+        }
+        req.Put("contents", contents);
+
+        JsonValue genCfg = JsonValue.NewObject();
+        genCfg.PutDouble("temperature", 0.3);
+        req.Put("generationConfig", genCfg);
+
+        if (toolsJson != null && toolsJson.Trim().StartsWith("[")) {
+            JsonValue oaTools = JsonValue.ParseLenient(toolsJson);
+            if (oaTools != null && oaTools.IsArray() && oaTools.Count() > 0) {
+                JsonValue decls = JsonValue.NewArray();
+                for (int i = 0; i < oaTools.Count(); i++) {
+                    JsonValue t = oaTools.At(i);
+                    JsonValue fn = t != null ? t.Get("function") : null;
+                    if (fn == null || !fn.IsObject()) continue;
+                    JsonValue fd = JsonValue.NewObject();
+                    fd.PutStr("name", fn.Str("name", ""));
+                    fd.PutStr("description", fn.Str("description", ""));
+                    JsonValue schema = fn.Get("parameters");
+                    if (schema != null && schema.IsObject()) fd.Put("parameters", schema);
+                    decls.Append(fd);
+                }
+                if (decls.Count() > 0) {
+                    JsonValue toolWrap = JsonValue.NewObject();
+                    toolWrap.Put("functionDeclarations", decls);
+                    JsonValue toolsArr = JsonValue.NewArray();
+                    toolsArr.Append(toolWrap);
+                    req.Put("tools", toolsArr);
+                }
+            }
+        }
+        return req.ToJson();
+    }
+
+    private void ProcessAnthropicSseData(string data, ref string reasoning, ref string content, List<string> tcNames, List<string> tcArgs) {
+        JsonValue obj = JsonValue.ParseLenient(data);
+        if (obj == null || !obj.IsObject()) return;
+        string evType = obj.Str("type", "");
+        if (evType == "content_block_start") {
+            JsonValue cb = obj.Get("content_block");
+            if (cb != null && cb.IsObject() && cb.Str("type", "") == "tool_use") {
+                tcNames.Add(cb.Str("name", ""));
+                tcArgs.Add("");
+            }
+        } else if (evType == "content_block_delta") {
+            JsonValue delta = obj.Get("delta");
+            if (delta != null && delta.IsObject()) {
+                string dtype = delta.Str("type", "");
+                if (dtype == "text_delta") {
+                    string txt = delta.Str("text", "");
+                    if (txt.Length > 0) {
+                        content += txt;
+                        LlmStreamChunkHandler cb = OnStreamChunk;
+                        if (cb != null) cb(txt, false);
+                    }
+                } else if (dtype == "thinking_delta") {
+                    string th = delta.Str("thinking", "");
+                    if (th.Length > 0) {
+                        reasoning += th;
+                        LlmStreamChunkHandler cb = OnStreamChunk;
+                        if (cb != null) cb(th, true);
+                    }
+                } else if (dtype == "input_json_delta") {
+                    string pj = delta.Str("partial_json", "");
+                    if (pj.Length > 0 && tcArgs.Count > 0) {
+                        tcArgs[tcArgs.Count - 1] = tcArgs[tcArgs.Count - 1] + pj;
+                    }
+                }
+            }
+        } else if (evType == "message_start") {
+            JsonValue msg = obj.Get("message");
+            JsonValue usage = msg != null ? msg.Get("usage") : null;
+            if (usage != null && usage.IsObject()) {
+                this.lastPromptTokens = usage.Int("input_tokens", this.lastPromptTokens);
+                this.lastCachedTokens = usage.Int("cache_read_input_tokens", this.lastCachedTokens);
+            }
+        } else if (evType == "message_delta") {
+            JsonValue usage = obj.Get("usage");
+            if (usage != null && usage.IsObject()) {
+                int outTok = usage.Int("output_tokens", 0);
+                if (outTok > 0) this.lastCompletionTokens = outTok;
+                this.lastTotalTokens = this.lastPromptTokens + this.lastCompletionTokens;
+            }
+        }
+    }
+
+    private void ProcessGeminiSseData(string data, ref string reasoning, ref string content, List<string> tcNames, List<string> tcArgs) {
+        JsonValue obj = JsonValue.ParseLenient(data);
+        if (obj == null || !obj.IsObject()) return;
+        JsonValue cands = obj.Get("candidates");
+        if (cands != null && cands.IsArray() && cands.Count() > 0) {
+            JsonValue c0 = cands.At(0);
+            JsonValue cont = c0 != null ? c0.Get("content") : null;
+            JsonValue parts = cont != null ? cont.Get("parts") : null;
+            if (parts != null && parts.IsArray()) {
+                for (int i = 0; i < parts.Count(); i++) {
+                    JsonValue p = parts.At(i);
+                    if (p == null || !p.IsObject()) continue;
+                    string txt = p.Str("text", "");
+                    if (txt.Length > 0) {
+                        bool isThought = p.Bool("thought", false);
+                        if (isThought) {
+                            reasoning += txt;
+                            LlmStreamChunkHandler cb = OnStreamChunk;
+                            if (cb != null) cb(txt, true);
+                        } else {
+                            content += txt;
+                            LlmStreamChunkHandler cb = OnStreamChunk;
+                            if (cb != null) cb(txt, false);
+                        }
+                    }
+                    JsonValue fc = p.Get("functionCall");
+                    if (fc != null && fc.IsObject()) {
+                        string fnName = fc.Str("name", "");
+                        JsonValue fnArgs = fc.Get("args");
+                        if (fnName.Length > 0) {
+                            tcNames.Add(fnName);
+                            tcArgs.Add(fnArgs != null ? fnArgs.ToJson() : "{}");
+                        }
+                    }
+                }
+            }
+        }
+        JsonValue usage = obj.Get("usageMetadata");
+        if (usage != null && usage.IsObject()) {
+            int pt = usage.Int("promptTokenCount", 0);
+            int ct = usage.Int("candidatesTokenCount", 0);
+            int tt = usage.Int("totalTokenCount", 0);
+            int cached = usage.Int("cachedContentTokenCount", 0);
+            if (pt > 0) this.lastPromptTokens = pt;
+            if (ct > 0) this.lastCompletionTokens = ct;
+            if (tt > 0) this.lastTotalTokens = tt;
+            if (cached > 0) this.lastCachedTokens = cached;
+        }
+    }
+
+    private string CallProtocolNative(string proto, string endpoint, string messagesJson, string toolsJson) {
+        try {
+            if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
+            ResetLastTokenUsage();
+            string scheme = "https";
+            string host = "";
+            int port = 443;
+            string path = "/";
+            if (!ParseEndpointUrl(endpoint, out scheme, out host, out port, out path)) return null;
+
+            Socket.Initialize();
+            HttpClient client = scheme == "https" ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port);
+            client.SetHeader("Content-Type", "application/json");
+            if (proto == "anthropic") {
+                if (this.apiKey != null && this.apiKey.Trim().Length > 0) client.SetHeader("x-api-key", this.apiKey);
+                client.SetHeader("anthropic-version", "2023-06-01");
+            } else if (proto == "gemini") {
+                if (this.apiKey != null && this.apiKey.Trim().Length > 0) client.SetHeader("x-goog-api-key", this.apiKey);
+            }
+            client.SetTimeout(60000);
+
+            string reqBody = proto == "anthropic"
+                ? BuildAnthropicRequestBody(messagesJson, toolsJson, true)
+                : BuildGeminiRequestBody(messagesJson, toolsJson);
+
+            SseSink sink = SseSink.ToMemory();
+            Task sseProducer = RunSseProducer(client, path, reqBody, sink);
+
+            string streamReasoning = "";
+            string streamContent = "";
+            string lineBuffer = "";
+            bool finished = false;
+            bool aborted = false;
+            List<string> tcNames = new List<string>();
+            List<string> tcArgs = new List<string>();
+
+            while (!finished) {
+                if (SafeExec.abortRequested) { aborted = true; break; }
+                SseDelivery delivery = await sink.TakeCo(100);
+                finished = delivery.finished;
+                if (delivery.data != null && delivery.data.Length > 0) {
+                    lineBuffer += delivery.data;
+                    while (lineBuffer.Contains("\n")) {
+                        int nlIdx = lineBuffer.IndexOf('\n');
+                        string line = lineBuffer.Substring(0, nlIdx).Trim();
+                        lineBuffer = lineBuffer.Substring(nlIdx + 1);
+                        if (line.StartsWith("data:")) {
+                            string data = line.Substring(5).Trim();
+                            if (data == "[DONE]" || data.Length == 0) continue;
+                            if (proto == "anthropic") ProcessAnthropicSseData(data, ref streamReasoning, ref streamContent, tcNames, tcArgs);
+                            else ProcessGeminiSseData(data, ref streamReasoning, ref streamContent, tcNames, tcArgs);
+                        }
+                    }
+                }
+            }
+
+            if (aborted) {
+                sink.Dispose();
+                client.Dispose();
+                try { await sseProducer; } catch (Exception ignored) {}
+                return "ERROR: Request aborted by user.";
+            }
+
+            string nativeToolsText = FormatAccumulatedToolCalls(tcNames, tcArgs);
+            if (nativeToolsText.Length > 0) {
+                streamContent = streamContent + (streamContent.Length > 0 ? "\n\n" : "") + nativeToolsText;
+            }
+            int statusCode = sink.ResponseStatus();
+            string errBody = sink.ResponseErrorBody();
+            sink.Dispose();
+            client.Dispose();
+            try { await sseProducer; } catch (Exception ignored) {}
+
+            if (statusCode >= 400 || (errBody != null && errBody.Length > 0)) {
+                return "API ERROR: " + (errBody != null && errBody.Length > 0 ? errBody : ("HTTP " + statusCode));
+            }
+            if (streamReasoning.Length > 0) return "<think>\n" + streamReasoning + "\n</think>\n\n" + streamContent;
+            if (streamContent.Length > 0) return streamContent;
+            return null;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+}

@@ -39,6 +39,7 @@ if [ "$(uname -s)" = "Darwin" ] && [ -z "${ZAN_LLVM_LIB:-}" ]; then
         cmake_llvm="$(sed -n 's/^LLVM_DIR:[^=]*=\(.*\)\/cmake\/llvm$/\1/p' "$(dirname "$ZANC")/CMakeCache.txt" | head -n 1)"
     fi
     for llvm_lib in \
+        "$(dirname "${ZANC:-/nonexistent}")" \
         "$cmake_llvm" \
         "${HOME}/.homebrew/opt/llvm/lib" \
         "/opt/homebrew/opt/llvm/lib" \

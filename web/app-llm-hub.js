@@ -53,11 +53,23 @@
       id: "anthropic",
       name: "Anthropic (Claude)",
       icon: "cloud",
-      desc: "业界顶尖的长上下文架构推理与代码严谨度",
+      desc: "原生 Messages API 协议 · 架构推理与代码严谨度",
       defaultUrl: "https://api.anthropic.com/v1",
       models: [
-        { id: "claude-3-7-sonnet", name: "Claude 3.7 Sonnet 混合推理", category: "dev", capabilities: "chat,reasoning,vision", contextWindow: 204800, enabled: true },
-        { id: "claude-3-5-sonnet", name: "Claude 3.5 Sonnet 代码专家", category: "dev", capabilities: "chat,vision", contextWindow: 204800, enabled: true }
+        { id: "claude-sonnet-4-20250514", name: "Claude Sonnet 4 (原生协议)", category: "dev", capabilities: "chat,reasoning,vision", contextWindow: 204800, enabled: true },
+        { id: "claude-3-7-sonnet-20250219", name: "Claude 3.7 Sonnet 混合推理", category: "dev", capabilities: "chat,reasoning,vision", contextWindow: 204800, enabled: true },
+        { id: "claude-3-5-sonnet-20241022", name: "Claude 3.5 Sonnet 代码专家", category: "dev", capabilities: "chat,vision", contextWindow: 204800, enabled: false }
+      ]
+    },
+    {
+      id: "gemini",
+      name: "Google Gemini 官方",
+      icon: "cloud",
+      desc: "原生 Gemini generateContent 协议 · 超长上下文与多模态推理",
+      defaultUrl: "https://generativelanguage.googleapis.com/v1beta/models",
+      models: [
+        { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro 旗舰推理", category: "dev", capabilities: "chat,reasoning,vision", contextWindow: 1000000, enabled: true },
+        { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash 高速全能", category: "dev", capabilities: "chat,reasoning,vision", contextWindow: 1000000, enabled: true }
       ]
     },
     {
@@ -88,7 +100,7 @@
       id: "custom",
       name: "自定义兼容服务",
       icon: "gear",
-      desc: "任何遵循 OpenAI 协议的代理、镜像或私有网关",
+      desc: "支持 OpenAI / Anthropic / Gemini 协议的代理、镜像或私有网关",
       defaultUrl: "https://api.openai.com/v1",
       models: []
     }

@@ -37,6 +37,8 @@ public partial class WorkbenchRouter {
             spec.PutInt("line", line);
             string condition = src.IsObject() ? src.Str("condition", "").Trim() : "";
             if (condition.Length > 0) spec.PutStr("condition", condition);
+            string hitCondition = src.IsObject() ? src.Str("hitCondition", "").Trim() : "";
+            if (hitCondition.Length > 0) spec.PutStr("hitCondition", hitCondition);
             string message = src.IsObject() ? src.Str("logMessage", "").Trim() : "";
             if (message.Length > 0) {
                 if (!ValidLogMessage(message)) continue;

@@ -56,7 +56,7 @@ public class GitRepoSummary {
 }
 
 // Parameterized local Git bridge backed by SafeExec (cross-platform, read-only by default).
-public class GitBridge {
+public partial class GitBridge {
     private static int GIT_TIMEOUT_MS = 10000;
 
     public static GitRepoSummary InspectRepo(string repoPath) {

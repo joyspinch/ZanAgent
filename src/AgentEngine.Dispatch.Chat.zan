@@ -358,6 +358,8 @@ public partial class AgentEngine {
                     bgChatArchitecture = architecture;
                     bgChatProbeCmd = probeCmd;
                     bgChatTaskId = tid;
+                    bgChatImageData = (attType == "image" && attData != null && attData.Length > 0) ? attData : "";
+                    bgChatActiveModel = activeModel;
                 }
                 bgChatRunning = true;
                 Thread.Start(ChatLlmWorkerProc);

@@ -1,0 +1,320 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+public partial class GitBridge {
+    private static bool IsSafeRelPath(string rel) {
+        if (rel == null) return false;
+        string t = rel.Trim();
+        if (t.Length == 0 || t.Length > 512) return false;
+        if (t.StartsWith("-") || t.Contains("..") || Path.IsPathRooted(t)) return false;
+        if (t.Contains("\n") || t.Contains("\r")) return false;
+        return true;
+    }
+
+    private static bool IsSafeBranchName(string branch) {
+        if (branch == null) return false;
+        string b = branch.Trim();
+        if (b.Length == 0 || b.Length > 128) return false;
+        if (b.StartsWith("-") || b.StartsWith("/") || b.EndsWith("/") || b.EndsWith(".lock")) return false;
+        if (b.Contains("..") || b.Contains("@{") || b.Contains(" ") || b.Contains("\\") || b.Contains("~") || b.Contains("^") || b.Contains(":") || b.Contains("?") || b.Contains("*") || b.Contains("[")) return false;
+        return true;
+    }
+
+    public static string StageJson(string repoPath, List<string> paths, bool all) {
+        string norm = NormalizeRoot(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("rootPath", norm);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目录不存在: " + norm);
+            return res.ToJson();
+        }
+        List<string> args = new List<string>();
+        args.Add("add");
+        if (all) {
+            args.Add("-A");
+        } else {
+            if (paths == null || paths.Count == 0) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "请指定要暂存的相对路径或设置 all=true");
+                return res.ToJson();
+            }
+            args.Add("--");
+            for (int i = 0; i < paths.Count; i++) {
+                if (!IsSafeRelPath(paths[i])) {
+                    res.PutBool("ok", false);
+                    res.PutStr("error", "非法相对路径: " + paths[i]);
+                    return res.ToJson();
+                }
+                args.Add(paths[i].Trim());
+            }
+        }
+        ExecResult r = SafeExec.Run("git", args, norm, GIT_TIMEOUT_MS);
+        res.PutBool("ok", r.IsSuccess());
+        if (!r.IsSuccess()) {
+            res.PutStr("error", r.stderr != null && r.stderr.Trim().Length > 0 ? r.stderr.Trim() : "git add 失败");
+        }
+        res.Put("git", InspectRepo(norm).ToJson());
+        return res.ToJson();
+    }
+
+    public static string UnstageJson(string repoPath, List<string> paths, bool all) {
+        string norm = NormalizeRoot(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("rootPath", norm);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目录不存在: " + norm);
+            return res.ToJson();
+        }
+        List<string> args = new List<string>();
+        args.Add("reset");
+        args.Add("HEAD");
+        if (!all) {
+            if (paths == null || paths.Count == 0) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "请指定要取消暂存的相对路径或设置 all=true");
+                return res.ToJson();
+            }
+            args.Add("--");
+            for (int i = 0; i < paths.Count; i++) {
+                if (!IsSafeRelPath(paths[i])) {
+                    res.PutBool("ok", false);
+                    res.PutStr("error", "非法相对路径: " + paths[i]);
+                    return res.ToJson();
+                }
+                args.Add(paths[i].Trim());
+            }
+        }
+        ExecResult r = SafeExec.Run("git", args, norm, GIT_TIMEOUT_MS);
+        res.PutBool("ok", r.IsSuccess());
+        if (!r.IsSuccess()) {
+            res.PutStr("error", r.stderr != null && r.stderr.Trim().Length > 0 ? r.stderr.Trim() : "git reset 失败");
+        }
+        res.Put("git", InspectRepo(norm).ToJson());
+        return res.ToJson();
+    }
+
+    public static string CommitJson(string repoPath, string message) {
+        string norm = NormalizeRoot(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("rootPath", norm);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目录不存在: " + norm);
+            return res.ToJson();
+        }
+        string msg = message != null ? message.Trim() : "";
+        if (msg.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "提交说明不能为空");
+            return res.ToJson();
+        }
+        GitRepoSummary before = InspectRepo(norm);
+        if (!before.isRepo) {
+            res.PutBool("ok", false);
+            res.PutStr("error", before.error.Length > 0 ? before.error : "非 Git 仓库");
+            return res.ToJson();
+        }
+        if (before.stagedCount == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "暂存区为空，请先执行 git_stage 暂存改动");
+            return res.ToJson();
+        }
+        List<string> args = new List<string>();
+        args.Add("commit");
+        args.Add("-m");
+        args.Add(msg);
+        ExecResult r = SafeExec.Run("git", args, norm, GIT_TIMEOUT_MS);
+        res.PutBool("ok", r.IsSuccess());
+        res.PutStr("output", r.stdout != null ? r.stdout.Trim() : "");
+        if (!r.IsSuccess()) {
+            res.PutStr("error", r.stderr != null && r.stderr.Trim().Length > 0 ? r.stderr.Trim() : "git commit 失败");
+        }
+        res.Put("git", InspectRepo(norm).ToJson());
+        return res.ToJson();
+    }
+
+    public static string BranchesJson(string repoPath) {
+        string norm = NormalizeRoot(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("rootPath", norm);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目录不存在: " + norm);
+            return res.ToJson();
+        }
+        List<string> args = new List<string>();
+        args.Add("branch");
+        args.Add("-a");
+        args.Add("--format=%(HEAD)%09%(refname:short)%09%(objectname:short)%09%(upstream:short)");
+        ExecResult r = SafeExec.Run("git", args, norm, GIT_TIMEOUT_MS);
+        if (!r.IsSuccess()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", r.stderr != null && r.stderr.Trim().Length > 0 ? r.stderr.Trim() : "git branch 失败");
+            return res.ToJson();
+        }
+        JsonValue arr = JsonValue.NewArray();
+        string current = "";
+        string raw = r.stdout != null ? r.stdout : "";
+        List<string> lines = raw.Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i < lines.Count; i++) {
+            string ln = lines[i];
+            if (ln == null || ln.Trim().Length == 0) continue;
+            List<string> cols = ln.Split('\t');
+            bool isCur = cols.Count > 0 && cols[0].Trim() == "*";
+            string name = cols.Count > 1 ? cols[1].Trim() : "";
+            if (name.Length == 0) continue;
+            if (isCur) current = name;
+            JsonValue b = JsonValue.NewObject();
+            b.PutStr("name", name);
+            b.PutBool("current", isCur);
+            b.PutStr("head", cols.Count > 2 ? cols[2].Trim() : "");
+            b.PutStr("upstream", cols.Count > 3 ? cols[3].Trim() : "");
+            arr.Append(b);
+        }
+        res.PutBool("ok", true);
+        res.PutStr("current", current);
+        res.PutInt("count", arr.Count());
+        res.Put("branches", arr);
+        return res.ToJson();
+    }
+
+    public static string CheckoutJson(string repoPath, string branch, bool createNew) {
+        string norm = NormalizeRoot(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("rootPath", norm);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目录不存在: " + norm);
+            return res.ToJson();
+        }
+        if (!IsSafeBranchName(branch)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "非法分支名: " + (branch != null ? branch : ""));
+            return res.ToJson();
+        }
+        List<string> args = new List<string>();
+        args.Add("checkout");
+        if (createNew) args.Add("-b");
+        args.Add(branch.Trim());
+        ExecResult r = SafeExec.Run("git", args, norm, GIT_TIMEOUT_MS);
+        res.PutBool("ok", r.IsSuccess());
+        res.PutStr("branch", branch.Trim());
+        res.PutBool("created", createNew);
+        if (!r.IsSuccess()) {
+            res.PutStr("error", r.stderr != null && r.stderr.Trim().Length > 0 ? r.stderr.Trim() : "git checkout 失败");
+        }
+        res.Put("git", InspectRepo(norm).ToJson());
+        return res.ToJson();
+    }
+
+    public static string StashJson(string repoPath, string action, string message) {
+        string norm = NormalizeRoot(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("rootPath", norm);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目录不存在: " + norm);
+            return res.ToJson();
+        }
+        string act = action != null ? action.Trim().ToLower() : "list";
+        if (act.Length == 0) act = "list";
+        if (act != "list" && act != "push" && act != "pop" && act != "apply") {
+            res.PutBool("ok", false);
+            res.PutStr("error", "仅支持 stash action: list | push | pop | apply");
+            return res.ToJson();
+        }
+        List<string> args = new List<string>();
+        args.Add("stash");
+        args.Add(act);
+        if (act == "push" && message != null && message.Trim().Length > 0) {
+            args.Add("-m");
+            args.Add(message.Trim());
+        }
+        ExecResult r = SafeExec.Run("git", args, norm, GIT_TIMEOUT_MS);
+        res.PutBool("ok", r.IsSuccess());
+        res.PutStr("action", act);
+        res.PutStr("output", r.stdout != null ? r.stdout.Trim() : "");
+        if (!r.IsSuccess()) {
+            res.PutStr("error", r.stderr != null && r.stderr.Trim().Length > 0 ? r.stderr.Trim() : "git stash 失败");
+        }
+        res.Put("git", InspectRepo(norm).ToJson());
+        return res.ToJson();
+    }
+
+    public static string BlameJson(string repoPath, string relPath, int startLine, int endLine) {
+        string norm = NormalizeRoot(repoPath);
+        JsonValue res = JsonValue.NewObject();
+        res.PutStr("rootPath", norm);
+        if (norm.Length == 0 || !Directory.Exists(norm)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "目录不存在: " + norm);
+            return res.ToJson();
+        }
+        if (!IsSafeRelPath(relPath)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "git_blame 需要仓库内合法相对路径");
+            return res.ToJson();
+        }
+        int sLine = startLine > 0 ? startLine : 1;
+        int eLine = endLine >= sLine ? endLine : (sLine + 49);
+        if (eLine - sLine > 200) eLine = sLine + 200;
+
+        List<string> args = new List<string>();
+        args.Add("blame");
+        args.Add("--line-porcelain");
+        args.Add("-L");
+        args.Add(sLine.ToString() + "," + eLine.ToString());
+        args.Add("--");
+        args.Add(relPath.Trim());
+        ExecResult r = SafeExec.Run("git", args, norm, GIT_TIMEOUT_MS);
+        if (!r.IsSuccess()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", r.stderr != null && r.stderr.Trim().Length > 0 ? r.stderr.Trim() : "git blame 失败");
+            return res.ToJson();
+        }
+
+        JsonValue items = JsonValue.NewArray();
+        string raw = r.stdout != null ? r.stdout : "";
+        List<string> lines = raw.Replace("\r\n", "\n").Split('\n');
+        string curHash = "";
+        string curAuthor = "";
+        string curSummary = "";
+        int curLineNo = sLine;
+        for (int i = 0; i < lines.Count; i++) {
+            string ln = lines[i];
+            if (ln == null || ln.Length == 0) continue;
+            if (ln.StartsWith("\t")) {
+                JsonValue row = JsonValue.NewObject();
+                row.PutInt("line", curLineNo);
+                row.PutStr("hash", curHash.Length >= 8 ? curHash.Substring(0, 8) : curHash);
+                row.PutStr("author", curAuthor);
+                row.PutStr("summary", curSummary);
+                row.PutStr("code", ln.Substring(1));
+                items.Append(row);
+                continue;
+            }
+            if (ln.StartsWith("author ")) {
+                curAuthor = ln.Substring(7).Trim();
+            } else if (ln.StartsWith("summary ")) {
+                curSummary = ln.Substring(8).Trim();
+            } else if (ln.Length >= 40 && ln[40] == ' ') {
+                curHash = ln.Substring(0, 40);
+                List<string> parts = ln.Split(' ');
+                if (parts.Count >= 3) {
+                    try { curLineNo = int.Parse(parts[2]); } catch (Exception ex) {}
+                }
+            }
+        }
+        res.PutBool("ok", true);
+        res.PutStr("path", relPath.Trim());
+        res.PutInt("startLine", sLine);
+        res.PutInt("endLine", eLine);
+        res.PutInt("count", items.Count());
+        res.Put("lines", items);
+        return res.ToJson();
+    }
+}

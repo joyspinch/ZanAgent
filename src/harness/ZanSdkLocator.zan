@@ -69,6 +69,16 @@ public class ZanSdkLocator {
         Environment.SetEnvironmentVariable("ZAN_DAP_PATH", ResolveDapPath());
         Environment.SetEnvironmentVariable("GDB_PATH", ResolveGdbPath());
         Environment.SetEnvironmentVariable("ZAN_KNOWLEDGE_PATH", ResolveKnowledgePath());
+        #if !WINDOWS
+        string llvmLib = Environment.GetEnvironmentVariable("ZAN_LLVM_LIB");
+        if (llvmLib == null || llvmLib.Length == 0) {
+            if (File.Exists(root + "/toolchain/libLLVM.dylib")) {
+                Environment.SetEnvironmentVariable("ZAN_LLVM_LIB", root + "/toolchain/libLLVM.dylib");
+            } else if (File.Exists(root + "/toolchain/libLLVM.so")) {
+                Environment.SetEnvironmentVariable("ZAN_LLVM_LIB", root + "/toolchain/libLLVM.so");
+            }
+        }
+        #endif
     }
 
     public static string ResolveSdkRoot() {
@@ -126,7 +136,15 @@ public class ZanSdkLocator {
     public static string ResolvePmPath() { return Tool("ZAN_PM_PATH", "zan-pm"); }
     public static string ResolveLspPath() { return Tool("ZAN_LSP_PATH", "zan-lsp"); }
     public static string ResolveDapPath() { return Tool("ZAN_DAP_PATH", "zan-dap"); }
-    public static string ResolveMcpPath() { return Tool("ZAN_MCP_PATH", "zan-mcp"); }
+    public static string ResolveMcpPath() {
+        string root = ResolveSdkRoot();
+        string ext = ExeExt();
+        if (bundled) {
+            if (File.Exists(root + "/tools/zan-mcp" + ext)) return root + "/tools/zan-mcp" + ext;
+            return root + "/toolchain/zan-mcp" + ext;
+        }
+        return Tool("ZAN_MCP_PATH", "zan-mcp");
+    }
 
     private static string Folder(string key, string name) {
         string root = ResolveSdkRoot();
@@ -193,7 +211,13 @@ public class ZanSdkLocator {
     public static string ResolveGdbPath() {
         string root = ResolveSdkRoot();
         string ext = ExeExt();
-        if (bundled) return root + "/toolchain/debugger/bin/gdb" + ext;
+        if (bundled) {
+            if (File.Exists(root + "/toolchain/debugger/bin/gdb" + ext)) return root + "/toolchain/debugger/bin/gdb" + ext;
+            if (File.Exists(root + "/toolchain/debugger/bin/lldb-mi" + ext)) return root + "/toolchain/debugger/bin/lldb-mi" + ext;
+            #if WINDOWS
+            return root + "/toolchain/debugger/bin/gdb" + ext;
+            #endif
+        }
         string path = OverridePath("GDB_PATH", false);
         if (path.Length == 0) path = OverridePath("LLDB_MI_PATH", false);
         if (path.Length > 0) return path;

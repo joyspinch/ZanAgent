@@ -1,0 +1,233 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+public partial class DapClient {
+    int attachPid = 0;
+
+    static void AttachWorkerProc() {
+        if (activeInstance != null) activeInstance.RunAttachWorker();
+    }
+
+    public bool StartAttachAsync(string root, int pid) {
+        if (pid <= 0) return false;
+        lock (this.stateLock) {
+            if (this.launchPending || this.compiling || this.finishing || this.running) return false;
+            this.workspaceRoot = LspClient.NormalizePath(root);
+            this.attachPid = pid;
+            this.launchPending = true;
+            this.compiling = true;
+            this.running = false;
+            this.paused = false;
+            this.revision++;
+            this.lastError = "";
+            ResetInspection();
+        }
+        NotifyStatus();
+        Thread.Start(AttachWorkerProc);
+        return true;
+    }
+
+    void RunAttachWorker() {
+        string root = "";
+        int pid = 0;
+        lock (this.stateLock) {
+            root = this.workspaceRoot;
+            pid = this.attachPid;
+        }
+        try {
+            string dapExe = ZanSdkLocator.ResolveDapPath();
+            if (dapExe.Length == 0) {
+                FinishLaunchError("未找到 zan-dap 可执行文件");
+                return;
+            }
+            List<string> dapArgs = new List<string>();
+            RpcStdioTransport adapter = new RpcStdioTransport();
+            adapter.OnMessage = DispatchActiveEvent;
+            adapter.OnLog = DispatchActiveLog;
+            adapter.OnExit = DispatchAdapterExit;
+            if (!adapter.Start(dapExe, dapArgs, root)) {
+                FinishLaunchError("启动 zan-dap 失败: " + dapExe);
+                return;
+            }
+            bool cancelled = false;
+            lock (this.stateLock) {
+                cancelled = !this.compiling;
+                if (!cancelled) this.rpc = adapter;
+            }
+            if (cancelled) { adapter.Stop(); return; }
+
+            int initSeq = this.rpc.NextId();
+            JsonValue initArgs = JsonValue.NewObject();
+            initArgs.PutStr("clientID", "ZanAgent");
+            initArgs.PutStr("adapterID", "zan");
+            initArgs.PutBool("linesStartAt1", true);
+            initArgs.PutBool("columnsStartAt1", true);
+            JsonValue initResp = this.rpc.Request("dap:" + initSeq, MakeRequest(initSeq, "initialize", initArgs), 5000);
+            if (initResp == null || !initResp.Bool("success", false)) {
+                FinishLaunchError("zan-dap initialize 失败");
+                this.rpc.Stop();
+                return;
+            }
+
+            int attachSeq = this.rpc.NextId();
+            JsonValue attachArgs = JsonValue.NewObject();
+            attachArgs.PutInt("pid", pid);
+            attachArgs.PutInt("processId", pid);
+            attachArgs.PutStr("cwd", root);
+            string gdb = ZanSdkLocator.ResolveGdbPath();
+            if (gdb.Length > 0) attachArgs.PutStr("gdbPath", gdb);
+            JsonValue attachResp = this.rpc.Request("dap:" + attachSeq, MakeRequest(attachSeq, "attach", attachArgs), 8000);
+            if (attachResp == null || !attachResp.Bool("success", false)) {
+                string errMsg = attachResp != null ? attachResp.Str("message", "attach 失败") : "attach 请求超时";
+                FinishLaunchError("zan-dap attach 失败: " + errMsg);
+                this.rpc.Stop();
+                return;
+            }
+
+            lock (this.stateLock) {
+                this.compiling = false;
+                this.running = true;
+                this.revision++;
+            }
+            NotifyStatus();
+
+            int cfgSeq = this.rpc.NextId();
+            JsonValue cfgResp = this.rpc.Request("dap:" + cfgSeq, MakeRequest(cfgSeq, "configurationDone", JsonValue.NewObject()), 15000);
+            if (cfgResp != null && !cfgResp.Bool("success", true)) {
+                FinishLaunchError("attach configurationDone 失败: " + cfgResp.Str("message", ""));
+                this.rpc.Stop();
+            }
+        } catch (Exception ex) {
+            FinishLaunchError("无法附加进程 " + pid + ": " + ex.Message);
+        } finally {
+            lock (this.stateLock) { this.launchPending = false; }
+        }
+    }
+
+    public string GetThreadsJson() {
+        JsonValue res = JsonValue.NewObject();
+        lock (this.frameLock) {
+            if (!this.rpc.IsRunning() || !this.running) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "调试会话未运行");
+                return res.ToJson();
+            }
+            int seq = this.rpc.NextId();
+            JsonValue resp = this.rpc.Request("dap:" + seq, MakeRequest(seq, "threads", JsonValue.NewObject()), 3000);
+            if (resp == null || !resp.Bool("success", false)) {
+                res.PutBool("ok", false);
+                res.PutStr("error", resp != null ? resp.Str("message", "获取线程列表失败") : "threads 请求超时");
+                return res.ToJson();
+            }
+            JsonValue body = resp.Get("body");
+            JsonValue threads = body != null ? body.Get("threads") : null;
+            res.PutBool("ok", true);
+            res.PutInt("currentThreadId", this.currentThreadId);
+            res.Put("threads", threads != null && threads.IsArray() ? threads : JsonValue.NewArray());
+            return res.ToJson();
+        }
+    }
+
+    public string SelectThreadJson(int threadId) {
+        if (threadId <= 0) return "{\"ok\":false,\"error\":\"无效的线程 ID\"}";
+        lock (this.stateLock) {
+            if (!this.running || !this.paused) return "{\"ok\":false,\"error\":\"仅可在暂停状态下切换线程\"}";
+            this.currentThreadId = threadId;
+            this.revision++;
+        }
+        Thread.Start(SnapshotWorkerProc);
+        JsonValue res = JsonValue.NewObject();
+        res.PutBool("ok", true);
+        res.PutInt("threadId", threadId);
+        return res.ToJson();
+    }
+
+    public string SetExceptionBreakpointsJson(List<string> filters) {
+        JsonValue res = JsonValue.NewObject();
+        lock (this.frameLock) {
+            if (!this.rpc.IsRunning() || !this.running) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "调试会话未运行");
+                return res.ToJson();
+            }
+            int seq = this.rpc.NextId();
+            JsonValue fArr = JsonValue.NewArray();
+            if (filters != null) {
+                for (int i = 0; i < filters.Count; i++) {
+                    string f = filters[i] != null ? filters[i].Trim() : "";
+                    if (f.Length > 0) fArr.Append(JsonValue.NewStr(f));
+                }
+            }
+            JsonValue args = JsonValue.NewObject();
+            args.Put("filters", fArr);
+            JsonValue resp = this.rpc.Request("dap:" + seq, MakeRequest(seq, "setExceptionBreakpoints", args), 4000);
+            bool ok = resp != null && resp.Bool("success", false);
+            res.PutBool("ok", ok);
+            if (!ok) res.PutStr("error", resp != null ? resp.Str("message", "设置异常断点失败") : "请求超时");
+            return res.ToJson();
+        }
+    }
+
+    public string SetFunctionBreakpointsJson(List<string> names) {
+        JsonValue res = JsonValue.NewObject();
+        lock (this.frameLock) {
+            if (!this.rpc.IsRunning() || !this.running) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "调试会话未运行");
+                return res.ToJson();
+            }
+            int seq = this.rpc.NextId();
+            JsonValue bpArr = JsonValue.NewArray();
+            if (names != null) {
+                for (int i = 0; i < names.Count; i++) {
+                    string n = names[i] != null ? names[i].Trim() : "";
+                    if (n.Length == 0) continue;
+                    JsonValue bp = JsonValue.NewObject();
+                    bp.PutStr("name", n);
+                    bpArr.Append(bp);
+                }
+            }
+            JsonValue args = JsonValue.NewObject();
+            args.Put("breakpoints", bpArr);
+            JsonValue resp = this.rpc.Request("dap:" + seq, MakeRequest(seq, "setFunctionBreakpoints", args), 4000);
+            bool ok = resp != null && resp.Bool("success", false);
+            res.PutBool("ok", ok);
+            JsonValue body = (ok && resp != null) ? resp.Get("body") : null;
+            if (body != null && body.Get("breakpoints") != null) res.Put("breakpoints", body.Get("breakpoints"));
+            if (!ok) res.PutStr("error", resp != null ? resp.Str("message", "设置函数断点失败") : "请求超时");
+            return res.ToJson();
+        }
+    }
+
+    public string DisassembleJson(string memoryReference, int instructionCount) {
+        JsonValue res = JsonValue.NewObject();
+        string memRef = memoryReference != null ? memoryReference.Trim() : "";
+        if (memRef.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "缺少 memoryReference");
+            return res.ToJson();
+        }
+        int cnt = instructionCount > 0 && instructionCount <= 200 ? instructionCount : 32;
+        lock (this.frameLock) {
+            if (!this.rpc.IsRunning() || !this.running || !this.paused) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "仅可在暂停状态下反汇编");
+                return res.ToJson();
+            }
+            int seq = this.rpc.NextId();
+            JsonValue args = JsonValue.NewObject();
+            args.PutStr("memoryReference", memRef);
+            args.PutInt("instructionCount", cnt);
+            JsonValue resp = this.rpc.Request("dap:" + seq, MakeRequest(seq, "disassemble", args), 4000);
+            bool ok = resp != null && resp.Bool("success", false);
+            res.PutBool("ok", ok);
+            JsonValue body = (ok && resp != null) ? resp.Get("body") : null;
+            if (body != null && body.Get("instructions") != null) res.Put("instructions", body.Get("instructions"));
+            if (!ok) res.PutStr("error", resp != null ? resp.Str("message", "disassemble 不受当前适配器支持或失败") : "请求超时");
+            return res.ToJson();
+        }
+    }
+}

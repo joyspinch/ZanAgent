@@ -95,6 +95,8 @@ public partial class AgentEngine {
     private static ArchitectureIndex bgChatArchitecture = null;
     private static string bgChatProbeCmd = "";
     private static int bgChatTaskId = 0;
+    private static string bgChatImageData = "";
+    private static string bgChatActiveModel = "";
 
     public static void AddLog(string msg) {
         if (msg == null) return;
@@ -147,6 +149,8 @@ public partial class AgentEngine {
         string excerpt = "";
         string pause = "";
         JsonValue pauseRef = null;
+        string imageData = "";
+        string activeModel = "";
         lock (bgLock) {
             ctx = bgChatCtx;
             sysPrompt = bgChatSysPrompt;
@@ -166,6 +170,10 @@ public partial class AgentEngine {
             bgChatArchitecture = null;
             probeCmd = bgChatProbeCmd;
             tid = bgChatTaskId;
+            imageData = bgChatImageData;
+            bgChatImageData = "";
+            activeModel = bgChatActiveModel;
+            bgChatActiveModel = "";
         }
         if (ctx == null || llmDriver == null) {
             bgChatRunning = false;
@@ -173,7 +181,16 @@ public partial class AgentEngine {
             Broadcast("task_finished", "{\"ok\":false,\"status\":\"INIT_ERROR\"}");
             return;
         }
+        string prevModel = llmDriver.GetModelName();
+        bool switchedModel = false;
         try {
+            if (imageData.Length > 0) {
+                llmDriver.SetPendingImage(imageData);
+                if (activeModel.Length > 0 && activeModel != prevModel) {
+                    llmDriver.Configure("", "", activeModel);
+                    switchedModel = true;
+                }
+            }
             string llmResp = "";
             if (pause.Length > 0) {
                 SetLiveFlow("coding", "coder", llmDriver.GetModelName(), tid, "暂停现场分析", "正在只读分析本次快照…");
@@ -209,6 +226,10 @@ public partial class AgentEngine {
             SetLiveFlow("blocked", "coder", llmDriver.GetModelName(), tid, "任务 #" + tid, errMsg);
             Broadcast("task_finished", "{\"ok\":false,\"status\":\"LLM_ERROR\",\"error\":\"" + EscapeJson(errMsg) + "\"}");
         } finally {
+            llmDriver.ClearPendingImage();
+            if (switchedModel && prevModel.Length > 0) {
+                llmDriver.Configure("", "", prevModel);
+            }
             bgChatRunning = false;
             isTaskRunning = false;
         }

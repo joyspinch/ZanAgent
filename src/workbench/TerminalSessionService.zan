@@ -1,0 +1,196 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+public class TerminalSession {
+    public string id;
+    public string rootPath;
+    public string cwd;
+    public List<JsonValue> history;
+
+    public TerminalSession(string sessionId, string root) {
+        this.id = sessionId;
+        this.rootPath = root;
+        this.cwd = root;
+        this.history = new List<JsonValue>();
+    }
+}
+
+// Stateful workspace terminal session service with persistent cwd and command history.
+public class TerminalSessionService {
+    private static object termLock = new object();
+    private static Dictionary<string, TerminalSession> sessions = new Dictionary<string, TerminalSession>();
+    private static int MAX_HISTORY = 100;
+
+    private static string SessionKey(string projectRoot, string sessionId) {
+        string r = projectRoot != null ? projectRoot.Trim().Replace("\\", "/") : ".";
+        string s = sessionId != null && sessionId.Trim().Length > 0 ? sessionId.Trim() : "default";
+        return r + "::" + s;
+    }
+
+    private static TerminalSession GetOrCreate(string projectRoot, string sessionId) {
+        string r = projectRoot != null && projectRoot.Trim().Length > 0 ? Path.GetFullPath(projectRoot.Trim()).Replace("\\", "/") : Directory.GetCurrentDirectory().Replace("\\", "/");
+        string s = sessionId != null && sessionId.Trim().Length > 0 ? sessionId.Trim() : "default";
+        string key = SessionKey(r, s);
+        if (!sessions.ContainsKey(key)) {
+            sessions[key] = new TerminalSession(s, r);
+        }
+        return sessions[key];
+    }
+
+    public static string ExecJson(string projectRoot, string sessionId, string command, int timeoutMs) {
+        JsonValue res = JsonValue.NewObject();
+        string cmd = command != null ? command.Trim() : "";
+        if (cmd.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "命令不能为空");
+            return res.ToJson();
+        }
+
+        TerminalSession sess = null;
+        string workDir = "";
+        lock (termLock) {
+            sess = GetOrCreate(projectRoot, sessionId);
+            workDir = sess.cwd;
+        }
+
+        // Handle built-in standalone `cd` command directly so cwd survives across calls.
+        bool isStandaloneCd = (cmd == "cd") || (cmd.StartsWith("cd ") && !cmd.Contains("&&") && !cmd.Contains(";") && !cmd.Contains("|") && !cmd.Contains("\n"));
+        if (isStandaloneCd) {
+            string target = cmd.Length > 3 ? cmd.Substring(3).Trim() : sess.rootPath;
+            if (target.StartsWith("\"") && target.EndsWith("\"") && target.Length >= 2) target = target.Substring(1, target.Length - 2);
+            if (target.StartsWith("'") && target.EndsWith("'") && target.Length >= 2) target = target.Substring(1, target.Length - 2);
+            string nextDir = "";
+            try {
+                nextDir = Path.IsPathRooted(target)
+                    ? Path.GetFullPath(target).Replace("\\", "/")
+                    : Path.GetFullPath(workDir + "/" + target).Replace("\\", "/");
+            } catch (Exception ex) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "无效路径: " + target);
+                res.PutStr("cwd", workDir);
+                return res.ToJson();
+            }
+            if (!Directory.Exists(nextDir)) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "目录不存在: " + nextDir);
+                res.PutStr("cwd", workDir);
+                return res.ToJson();
+            }
+            lock (termLock) {
+                sess.cwd = nextDir;
+                RecordHistory(sess, cmd, 0, 0, nextDir);
+            }
+            res.PutBool("ok", true);
+            res.PutInt("exitCode", 0);
+            res.PutStr("cwd", nextDir);
+            res.PutStr("stdout", "");
+            res.PutStr("stderr", "");
+            return res.ToJson();
+        }
+
+        int capTimeout = timeoutMs > 0 && timeoutMs <= 120000 ? timeoutMs : 30000;
+        List<string> shellArgs = new List<string>();
+        string shellBin = "";
+        string cwdMarker = "__ZAN_TERM_CWD__:";
+        #if WINDOWS
+        shellBin = "cmd.exe";
+        shellArgs.Add("/c");
+        shellArgs.Add(cmd);
+        #else
+        shellBin = "/bin/sh";
+        shellArgs.Add("-c");
+        shellArgs.Add("{ " + cmd + " ; }; __zan_rc=$?; printf '\\n" + cwdMarker + "%s\\n' \"$PWD\"; exit $__zan_rc");
+        #endif
+
+        ExecResult er = SafeExec.Run(shellBin, shellArgs, workDir, capTimeout);
+        string outStr = er.stdout != null ? er.stdout : "";
+        string errStr = er.stderr != null ? er.stderr : "";
+        string finalCwd = workDir;
+        int mIdx = outStr.LastIndexOf(cwdMarker);
+        if (mIdx >= 0) {
+            string tail = outStr.Substring(mIdx + cwdMarker.Length).Trim();
+            int nlIdx = tail.IndexOf("\n");
+            string parsedDir = nlIdx >= 0 ? tail.Substring(0, nlIdx).Trim() : tail;
+            if (parsedDir.Length > 0 && Directory.Exists(parsedDir)) {
+                finalCwd = parsedDir.Replace("\\", "/");
+            }
+            string beforeMarker = outStr.Substring(0, mIdx);
+            if (beforeMarker.EndsWith("\n")) beforeMarker = beforeMarker.Substring(0, beforeMarker.Length - 1);
+            outStr = beforeMarker;
+        }
+        if (outStr.Length > 32768) outStr = outStr.Substring(0, 32768) + "\n... [truncated]";
+        if (errStr.Length > 16384) errStr = errStr.Substring(0, 16384) + "\n... [truncated]";
+
+        lock (termLock) {
+            sess.cwd = finalCwd;
+            RecordHistory(sess, cmd, er.exitCode, er.durationMs, finalCwd);
+        }
+
+        res.PutBool("ok", er.IsSuccess());
+        res.PutInt("exitCode", er.exitCode);
+        res.PutBool("timedOut", er.timedOut);
+        res.PutInt("durationMs", er.durationMs);
+        res.PutStr("cwd", finalCwd);
+        res.PutStr("stdout", outStr);
+        res.PutStr("stderr", errStr);
+        return res.ToJson();
+    }
+
+    private static void RecordHistory(TerminalSession sess, string cmd, int exitCode, long durationMs, string cwd) {
+        JsonValue item = JsonValue.NewObject();
+        item.PutStr("command", cmd);
+        item.PutInt("exitCode", exitCode);
+        item.PutInt("durationMs", durationMs);
+        item.PutStr("cwd", cwd);
+        item.PutInt("atMs", DateTime.UtcNow().epochMs);
+        sess.history.Add(item);
+        if (sess.history.Count > MAX_HISTORY) sess.history.RemoveAt(0);
+    }
+
+    public static string HistoryJson(string projectRoot, string sessionId, int limit) {
+        JsonValue res = JsonValue.NewObject();
+        int cap = limit > 0 && limit <= MAX_HISTORY ? limit : 50;
+        lock (termLock) {
+            TerminalSession sess = GetOrCreate(projectRoot, sessionId);
+            JsonValue arr = JsonValue.NewArray();
+            int start = sess.history.Count > cap ? (sess.history.Count - cap) : 0;
+            for (int i = start; i < sess.history.Count; i++) {
+                arr.Append(sess.history[i]);
+            }
+            res.PutBool("ok", true);
+            res.PutStr("sessionId", sess.id);
+            res.PutStr("cwd", sess.cwd);
+            res.PutInt("count", arr.Count());
+            res.Put("history", arr);
+            return res.ToJson();
+        }
+    }
+
+    public static string StatusJson(string projectRoot, string sessionId) {
+        JsonValue res = JsonValue.NewObject();
+        lock (termLock) {
+            TerminalSession sess = GetOrCreate(projectRoot, sessionId);
+            res.PutBool("ok", true);
+            res.PutStr("sessionId", sess.id);
+            res.PutStr("rootPath", sess.rootPath);
+            res.PutStr("cwd", sess.cwd);
+            res.PutInt("historyCount", sess.history.Count);
+            return res.ToJson();
+        }
+    }
+
+    public static string ResetJson(string projectRoot, string sessionId) {
+        JsonValue res = JsonValue.NewObject();
+        lock (termLock) {
+            TerminalSession sess = GetOrCreate(projectRoot, sessionId);
+            sess.cwd = sess.rootPath;
+            sess.history.Clear();
+            res.PutBool("ok", true);
+            res.PutStr("sessionId", sess.id);
+            res.PutStr("cwd", sess.cwd);
+            return res.ToJson();
+        }
+    }
+}

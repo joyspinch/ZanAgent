@@ -111,10 +111,19 @@ public partial class LlmDriver {
     private string modelName;
     public bool visionEnabled = false;
     public string visionModel = "";
+    public string pendingImageDataUrl = "";
     public string imageModelName = "dall-e-3";
     public bool enableNativeTools = true;
     public string activeDomain = "general";
     private string routingHint = "";
+
+    public void SetPendingImage(string dataUrl) {
+        this.pendingImageDataUrl = dataUrl != null ? dataUrl.Trim() : "";
+    }
+
+    public void ClearPendingImage() {
+        this.pendingImageDataUrl = "";
+    }
 
     public void SetRoutingHint(string title, string scope) {
         this.routingHint = title + " " + scope;

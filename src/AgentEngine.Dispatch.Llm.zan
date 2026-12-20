@@ -239,111 +239,45 @@ public partial class AgentEngine {
             if (u == null || u.Trim().Length == 0) {
                 return "{\"ok\":false,\"error\":\"Base URL 不能为空\"}";
             }
-            string baseUrl = u.Trim();
-            while (baseUrl.EndsWith("/")) {
-                baseUrl = baseUrl.Substring(0, baseUrl.Length - 1);
+            string proto = LlmDriver.DetectProtocol(u, "");
+            if (proto == "openai" && p != null) {
+                string pl = p.Trim().ToLower();
+                if (pl == "anthropic" || pl == "gemini") proto = pl;
             }
-            string endpoint = baseUrl;
-            if (!endpoint.EndsWith("/models") && !endpoint.EndsWith("/tags")) {
-                if (endpoint.Contains(":11434") && !endpoint.EndsWith("/v1")) {
-                    endpoint = endpoint + "/api/tags";
-                } else {
-                    endpoint = endpoint + "/models";
-                }
-            }
+            string endpoint = LlmDriver.ResolveModelsListEndpoint(u, proto);
 
             List<string> curlArgs = new List<string>();
             curlArgs.Add("-s");
             curlArgs.Add("-m");
             curlArgs.Add("12");
             if (k != null && k.Trim().Length > 0) {
+                if (proto == "anthropic") {
+                    curlArgs.Add("-H");
+                    curlArgs.Add("x-api-key: " + k.Trim());
+                    curlArgs.Add("-H");
+                    curlArgs.Add("anthropic-version: 2023-06-01");
+                } else if (proto == "gemini") {
+                    curlArgs.Add("-H");
+                    curlArgs.Add("x-goog-api-key: " + k.Trim());
+                } else {
+                    curlArgs.Add("-H");
+                    curlArgs.Add("Authorization: Bearer " + k.Trim());
+                }
+            } else if (proto == "anthropic") {
                 curlArgs.Add("-H");
-                curlArgs.Add("Authorization: Bearer " + k.Trim());
+                curlArgs.Add("anthropic-version: 2023-06-01");
             }
             curlArgs.Add(endpoint);
 
-            AddLog("[LLM HUB] Fetching remote models from: " + endpoint);
+            AddLog("[LLM HUB] Fetching remote models (" + proto + ") from: " + endpoint);
             ExecResult res = SafeExec.Run("curl", curlArgs, proj.rootPath, 15000, null);
             if (res.exitCode != 0 || res.stdout == null || res.stdout.Trim().Length == 0) {
                 return "{\"ok\":false,\"error\":\"网络请求失败 (ExitCode: " + res.exitCode + ")\"}";
             }
 
-            string raw = res.stdout.Trim();
-            if (raw.Contains("\"error\"") && !raw.Contains("\"data\"") && !raw.Contains("\"models\"")) {
-                string errMsg = ExtractJsonField(raw, "message");
-                if (errMsg.Length == 0) errMsg = ExtractJsonField(raw, "error");
-                if (errMsg.Length == 0) errMsg = "远程端点返回错误响应";
-                return "{\"ok\":false,\"error\":\"" + EscapeJson(errMsg) + "\"}";
-            }
-
-            // 解析模型列表 (兼容 OpenAI 标准 {\"data\":[{\"id\":\"...\"}, ...]} 及 Ollama {\"models\":[{\"name\":\"...\"}, ...]})
-            List<string> modelIds = new List<string>();
-            string searchKey = raw.Contains("\"data\"") ? "\"id\"" : (raw.Contains("\"models\"") ? "\"name\"" : "\"id\"");
-            int searchIdx = 0;
-            while (searchIdx < raw.Length) {
-                int keyPos = raw.IndexOf(searchKey, searchIdx);
-                if (keyPos < 0) break;
-                int colonPos = raw.IndexOf(':', keyPos);
-                if (colonPos < 0) break;
-                int quote1 = raw.IndexOf('\"', colonPos);
-                if (quote1 < 0) break;
-                int quote2 = raw.IndexOf('\"', quote1 + 1);
-                if (quote2 < 0) break;
-                string mId = raw.Substring(quote1 + 1, quote2 - quote1 - 1).Trim();
-                if (mId.Length > 0 && !modelIds.Contains(mId)) {
-                    modelIds.Add(mId);
-                }
-                searchIdx = quote2 + 1;
-            }
-
-            if (modelIds.Count == 0) {
-                return "{\"ok\":false,\"error\":\"未能从端点解析出模型列表，请确认端点协议是否兼容 /models\"}";
-            }
-
-            // 构造模型 profile 列表并智能推导 category、capabilities、contextWindow
-            string modelsJson = "[";
-            for (int i = 0; i < modelIds.Count; i++) {
-                string id = modelIds[i];
-                string lower = id.ToLower();
-                string cat = "dev";
-                string caps = "chat";
-                bool isVision = false;
-                int ctx = 131072;
-
-                if (lower.Contains("dall-e") || lower.Contains("image") || lower.Contains("flux") || lower.Contains("stable-diffusion") || lower.Contains("wanx")) {
-                    cat = "image_gen";
-                    caps = "image_gen";
-                    ctx = 4096;
-                } else {
-                    if (lower.Contains("vl") || lower.Contains("vision") || lower.Contains("4o") || lower.Contains("sonnet") || lower.Contains("gemini") || lower.Contains("qvq") || lower.Contains("pixtral") || lower.Contains("omni")) {
-                        isVision = true;
-                        caps = "chat,vision";
-                    }
-                    if (lower.Contains("r1") || lower.Contains("reasoner") || lower.Contains("o1") || lower.Contains("o3") || lower.Contains("deepseek-r1")) {
-                        if (caps.Length > 0) caps += ",reasoning";
-                        else caps = "reasoning";
-                    }
-                    if (lower.Contains("1m") || lower.Contains("1000k")) ctx = 1000000;
-                    else if (lower.Contains("200k") || lower.Contains("claude-3") || lower.Contains("claude-3-5") || lower.Contains("claude-3-7")) ctx = 200000;
-                    else if (lower.Contains("128k") || lower.Contains("deepseek") || lower.Contains("qwen") || lower.Contains("gpt-4")) ctx = 131072;
-                    else if (lower.Contains("64k") || lower.Contains("glm")) ctx = 65536;
-                    else if (lower.Contains("32k") || lower.Contains("ollama") || lower.Contains("llama")) ctx = 32768;
-                }
-
-                if (i > 0) modelsJson += ",";
-                modelsJson += "{\"id\":\"" + EscapeJson(id) + "\"," +
-                              "\"name\":\"" + EscapeJson(id) + "\"," +
-                              "\"category\":\"" + cat + "\"," +
-                              "\"capabilities\":\"" + caps + "\"," +
-                              "\"supportsVision\":" + (isVision ? "true" : "false") + "," +
-                              "\"contextWindow\":" + ctx + "," +
-                              "\"maxTokens\":8192," +
-                              "\"enabled\":true}";
-            }
-            modelsJson += "]";
-
-            AddLog("[LLM HUB] Successfully pulled " + modelIds.Count + " models from " + endpoint);
-            return "{\"ok\":true,\"count\":" + modelIds.Count + ",\"models\":" + modelsJson + "}";
+            string parsed = LlmDriver.ParseRemoteModelsResponse(res.stdout.Trim(), proto);
+            AddLog("[LLM HUB] Pulled remote models (" + proto + ") from " + endpoint);
+            return parsed;
         }
 
         if (action == "test_llm_connection") {
@@ -352,34 +286,43 @@ public partial class AgentEngine {
             }
             string u = ExtractJsonField(payload, "baseUrl");
             string k = ExtractJsonField(payload, "apiKey");
+            string p = ExtractJsonField(payload, "provider");
             if (u == null || u.Trim().Length == 0) {
                 return "{\"ok\":false,\"error\":\"Base URL 不能为空\"}";
             }
-            string baseUrl = u.Trim();
-            while (baseUrl.EndsWith("/")) {
-                baseUrl = baseUrl.Substring(0, baseUrl.Length - 1);
+            string proto = LlmDriver.DetectProtocol(u, "");
+            if (proto == "openai" && p != null) {
+                string pl = p.Trim().ToLower();
+                if (pl == "anthropic" || pl == "gemini") proto = pl;
             }
-            string endpoint = baseUrl;
-            if (!endpoint.EndsWith("/models") && !endpoint.EndsWith("/tags")) {
-                if (endpoint.Contains(":11434") && !endpoint.EndsWith("/v1")) {
-                    endpoint = endpoint + "/api/tags";
-                } else {
-                    endpoint = endpoint + "/models";
-                }
-            }
+            string endpoint = LlmDriver.ResolveModelsListEndpoint(u, proto);
+
             List<string> curlArgs = new List<string>();
             curlArgs.Add("-s");
             curlArgs.Add("-i");
             curlArgs.Add("-m");
             curlArgs.Add("6");
             if (k != null && k.Trim().Length > 0) {
+                if (proto == "anthropic") {
+                    curlArgs.Add("-H");
+                    curlArgs.Add("x-api-key: " + k.Trim());
+                    curlArgs.Add("-H");
+                    curlArgs.Add("anthropic-version: 2023-06-01");
+                } else if (proto == "gemini") {
+                    curlArgs.Add("-H");
+                    curlArgs.Add("x-goog-api-key: " + k.Trim());
+                } else {
+                    curlArgs.Add("-H");
+                    curlArgs.Add("Authorization: Bearer " + k.Trim());
+                }
+            } else if (proto == "anthropic") {
                 curlArgs.Add("-H");
-                curlArgs.Add("Authorization: Bearer " + k.Trim());
+                curlArgs.Add("anthropic-version: 2023-06-01");
             }
             curlArgs.Add(endpoint);
             ExecResult res = SafeExec.Run("curl", curlArgs, proj.rootPath, 8000, null);
-            bool isSuccess = res.exitCode == 0 && res.stdout != null && (res.stdout.Contains("200 OK") || res.stdout.Contains("\"data\"") || res.stdout.Contains("\"models\""));
-            return "{\"ok\":" + (isSuccess ? "true" : "false") + ",\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
+            bool isSuccess = res.exitCode == 0 && res.stdout != null && (res.stdout.Contains("200 OK") || res.stdout.Contains("HTTP/2 200") || res.stdout.Contains("\"data\"") || res.stdout.Contains("\"models\""));
+            return "{\"ok\":" + (isSuccess ? "true" : "false") + ",\"protocol\":\"" + proto + "\",\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
         }
         return null;
     }

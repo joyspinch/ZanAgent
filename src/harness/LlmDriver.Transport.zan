@@ -70,7 +70,8 @@ public partial class LlmDriver {
                 "在最后一次编辑后运行 zan_test，若没有测试则 zan_build(debug)。按首个诊断定位原因，修复后重跑失败项。" +
                 "最后简述改动文件、调用影响、实际验证和未覆盖的风险。禁止直接发布、改工程配置或创建新项目。";
         }
-        return basePrompt + "\n[L6-JIT] " + domain + "，按当前请求组合技能，参考资料不构成验证证据。";
+        string projMem = ProjectMemory.BuildContextSummary(this.workspaceRoot, 2000);
+        return basePrompt + projMem + "\n[L6-JIT] " + domain + "，按当前请求组合技能，参考资料不构成验证证据。";
     }
 
     public bool HasApiKey() {
@@ -167,6 +168,10 @@ public partial class LlmDriver {
             "{\"type\":\"function\",\"function\":{\"name\":\"git_diff\",\"description\":\"查看当前仓库未暂存或已暂存Git差异\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"staged\":{\"type\":\"boolean\"}}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"git_log\",\"description\":\"查看当前仓库近期Git提交历史\",\"parameters\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"git_summary\",\"description\":\"汇总所有已挂载仓库的Git脏状态\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"git_branches\",\"description\":\"列出当前仓库本地与远程Git分支\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"git_blame\",\"description\":\"按行范围查看文件每行的Git提交归属与作者\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"startLine\":{\"type\":\"integer\"},\"endLine\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"memory_list\",\"description\":\"列出当前项目保存的长期结构化记忆条目\",\"parameters\":{\"type\":\"object\",\"properties\":{\"category\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"memory_search\",\"description\":\"按关键词检索当前项目的长期结构化记忆\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"category\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"mcp_list_servers\",\"description\":\"列出本地已发现的MCP服务器配置\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_status\",\"description\":\"查询跨仓库编排全局状态、DAG波次与MCP列表\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_tick\",\"description\":\"预演下一波可调度的跨仓就绪节点\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
@@ -182,6 +187,14 @@ public partial class LlmDriver {
             "{\"type\":\"function\",\"function\":{\"name\":\"orch_plan_summary\",\"description\":\"生成按状态与仓库聚合的精简跨仓DAG执行摘要及Markdown报告\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
         if (!this.workerMode) {
             json += "," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"git_stage\",\"description\":\"暂存指定相对路径文件或全部改动到Git暂存区\",\"parameters\":{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"all\":{\"type\":\"boolean\"}}}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"git_unstage\",\"description\":\"取消Git暂存区中的指定文件或全部文件\",\"parameters\":{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"all\":{\"type\":\"boolean\"}}}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"git_commit\",\"description\":\"使用指定提交说明提交当前Git暂存区改动\",\"parameters\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"]}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"git_checkout\",\"description\":\"切换或创建本地Git分支\",\"parameters\":{\"type\":\"object\",\"properties\":{\"branch\":{\"type\":\"string\"},\"create\":{\"type\":\"boolean\"}},\"required\":[\"branch\"]}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"git_stash\",\"description\":\"管理Git储藏栈(list/push/pop/apply)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"memory_save\",\"description\":\"保存或更新当前项目的长期结构化记忆条目(.zan/project-memory.json)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"category\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"title\",\"content\"]}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"memory_delete\",\"description\":\"删除指定ID的项目长期记忆条目\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}}}," +
+            "{\"type\":\"function\",\"function\":{\"name\":\"term_exec\",\"description\":\"在持久化工作区终端会话中执行命令并保留cwd与历史\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"sessionId\":{\"type\":\"string\"},\"timeoutMs\":{\"type\":\"integer\"}},\"required\":[\"command\"]}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"zan_publish\",\"description\":\"确定性多平台发布打包(复用PublishStudio管线)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"platforms\":{\"type\":\"string\"},\"singleFile\":{\"type\":\"boolean\"},\"debug\":{\"type\":\"boolean\"}}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"zan_project_config\",\"description\":\"读写zan.proj白名单配置项\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}}}}}," +
             "{\"type\":\"function\",\"function\":{\"name\":\"zan_templates_list\",\"description\":\"查询当前 SDK 和本地项目模板及其 key\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}," +
@@ -450,13 +463,12 @@ public partial class LlmDriver {
             return "ERROR: LLM API key not configured";
         }
 
-        string endpoint = this.baseUrl;
-        if (!endpoint.EndsWith("/chat/completions")) {
-            if (endpoint.EndsWith("/")) {
-                endpoint = endpoint + "chat/completions";
-            } else {
-                endpoint = endpoint + "/chat/completions";
-            }
+        string proto = DetectProtocol(this.baseUrl, this.modelName);
+        string endpoint = ResolveProtocolEndpoint(this.baseUrl, this.modelName, proto);
+        if (proto == "anthropic" || proto == "gemini") {
+            string protoResp = CallProtocolNative(proto, endpoint, messagesJson, this.enableNativeTools ? toolsJson : "");
+            if (protoResp != null && protoResp.Length > 0) return protoResp;
+            return "ERROR: " + proto + " native protocol request failed";
         }
 
         // 1. 优先采用 Zan.Net 原生 HttpClient 高性能连接池发包 (0 磁盘写出，毫秒级响应)
@@ -632,8 +644,18 @@ public partial class LlmDriver {
         AppendNormalizedMessage(roles, contents, "user", userPrompt);
 
         string msgsJson = "[{\"role\":\"system\",\"content\":\"" + EscapeJson(systemPrompt) + "\"}";
+        string imgUrl = this.pendingImageDataUrl != null ? this.pendingImageDataUrl.Trim() : "";
+        if (imgUrl.Length > 0) this.pendingImageDataUrl = "";
         for (int i = 0; i < roles.Count; i++) {
-            msgsJson += ",{\"role\":\"" + roles[i] + "\",\"content\":\"" + EscapeJson(contents[i]) + "\"}";
+            bool attachImg = (i == roles.Count - 1 && roles[i] == "user" && imgUrl.Length > 0);
+            if (attachImg) {
+                msgsJson += ",{\"role\":\"user\",\"content\":[" +
+                    "{\"type\":\"text\",\"text\":\"" + EscapeJson(contents[i]) + "\"}," +
+                    "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + EscapeJson(imgUrl) + "\"}}" +
+                    "]}";
+            } else {
+                msgsJson += ",{\"role\":\"" + roles[i] + "\",\"content\":\"" + EscapeJson(contents[i]) + "\"}";
+            }
         }
         msgsJson += "]";
         return msgsJson;

@@ -1,0 +1,276 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using Zan.Json;
+
+// Lightweight per-project persistent structured memory (.zan/project-memory.json).
+// Reference-only data: never expands tool permissions or overrides current source/tests.
+public class ProjectMemory {
+    private static object memLock = new object();
+    private static int MAX_ITEMS = 128;
+    private static int MAX_FILE_BYTES = 262144;
+
+    private static string MemoryFilePath(string root) {
+        if (root == null || root.Trim().Length == 0) return "";
+        return root.Trim().Replace("\\", "/") + "/.zan/project-memory.json";
+    }
+
+    private static JsonValue LoadArray(string root) {
+        string path = MemoryFilePath(root);
+        if (path.Length == 0 || !File.Exists(path)) return JsonValue.NewArray();
+        try {
+            if (File.GetSize(path) > MAX_FILE_BYTES) return JsonValue.NewArray();
+            string raw = File.ReadAllText(path);
+            JsonValue parsed = raw != null && raw.Trim().Length > 0 ? JsonValue.ParseLenient(raw) : null;
+            if (parsed != null && parsed.IsArray()) return parsed;
+            if (parsed != null && parsed.IsObject()) {
+                JsonValue items = parsed.Get("items");
+                if (items != null && items.IsArray()) return items;
+            }
+        } catch (Exception ex) {}
+        return JsonValue.NewArray();
+    }
+
+    private static bool SaveArray(string root, JsonValue arr) {
+        string path = MemoryFilePath(root);
+        if (path.Length == 0) return false;
+        try {
+            string dir = Path.GetDirectoryName(path);
+            if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            JsonValue doc = JsonValue.NewObject();
+            doc.PutInt("version", 1);
+            doc.PutInt("updatedAtMs", DateTime.UtcNow().epochMs);
+            doc.Put("items", arr);
+            string json = doc.ToJson();
+            if (json.Length > MAX_FILE_BYTES) return false;
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, path, true);
+            return true;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    public static string SaveJson(string root, string id, string category, string title, string content, List<string> tags) {
+        JsonValue res = JsonValue.NewObject();
+        if (root == null || root.Trim().Length == 0 || !Directory.Exists(root)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效的工程根目录");
+            return res.ToJson();
+        }
+        string cleanTitle = title != null ? title.Trim() : "";
+        string cleanContent = content != null ? content.Trim() : "";
+        if (cleanTitle.Length == 0 || cleanContent.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "memory_save 需要非空的 title 和 content");
+            return res.ToJson();
+        }
+        if (cleanTitle.Length > 120) cleanTitle = cleanTitle.Substring(0, 120);
+        if (cleanContent.Length > 4000) cleanContent = cleanContent.Substring(0, 4000);
+        string cleanCat = category != null && category.Trim().Length > 0 ? category.Trim().ToLower() : "architecture";
+        if (cleanCat.Length > 48) cleanCat = cleanCat.Substring(0, 48);
+
+        lock (memLock) {
+            JsonValue arr = LoadArray(root);
+            string targetId = id != null ? id.Trim() : "";
+            int foundIdx = -1;
+            for (int i = 0; i < arr.Count(); i++) {
+                JsonValue it = arr.At(i);
+                if (it == null || !it.IsObject()) continue;
+                if (targetId.Length > 0 && it.Str("id", "") == targetId) { foundIdx = i; break; }
+                if (targetId.Length == 0 && it.Str("title", "").ToLower() == cleanTitle.ToLower()) {
+                    foundIdx = i;
+                    targetId = it.Str("id", "");
+                    break;
+                }
+            }
+            if (targetId.Length == 0) {
+                targetId = "mem_" + DateTime.UtcNow().epochMs.ToString();
+            }
+
+            JsonValue entry = JsonValue.NewObject();
+            entry.PutStr("id", targetId);
+            entry.PutStr("category", cleanCat);
+            entry.PutStr("title", cleanTitle);
+            entry.PutStr("content", cleanContent);
+            JsonValue tagArr = JsonValue.NewArray();
+            if (tags != null) {
+                for (int i = 0; i < tags.Count && i < 16; i++) {
+                    string tg = tags[i] != null ? tags[i].Trim() : "";
+                    if (tg.Length > 0 && tg.Length <= 40) tagArr.Append(JsonValue.NewStr(tg));
+                }
+            }
+            entry.Put("tags", tagArr);
+            entry.PutInt("updatedAtMs", DateTime.UtcNow().epochMs);
+
+            JsonValue next = JsonValue.NewArray();
+            for (int i = 0; i < arr.Count(); i++) {
+                if (i == foundIdx) continue;
+                next.Append(arr.At(i));
+            }
+            if (next.Count() >= MAX_ITEMS) {
+                JsonValue trimmed = JsonValue.NewArray();
+                for (int i = 1; i < next.Count(); i++) trimmed.Append(next.At(i));
+                next = trimmed;
+            }
+            next.Append(entry);
+
+            if (!SaveArray(root, next)) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "写入 .zan/project-memory.json 失败或超出容量上限");
+                return res.ToJson();
+            }
+            res.PutBool("ok", true);
+            res.PutBool("updated", foundIdx >= 0);
+            res.PutInt("totalCount", next.Count());
+            res.Put("item", entry);
+            return res.ToJson();
+        }
+    }
+
+    public static string ListJson(string root, string category, int limit) {
+        JsonValue res = JsonValue.NewObject();
+        string catFilter = category != null ? category.Trim().ToLower() : "";
+        int cap = limit > 0 && limit <= MAX_ITEMS ? limit : 50;
+        lock (memLock) {
+            JsonValue arr = LoadArray(root);
+            JsonValue outItems = JsonValue.NewArray();
+            for (int i = arr.Count() - 1; i >= 0 && outItems.Count() < cap; i--) {
+                JsonValue it = arr.At(i);
+                if (it == null || !it.IsObject()) continue;
+                if (catFilter.Length > 0 && it.Str("category", "").ToLower() != catFilter) continue;
+                outItems.Append(it);
+            }
+            res.PutBool("ok", true);
+            res.PutInt("totalCount", arr.Count());
+            res.PutInt("count", outItems.Count());
+            res.Put("items", outItems);
+            return res.ToJson();
+        }
+    }
+
+    public static string SearchJson(string root, string query, string category, int limit) {
+        JsonValue res = JsonValue.NewObject();
+        string q = query != null ? query.Trim().ToLower() : "";
+        string catFilter = category != null ? category.Trim().ToLower() : "";
+        int cap = limit > 0 && limit <= 50 ? limit : 12;
+        List<string> terms = new List<string>();
+        if (q.Length > 0) {
+            List<string> rawTerms = q.Split(' ');
+            for (int i = 0; i < rawTerms.Count; i++) {
+                string t = rawTerms[i].Trim();
+                if (t.Length > 0) terms.Add(t);
+            }
+        }
+
+        lock (memLock) {
+            JsonValue arr = LoadArray(root);
+            List<JsonValue> matched = new List<JsonValue>();
+            List<int> scores = new List<int>();
+            for (int i = 0; i < arr.Count(); i++) {
+                JsonValue it = arr.At(i);
+                if (it == null || !it.IsObject()) continue;
+                string cat = it.Str("category", "").ToLower();
+                if (catFilter.Length > 0 && cat != catFilter) continue;
+                string title = it.Str("title", "").ToLower();
+                string content = it.Str("content", "").ToLower();
+                JsonValue tagsNode = it.Get("tags");
+                string tagsStr = tagsNode != null ? tagsNode.ToJson().ToLower() : "";
+
+                int score = 0;
+                if (terms.Count == 0) {
+                    score = 1;
+                } else {
+                    for (int ti = 0; ti < terms.Count; ti++) {
+                        string term = terms[ti];
+                        if (title.Contains(term)) score += 5;
+                        if (tagsStr.Contains(term)) score += 4;
+                        if (cat.Contains(term)) score += 3;
+                        if (content.Contains(term)) score += 2;
+                    }
+                }
+                if (score > 0) {
+                    matched.Add(it);
+                    scores.Add(score);
+                }
+            }
+
+            // Simple selection sort descending by score
+            for (int i = 0; i < scores.Count; i++) {
+                int best = i;
+                for (int j = i + 1; j < scores.Count; j++) {
+                    if (scores[j] > scores[best]) best = j;
+                }
+                if (best != i) {
+                    int ts = scores[i]; scores[i] = scores[best]; scores[best] = ts;
+                    JsonValue tj = matched[i]; matched[i] = matched[best]; matched[best] = tj;
+                }
+            }
+
+            JsonValue outItems = JsonValue.NewArray();
+            for (int i = 0; i < matched.Count && i < cap; i++) {
+                outItems.Append(matched[i]);
+            }
+            res.PutBool("ok", true);
+            res.PutStr("query", query != null ? query : "");
+            res.PutInt("count", outItems.Count());
+            res.Put("items", outItems);
+            return res.ToJson();
+        }
+    }
+
+    public static string DeleteJson(string root, string id) {
+        JsonValue res = JsonValue.NewObject();
+        string targetId = id != null ? id.Trim() : "";
+        if (targetId.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "memory_delete 缺少 id");
+            return res.ToJson();
+        }
+        lock (memLock) {
+            JsonValue arr = LoadArray(root);
+            JsonValue next = JsonValue.NewArray();
+            bool removed = false;
+            for (int i = 0; i < arr.Count(); i++) {
+                JsonValue it = arr.At(i);
+                if (it != null && it.IsObject() && it.Str("id", "") == targetId) {
+                    removed = true;
+                    continue;
+                }
+                next.Append(it);
+            }
+            if (!removed) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "未找到记忆条目: " + targetId);
+                return res.ToJson();
+            }
+            SaveArray(root, next);
+            res.PutBool("ok", true);
+            res.PutStr("deleted", targetId);
+            res.PutInt("remaining", next.Count());
+            return res.ToJson();
+        }
+    }
+
+    // Compact read-only reference digest for prompt injection (strictly capped).
+    public static string BuildContextSummary(string root, int maxBytes) {
+        int cap = maxBytes > 256 ? maxBytes : 2000;
+        lock (memLock) {
+            JsonValue arr = LoadArray(root);
+            if (arr.Count() == 0) return "";
+            StringBuilder sb = new StringBuilder();
+            sb.Append("\n[项目长期记忆(只读参考，不替代当前源码与测试)]:\n");
+            for (int i = arr.Count() - 1; i >= 0; i--) {
+                JsonValue it = arr.At(i);
+                if (it == null || !it.IsObject()) continue;
+                string line = "- [" + it.Str("category", "note") + "] " + it.Str("title", "") + ": " + it.Str("content", "").Replace("\n", " ");
+                if (line.Length > 260) line = line.Substring(0, 260) + "...";
+                if (sb.Length + line.Length + 2 > cap) break;
+                sb.Append(line).Append("\n");
+            }
+            return sb.ToString();
+        }
+    }
+}

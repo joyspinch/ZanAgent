@@ -26,6 +26,10 @@ public partial class LlmDriver {
         if (toolName == "mem_read") ok = this.readSucceeded;
         if (toolName == "zan_pkg_search" || toolName == "zan_pkg_download" ||
             toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "git_summary" ||
+            toolName == "git_blame" || toolName == "git_branches" || toolName == "git_stage" || toolName == "git_unstage" ||
+            toolName == "git_commit" || toolName == "git_checkout" || toolName == "git_stash" ||
+            toolName == "memory_list" || toolName == "memory_search" || toolName == "memory_save" || toolName == "memory_delete" ||
+            toolName == "term_exec" ||
             toolName == "mcp_list_servers" || toolName == "mcp_list_tools" || toolName == "mcp_call_tool" ||
             toolName == "mcp_list_resources" || toolName == "mcp_read_resource" || toolName == "mcp_list_prompts" || toolName == "mcp_get_prompt" ||
             toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_diff_report" || toolName == "orch_plan_add" ||
@@ -61,7 +65,7 @@ public partial class LlmDriver {
             toolName == "zan_api" || toolName == "zan_pkg_list" || toolName == "zan_pkg_search" || toolName == "zan_pkg_download" || toolName == "zan_lsp_hover" || toolName == "zan_check" ||
             toolName == "zan_build" || toolName == "zan_test" || toolName == "gate_probe" || toolName == "ask_user_confirm" ||
             toolName == "zan_check_leaks" || toolName == "zan_emit_ir" || toolName == "zan_debug_bt" || toolName == "zan_ui_test" || toolName == "zan_web_test" ||
-            toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "git_summary" || toolName == "mcp_list_servers" || toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_diff_report" || toolName == "orch_plan_inspect" || toolName == "orch_plan_export" || toolName == "orch_plan_history" || toolName == "orch_plan_compare" || toolName == "orch_plan_validate" || toolName == "orch_plan_edges" || toolName == "orch_plan_summary")) {
+            toolName == "git_status" || toolName == "git_diff" || toolName == "git_log" || toolName == "git_summary" || toolName == "git_blame" || toolName == "git_branches" || toolName == "memory_list" || toolName == "memory_search" || toolName == "mcp_list_servers" || toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_diff_report" || toolName == "orch_plan_inspect" || toolName == "orch_plan_export" || toolName == "orch_plan_history" || toolName == "orch_plan_compare" || toolName == "orch_plan_validate" || toolName == "orch_plan_edges" || toolName == "orch_plan_summary")) {
             return "ERROR: 托管任务只允许工作区工具和内存编辑，发布和配置请在工作台执行。";
         }
         if (toolName == "zan_diff") {

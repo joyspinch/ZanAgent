@@ -407,6 +407,141 @@ public partial class WorkbenchRouter {
             return HandleDapEval(payload);
         });
 
+        bridge.Register("wb_dap_attach", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            int pid = req.Int("pid", 0);
+            if (pid <= 0) return "{\"ok\":false,\"error\":\"请提供有效的进程 PID\"}";
+            string root = GetActiveProjectRoot();
+            bool ok = EnsureDapInstance().StartAttachAsync(root, pid);
+            return ok ? EnsureDapInstance().GetStatusJson() : "{\"ok\":false,\"error\":\"当前无法附加进程，请先停止已有调试会话\"}";
+        });
+
+        bridge.Register("wb_dap_threads", (string payload) => {
+            return EnsureDapInstance().GetThreadsJson();
+        });
+
+        bridge.Register("wb_dap_select_thread", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return EnsureDapInstance().SelectThreadJson(req.Int("threadId", 0));
+        });
+
+        bridge.Register("wb_dap_exception_breakpoints", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            List<string> filters = new List<string>();
+            JsonValue arr = req.Get("filters");
+            if (arr != null && arr.IsArray()) {
+                for (int i = 0; i < arr.Count(); i++) filters.Add(arr.At(i).AsString(""));
+            }
+            return EnsureDapInstance().SetExceptionBreakpointsJson(filters);
+        });
+
+        bridge.Register("wb_dap_function_breakpoints", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            List<string> names = new List<string>();
+            JsonValue arr = req.Get("names");
+            if (arr != null && arr.IsArray()) {
+                for (int i = 0; i < arr.Count(); i++) names.Add(arr.At(i).AsString(""));
+            }
+            return EnsureDapInstance().SetFunctionBreakpointsJson(names);
+        });
+
+        bridge.Register("wb_dap_disassemble", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return EnsureDapInstance().DisassembleJson(req.Str("memoryReference", ""), req.Int("instructionCount", 32));
+        });
+
+        // 持久化工作区终端会话 RPC
+        bridge.Register("wb_term_exec", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return TerminalSessionService.ExecJson(GetActiveProjectRoot(), req.Str("sessionId", "default"), req.Str("command", ""), req.Int("timeoutMs", 30000));
+        });
+
+        bridge.Register("wb_term_history", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return TerminalSessionService.HistoryJson(GetActiveProjectRoot(), req.Str("sessionId", "default"), req.Int("limit", 50));
+        });
+
+        bridge.Register("wb_term_status", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return TerminalSessionService.StatusJson(GetActiveProjectRoot(), req.Str("sessionId", "default"));
+        });
+
+        bridge.Register("wb_term_reset", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return TerminalSessionService.ResetJson(GetActiveProjectRoot(), req.Str("sessionId", "default"));
+        });
+
+        // 跨会话项目长期记忆 RPC
+        bridge.Register("wb_memory_list", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return ProjectMemory.ListJson(GetActiveProjectRoot(), req.Str("category", ""), req.Int("limit", 50));
+        });
+
+        bridge.Register("wb_memory_search", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return ProjectMemory.SearchJson(GetActiveProjectRoot(), req.Str("query", ""), req.Str("category", ""), req.Int("limit", 12));
+        });
+
+        bridge.Register("wb_memory_save", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            List<string> tags = new List<string>();
+            JsonValue tArr = req.Get("tags");
+            if (tArr != null && tArr.IsArray()) {
+                for (int i = 0; i < tArr.Count(); i++) tags.Add(tArr.At(i).AsString(""));
+            }
+            return ProjectMemory.SaveJson(GetActiveProjectRoot(), req.Str("id", ""), req.Str("category", ""), req.Str("title", ""), req.Str("content", ""), tags);
+        });
+
+        bridge.Register("wb_memory_delete", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return ProjectMemory.DeleteJson(GetActiveProjectRoot(), req.Str("id", ""));
+        });
+
+        // 内置 Git 读写与 Blame 工作流 RPC
+        bridge.Register("wb_git_branches", (string payload) => {
+            return GitBridge.BranchesJson(GetActiveProjectRoot());
+        });
+
+        bridge.Register("wb_git_blame", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return GitBridge.BlameJson(GetActiveProjectRoot(), req.Str("path", ""), req.Int("startLine", 1), req.Int("endLine", 50));
+        });
+
+        bridge.Register("wb_git_stage", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            List<string> paths = new List<string>();
+            JsonValue pArr = req.Get("paths");
+            if (pArr != null && pArr.IsArray()) {
+                for (int i = 0; i < pArr.Count(); i++) paths.Add(pArr.At(i).AsString(""));
+            }
+            return GitBridge.StageJson(GetActiveProjectRoot(), paths, req.Bool("all", false));
+        });
+
+        bridge.Register("wb_git_unstage", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            List<string> paths = new List<string>();
+            JsonValue pArr = req.Get("paths");
+            if (pArr != null && pArr.IsArray()) {
+                for (int i = 0; i < pArr.Count(); i++) paths.Add(pArr.At(i).AsString(""));
+            }
+            return GitBridge.UnstageJson(GetActiveProjectRoot(), paths, req.Bool("all", false));
+        });
+
+        bridge.Register("wb_git_commit", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return GitBridge.CommitJson(GetActiveProjectRoot(), req.Str("message", ""));
+        });
+
+        bridge.Register("wb_git_checkout", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return GitBridge.CheckoutJson(GetActiveProjectRoot(), req.Str("branch", ""), req.Bool("create", false));
+        });
+
+        bridge.Register("wb_git_stash", (string payload) => {
+            JsonValue req = ParseJsonObj(payload);
+            return GitBridge.StashJson(GetActiveProjectRoot(), req.Str("action", "list"), req.Str("message", ""));
+        });
+
         // 运行预览与一键发布路线 (zanc / zanc --publish)
         bridge.Register("wb_solution_plan", (string payload) => { return SolutionPreferences.Load(ParseJsonObj(payload)); });
         bridge.Register("wb_solution_sources", (string payload) => { return SolutionSources.Read(ParseJsonObj(payload)); });

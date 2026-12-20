@@ -10,7 +10,7 @@ public delegate void DapStoppedCallback(string snapshotJson);
 public delegate void DapTerminatedCallback(int exitCode);
 public delegate void DapStatusCallback(string statusJson);
 
-public class DapClient {
+public partial class DapClient {
     RpcStdioTransport rpc;
     string workspaceRoot;
     string targetSource;
@@ -272,6 +272,7 @@ public class DapClient {
             JsonValue item = JsonValue.NewObject();
             item.PutInt("line", spec.Int("line", 0));
             item.PutStr("condition", spec.Str("condition", ""));
+            item.PutStr("hitCondition", spec.Str("hitCondition", ""));
             item.PutStr("logMessage", spec.Str("logMessage", ""));
             item.PutBool("live", live);
             item.PutBool("verified", answer != null && answer.Bool("verified", false));
