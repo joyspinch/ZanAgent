@@ -1088,6 +1088,18 @@ public partial class AgentEngine {
                 Broadcast("orch_event", evJson);
             });
         }
+        if (action == "orch_plan_resume") {
+            bool runAll = true;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(payload);
+                    if (req != null && req.IsObject() && req.Has("all")) runAll = req.Bool("all", true);
+                } catch (Exception ex) {}
+            }
+            return CrossRepoOrchestrator.ResumeFromFailureJson(projectMgr, runAll, (string evJson) => {
+                Broadcast("orch_event", evJson);
+            });
+        }
         return null;
     }
 

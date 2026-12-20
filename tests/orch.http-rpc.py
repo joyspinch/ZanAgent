@@ -328,6 +328,16 @@ def main():
         rerun_rpc = rpc_call(rpc_url, "orch_plan_rerun", {"id": "nSub"})
         assert rerun_rpc.get("ok") is True and rerun_rpc.get("rerunNodeId") == "nSub" and rerun_rpc.get("executedCount") == 1, rerun_rpc
         assert rerun_rpc.get("runId", "") != "" and "/svc" in rerun_rpc.get("result", {}).get("output", ""), rerun_rpc
+
+        # 6f-2. orch_plan_resume resets FAILED node and executes downstream wave in one call
+        rpc_call(rpc_url, "orch_plan_clear")
+        rpc_call(rpc_url, "orch_plan_add", {"id": "rA", "repoId": "repoA", "title": "Failed root", "probeCommand": "echo RES_ROOT"})
+        rpc_call(rpc_url, "orch_plan_add", {"id": "rB", "repoId": "repoB", "title": "Downstream", "dependsOn": ["rA"], "probeCommand": "echo RES_DOWN"})
+        rpc_call(rpc_url, "orch_plan_state", {"id": "rA", "state": "FAILED"})
+        res_rpc = rpc_call(rpc_url, "orch_plan_resume", {"all": True})
+        assert res_rpc.get("ok") is True and res_rpc.get("resumedCount") == 1 and res_rpc.get("resumedNodeIds") == ["rA"], res_rpc
+        assert res_rpc.get("succeededCount") == 2 and res_rpc.get("wavesExecuted") == 2, res_rpc
+
         hist_rpc = rpc_call(rpc_url, "orch_plan_history", {"limit": 10})
         assert hist_rpc.get("ok") is True and hist_rpc.get("returnedCount", 0) >= 2, hist_rpc
         cmp_rpc = rpc_call(rpc_url, "orch_plan_compare", {})

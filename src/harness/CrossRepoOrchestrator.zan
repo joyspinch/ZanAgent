@@ -1388,4 +1388,48 @@ public class CrossRepoOrchestrator {
         res.Put("plan", plan.ToJson(pm));
         return res.ToJson();
     }
+
+    // Reset all FAILED/BLOCKED nodes to PENDING and resume wave execution through remaining downstream nodes.
+    public static string ResumeFromFailureJson(ProjectManager pm, bool runAllWaves) {
+        return ResumeFromFailureJson(pm, runAllWaves, null);
+    }
+
+    public static string ResumeFromFailureJson(ProjectManager pm, bool runAllWaves, OrchEventHandler onEvent) {
+        if (pm == null) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "ProjectManager 未初始化");
+            return err.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        plan.SyncFromLedgers(pm);
+
+        JsonValue resumedIds = JsonValue.NewArray();
+        int resumedCount = 0;
+        for (int i = 0; i < plan.nodes.Count; i++) {
+            CrossRepoNode n = plan.nodes[i];
+            if (n.state == "FAILED" || n.state == "BLOCKED") {
+                n.state = "PENDING";
+                n.lastError = "";
+                resumedIds.Append(JsonValue.NewStr(n.id));
+                resumedCount++;
+            }
+        }
+        if (resumedCount > 0) {
+            plan.SaveToFile(planPath);
+        }
+
+        string runJson = RunWaveJson(pm, runAllWaves, onEvent);
+        JsonValue parsed = null;
+        try {
+            parsed = JsonValue.ParseLenient(runJson);
+        } catch (Exception ex) {}
+        if (parsed != null && parsed.IsObject()) {
+            parsed.PutInt("resumedCount", resumedCount);
+            parsed.Put("resumedNodeIds", resumedIds);
+            return parsed.ToJson();
+        }
+        return runJson;
+    }
 }

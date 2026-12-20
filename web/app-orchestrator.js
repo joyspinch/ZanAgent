@@ -659,6 +659,38 @@
     }
   }
 
+  async function resumePlan(runAll) {
+    const all = runAll === undefined ? true : !!runAll;
+    setOutput("跨仓 DAG 断点续跑", "正在重置失败/阻塞节点并续跑剩余波次...");
+    setStatusHint("正在执行断点续跑 (orch_plan_resume)...", false);
+    try {
+      const res = await invokeOrch("orch_plan_resume", { all });
+      if (!res || !res.ok) {
+        setOutput("断点续跑失败", JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) ? res.error : "断点续跑失败", true);
+        await refresh();
+        return res;
+      }
+      const resumed = Array.isArray(res.resumedNodeIds) ? res.resumedNodeIds : [];
+      const lines = [
+        `已恢复失败/阻塞节点: ${Number(res.resumedCount || 0)} (${resumed.join(", ") || "无"})`,
+        `执行波次: ${Number(res.wavesExecuted || 0)} · 成功 ${Number(res.succeededCount || 0)} / 失败 ${Number(res.failedCount || 0)} · 总耗时 ${Number(res.totalDurationMs || 0)}ms`,
+        res.runId ? `快照: ${res.runId}` : ""
+      ].filter(Boolean);
+      const results = Array.isArray(res.results) ? res.results : [];
+      results.forEach(r => {
+        lines.push(`[Wave ${r.wave}] ${r.id} (${r.repoId}) -> ${r.state} (exit=${r.exitCode}, ${r.durationMs}ms)`);
+      });
+      setOutput("跨仓 DAG 断点续跑结果", lines.join("\n"));
+      toast(`断点续跑完成：恢复 ${Number(res.resumedCount || 0)} 个节点，成功 ${Number(res.succeededCount || 0)}`, "success");
+      await refresh();
+      return res;
+    } catch (err) {
+      setStatusHint("断点续跑异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
   async function clearPlan() {
     setStatusHint("正在清空跨仓 DAG 计划...", false);
     try {
@@ -1066,6 +1098,7 @@
     $("btnOrchRunNext")?.addEventListener("click", () => runWave(false));
     $("btnOrchRunAll")?.addEventListener("click", () => runWave(true));
     $("btnOrchRetryFailed")?.addEventListener("click", retryFailed);
+    $("btnOrchResume")?.addEventListener("click", () => resumePlan(true));
     $("btnOrchExportPlan")?.addEventListener("click", () => exportPlan(false));
     $("btnOrchToggleImport")?.addEventListener("click", () => {
       const box = $("orchPlanImportBox");
@@ -1159,6 +1192,7 @@
     removeNode,
     retryFailed,
     rerunNode,
+    resumePlan,
     clearPlan,
     loadHistory,
     compareRuns,
