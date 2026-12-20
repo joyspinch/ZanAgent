@@ -249,6 +249,9 @@ public partial class LlmDriver {
         if (toolName == "orch_plan_batch_state") {
             return CrossRepoOrchestrator.BatchUpdateStateJson(AgentEngine.projectMgr, payload);
         }
+        if (toolName == "orch_plan_batch_remove") {
+            return CrossRepoOrchestrator.BatchRemoveNodesJson(AgentEngine.projectMgr, payload);
+        }
         if (toolName == "orch_plan_summary") {
             return CrossRepoOrchestrator.GetSummaryJson(AgentEngine.projectMgr);
         }

@@ -386,6 +386,62 @@ public partial class CrossRepoOrchestrator {
         return res.ToJson();
     }
 
+    // Batch remove multiple DAG nodes atomically and clean up dangling dependsOn references.
+    public static string BatchRemoveNodesJson(ProjectManager pm, string payloadJson) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        if (payloadJson == null || payloadJson.Trim().Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "orch_plan_batch_remove 需要 JSON 参数");
+            return res.ToJson();
+        }
+        JsonValue req = null;
+        try {
+            req = JsonValue.ParseLenient(payloadJson);
+        } catch (Exception ex) {}
+        if (req == null || !req.IsObject()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "参数必须为合法 JSON 对象");
+            return res.ToJson();
+        }
+        JsonValue idsArr = req.Get("ids");
+        if (idsArr == null || !idsArr.IsArray() || idsArr.Count() == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ids 必须为非空字符串数组");
+            return res.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        JsonValue removedIds = JsonValue.NewArray();
+        JsonValue missingIds = JsonValue.NewArray();
+        for (int i = 0; i < idsArr.Count(); i++) {
+            string id = idsArr.At(i) != null ? idsArr.At(i).AsString("").Trim() : "";
+            if (id.Length == 0) continue;
+            if (plan.RemoveNode(id)) {
+                removedIds.Append(JsonValue.NewStr(id));
+            } else {
+                missingIds.Append(JsonValue.NewStr(id));
+            }
+        }
+        if (removedIds.Count() > 0) {
+            if (!plan.SaveToFile(planPath)) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "保存计划失败: " + planPath);
+                return res.ToJson();
+            }
+        }
+        res.PutBool("ok", true);
+        res.PutInt("removedCount", removedIds.Count());
+        res.Put("removedIds", removedIds);
+        res.Put("missingIds", missingIds);
+        res.PutInt("remainingNodes", plan.nodes.Count);
+        return res.ToJson();
+    }
+
     public static string GetSummaryJson(ProjectManager pm) {
         JsonValue res = JsonValue.NewObject();
         if (pm == null) {

@@ -461,6 +461,12 @@ def main():
         bs_restore = run_orch("plan", "batch-state", "--ids", "upd:1,upd:2", "--state", "COMPLETED", "--repo", str(repo_a), "--repo", str(repo_b))
         assert bs_restore["ok"] is True and bs_restore["updatedCount"] == 2
 
+        # 2g-9. Batch remove nodes (orch plan batch-remove)
+        run_orch("plan", "add", "br:1", "a", "BR1", "--repo", str(repo_a), "--repo", str(repo_b))
+        run_orch("plan", "add", "br:2", "b", "BR2", "--deps", "br:1", "--repo", str(repo_a), "--repo", str(repo_b))
+        br_res = run_orch("plan", "batch-remove", "--ids", "br:1,br:2,missing:y", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert br_res["ok"] is True and br_res["removedCount"] == 2 and br_res["missingIds"] == ["missing:y"]
+
         # 2g-6. Compact execution summary report (orch plan summary)
         sum_res = run_orch("plan", "summary", "--repo", str(repo_a), "--repo", str(repo_b))
         assert sum_res["ok"] is True and sum_res["totalNodes"] == 2 and sum_res["completedNodes"] == 2
@@ -537,14 +543,14 @@ def main():
 
         # 4. Verify LLM OpenAI Tool Schemas + LlmDriver.DispatchTool end-to-end
         schemas = run_orch("tools", "schema", "general", "--repo", str(repo_a), "--repo", str(repo_b))
-        assert isinstance(schemas, list) and len(schemas) >= 47
+        assert isinstance(schemas, list) and len(schemas) >= 48
         schema_names = {item["function"]["name"] for item in schemas}
         expected_tools = {
             "git_status", "git_diff", "git_log", "git_summary",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
             "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts", "mcp_get_prompt",
             "orch_status", "orch_tick", "orch_plan_inspect", "orch_plan_export", "orch_plan_import",
-            "orch_plan_history", "orch_plan_compare", "orch_plan_validate", "orch_plan_edges", "orch_plan_batch_state", "orch_plan_summary",
+            "orch_plan_history", "orch_plan_compare", "orch_plan_validate", "orch_plan_edges", "orch_plan_batch_state", "orch_plan_batch_remove", "orch_plan_summary",
             "orch_plan_add", "orch_plan_update", "orch_plan_state", "orch_plan_remove", "orch_plan_retry", "orch_plan_rerun", "orch_plan_resume", "orch_plan_run_target", "orch_plan_clear", "orch_run", "orch_diff_report",
         }
         missing = expected_tools - schema_names
@@ -606,6 +612,9 @@ def main():
         assert llm_edge_rm["ok"] is True and "llm:a" not in llm_edge_rm["dependsOn"]
         llm_bs = run_orch("tools", "call", "orch_plan_batch_state", '{"ids":["llm:a","llm:b"],"state":"READY"}', "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_bs["ok"] is True and llm_bs["updatedCount"] == 2 and llm_bs["state"] == "READY"
+        run_orch("tools", "call", "orch_plan_add", '{"id":"llm:tmp","repoId":"a","title":"Temp"}', "--repo", str(repo_a), "--repo", str(repo_b))
+        llm_br = run_orch("tools", "call", "orch_plan_batch_remove", '{"ids":["llm:tmp","llm:nope"]}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_br["ok"] is True and llm_br["removedCount"] == 1 and llm_br["missingIds"] == ["llm:nope"]
         llm_sum = run_orch("tools", "call", "orch_plan_summary", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_sum["ok"] is True and llm_sum["totalNodes"] == 2 and "跨仓 DAG 执行摘要" in llm_sum["markdown"]
         llm_retry = run_orch("tools", "call", "orch_plan_retry", "{}", "--repo", str(repo_a), "--repo", str(repo_b))

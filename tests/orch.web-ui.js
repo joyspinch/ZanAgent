@@ -289,6 +289,17 @@
     .then(function (abRes) {
       assert(abRes && abRes.ok === true, "applyBatchState succeeded");
       assert(orch.getSelectedNodeIds().length === 0, "applyBatchState cleared selection");
+      globalThis.confirm = function () { return false; };
+      return orch.batchRemoveNodes(["n1"]);
+    })
+    .then(function (brCancel) {
+      assert(brCancel && brCancel.cancelled === true, "batchRemoveNodes respects confirm cancel");
+      globalThis.confirm = function () { return true; };
+      mockResponses["orch_plan_batch_remove"] = JSON.stringify({ ok: true, removedCount: 1, remainingNodes: 1 });
+      return orch.batchRemoveNodes(["n1"]);
+    })
+    .then(function (brOk) {
+      assert(brOk && brOk.ok === true && brOk.removedCount === 1, "batchRemoveNodes succeeded");
       orch.clearNodeSelection();
       return orch.runTarget("n2");
     })

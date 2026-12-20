@@ -190,6 +190,7 @@
           <button type="button" class="btn btn-xs btn-outline" data-orch-batch-state="COMPLETED"${disAttr}>批量完成</button>
           <button type="button" class="btn btn-xs btn-ghost" data-orch-batch-state="READY"${disAttr}>批量就绪</button>
           <button type="button" class="btn btn-xs btn-ghost" style="color: var(--amber);" data-orch-batch-state="BLOCKED"${disAttr}>批量阻塞</button>
+          <button type="button" class="btn btn-xs btn-ghost" style="color: var(--red);" data-orch-batch-remove="1"${disAttr}>批量删除</button>
         </div>
       </div>
     `;

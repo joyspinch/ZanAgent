@@ -380,6 +380,11 @@ def main():
         bs_back = rpc_call(rpc_url, "orch_plan_batch_state", {"ids": ["tDep", "tGoal"], "state": "COMPLETED"})
         assert bs_back.get("ok") is True and bs_back.get("updatedCount") == 2, bs_back
 
+        # 6f-9. orch_plan_batch_remove via HTTP RPC
+        rpc_call(rpc_url, "orch_plan_add", {"id": "tTmp", "repoId": "repoA", "title": "Temp Node"})
+        br_rpc = rpc_call(rpc_url, "orch_plan_batch_remove", {"ids": ["tTmp", "tMissing"]})
+        assert br_rpc.get("ok") is True and br_rpc.get("removedCount") == 1 and br_rpc.get("missingIds") == ["tMissing"], br_rpc
+
         # 6f-6. orch_plan_summary aggregated report via HTTP RPC
         sum_rpc = rpc_call(rpc_url, "orch_plan_summary")
         assert sum_rpc.get("ok") is True and sum_rpc.get("totalNodes") == 3 and sum_rpc.get("completedNodes") == 2, sum_rpc

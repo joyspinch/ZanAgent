@@ -405,6 +405,39 @@
     return res;
   }
 
+  async function batchRemoveNodes(ids) {
+    const cleanIds = Array.isArray(ids) ? ids.map(s => String(s || "").trim()).filter(Boolean) : [];
+    if (!cleanIds.length) return { ok: false, error: "ids 不能为空" };
+    if (!confirmAction(`确定要批量删除选中的 ${cleanIds.length} 个 DAG 节点吗？相关悬空依赖将自动清理。`)) {
+      setStatusHint("已取消批量删除节点", false);
+      return { ok: false, cancelled: true };
+    }
+    setStatusHint(`正在批量删除 ${cleanIds.length} 个节点...`, false);
+    try {
+      const res = await invokeOrch("orch_plan_batch_remove", { ids: cleanIds });
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : "批量删除节点失败", true);
+        return res || { ok: false };
+      }
+      state.selectedNodeIds = {};
+      setStatusHint(`已批量删除 ${res.removedCount || 0} 个节点，剩余 ${res.remainingNodes || 0} 个`, false);
+      await refresh();
+      return res;
+    } catch (err) {
+      setStatusHint("批量删除异常: " + (err && err.message ? err.message : err), true);
+      return { ok: false, error: String(err) };
+    }
+  }
+
+  async function applyBatchRemove() {
+    const ids = getSelectedNodeIds();
+    if (!ids.length) {
+      setStatusHint("请先勾选至少一个 DAG 节点", true);
+      return { ok: false, error: "未选择节点" };
+    }
+    return batchRemoveNodes(ids);
+  }
+
   async function batchSetNodeState(ids, nextState) {
     const cleanIds = Array.isArray(ids) ? ids.map((s) => String(s || "").trim()).filter(Boolean) : [];
     if (!cleanIds.length) return { ok: false, error: "ids 不能为空" };
@@ -1080,6 +1113,8 @@
         clearNodeSelection();
       } else if (target.dataset.orchBatchState) {
         applyBatchState(target.dataset.orchBatchState);
+      } else if (target.dataset.orchBatchRemove) {
+        applyBatchRemove();
       } else if (target.dataset.orchGit) {
         inspectGit(target.dataset.repoId || "", target.dataset.orchGit);
       } else if (target.dataset.orchFilter) {
@@ -1154,6 +1189,8 @@
     selectAllVisibleNodes,
     clearNodeSelection,
     applyBatchState,
+    batchRemoveNodes,
+    applyBatchRemove,
     removeNode,
     retryFailed,
     rerunNode,
