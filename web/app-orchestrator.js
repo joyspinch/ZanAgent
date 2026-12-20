@@ -166,13 +166,13 @@
     if (!list) return;
     const repos = Array.isArray(data && data.repos) ? data.repos : [];
 
-    if (repoSelect) {
-      const prev = repoSelect.value;
-      repoSelect.innerHTML = repos.length
+    [repoSelect, $("orchEditNodeRepoId")].filter(Boolean).forEach(sel => {
+      const prev = sel.value;
+      sel.innerHTML = repos.length
         ? repos.map(r => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)} (${escapeHtml(r.id)})</option>`).join("")
         : `<option value="">暂无已挂载仓库</option>`;
-      if (prev && repos.some(r => r.id === prev)) repoSelect.value = prev;
-    }
+      if (prev && repos.some(r => r.id === prev)) sel.value = prev;
+    });
 
     if (!repos.length) {
       list.innerHTML = `<div class="drawer-empty">尚未挂载工程目录，请先在左上角「工程」下拉面板挂载目录。</div>`;
@@ -324,6 +324,7 @@
           </div>
           <div style="display: flex; gap: 4px; flex-shrink: 0;">
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-inspect="${escapeHtml(node.id)}">详情</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-orch-node-edit="${escapeHtml(node.id)}">编辑</button>
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-rerun="${escapeHtml(node.id)}">重跑</button>
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-target="${escapeHtml(node.id)}">跑至此处</button>
             ${node.state !== "COMPLETED" ? `<button type="button" class="btn btn-xs btn-outline" data-orch-node-state="COMPLETED" data-node-id="${escapeHtml(node.id)}">标记完成</button>` : ""}
@@ -769,6 +770,77 @@
       setStatusHint("更新节点异常: " + (err && err.message ? err.message : err), true);
       return null;
     }
+  }
+
+  function closeEditNode() {
+    const box = $("orchNodeEditBox");
+    if (box) box.style.display = "none";
+  }
+
+  function openEditNode(id) {
+    if (!id || !state.lastStatus || !state.lastStatus.plan) return false;
+    const nodes = Array.isArray(state.lastStatus.plan.nodes) ? state.lastStatus.plan.nodes : [];
+    const node = nodes.find(n => n && n.id === id);
+    const box = $("orchNodeEditBox");
+    if (!node || !box) {
+      setStatusHint(`未找到节点 ${id}`, true);
+      return false;
+    }
+    const idEl = $("orchEditNodeId");
+    const labelEl = $("orchEditNodeIdLabel");
+    const repoEl = $("orchEditNodeRepoId");
+    const titleEl = $("orchEditNodeTitle");
+    const subdirEl = $("orchEditNodeSubdir");
+    const depsEl = $("orchEditNodeDeps");
+    const probeEl = $("orchEditNodeProbe");
+    const timeoutEl = $("orchEditNodeTimeoutMs");
+    const retriesEl = $("orchEditNodeRetries");
+    const cleanEl = $("orchEditNodeCleanGit");
+    const contEl = $("orchEditNodeContinueErr");
+    if (idEl) idEl.value = node.id || id;
+    if (labelEl) labelEl.textContent = node.id || id;
+    if (repoEl) repoEl.value = node.repoId || "";
+    if (titleEl) titleEl.value = node.title || "";
+    if (subdirEl) subdirEl.value = node.workingSubdir || "";
+    if (depsEl) depsEl.value = Array.isArray(node.dependsOn) ? node.dependsOn.join(", ") : "";
+    if (probeEl) probeEl.value = node.probeCommand || "";
+    if (timeoutEl) timeoutEl.value = Number(node.timeoutMs || 0) > 0 ? String(node.timeoutMs) : "";
+    if (retriesEl) retriesEl.value = Number(node.maxRetries || 0) > 0 ? String(node.maxRetries) : "";
+    if (cleanEl) cleanEl.checked = !!node.requireCleanGit;
+    if (contEl) contEl.checked = !!node.continueOnError;
+    box.style.display = "flex";
+    if (titleEl && typeof titleEl.focus === "function") titleEl.focus();
+    return true;
+  }
+
+  async function saveEditNode() {
+    const idEl = $("orchEditNodeId");
+    const id = idEl ? idEl.value.trim() : "";
+    if (!id) return null;
+    const repoEl = $("orchEditNodeRepoId");
+    const titleEl = $("orchEditNodeTitle");
+    const subdirEl = $("orchEditNodeSubdir");
+    const depsEl = $("orchEditNodeDeps");
+    const probeEl = $("orchEditNodeProbe");
+    const timeoutEl = $("orchEditNodeTimeoutMs");
+    const retriesEl = $("orchEditNodeRetries");
+    const cleanEl = $("orchEditNodeCleanGit");
+    const contEl = $("orchEditNodeContinueErr");
+    const depsRaw = depsEl ? depsEl.value.trim() : "";
+    const patch = {
+      repoId: repoEl ? repoEl.value.trim() : "",
+      title: titleEl ? titleEl.value.trim() : "",
+      workingSubdir: subdirEl ? subdirEl.value.trim() : "",
+      dependsOn: depsRaw ? depsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean) : [],
+      probeCommand: probeEl ? probeEl.value.trim() : "",
+      timeoutMs: timeoutEl && timeoutEl.value.trim() ? Math.max(0, parseInt(timeoutEl.value.trim(), 10) || 0) : 0,
+      maxRetries: retriesEl && retriesEl.value.trim() ? Math.max(0, Math.min(5, parseInt(retriesEl.value.trim(), 10) || 0)) : 0,
+      requireCleanGit: !!(cleanEl && cleanEl.checked),
+      continueOnError: !!(contEl && contEl.checked)
+    };
+    const res = await updateNode(id, patch);
+    if (res && res.ok) closeEditNode();
+    return res;
   }
 
   async function loadSummary() {
@@ -1241,6 +1313,8 @@
     $("btnOrchClearHistory")?.addEventListener("click", clearHistory);
     $("btnOrchClearPlan")?.addEventListener("click", clearPlan);
     $("btnOrchAddNode")?.addEventListener("click", addNode);
+    $("btnOrchCancelEdit")?.addEventListener("click", closeEditNode);
+    $("btnOrchSaveEdit")?.addEventListener("click", saveEditNode);
     $("btnOrchMcpCall")?.addEventListener("click", callMcpTool);
     $("btnOrchCopyOutput")?.addEventListener("click", copyOutput);
     $("btnOrchClearOutput")?.addEventListener("click", () => {
@@ -1259,6 +1333,8 @@
         compareRuns(target.dataset.orchCompareA, target.dataset.orchCompareB || "");
       } else if (target.dataset.orchNodeInspect) {
         inspectNode(target.dataset.orchNodeInspect);
+      } else if (target.dataset.orchNodeEdit) {
+        openEditNode(target.dataset.orchNodeEdit);
       } else if (target.dataset.orchNodeRerun) {
         rerunNode(target.dataset.orchNodeRerun);
       } else if (target.dataset.orchNodeTarget) {
@@ -1320,6 +1396,9 @@
     runTarget,
     validatePlan,
     updateNode,
+    openEditNode,
+    closeEditNode,
+    saveEditNode,
     loadSummary,
     copyOutput,
     clearPlan,

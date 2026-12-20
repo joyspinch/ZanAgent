@@ -2053,6 +2053,28 @@
             </div>
           </div>
 
+          <div id="orchNodeEditBox" style="display: none; border: 1px solid var(--accent); border-radius: 6px; padding: 10px 12px; background: var(--bg-panel-tint); flex-direction: column; gap: 8px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="font-size: 11.5px; font-weight: 600; color: var(--text-primary);">原位编辑节点 <code id="orchEditNodeIdLabel" class="font-mono" style="color: var(--accent);">-</code> <span style="font-weight: 400; color: var(--text-muted);">（保留遥测与下游依赖边）</span></div>
+              <button type="button" id="btnOrchCancelEdit" class="btn btn-xs btn-ghost">取消</button>
+            </div>
+            <input id="orchEditNodeId" type="hidden" />
+            <div style="display: grid; grid-template-columns: 160px 1fr 140px; gap: 8px;">
+              <select id="orchEditNodeRepoId" class="form-control font-mono"></select>
+              <input id="orchEditNodeTitle" type="text" class="form-control" placeholder="节点说明" />
+              <input id="orchEditNodeSubdir" type="text" class="form-control font-mono" placeholder="子目录 (可选)" />
+            </div>
+            <div style="display: grid; grid-template-columns: 145px 1fr 88px 78px auto auto auto; gap: 8px; align-items: center;">
+              <input id="orchEditNodeDeps" type="text" class="form-control font-mono" placeholder="前置节点 ID，逗号分隔" />
+              <input id="orchEditNodeProbe" type="text" class="form-control font-mono" placeholder="验证/构建命令" />
+              <input id="orchEditNodeTimeoutMs" type="number" min="0" max="600000" step="500" class="form-control font-mono" placeholder="超时 ms" />
+              <input id="orchEditNodeRetries" type="number" min="0" max="5" step="1" class="form-control font-mono" placeholder="重试 0-5" />
+              <label style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-secondary); white-space: nowrap;"><input id="orchEditNodeCleanGit" type="checkbox" /> Git 洁净</label>
+              <label style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-secondary); white-space: nowrap;"><input id="orchEditNodeContinueErr" type="checkbox" /> 失败不阻断</label>
+              <button type="button" id="btnOrchSaveEdit" class="btn btn-xs btn-primary">保存修改</button>
+            </div>
+          </div>
+
           <div id="orchPlanFilterBar" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;"></div>
 
           <div id="orchPlanNodes" style="display: flex; flex-direction: column; gap: 8px;"></div>
