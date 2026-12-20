@@ -11,9 +11,6 @@ public partial class LlmDriver {
     // Auto-detect wire protocol from endpoint URL or model naming convention.
     public static string DetectProtocol(string baseUrl, string modelName) {
         string u = baseUrl != null ? baseUrl.Trim().ToLower() : "";
-        if (u.Contains("anthropic.com") || u.EndsWith("/v1/messages") || u.EndsWith("/messages")) {
-            return "anthropic";
-        }
         if (u.Contains("generativelanguage.googleapis.com") || u.Contains(":generatecontent") || u.Contains(":streamgeneratecontent")) {
             return "gemini";
         }
@@ -22,13 +19,6 @@ public partial class LlmDriver {
 
     public static string ResolveProtocolEndpoint(string baseUrl, string modelName, string proto) {
         string ep = baseUrl != null ? baseUrl.Trim() : "";
-        if (proto == "anthropic") {
-            if (ep.EndsWith("/messages")) return ep;
-            if (ep.EndsWith("/v1") || ep.EndsWith("/v1/")) {
-                return ep.EndsWith("/") ? (ep + "messages") : (ep + "/messages");
-            }
-            return ep.EndsWith("/") ? (ep + "v1/messages") : (ep + "/v1/messages");
-        }
         if (proto == "gemini") {
             if (ep.Contains(":streamGenerateContent") || ep.Contains(":generateContent")) return ep;
             string m = modelName != null && modelName.Trim().Length > 0 ? modelName.Trim() : "gemini-2.5-pro";
@@ -47,11 +37,6 @@ public partial class LlmDriver {
     public static string ResolveModelsListEndpoint(string baseUrl, string proto) {
         string ep = baseUrl != null ? baseUrl.Trim() : "";
         while (ep.EndsWith("/")) ep = ep.Substring(0, ep.Length - 1);
-        if (proto == "anthropic") {
-            if (ep.EndsWith("/models")) return ep;
-            if (ep.EndsWith("/v1")) return ep + "/models";
-            return ep + "/v1/models";
-        }
         if (proto == "gemini") {
             if (ep.EndsWith("/models")) return ep;
             return ep + "/models";
@@ -77,7 +62,7 @@ public partial class LlmDriver {
         return base64Data.Length > 0;
     }
 
-    // Parse remote /models or /api/tags response across OpenAI / Anthropic / Gemini / Ollama,
+    // Parse remote /models or /api/tags response across OpenAI / Gemini / Ollama,
     // preferring API-returned metadata (inputTokenLimit, context_length, modality) over heuristics.
     public static string ParseRemoteModelsResponse(string raw, string proto) {
         JsonValue res = JsonValue.NewObject();
@@ -180,16 +165,16 @@ public partial class LlmDriver {
                 caps = "image_gen";
                 if (ctx <= 0) ctx = 4096;
             } else {
-                if (!isVision && (lower.Contains("vl") || lower.Contains("vision") || lower.Contains("4o") || lower.Contains("gpt-4.1") || lower.Contains("gpt-5") || lower.Contains("sonnet") || lower.Contains("opus") || lower.Contains("haiku") || lower.Contains("claude-3") || lower.Contains("claude-4") || lower.Contains("gemini") || lower.Contains("qvq") || lower.Contains("pixtral") || lower.Contains("omni"))) {
+                if (!isVision && (lower.Contains("vl") || lower.Contains("vision") || lower.Contains("4o") || lower.Contains("gpt-4.1") || lower.Contains("gpt-5") || lower.Contains("gemini") || lower.Contains("qvq") || lower.Contains("pixtral") || lower.Contains("omni"))) {
                     isVision = true;
                 }
                 caps = isVision ? "chat,vision" : "chat";
-                if (lower.Contains("r1") || lower.Contains("reasoner") || lower.Contains("o1") || lower.Contains("o3") || lower.Contains("o4") || lower.Contains("qwq") || lower.Contains("thinking") || lower.Contains("sonnet-4") || lower.Contains("3-7-sonnet") || lower.Contains("gemini-2.5")) {
+                if (lower.Contains("r1") || lower.Contains("reasoner") || lower.Contains("o1") || lower.Contains("o3") || lower.Contains("o4") || lower.Contains("qwq") || lower.Contains("thinking") || lower.Contains("gemini-2.5")) {
                     caps += ",reasoning";
                 }
                 if (ctx <= 0) {
                     if (lower.Contains("1m") || lower.Contains("1000k") || lower.Contains("gemini-2.5") || lower.Contains("gemini-2.0") || lower.Contains("gemini-1.5") || lower.Contains("gpt-4.1")) ctx = 1000000;
-                    else if (lower.Contains("200k") || lower.Contains("claude-4") || lower.Contains("claude-sonnet-4") || lower.Contains("claude-opus-4") || lower.Contains("claude-3") || lower.Contains("o1") || lower.Contains("o3") || lower.Contains("o4")) ctx = 200000;
+                    else if (lower.Contains("200k") || lower.Contains("o1") || lower.Contains("o3") || lower.Contains("o4")) ctx = 200000;
                     else if (lower.Contains("128k") || lower.Contains("deepseek") || lower.Contains("qwen") || lower.Contains("gpt-4") || lower.Contains("gpt-5")) ctx = 131072;
                     else if (lower.Contains("64k") || lower.Contains("glm")) ctx = 65536;
                     else if (lower.Contains("32k") || lower.Contains("ollama") || lower.Contains("llama")) ctx = 32768;
@@ -221,92 +206,6 @@ public partial class LlmDriver {
         return res.ToJson();
     }
 
-    // Convert OpenAI-format messages & tools JSON into Anthropic /v1/messages request JSON (including multimodal image blocks).
-    public string BuildAnthropicRequestBody(string messagesJson, string toolsJson, bool stream) {
-        JsonValue msgs = JsonValue.ParseLenient(messagesJson);
-        string systemText = "";
-        JsonValue outMsgs = JsonValue.NewArray();
-        if (msgs != null && msgs.IsArray()) {
-            for (int i = 0; i < msgs.Count(); i++) {
-                JsonValue m = msgs.At(i);
-                if (m == null || !m.IsObject()) continue;
-                string role = m.Str("role", "user");
-                JsonValue contentVal = m.Get("content");
-                if (role == "system") {
-                    string content = m.Str("content", "");
-                    systemText = systemText.Length > 0 ? (systemText + "\n\n" + content) : content;
-                } else {
-                    JsonValue nm = JsonValue.NewObject();
-                    nm.PutStr("role", role == "assistant" ? "assistant" : "user");
-                    if (contentVal != null && contentVal.IsArray()) {
-                        JsonValue blocks = JsonValue.NewArray();
-                        for (int j = 0; j < contentVal.Count(); j++) {
-                            JsonValue part = contentVal.At(j);
-                            if (part == null || !part.IsObject()) continue;
-                            string ptype = part.Str("type", "");
-                            if (ptype == "text") {
-                                JsonValue tb = JsonValue.NewObject();
-                                tb.PutStr("type", "text");
-                                tb.PutStr("text", part.Str("text", ""));
-                                blocks.Append(tb);
-                            } else if (ptype == "image_url") {
-                                JsonValue imgObj = part.Get("image_url");
-                                string url = imgObj != null && imgObj.IsObject() ? imgObj.Str("url", "") : "";
-                                string mime = "image/png";
-                                string b64 = "";
-                                if (ParseDataUrl(url, out mime, out b64)) {
-                                    JsonValue src = JsonValue.NewObject();
-                                    src.PutStr("type", "base64");
-                                    src.PutStr("media_type", mime);
-                                    src.PutStr("data", b64);
-                                    JsonValue ib = JsonValue.NewObject();
-                                    ib.PutStr("type", "image");
-                                    ib.Put("source", src);
-                                    blocks.Append(ib);
-                                }
-                            }
-                        }
-                        nm.Put("content", blocks);
-                    } else {
-                        nm.PutStr("content", m.Str("content", ""));
-                    }
-                    outMsgs.Append(nm);
-                }
-            }
-        }
-        JsonValue req = JsonValue.NewObject();
-        req.PutStr("model", this.modelName != null ? this.modelName : "claude-sonnet-4-20250514");
-        req.PutInt("max_tokens", 8192);
-        req.PutBool("stream", stream);
-        if (systemText.Length > 0) req.PutStr("system", systemText);
-        req.Put("messages", outMsgs);
-
-        if (toolsJson != null && toolsJson.Trim().StartsWith("[")) {
-            JsonValue oaTools = JsonValue.ParseLenient(toolsJson);
-            if (oaTools != null && oaTools.IsArray() && oaTools.Count() > 0) {
-                JsonValue anthTools = JsonValue.NewArray();
-                for (int i = 0; i < oaTools.Count(); i++) {
-                    JsonValue t = oaTools.At(i);
-                    JsonValue fn = t != null ? t.Get("function") : null;
-                    if (fn == null || !fn.IsObject()) continue;
-                    JsonValue at = JsonValue.NewObject();
-                    at.PutStr("name", fn.Str("name", ""));
-                    at.PutStr("description", fn.Str("description", ""));
-                    JsonValue schema = fn.Get("parameters");
-                    if (schema != null && schema.IsObject()) at.Put("input_schema", schema);
-                    else {
-                        JsonValue emptySchema = JsonValue.NewObject();
-                        emptySchema.PutStr("type", "object");
-                        emptySchema.Put("properties", JsonValue.NewObject());
-                        at.Put("input_schema", emptySchema);
-                    }
-                    anthTools.Append(at);
-                }
-                if (anthTools.Count() > 0) req.Put("tools", anthTools);
-            }
-        }
-        return req.ToJson();
-    }
 
     // Convert OpenAI-format messages & tools JSON into Google Gemini generateContent request JSON (including multimodal inlineData).
     public string BuildGeminiRequestBody(string messagesJson, string toolsJson) {
@@ -403,57 +302,6 @@ public partial class LlmDriver {
         return req.ToJson();
     }
 
-    private void ProcessAnthropicSseData(string data, ref string reasoning, ref string content, List<string> tcNames, List<string> tcArgs) {
-        JsonValue obj = JsonValue.ParseLenient(data);
-        if (obj == null || !obj.IsObject()) return;
-        string evType = obj.Str("type", "");
-        if (evType == "content_block_start") {
-            JsonValue cb = obj.Get("content_block");
-            if (cb != null && cb.IsObject() && cb.Str("type", "") == "tool_use") {
-                tcNames.Add(cb.Str("name", ""));
-                tcArgs.Add("");
-            }
-        } else if (evType == "content_block_delta") {
-            JsonValue delta = obj.Get("delta");
-            if (delta != null && delta.IsObject()) {
-                string dtype = delta.Str("type", "");
-                if (dtype == "text_delta") {
-                    string txt = delta.Str("text", "");
-                    if (txt.Length > 0) {
-                        content += txt;
-                        LlmStreamChunkHandler cb = OnStreamChunk;
-                        if (cb != null) cb(txt, false);
-                    }
-                } else if (dtype == "thinking_delta") {
-                    string th = delta.Str("thinking", "");
-                    if (th.Length > 0) {
-                        reasoning += th;
-                        LlmStreamChunkHandler cb = OnStreamChunk;
-                        if (cb != null) cb(th, true);
-                    }
-                } else if (dtype == "input_json_delta") {
-                    string pj = delta.Str("partial_json", "");
-                    if (pj.Length > 0 && tcArgs.Count > 0) {
-                        tcArgs[tcArgs.Count - 1] = tcArgs[tcArgs.Count - 1] + pj;
-                    }
-                }
-            }
-        } else if (evType == "message_start") {
-            JsonValue msg = obj.Get("message");
-            JsonValue usage = msg != null ? msg.Get("usage") : null;
-            if (usage != null && usage.IsObject()) {
-                this.lastPromptTokens = usage.Int("input_tokens", this.lastPromptTokens);
-                this.lastCachedTokens = usage.Int("cache_read_input_tokens", this.lastCachedTokens);
-            }
-        } else if (evType == "message_delta") {
-            JsonValue usage = obj.Get("usage");
-            if (usage != null && usage.IsObject()) {
-                int outTok = usage.Int("output_tokens", 0);
-                if (outTok > 0) this.lastCompletionTokens = outTok;
-                this.lastTotalTokens = this.lastPromptTokens + this.lastCompletionTokens;
-            }
-        }
-    }
 
     private void ProcessGeminiSseData(string data, ref string reasoning, ref string content, List<string> tcNames, List<string> tcArgs) {
         JsonValue obj = JsonValue.ParseLenient(data);
@@ -518,17 +366,12 @@ public partial class LlmDriver {
             Socket.Initialize();
             HttpClient client = scheme == "https" ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port);
             client.SetHeader("Content-Type", "application/json");
-            if (proto == "anthropic") {
-                if (this.apiKey != null && this.apiKey.Trim().Length > 0) client.SetHeader("x-api-key", this.apiKey);
-                client.SetHeader("anthropic-version", "2023-06-01");
-            } else if (proto == "gemini") {
+            if (proto == "gemini") {
                 if (this.apiKey != null && this.apiKey.Trim().Length > 0) client.SetHeader("x-goog-api-key", this.apiKey);
             }
             client.SetTimeout(60000);
 
-            string reqBody = proto == "anthropic"
-                ? BuildAnthropicRequestBody(messagesJson, toolsJson, true)
-                : BuildGeminiRequestBody(messagesJson, toolsJson);
+            string reqBody = BuildGeminiRequestBody(messagesJson, toolsJson);
 
             SseSink sink = SseSink.ToMemory();
             Task sseProducer = RunSseProducer(client, path, reqBody, sink);
@@ -554,8 +397,7 @@ public partial class LlmDriver {
                         if (line.StartsWith("data:")) {
                             string data = line.Substring(5).Trim();
                             if (data == "[DONE]" || data.Length == 0) continue;
-                            if (proto == "anthropic") ProcessAnthropicSseData(data, ref streamReasoning, ref streamContent, tcNames, tcArgs);
-                            else ProcessGeminiSseData(data, ref streamReasoning, ref streamContent, tcNames, tcArgs);
+                            ProcessGeminiSseData(data, ref streamReasoning, ref streamContent, tcNames, tcArgs);
                         }
                     }
                 }

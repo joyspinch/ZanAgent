@@ -11,7 +11,7 @@ assert.equal(fs.realpathSync(path.dirname(root)),fs.realpathSync(process.env.TEM
 assert.match(process.env.CHROME_PATH,/^[A-Za-z]:[\\/]/);
 // Keep the Playwright driver local too, including its API requests.
 for (const name of Object.keys(process.env)) {
-  if (/^(PW_|PLAYWRIGHT_|WEBVIEW2_|LLM_|OPENAI_|ANTHROPIC_|AZURE_OPENAI_|.*_PROXY$)/i.test(name)) delete process.env[name];
+  if (/^(PW_|PLAYWRIGHT_|WEBVIEW2_|LLM_|OPENAI_|AZURE_OPENAI_|.*_PROXY$)/i.test(name)) delete process.env[name];
 }
 process.env.NO_PROXY='127.0.0.1';
 const {chromium}=require('playwright-core');

@@ -104,7 +104,7 @@ foreach ($case in @(
     $envs = $info.Environment
     if ($envs['ZAN_DEV_WEBVIEW_POLICY'] -cne 'offline-v1' -or $envs['ZAN_PACKAGE_CENTER_FILE'] -cne $catalog -or
         $envs['LOCALAPPDATA'] -cne "$out\local" -or $envs['USERPROFILE'] -cne "$out\user" -or
-        @($envs.Keys | Where-Object { $_ -match '^(WEBVIEW2_|LLM_|OPENAI_|ANTHROPIC_|.*_PROXY$)' }).Count) {
+        @($envs.Keys | Where-Object { $_ -match '^(WEBVIEW2_|LLM_|OPENAI_|.*_PROXY$)' }).Count) {
         throw 'Unsafe child environment'
     }
     if ($case.label -ne 'fixture') {

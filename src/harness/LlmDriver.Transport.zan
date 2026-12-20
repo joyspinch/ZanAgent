@@ -465,7 +465,7 @@ public partial class LlmDriver {
 
         string proto = DetectProtocol(this.baseUrl, this.modelName);
         string endpoint = ResolveProtocolEndpoint(this.baseUrl, this.modelName, proto);
-        if (proto == "anthropic" || proto == "gemini") {
+        if (proto == "gemini") {
             string protoResp = CallProtocolNative(proto, endpoint, messagesJson, this.enableNativeTools ? toolsJson : "");
             if (protoResp != null && protoResp.Length > 0) return protoResp;
             return "ERROR: " + proto + " native protocol request failed";

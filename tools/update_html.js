@@ -76,7 +76,6 @@ const newComposerHints = `<div class="composer-footer-hints">
                 <option value="deepseek-reasoner">deepseek-reasoner (深度推理)</option>
                 <option value="deepseek-chat">deepseek-chat (通用快速)</option>
                 <option value="gpt-4o">gpt-4o (全能多模态)</option>
-                <option value="claude-3-5-sonnet">claude-3-5-sonnet (编码专家)</option>
               </select>
             </div>
             <span class="vision-indicator-pill" id="visionStatusPill" title="多模态识图状态">📷 识图: 关</span>
@@ -183,7 +182,6 @@ const newLlmModalBody = `<div class="form-group">
             <option value="deepseek">DeepSeek 官方 API (推荐)</option>
             <option value="openai">OpenAI 兼容接口</option>
             <option value="ollama">Ollama 本地模型</option>
-            <option value="anthropic">Anthropic Claude</option>
             <option value="custom">自定义 Endpoint</option>
           </select>
         </div>
@@ -218,7 +216,7 @@ const newLlmModalBody = `<div class="form-group">
           </div>
           <div id="visionModelInputRow" style="margin-top: 8px; display: none;">
             <label style="font-size: 11px; color: var(--text-secondary);">独立识图/视觉模型 (Vision Model):</label>
-            <input type="text" id="llmVisionModel" class="form-control" value="gpt-4o" placeholder="如 gpt-4o, claude-3-5-sonnet, qwen-vl-max" />
+            <input type="text" id="llmVisionModel" class="form-control" value="gpt-4o" placeholder="如 gpt-4o, qwen-vl-max" />
             <div style="font-size: 10px; color: var(--text-muted); margin-top: 3px;">
               * 当对话中发送图片、截图或UI设计稿时，系统自动调度此视觉模型进行解析。
             </div>

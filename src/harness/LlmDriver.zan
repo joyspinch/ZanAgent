@@ -223,11 +223,11 @@ public partial class LlmDriver {
         this.models.Add(new LlmModelProfile("deepseek-reasoner", "deepseek-reasoner (深度推理)", "acc_deepseek", "dev", "chat,reasoning", 65536, 8192, true));
         this.models.Add(new LlmModelProfile("deepseek-chat", "deepseek-chat (通用快速)", "acc_deepseek", "dev", "chat", 65536, 4096, true));
         this.models.Add(new LlmModelProfile("gpt-4o", "gpt-4o (全能攻坚)", "acc_openai", "dev", "chat,reasoning,vision", 128000, 4096, true));
-        this.models.Add(new LlmModelProfile("claude-3-5-sonnet", "claude-3-5-sonnet (架构专家)", "acc_openai", "dev", "chat,reasoning,vision", 200000, 8192, true));
+        this.models.Add(new LlmModelProfile("gemini-2.5-pro", "gemini-2.5-pro (架构专家)", "acc_openai", "dev", "chat,reasoning,vision", 200000, 8192, true));
 
         // 👁️ 识图模型组 (vision)
         this.models.Add(new LlmModelProfile("gpt-4o", "gpt-4o (视觉理解)", "acc_openai", "vision", "vision,chat", 128000, 4096, true));
-        this.models.Add(new LlmModelProfile("claude-3-5-sonnet", "claude-3-5-sonnet (UI稿识别)", "acc_openai", "vision", "vision,chat", 200000, 8192, true));
+        this.models.Add(new LlmModelProfile("gemini-2.5-flash", "gemini-2.5-flash (UI稿识别)", "acc_openai", "vision", "vision,chat", 200000, 8192, true));
         this.models.Add(new LlmModelProfile("qwen-vl-max", "qwen-vl-max (通义千问视觉)", "acc_openai", "vision", "vision,chat", 32768, 4096, true));
 
         // 🎨 生图模型组 (image_gen)

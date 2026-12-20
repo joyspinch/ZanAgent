@@ -845,19 +845,19 @@ class VerifyPhaseAll {
             poolDrv.Configure("sk-default", "https://api.default.local/v1", "default-dev-model");
             poolDrv.accounts.Add(new LlmAccount("acc_strong", "Strong Provider", "https://api.strong.local/v1", "sk-strong-key", false));
             poolDrv.accounts.Add(new LlmAccount("acc_fast", "Fast Provider", "https://api.fast.local/v1", "sk-fast-key", false));
-            poolDrv.models.Add(new LlmModelProfile("claude-opus-arch", "Claude Opus", "acc_strong", "dev", "chat,tools", 200000, 8192, true));
+            poolDrv.models.Add(new LlmModelProfile("gemini-pro-arch", "Gemini Pro", "acc_strong", "dev", "chat,tools", 200000, 8192, true));
             poolDrv.models.Add(new LlmModelProfile("qwen3-coder-fast", "Qwen3 Coder", "acc_fast", "dev", "chat,tools", 128000, 8192, true));
 
             RoleModelRouter router = new RoleModelRouter();
-            router.SetRoleBinding("architect", "claude-opus-arch", "", true);
+            router.SetRoleBinding("architect", "gemini-pro-arch", "", true);
             router.SetRoleBinding("coder", "qwen3-coder-fast", "", true);
             router.SetRoleBinding("tester", "", "", true); // 未绑定应优雅回退默认模型
-            router.SetRoleBinding("auditor", "claude-opus-arch", "acc_strong", true);
+            router.SetRoleBinding("auditor", "gemini-pro-arch", "acc_strong", true);
 
             ResolvedRoleEndpoint epArch = router.ResolveForRole("architect", poolDrv, "", "", "");
             ResolvedRoleEndpoint epCoder = router.ResolveForRole("coder", poolDrv, "", "", "");
             ResolvedRoleEndpoint epTester = router.ResolveForRole("tester", poolDrv, "", "", "");
-            Assert(epArch.modelId == "claude-opus-arch" && epArch.baseUrl == "https://api.strong.local/v1" && epArch.apiKey == "sk-strong-key" && !epArch.isFallback,
+            Assert(epArch.modelId == "gemini-pro-arch" && epArch.baseUrl == "https://api.strong.local/v1" && epArch.apiKey == "sk-strong-key" && !epArch.isFallback,
                    "RoleModelRouter 为 Architect 正确解析强模型与对应账号端点", epArch.modelId + "@" + epArch.baseUrl);
             Assert(epCoder.modelId == "qwen3-coder-fast" && epCoder.baseUrl == "https://api.fast.local/v1" && epCoder.apiKey == "sk-fast-key",
                    "RoleModelRouter 为 Coder 正确解析高性价比快模型端点", epCoder.modelId + "@" + epCoder.baseUrl);
@@ -868,7 +868,7 @@ class VerifyPhaseAll {
             bool saved = router.SaveToFile(routingFile, poolDrv, "default-dev-model");
             RoleModelRouter reloaded = new RoleModelRouter();
             bool loaded = reloaded.LoadFromFile(routingFile);
-            Assert(saved && loaded && reloaded.architect.modelId == "claude-opus-arch" && reloaded.coder.modelId == "qwen3-coder-fast",
+            Assert(saved && loaded && reloaded.architect.modelId == "gemini-pro-arch" && reloaded.coder.modelId == "qwen3-coder-fast",
                    "RoleModelRouter 角色分工配置支持 JSON 落盘持久化与重启恢复", reloaded.architect.modelId + "/" + reloaded.coder.modelId);
 
             TaskRecord codingTask = new TaskRecord(10, 0, 1, 0, 0, "实现订单支付核心服务", "zanc src/Order.zan --gen-meta nul", "");

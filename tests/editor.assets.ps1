@@ -104,7 +104,7 @@ function Test-DesktopAssets([string]$Label, [string]$Folder) {
     $info.WindowStyle = 'Hidden'
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     foreach ($key in @($info.Environment.Keys)) {
-        if ($key -match '^(ZAN|LLM_|WEBVIEW2_|GDB_PATH|LLDB_MI_PATH|OPENAI_|ANTHROPIC_)') { $null = $info.Environment.Remove($key) }
+        if ($key -match '^(ZAN|LLM_|WEBVIEW2_|GDB_PATH|LLDB_MI_PATH|OPENAI_)') { $null = $info.Environment.Remove($key) }
     }
     $info.Environment['PATH'] = "$env:SystemRoot\System32"
     $info.Environment['ZAN_HOME'] = [IO.Path]::GetFullPath("$PSScriptRoot/../bin/sdk")

@@ -242,7 +242,7 @@ public partial class AgentEngine {
             string proto = LlmDriver.DetectProtocol(u, "");
             if (proto == "openai" && p != null) {
                 string pl = p.Trim().ToLower();
-                if (pl == "anthropic" || pl == "gemini") proto = pl;
+                if (pl == "gemini") proto = pl;
             }
             string endpoint = LlmDriver.ResolveModelsListEndpoint(u, proto);
 
@@ -251,21 +251,13 @@ public partial class AgentEngine {
             curlArgs.Add("-m");
             curlArgs.Add("12");
             if (k != null && k.Trim().Length > 0) {
-                if (proto == "anthropic") {
-                    curlArgs.Add("-H");
-                    curlArgs.Add("x-api-key: " + k.Trim());
-                    curlArgs.Add("-H");
-                    curlArgs.Add("anthropic-version: 2023-06-01");
-                } else if (proto == "gemini") {
+                if (proto == "gemini") {
                     curlArgs.Add("-H");
                     curlArgs.Add("x-goog-api-key: " + k.Trim());
                 } else {
                     curlArgs.Add("-H");
                     curlArgs.Add("Authorization: Bearer " + k.Trim());
                 }
-            } else if (proto == "anthropic") {
-                curlArgs.Add("-H");
-                curlArgs.Add("anthropic-version: 2023-06-01");
             }
             curlArgs.Add(endpoint);
 
@@ -293,7 +285,7 @@ public partial class AgentEngine {
             string proto = LlmDriver.DetectProtocol(u, "");
             if (proto == "openai" && p != null) {
                 string pl = p.Trim().ToLower();
-                if (pl == "anthropic" || pl == "gemini") proto = pl;
+                if (pl == "gemini") proto = pl;
             }
             string endpoint = LlmDriver.ResolveModelsListEndpoint(u, proto);
 
@@ -303,21 +295,13 @@ public partial class AgentEngine {
             curlArgs.Add("-m");
             curlArgs.Add("6");
             if (k != null && k.Trim().Length > 0) {
-                if (proto == "anthropic") {
-                    curlArgs.Add("-H");
-                    curlArgs.Add("x-api-key: " + k.Trim());
-                    curlArgs.Add("-H");
-                    curlArgs.Add("anthropic-version: 2023-06-01");
-                } else if (proto == "gemini") {
+                if (proto == "gemini") {
                     curlArgs.Add("-H");
                     curlArgs.Add("x-goog-api-key: " + k.Trim());
                 } else {
                     curlArgs.Add("-H");
                     curlArgs.Add("Authorization: Bearer " + k.Trim());
                 }
-            } else if (proto == "anthropic") {
-                curlArgs.Add("-H");
-                curlArgs.Add("anthropic-version: 2023-06-01");
             }
             curlArgs.Add(endpoint);
             ExecResult res = SafeExec.Run("curl", curlArgs, proj.rootPath, 8000, null);
