@@ -771,6 +771,24 @@
     }
   }
 
+  async function loadSummary() {
+    setStatusHint("正在生成跨仓 DAG 执行摘要...", false);
+    try {
+      const res = await invokeOrch("orch_plan_summary");
+      if (!res || !res.ok) {
+        setOutput("跨仓 DAG 执行摘要失败", (res && res.error) ? res.error : JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) || "生成执行摘要失败", true);
+        return res;
+      }
+      setOutput("跨仓 DAG 执行摘要报告", res.markdown || JSON.stringify(res, null, 2));
+      setStatusHint(`摘要已生成：${Number(res.completedNodes || 0)}/${Number(res.totalNodes || 0)} 完成`, false);
+      return res;
+    } catch (err) {
+      setStatusHint("生成执行摘要异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
   async function clearPlan() {
     setStatusHint("正在清空跨仓 DAG 计划...", false);
     try {
@@ -1279,6 +1297,7 @@
     runTarget,
     validatePlan,
     updateNode,
+    loadSummary,
     clearPlan,
     loadHistory,
     compareRuns,

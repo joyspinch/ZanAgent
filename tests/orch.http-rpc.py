@@ -364,6 +364,11 @@ def main():
         upd_cyc_rpc = rpc_call(rpc_url, "orch_plan_update", {"id": "tDep", "dependsOn": ["tGoal"]})
         assert upd_cyc_rpc.get("ok") is False, upd_cyc_rpc
 
+        # 6f-6. orch_plan_summary aggregated report via HTTP RPC
+        sum_rpc = rpc_call(rpc_url, "orch_plan_summary")
+        assert sum_rpc.get("ok") is True and sum_rpc.get("totalNodes") == 3 and sum_rpc.get("completedNodes") == 2, sum_rpc
+        assert len(sum_rpc.get("byRepo", [])) == 2 and "跨仓 DAG 执行摘要" in sum_rpc.get("markdown", ""), sum_rpc
+
         hist_rpc = rpc_call(rpc_url, "orch_plan_history", {"limit": 10})
         assert hist_rpc.get("ok") is True and hist_rpc.get("returnedCount", 0) >= 2, hist_rpc
         cmp_rpc = rpc_call(rpc_url, "orch_plan_compare", {})

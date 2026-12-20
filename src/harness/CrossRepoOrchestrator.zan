@@ -1394,6 +1394,115 @@ public class CrossRepoOrchestrator {
         return res.ToJson();
     }
 
+    // Read-only compact summary report aggregated by state and repository (with ready-to-share Markdown).
+    public static string GetSummaryJson(ProjectManager pm) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(PlanFilePath(pm));
+        plan.SyncFromLedgers(pm);
+
+        int completed = 0;
+        int failed = 0;
+        int blocked = 0;
+        int running = 0;
+        int pending = 0;
+        int totalDurationMs = 0;
+        int totalRetries = 0;
+
+        JsonValue failingIds = JsonValue.NewArray();
+        List<string> repoOrder = new List<string>();
+        Dictionary<string, int> rTotal = new Dictionary<string, int>();
+        Dictionary<string, int> rDone = new Dictionary<string, int>();
+        Dictionary<string, int> rFail = new Dictionary<string, int>();
+        Dictionary<string, int> rPend = new Dictionary<string, int>();
+        Dictionary<string, int> rDur = new Dictionary<string, int>();
+
+        for (int i = 0; i < plan.nodes.Count; i++) {
+            CrossRepoNode n = plan.nodes[i];
+            if (!repoOrder.Contains(n.repoId)) {
+                repoOrder.Add(n.repoId);
+                rTotal[n.repoId] = 0;
+                rDone[n.repoId] = 0;
+                rFail[n.repoId] = 0;
+                rPend[n.repoId] = 0;
+                rDur[n.repoId] = 0;
+            }
+            rTotal[n.repoId] = rTotal[n.repoId] + 1;
+            if (n.lastRunAtMs > 0) {
+                totalDurationMs += n.lastDurationMs;
+                rDur[n.repoId] = rDur[n.repoId] + n.lastDurationMs;
+            }
+            if (n.attemptCount > 1) totalRetries += (n.attemptCount - 1);
+
+            if (n.state == "COMPLETED") {
+                completed++;
+                rDone[n.repoId] = rDone[n.repoId] + 1;
+            } else if (n.state == "FAILED") {
+                failed++;
+                rFail[n.repoId] = rFail[n.repoId] + 1;
+                failingIds.Append(JsonValue.NewStr(n.id));
+            } else if (n.state == "BLOCKED") {
+                blocked++;
+                rFail[n.repoId] = rFail[n.repoId] + 1;
+                failingIds.Append(JsonValue.NewStr(n.id));
+            } else if (n.state == "RUNNING") {
+                running++;
+                rPend[n.repoId] = rPend[n.repoId] + 1;
+            } else {
+                pending++;
+                rPend[n.repoId] = rPend[n.repoId] + 1;
+            }
+        }
+
+        List<CrossRepoNode> ready = plan.GetReadyNodes(pm);
+        JsonValue readyIds = JsonValue.NewArray();
+        for (int i = 0; i < ready.Count; i++) {
+            readyIds.Append(JsonValue.NewStr(ready[i].id));
+        }
+        List<List<CrossRepoNode>> waves = plan.ComputeWaves();
+
+        JsonValue byRepo = JsonValue.NewArray();
+        string md = "### 跨仓 DAG 执行摘要\n";
+        md += "- 总节点: " + plan.nodes.Count + " (已完成 " + completed + " / 失败 " + failed + " / 阻塞 " + blocked + " / 进行中 " + running + " / 待执行 " + pending + ")\n";
+        md += "- 就绪节点: " + ready.Count + " · 剩余波次: " + waves.Count + " · 累计耗时: " + totalDurationMs + "ms · 重试次数: " + totalRetries + "\n";
+
+        for (int i = 0; i < repoOrder.Count; i++) {
+            string rid = repoOrder[i];
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("repoId", rid);
+            row.PutInt("total", rTotal[rid]);
+            row.PutInt("completed", rDone[rid]);
+            row.PutInt("failed", rFail[rid]);
+            row.PutInt("pending", rPend[rid]);
+            row.PutInt("durationMs", rDur[rid]);
+            byRepo.Append(row);
+            md += "- `" + rid + "`: " + rDone[rid] + "/" + rTotal[rid] + " 完成";
+            if (rFail[rid] > 0) md += ", " + rFail[rid] + " 失败/阻塞";
+            md += " (" + rDur[rid] + "ms)\n";
+        }
+
+        res.PutBool("ok", true);
+        res.PutInt("totalNodes", plan.nodes.Count);
+        res.PutInt("completedNodes", completed);
+        res.PutInt("failedNodes", failed);
+        res.PutInt("blockedNodes", blocked);
+        res.PutInt("runningNodes", running);
+        res.PutInt("pendingNodes", pending);
+        res.PutInt("readyNodes", ready.Count);
+        res.PutInt("waveCount", waves.Count);
+        res.PutInt("totalDurationMs", totalDurationMs);
+        res.PutInt("totalRetries", totalRetries);
+        res.Put("readyIds", readyIds);
+        res.Put("failingIds", failingIds);
+        res.Put("byRepo", byRepo);
+        res.PutStr("markdown", md);
+        return res.ToJson();
+    }
+
     // Execute only the specified target node and its unfinished transitive upstream dependencies.
     public static string RunTargetJson(ProjectManager pm, string targetId) {
         return RunTargetJson(pm, targetId, null);
