@@ -1,0 +1,270 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+
+public partial class LlmDriver {
+    internal string DispatchOrchTool(string toolName, string payload) {
+        // 🔀 跨仓库自主编排与本地 Git / MCP 联动工具
+        if (toolName == "git_status") {
+            return GitBridge.StatusJson(this.workspaceRoot);
+        }
+        if (toolName == "git_diff") {
+            string relPath = UnwrapPayloadField(payload, "path", "file").Trim();
+            bool staged = payload != null && payload.Trim().StartsWith("{") && JsonValue.ParseLenient(payload).Bool("staged", false);
+            return GitBridge.DiffJson(this.workspaceRoot, relPath, staged, 6000);
+        }
+        if (toolName == "git_log") {
+            int limit = ParseIntField(payload, "limit", 10);
+            return GitBridge.RecentLogJson(this.workspaceRoot, limit);
+        }
+        if (toolName == "git_summary") {
+            ProjectManager pm = AgentEngine.projectMgr;
+            return GitBridge.CrossRepoSummary(pm != null ? pm.projects : null).ToJson();
+        }
+        if (toolName == "mcp_list_servers") {
+            return McpClient.ListServersJson(this.workspaceRoot);
+        }
+        if (toolName == "mcp_list_tools") {
+            string server = UnwrapPayloadField(payload, "server", "name").Trim();
+            return McpClient.ListToolsJson(this.workspaceRoot, server, 10000);
+        }
+        if (toolName == "mcp_call_tool") {
+            string server = "";
+            string mcpTool = "";
+            string argsJson = "{}";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    server = req.Str("server", "").Trim();
+                    mcpTool = req.Str("tool", "").Trim();
+                    JsonValue aNode = req.Get("arguments");
+                    if (aNode != null && aNode.IsObject()) argsJson = aNode.ToJson();
+                }
+            }
+            return McpClient.CallToolJson(this.workspaceRoot, server, mcpTool, argsJson, 15000);
+        }
+        if (toolName == "mcp_list_resources") {
+            string server = UnwrapPayloadField(payload, "server", "name").Trim();
+            return McpClient.ListResourcesJson(this.workspaceRoot, server, 10000);
+        }
+        if (toolName == "mcp_read_resource") {
+            string server = "";
+            string uri = "";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    server = req.Str("server", "").Trim();
+                    uri = req.Str("uri", "").Trim();
+                }
+            }
+            return McpClient.ReadResourceJson(this.workspaceRoot, server, uri, 10000);
+        }
+        if (toolName == "mcp_list_prompts") {
+            string server = UnwrapPayloadField(payload, "server", "name").Trim();
+            return McpClient.ListPromptsJson(this.workspaceRoot, server, 10000);
+        }
+        if (toolName == "mcp_get_prompt") {
+            string server = "";
+            string promptName = "";
+            string argsJson = "{}";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    server = req.Str("server", "").Trim();
+                    promptName = req.Str("name", "").Trim();
+                    JsonValue aNode = req.Get("arguments");
+                    if (aNode != null && aNode.IsObject()) argsJson = aNode.ToJson();
+                }
+            }
+            return McpClient.GetPromptJson(this.workspaceRoot, server, promptName, argsJson, 10000);
+        }
+        if (toolName == "orch_status") {
+            return CrossRepoOrchestrator.GetStatusJson(AgentEngine.projectMgr);
+        }
+        if (toolName == "orch_tick") {
+            return CrossRepoOrchestrator.TickMultiRepoJson(AgentEngine.projectMgr);
+        }
+        if (toolName == "orch_diff_report") {
+            bool staged = payload != null && payload.Trim().StartsWith("{") && JsonValue.ParseLenient(payload).Bool("staged", false);
+            ProjectManager pm = AgentEngine.projectMgr;
+            return GitBridge.CrossRepoDiffReport(pm != null ? pm.projects : null, staged).ToJson();
+        }
+        if (toolName == "orch_plan_add") {
+            if (payload == null || !payload.Trim().StartsWith("{")) {
+                return "{\"ok\":false,\"error\":\"orch_plan_add 需要 JSON 节点参数\"}";
+            }
+            try {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                CrossRepoNode node = CrossRepoNode.FromJson(req);
+                if (node == null) return "{\"ok\":false,\"error\":\"节点缺少 id 或 repoId\"}";
+                string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+                CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+                string err = plan.AddNode(node);
+                if (err.Length > 0) return "{\"ok\":false,\"error\":\"" + EscapeJson(err) + "\"}";
+                plan.SaveToFile(planPath);
+                JsonValue okObj = JsonValue.NewObject();
+                okObj.PutBool("ok", true);
+                okObj.Put("node", node.ToJson());
+                return okObj.ToJson();
+            } catch (Exception ex) {
+                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+            }
+        }
+        if (toolName == "orch_plan_state") {
+            if (payload == null || !payload.Trim().StartsWith("{")) {
+                return "{\"ok\":false,\"error\":\"orch_plan_state 需要 JSON 参数\"}";
+            }
+            try {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                string nodeId = req != null ? req.Str("id", "").Trim() : "";
+                string st = req != null ? req.Str("state", "").Trim() : "";
+                string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+                CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+                if (!plan.UpdateState(nodeId, st)) return "{\"ok\":false,\"error\":\"节点不存在或状态无效\"}";
+                plan.SaveToFile(planPath);
+                return "{\"ok\":true,\"id\":\"" + EscapeJson(nodeId) + "\",\"state\":\"" + EscapeJson(st.ToUpper()) + "\"}";
+            } catch (Exception ex) {
+                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+            }
+        }
+        if (toolName == "orch_plan_remove") {
+            string nodeId = UnwrapPayloadField(payload, "id", "nodeId").Trim();
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_remove 缺少节点 id\"}";
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            if (!plan.RemoveNode(nodeId)) return "{\"ok\":false,\"error\":\"节点不存在\"}";
+            plan.SaveToFile(planPath);
+            JsonValue okObj = JsonValue.NewObject();
+            okObj.PutBool("ok", true);
+            okObj.PutStr("removed", nodeId);
+            okObj.PutInt("remaining", plan.nodes.Count);
+            return okObj.ToJson();
+        }
+        if (toolName == "orch_plan_retry") {
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            int resetCount = plan.ResetFailedNodes();
+            plan.SaveToFile(planPath);
+            JsonValue okObj = JsonValue.NewObject();
+            okObj.PutBool("ok", true);
+            okObj.PutInt("resetCount", resetCount);
+            return okObj.ToJson();
+        }
+        if (toolName == "orch_plan_clear") {
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.Clear();
+            plan.SaveToFile(planPath);
+            return "{\"ok\":true,\"cleared\":true}";
+        }
+        if (toolName == "orch_plan_inspect") {
+            string nodeId = UnwrapPayloadField(payload, "id", "nodeId").Trim();
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_inspect 缺少节点 id\"}";
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.SyncFromLedgers(AgentEngine.projectMgr);
+            return plan.InspectNodeJson(nodeId, AgentEngine.projectMgr).ToJson();
+        }
+        if (toolName == "orch_plan_export") {
+            bool includeState = payload != null && payload.Trim().StartsWith("{") && JsonValue.ParseLenient(payload).Bool("includeState", false);
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            plan.SyncFromLedgers(AgentEngine.projectMgr);
+            return plan.ExportJson(includeState).ToJson();
+        }
+        if (toolName == "orch_plan_import") {
+            if (payload == null || payload.Trim().Length == 0) {
+                return "{\"ok\":false,\"error\":\"orch_plan_import 缺少 JSON 参数\"}";
+            }
+            bool replace = false;
+            bool resetState = true;
+            string rawPlan = payload;
+            if (payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    replace = req.Bool("replace", false);
+                    resetState = req.Bool("resetState", true);
+                    JsonValue planNode = req.Get("plan");
+                    if (planNode != null && planNode.IsString()) rawPlan = planNode.AsString("");
+                    else if (planNode != null && (planNode.IsObject() || planNode.IsArray())) rawPlan = planNode.ToJson();
+                    else if (req.Has("planJson")) rawPlan = req.Str("planJson", "");
+                }
+            }
+            string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
+            CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+            JsonValue imp = plan.ImportJson(rawPlan, replace, resetState);
+            if (imp.Bool("ok", false)) plan.SaveToFile(planPath);
+            return imp.ToJson();
+        }
+        if (toolName == "orch_plan_history") {
+            int limit = ParseIntField(payload, "limit", 15);
+            return CrossRepoOrchestrator.GetHistoryJson(AgentEngine.projectMgr, limit);
+        }
+        if (toolName == "orch_plan_compare") {
+            string runIdA = "";
+            string runIdB = "";
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) {
+                    runIdA = req.Str("runIdA", "").Trim();
+                    runIdB = req.Str("runIdB", "").Trim();
+                }
+            }
+            return CrossRepoOrchestrator.CompareRunsJson(AgentEngine.projectMgr, runIdA, runIdB);
+        }
+        if (toolName == "orch_plan_rerun") {
+            string nodeId = UnwrapPayloadField(payload, "id", "nodeId").Trim();
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_rerun 缺少节点 id\"}";
+            return CrossRepoOrchestrator.RerunNodeJson(AgentEngine.projectMgr, nodeId, (string evJson) => {
+                AgentEngine.Broadcast("orch_event", evJson);
+            });
+        }
+        if (toolName == "orch_plan_resume") {
+            bool runAll = true;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject() && req.Has("all")) runAll = req.Bool("all", true);
+            }
+            return CrossRepoOrchestrator.ResumeFromFailureJson(AgentEngine.projectMgr, runAll, (string evJson) => {
+                AgentEngine.Broadcast("orch_event", evJson);
+            });
+        }
+        if (toolName == "orch_plan_run_target") {
+            string nodeId = UnwrapPayloadField(payload, "id", "nodeId").Trim();
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_run_target 缺少目标节点 id\"}";
+            return CrossRepoOrchestrator.RunTargetJson(AgentEngine.projectMgr, nodeId, (string evJson) => {
+                AgentEngine.Broadcast("orch_event", evJson);
+            });
+        }
+        if (toolName == "orch_plan_validate") {
+            return CrossRepoOrchestrator.ValidatePlanJson(AgentEngine.projectMgr);
+        }
+        if (toolName == "orch_plan_update") {
+            return CrossRepoOrchestrator.UpdateNodeJson(AgentEngine.projectMgr, payload);
+        }
+        if (toolName == "orch_plan_edges") {
+            return CrossRepoOrchestrator.EditEdgesJson(AgentEngine.projectMgr, payload);
+        }
+        if (toolName == "orch_plan_batch_state") {
+            return CrossRepoOrchestrator.BatchUpdateStateJson(AgentEngine.projectMgr, payload);
+        }
+        if (toolName == "orch_plan_summary") {
+            return CrossRepoOrchestrator.GetSummaryJson(AgentEngine.projectMgr);
+        }
+        if (toolName == "orch_run") {
+            bool runAll = false;
+            if (payload != null && payload.Trim().StartsWith("{")) {
+                JsonValue req = JsonValue.ParseLenient(payload);
+                if (req != null && req.IsObject()) runAll = req.Bool("all", false);
+            } else if (payload != null && payload.Trim().ToLower() == "all") {
+                runAll = true;
+            }
+            return CrossRepoOrchestrator.RunWaveJson(AgentEngine.projectMgr, runAll, (string evJson) => {
+                AgentEngine.Broadcast("orch_event", evJson);
+            });
+        }
+
+        return null;
+    }
+}
