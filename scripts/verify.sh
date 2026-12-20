@@ -62,6 +62,7 @@ if [ -x "$JSC_BIN" ]; then
         load("web/zan-intellisense-docs.js");
         load("web/zan-intellisense-providers.js");
         load("web/zan-intellisense.js");
+        load("web/app-orchestrator-view.js");
         load("web/app-orchestrator.js");
         if (typeof window.ZanIntelliSense === "undefined" && typeof ZanIntelliSense === "undefined") throw new Error("ZanIntelliSense missing");
         if (typeof window.ZanOrchestrator === "undefined" || typeof window.ZanOrchestrator.renderStatus !== "function" || typeof window.ZanOrchestrator.handleOrchEvent !== "function") throw new Error("ZanOrchestrator missing");
