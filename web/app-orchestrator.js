@@ -34,6 +34,13 @@
     }
   }
 
+  function confirmAction(message) {
+    if (typeof global.confirm === "function") {
+      return !!global.confirm(message);
+    }
+    return true;
+  }
+
   async function invokeOrch(action, payloadObj) {
     const payload = payloadObj === undefined || payloadObj === null
       ? ""
@@ -370,7 +377,11 @@
   }
 
   async function removeNode(id) {
-    if (!id) return;
+    if (!id) return false;
+    if (!confirmAction(`确定要删除跨仓 DAG 节点 "${id}" 吗？`)) {
+      setStatusHint(`已取消删除节点 ${id}`, false);
+      return false;
+    }
     setStatusHint(`正在删除节点 ${id}...`, false);
     try {
       const res = await invokeOrch("orch_plan_remove", { id });
@@ -742,6 +753,10 @@
   }
 
   async function clearPlan() {
+    if (!confirmAction("确定要清空当前全部跨仓 DAG 计划节点吗？此操作不可撤销。")) {
+      setStatusHint("已取消清空计划", false);
+      return false;
+    }
     setStatusHint("正在清空跨仓 DAG 计划...", false);
     try {
       const res = await invokeOrch("orch_plan_clear");
@@ -809,6 +824,10 @@
   }
 
   async function clearHistory() {
+    if (!confirmAction("确定要清空全部跨仓 DAG 运行历史快照吗？")) {
+      setStatusHint("已取消清空运行历史", false);
+      return false;
+    }
     setStatusHint("正在清空跨仓 DAG 运行历史...", false);
     try {
       const res = await invokeOrch("orch_plan_history_clear");

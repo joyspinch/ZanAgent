@@ -223,6 +223,80 @@
       assert(res && res.ok === true && res.staged === true, "inspectDiffReport staged succeeded");
       var found = invokedList.some(function (p) { return p === 'orch_diff_report:{"staged":true}'; });
       assert(found, "orch_diff_report received staged:true");
+
+      // 7. Confirmation guardrails: cancel blocks destructive RPCs
+      var beforeCancelLen = invokedList.length;
+      globalThis.confirm = function () { return false; };
+      return orch.removeNode("n2");
+    })
+    .then(function (res) {
+      assert(res === false, "removeNode cancelled returns false");
+      return orch.clearPlan();
+    })
+    .then(function (res) {
+      assert(res === false, "clearPlan cancelled returns false");
+      return orch.clearHistory();
+    })
+    .then(function (res) {
+      assert(res === false, "clearHistory cancelled returns false");
+      var hadDestructive = invokedList.some(function (p) {
+        return p.indexOf("orch_plan_remove") === 0 || p.indexOf("orch_plan_clear") === 0 || p.indexOf("orch_plan_history_clear") === 0;
+      });
+      assert(!hadDestructive, "cancelled confirm sent no destructive RPC");
+
+      // Confirm allows destructive RPCs
+      globalThis.confirm = function () { return true; };
+      mockResponses.orch_plan_remove = JSON.stringify({ ok: true, id: "n2" });
+      mockResponses.orch_plan_clear = JSON.stringify({ ok: true });
+      mockResponses.orch_plan_history_clear = JSON.stringify({ ok: true });
+      return orch.removeNode("n2");
+    })
+    .then(function () {
+      assert(invokedList.some(function (p) { return p.indexOf("orch_plan_remove") === 0; }), "removeNode allowed after confirm");
+      return orch.clearPlan();
+    })
+    .then(function () {
+      assert(invokedList.some(function (p) { return p === "orch_plan_clear"; }), "clearPlan allowed after confirm");
+      return orch.clearHistory();
+    })
+    .then(function () {
+      assert(invokedList.some(function (p) { return p === "orch_plan_history_clear"; }), "clearHistory allowed after confirm");
+
+      // 8. Wave / Rerun / Resume / Target / Summary / History / Compare RPC flows
+      mockResponses.orch_run = JSON.stringify({ ok: true, wavesExecuted: 1, parallelWaves: true, maxWaveConcurrency: 2, totalDurationMs: 15, executedCount: 1, succeededCount: 1, failedCount: 0, results: [{ wave: 1, id: "n2", repoId: "web", state: "COMPLETED", exitCode: 0, durationMs: 15, output: "ok" }] });
+      mockResponses.orch_plan_rerun = JSON.stringify({ ok: true, runId: "r2", result: { id: "n2", repoId: "web", state: "COMPLETED", exitCode: 0, durationMs: 10, attempts: 1, output: "rerun-ok" } });
+      mockResponses.orch_plan_resume = JSON.stringify({ ok: true, runId: "r3", resumedCount: 1, resumedNodeIds: ["n2"], wavesExecuted: 1, succeededCount: 1, failedCount: 0, totalDurationMs: 12, results: [{ wave: 1, id: "n2", repoId: "web", state: "COMPLETED", exitCode: 0, durationMs: 12 }] });
+      mockResponses.orch_plan_run_target = JSON.stringify({ ok: true, runId: "r4", targetNodeId: "n2", closureNodeIds: ["n1", "n2"], wavesExecuted: 2, succeededCount: 2, failedCount: 0, totalDurationMs: 20, results: [{ wave: 1, id: "n1", repoId: "api", state: "COMPLETED", exitCode: 0, durationMs: 10 }] });
+      mockResponses.orch_plan_summary = JSON.stringify({ ok: true, completedNodes: 2, totalNodes: 2, markdown: "# Summary\nAll green" });
+      mockResponses.orch_plan_history = JSON.stringify({ ok: true, returnedCount: 2, totalCount: 2, runs: [{ runId: "r2", ok: true, wavesExecuted: 1, succeededCount: 2, failedCount: 0, totalDurationMs: 20 }, { runId: "r1", ok: false, wavesExecuted: 1, succeededCount: 1, failedCount: 1, totalDurationMs: 18 }] });
+      mockResponses.orch_plan_compare = JSON.stringify({ ok: true, runIdA: "r1", runIdB: "r2", durationDeltaMs: 2, changedCount: 1, regressedCount: 0, recoveredCount: 1, diffs: [{ change: "RECOVERED", id: "n2", stateA: "FAILED", stateB: "COMPLETED", durationDeltaMs: 2 }] });
+
+      return orch.runWave(false);
+    })
+    .then(function () { return orch.rerunNode("n2"); })
+    .then(function () { return orch.resumePlan(true); })
+    .then(function () { return orch.runTarget("n2"); })
+    .then(function () { return orch.loadSummary(); })
+    .then(function () {
+      assert(getEl("orchOutputPre").textContent.indexOf("# Summary") >= 0, "loadSummary rendered markdown");
+      return orch.loadHistory(10);
+    })
+    .then(function () {
+      assert(getEl("orchPlanHistoryList").innerHTML.indexOf("r2") >= 0, "loadHistory rendered r2");
+      return orch.compareRuns("r1", "r2");
+    })
+    .then(function () {
+      assert(getEl("orchOutputPre").textContent.indexOf("RECOVERED") >= 0, "compareRuns rendered diff");
+
+      // 9. MCP view helpers
+      var view = globalThis.ZanOrchestratorView;
+      view.renderMcpTools("srv1", [{ name: "ping", description: "Health check" }]);
+      assert(getEl("orchMcpToolsBox").innerHTML.indexOf("ping") >= 0, "renderMcpTools rendered ping");
+      view.renderMcpResources("srv1", [{ uri: "file:///a.zan", name: "a.zan", mimeType: "text/plain" }]);
+      assert(getEl("orchMcpToolsBox").innerHTML.indexOf("file:///a.zan") >= 0, "renderMcpResources rendered uri");
+      view.renderMcpPrompts("srv1", [{ name: "review", description: "Code review" }]);
+      assert(getEl("orchMcpToolsBox").innerHTML.indexOf("review") >= 0, "renderMcpPrompts rendered prompt");
+
       print("PASS: orch.web-ui.js behavior assertions passed");
     })
     .catch(function (err) {
