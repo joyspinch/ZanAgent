@@ -1394,6 +1394,115 @@ public class CrossRepoOrchestrator {
         return res.ToJson();
     }
 
+    // Batch add/remove dependency edges on an existing DAG node with transactional cycle rollback.
+    public static string EditEdgesJson(ProjectManager pm, string payloadJson) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        if (payloadJson == null || !payloadJson.Trim().StartsWith("{")) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "orch_plan_edges 需要 JSON 参数");
+            return res.ToJson();
+        }
+        JsonValue req = null;
+        try {
+            req = JsonValue.ParseLenient(payloadJson);
+        } catch (Exception ex) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "JSON 解析失败: " + ex.Message);
+            return res.ToJson();
+        }
+        if (req == null || !req.IsObject()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效的 JSON 对象");
+            return res.ToJson();
+        }
+        string key = req.Str("id", "").Trim();
+        if (key.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "缺少节点 id");
+            return res.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        CrossRepoNode found = plan.FindNode(key);
+        if (found == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "节点不存在: " + key);
+            return res.ToJson();
+        }
+        CrossRepoNode node = found;
+
+        List<string> prevDeps = new List<string>();
+        for (int i = 0; i < node.dependsOn.Count; i++) prevDeps.Add(node.dependsOn[i]);
+        List<string> nextDeps = new List<string>();
+        for (int i = 0; i < node.dependsOn.Count; i++) nextDeps.Add(node.dependsOn[i]);
+
+        JsonValue removedArr = JsonValue.NewArray();
+        if (req.Has("remove")) {
+            JsonValue rm = req.Get("remove");
+            if (rm == null || !rm.IsArray()) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "remove 必须为字符串数组");
+                return res.ToJson();
+            }
+            for (int i = 0; i < rm.Count(); i++) {
+                string d = rm.At(i).AsString("").Trim();
+                if (d.Length == 0) continue;
+                int idx = nextDeps.IndexOf(d);
+                if (idx >= 0) {
+                    nextDeps.RemoveAt(idx);
+                    removedArr.Append(JsonValue.NewStr(d));
+                }
+            }
+        }
+
+        JsonValue addedArr = JsonValue.NewArray();
+        if (req.Has("add")) {
+            JsonValue ad = req.Get("add");
+            if (ad == null || !ad.IsArray()) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "add 必须为字符串数组");
+                return res.ToJson();
+            }
+            for (int i = 0; i < ad.Count(); i++) {
+                string d = ad.At(i).AsString("").Trim();
+                if (d.Length == 0) continue;
+                if (d == node.id) {
+                    res.PutBool("ok", false);
+                    res.PutStr("error", "节点不能依赖自身: " + node.id);
+                    return res.ToJson();
+                }
+                if (!nextDeps.Contains(d)) {
+                    nextDeps.Add(d);
+                    addedArr.Append(JsonValue.NewStr(d));
+                }
+            }
+        }
+
+        node.dependsOn = nextDeps;
+        if (plan.HasCycle()) {
+            node.dependsOn = prevDeps;
+            res.PutBool("ok", false);
+            res.PutStr("error", "修改依赖边后检测到跨仓依赖环，已回滚: " + node.id);
+            return res.ToJson();
+        }
+
+        plan.SaveToFile(planPath);
+        JsonValue depsOut = JsonValue.NewArray();
+        for (int i = 0; i < node.dependsOn.Count; i++) depsOut.Append(JsonValue.NewStr(node.dependsOn[i]));
+        res.PutBool("ok", true);
+        res.PutStr("id", node.id);
+        res.Put("added", addedArr);
+        res.Put("removed", removedArr);
+        res.Put("dependsOn", depsOut);
+        res.Put("node", node.ToJson());
+        return res.ToJson();
+    }
+
     // Read-only compact summary report aggregated by state and repository (with ready-to-share Markdown).
     public static string GetSummaryJson(ProjectManager pm) {
         JsonValue res = JsonValue.NewObject();

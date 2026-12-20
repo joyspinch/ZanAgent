@@ -364,6 +364,14 @@ def main():
         upd_cyc_rpc = rpc_call(rpc_url, "orch_plan_update", {"id": "tDep", "dependsOn": ["tGoal"]})
         assert upd_cyc_rpc.get("ok") is False, upd_cyc_rpc
 
+        # 6f-7. orch_plan_edges add/cycle-rollback/remove via HTTP RPC
+        e_add = rpc_call(rpc_url, "orch_plan_edges", {"id": "tOther", "add": ["tDep"]})
+        assert e_add.get("ok") is True and "tDep" in e_add.get("dependsOn", []), e_add
+        e_cyc = rpc_call(rpc_url, "orch_plan_edges", {"id": "tDep", "add": ["tOther"]})
+        assert e_cyc.get("ok") is False, e_cyc
+        e_rm = rpc_call(rpc_url, "orch_plan_edges", {"id": "tOther", "remove": ["tDep"]})
+        assert e_rm.get("ok") is True and "tDep" not in e_rm.get("dependsOn", []), e_rm
+
         # 6f-6. orch_plan_summary aggregated report via HTTP RPC
         sum_rpc = rpc_call(rpc_url, "orch_plan_summary")
         assert sum_rpc.get("ok") is True and sum_rpc.get("totalNodes") == 3 and sum_rpc.get("completedNodes") == 2, sum_rpc

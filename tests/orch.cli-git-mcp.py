@@ -444,6 +444,15 @@ def main():
         upd_cyc = run_orch("plan", "update", "upd:1", "--deps", "upd:2", "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False)
         assert upd_cyc["ok"] is False
 
+        # 2g-7. Dependency edge editing (orch plan edges + cycle rollback)
+        edge_add = run_orch("plan", "edges", "upd:2", "--add", "upd:1", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert edge_add["ok"] is True and "upd:1" in edge_add["dependsOn"]
+        edge_cyc = run_orch("plan", "edges", "upd:1", "--add", "upd:2", "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False)
+        assert edge_cyc["ok"] is False
+        edge_rm = run_orch("plan", "edges", "upd:2", "--remove", "upd:1", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert edge_rm["ok"] is True and "upd:1" not in edge_rm["dependsOn"]
+        run_orch("plan", "edges", "upd:2", "--add", "upd:1", "--repo", str(repo_a), "--repo", str(repo_b))
+
         # 2g-6. Compact execution summary report (orch plan summary)
         sum_res = run_orch("plan", "summary", "--repo", str(repo_a), "--repo", str(repo_b))
         assert sum_res["ok"] is True and sum_res["totalNodes"] == 2 and sum_res["completedNodes"] == 2
@@ -520,14 +529,14 @@ def main():
 
         # 4. Verify LLM OpenAI Tool Schemas + LlmDriver.DispatchTool end-to-end
         schemas = run_orch("tools", "schema", "general", "--repo", str(repo_a), "--repo", str(repo_b))
-        assert isinstance(schemas, list) and len(schemas) >= 45
+        assert isinstance(schemas, list) and len(schemas) >= 46
         schema_names = {item["function"]["name"] for item in schemas}
         expected_tools = {
             "git_status", "git_diff", "git_log", "git_summary",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
             "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts", "mcp_get_prompt",
             "orch_status", "orch_tick", "orch_plan_inspect", "orch_plan_export", "orch_plan_import",
-            "orch_plan_history", "orch_plan_compare", "orch_plan_validate", "orch_plan_summary",
+            "orch_plan_history", "orch_plan_compare", "orch_plan_validate", "orch_plan_edges", "orch_plan_summary",
             "orch_plan_add", "orch_plan_update", "orch_plan_state", "orch_plan_remove", "orch_plan_retry", "orch_plan_rerun", "orch_plan_resume", "orch_plan_run_target", "orch_plan_clear", "orch_run", "orch_diff_report",
         }
         missing = expected_tools - schema_names
@@ -583,6 +592,10 @@ def main():
         assert llm_val["ok"] is True and llm_val["valid"] is True and llm_val["errorCount"] == 0
         llm_upd = run_orch("tools", "call", "orch_plan_update", '{"id":"llm:a","title":"LLM Node A v2"}', "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_upd["ok"] is True and llm_upd["node"]["title"] == "LLM Node A v2"
+        llm_edge = run_orch("tools", "call", "orch_plan_edges", '{"id":"llm:b","add":["llm:a"]}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_edge["ok"] is True and "llm:a" in llm_edge["dependsOn"]
+        llm_edge_rm = run_orch("tools", "call", "orch_plan_edges", '{"id":"llm:b","remove":["llm:a"]}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_edge_rm["ok"] is True and "llm:a" not in llm_edge_rm["dependsOn"]
         llm_sum = run_orch("tools", "call", "orch_plan_summary", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_sum["ok"] is True and llm_sum["totalNodes"] == 2 and "跨仓 DAG 执行摘要" in llm_sum["markdown"]
         llm_retry = run_orch("tools", "call", "orch_plan_retry", "{}", "--repo", str(repo_a), "--repo", str(repo_b))

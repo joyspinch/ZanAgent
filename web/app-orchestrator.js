@@ -843,6 +843,27 @@
     return res;
   }
 
+  async function editEdges(id, addIds, removeIds) {
+    if (!id) return null;
+    setStatusHint(`正在调整节点 ${id} 依赖边...`, false);
+    try {
+      const payload = { id };
+      if (Array.isArray(addIds)) payload.add = addIds;
+      if (Array.isArray(removeIds)) payload.remove = removeIds;
+      const res = await invokeOrch("orch_plan_edges", payload);
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : `调整节点 ${id} 依赖边失败`, true);
+        return res;
+      }
+      toast(`已更新节点 ${id} 依赖边`, "success");
+      await refresh();
+      return res;
+    } catch (err) {
+      setStatusHint("调整依赖边异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
   async function loadSummary() {
     setStatusHint("正在生成跨仓 DAG 执行摘要...", false);
     try {
@@ -1399,6 +1420,7 @@
     openEditNode,
     closeEditNode,
     saveEditNode,
+    editEdges,
     loadSummary,
     copyOutput,
     clearPlan,
