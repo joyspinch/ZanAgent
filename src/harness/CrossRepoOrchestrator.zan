@@ -1161,10 +1161,79 @@ public class CrossRepoOrchestrator {
 
     // Execute ready cross-repo plan nodes wave-by-wave (parallel across distinct repos, sequential per repo).
     public static string RunWaveJson(ProjectManager pm, bool runAllWaves) {
-        return RunWaveJson(pm, runAllWaves, null);
+        return RunWaveCore(pm, runAllWaves, null, null);
     }
 
     public static string RunWaveJson(ProjectManager pm, bool runAllWaves, OrchEventHandler onEvent) {
+        return RunWaveCore(pm, runAllWaves, onEvent, null);
+    }
+
+    private static List<string> CollectUpstreamClosure(CrossRepoPlan plan, string targetId) {
+        List<string> closure = new List<string>();
+        List<string> stack = new List<string>();
+        stack.Add(targetId);
+        while (stack.Count > 0) {
+            string cur = stack[stack.Count - 1];
+            stack.RemoveAt(stack.Count - 1);
+            if (closure.Contains(cur)) continue;
+            CrossRepoNode n = plan.FindNode(cur);
+            if (n == null) continue;
+            closure.Add(cur);
+            for (int d = 0; d < n.dependsOn.Count; d++) {
+                string depId = n.dependsOn[d];
+                if (!closure.Contains(depId)) stack.Add(depId);
+            }
+        }
+        return closure;
+    }
+
+    // Execute only the specified target node and its unfinished transitive upstream dependencies.
+    public static string RunTargetJson(ProjectManager pm, string targetId) {
+        return RunTargetJson(pm, targetId, null);
+    }
+
+    public static string RunTargetJson(ProjectManager pm, string targetId, OrchEventHandler onEvent) {
+        if (pm == null) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "ProjectManager 未初始化");
+            return err.ToJson();
+        }
+        string key = targetId != null ? targetId.Trim() : "";
+        if (key.Length == 0) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "缺少目标节点 id");
+            return err.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        plan.SyncFromLedgers(pm);
+        if (plan.FindNode(key) == null) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "目标节点不存在: " + key);
+            return err.ToJson();
+        }
+        List<string> closure = CollectUpstreamClosure(plan, key);
+        string runJson = RunWaveCore(pm, true, onEvent, closure);
+        JsonValue parsed = null;
+        try {
+            parsed = JsonValue.ParseLenient(runJson);
+        } catch (Exception ex) {}
+        if (parsed != null && parsed.IsObject()) {
+            parsed.PutStr("targetNodeId", key);
+            JsonValue cArr = JsonValue.NewArray();
+            for (int i = 0; i < closure.Count; i++) {
+                cArr.Append(JsonValue.NewStr(closure[i]));
+            }
+            parsed.Put("closureNodeIds", cArr);
+            return parsed.ToJson();
+        }
+        return runJson;
+    }
+
+    private static string RunWaveCore(ProjectManager pm, bool runAllWaves, OrchEventHandler onEvent, List<string> allowedIds) {
         JsonValue res = JsonValue.NewObject();
         if (pm == null) {
             res.PutBool("ok", false);
@@ -1185,7 +1254,15 @@ public class CrossRepoOrchestrator {
         int maxWaves = runAllWaves ? 16 : 1;
 
         while (wavesRun < maxWaves) {
-            List<CrossRepoNode> ready = plan.GetReadyNodes(pm);
+            List<CrossRepoNode> rawReady = plan.GetReadyNodes(pm);
+            List<CrossRepoNode> ready = new List<CrossRepoNode>();
+            if (allowedIds == null) {
+                ready = rawReady;
+            } else {
+                for (int r = 0; r < rawReady.Count; r++) {
+                    if (allowedIds.Contains(rawReady[r].id)) ready.Add(rawReady[r]);
+                }
+            }
             if (ready.Count == 0) break;
             wavesRun++;
 

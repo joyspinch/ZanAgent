@@ -325,6 +325,7 @@
           <div style="display: flex; gap: 4px; flex-shrink: 0;">
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-inspect="${escapeHtml(node.id)}">详情</button>
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-rerun="${escapeHtml(node.id)}">重跑</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-orch-node-target="${escapeHtml(node.id)}">跑至此处</button>
             ${node.state !== "COMPLETED" ? `<button type="button" class="btn btn-xs btn-outline" data-orch-node-state="COMPLETED" data-node-id="${escapeHtml(node.id)}">标记完成</button>` : ""}
             ${node.state !== "READY" && node.state !== "PENDING" ? `<button type="button" class="btn btn-xs btn-ghost" data-orch-node-state="READY" data-node-id="${escapeHtml(node.id)}">重置就绪</button>` : ""}
             <button type="button" class="btn btn-xs btn-ghost" style="color: var(--red);" data-orch-node-remove="${escapeHtml(node.id)}">删除</button>
@@ -687,6 +688,38 @@
       return res;
     } catch (err) {
       setStatusHint("断点续跑异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
+  async function runTarget(id) {
+    if (!id) return null;
+    setOutput(`子图定向执行 — ${id}`, `正在执行目标节点 ${id} 及其未完成前置依赖...`);
+    setStatusHint(`正在执行目标子图 ${id}...`, false);
+    try {
+      const res = await invokeOrch("orch_plan_run_target", { id });
+      if (!res || !res.ok) {
+        setOutput(`子图定向执行失败 — ${id}`, JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) ? res.error : `目标子图 ${id} 执行失败`, true);
+        await refresh();
+        return res;
+      }
+      const closure = Array.isArray(res.closureNodeIds) ? res.closureNodeIds : [];
+      const lines = [
+        `目标节点: ${res.targetNodeId || id} · 依赖闭包: ${closure.join(", ") || id}`,
+        `执行波次: ${Number(res.wavesExecuted || 0)} · 成功 ${Number(res.succeededCount || 0)} / 失败 ${Number(res.failedCount || 0)} · 总耗时 ${Number(res.totalDurationMs || 0)}ms`,
+        res.runId ? `快照: ${res.runId}` : ""
+      ].filter(Boolean);
+      const results = Array.isArray(res.results) ? res.results : [];
+      results.forEach(r => {
+        lines.push(`[Wave ${r.wave}] ${r.id} (${r.repoId}) -> ${r.state} (exit=${r.exitCode}, ${r.durationMs}ms)`);
+      });
+      setOutput(`子图定向执行完成 — ${id}`, lines.join("\n"));
+      toast(`目标 ${id} 子图执行完成`, "success");
+      await refresh();
+      return res;
+    } catch (err) {
+      setStatusHint("子图定向执行异常: " + (err && err.message ? err.message : err), true);
       return null;
     }
   }
@@ -1139,6 +1172,8 @@
         inspectNode(target.dataset.orchNodeInspect);
       } else if (target.dataset.orchNodeRerun) {
         rerunNode(target.dataset.orchNodeRerun);
+      } else if (target.dataset.orchNodeTarget) {
+        runTarget(target.dataset.orchNodeTarget);
       } else if (target.dataset.orchNodeState) {
         setNodeState(target.dataset.nodeId || "", target.dataset.orchNodeState);
       } else if (target.dataset.orchNodeRemove) {
@@ -1193,6 +1228,7 @@
     retryFailed,
     rerunNode,
     resumePlan,
+    runTarget,
     clearPlan,
     loadHistory,
     compareRuns,

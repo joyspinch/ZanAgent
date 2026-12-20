@@ -338,6 +338,17 @@ def main():
         assert res_rpc.get("ok") is True and res_rpc.get("resumedCount") == 1 and res_rpc.get("resumedNodeIds") == ["rA"], res_rpc
         assert res_rpc.get("succeededCount") == 2 and res_rpc.get("wavesExecuted") == 2, res_rpc
 
+        # 6f-3. orch_plan_run_target executes only target closure, leaving unrelated node PENDING
+        rpc_call(rpc_url, "orch_plan_clear")
+        rpc_call(rpc_url, "orch_plan_add", {"id": "tDep", "repoId": "repoA", "title": "Dep", "probeCommand": "echo TDEP"})
+        rpc_call(rpc_url, "orch_plan_add", {"id": "tGoal", "repoId": "repoB", "title": "Goal", "dependsOn": ["tDep"], "probeCommand": "echo TGOAL"})
+        rpc_call(rpc_url, "orch_plan_add", {"id": "tOther", "repoId": "repoA", "title": "Other", "probeCommand": "echo TOTHER"})
+        tgt_rpc = rpc_call(rpc_url, "orch_plan_run_target", {"id": "tGoal"})
+        assert tgt_rpc.get("ok") is True and tgt_rpc.get("targetNodeId") == "tGoal", tgt_rpc
+        assert set(tgt_rpc.get("closureNodeIds", [])) == {"tDep", "tGoal"} and tgt_rpc.get("succeededCount") == 2, tgt_rpc
+        t_states = {n["id"]: n["state"] for n in tgt_rpc.get("plan", {}).get("nodes", [])}
+        assert t_states.get("tOther") == "PENDING", t_states
+
         hist_rpc = rpc_call(rpc_url, "orch_plan_history", {"limit": 10})
         assert hist_rpc.get("ok") is True and hist_rpc.get("returnedCount", 0) >= 2, hist_rpc
         cmp_rpc = rpc_call(rpc_url, "orch_plan_compare", {})

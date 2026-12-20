@@ -1100,6 +1100,19 @@ public partial class AgentEngine {
                 Broadcast("orch_event", evJson);
             });
         }
+        if (action == "orch_plan_run_target") {
+            string nodeId = payload != null ? payload.Trim() : "";
+            if (nodeId.StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(nodeId);
+                    if (req != null && req.IsObject()) nodeId = req.Str("id", "").Trim();
+                } catch (Exception ex) {}
+            }
+            if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_run_target 缺少目标节点 id\"}";
+            return CrossRepoOrchestrator.RunTargetJson(projectMgr, nodeId, (string evJson) => {
+                Broadcast("orch_event", evJson);
+            });
+        }
         return null;
     }
 
