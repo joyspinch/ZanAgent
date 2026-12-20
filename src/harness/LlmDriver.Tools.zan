@@ -30,7 +30,7 @@ public partial class LlmDriver {
             toolName == "mcp_list_resources" || toolName == "mcp_read_resource" || toolName == "mcp_list_prompts" || toolName == "mcp_get_prompt" ||
             toolName == "orch_status" || toolName == "orch_tick" || toolName == "orch_diff_report" || toolName == "orch_plan_add" ||
             toolName == "orch_plan_state" || toolName == "orch_plan_remove" || toolName == "orch_plan_retry" ||
-            toolName == "orch_plan_clear" || toolName == "orch_plan_inspect" || toolName == "orch_plan_export" || toolName == "orch_plan_import" || toolName == "orch_plan_history" || toolName == "orch_plan_compare" || toolName == "orch_plan_rerun" || toolName == "orch_plan_resume" || toolName == "orch_plan_run_target" || toolName == "orch_plan_validate" || toolName == "orch_run") {
+            toolName == "orch_plan_clear" || toolName == "orch_plan_inspect" || toolName == "orch_plan_export" || toolName == "orch_plan_import" || toolName == "orch_plan_history" || toolName == "orch_plan_compare" || toolName == "orch_plan_rerun" || toolName == "orch_plan_resume" || toolName == "orch_plan_run_target" || toolName == "orch_plan_validate" || toolName == "orch_plan_update" || toolName == "orch_run") {
             JsonValue parsedOut = (output != null && output.StartsWith("{")) ? JsonValue.ParseLenient(output) : null;
             ok = parsedOut != null && parsedOut.Bool("ok", false);
         }
@@ -936,6 +936,9 @@ public partial class LlmDriver {
         }
         if (toolName == "orch_plan_validate") {
             return CrossRepoOrchestrator.ValidatePlanJson(AgentEngine.projectMgr);
+        }
+        if (toolName == "orch_plan_update") {
+            return CrossRepoOrchestrator.UpdateNodeJson(AgentEngine.projectMgr, payload);
         }
         if (toolName == "orch_run") {
             bool runAll = false;

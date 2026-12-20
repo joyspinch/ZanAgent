@@ -357,6 +357,13 @@ def main():
         assert val_rpc_bad.get("ok") is True and val_rpc_bad.get("valid") is False and val_rpc_bad.get("errorCount", 0) >= 2, val_rpc_bad
         rpc_call(rpc_url, "orch_plan_remove", {"id": "vBad"})
 
+        # 6f-5. orch_plan_update in-place patch & cycle rejection via HTTP RPC
+        upd_rpc = rpc_call(rpc_url, "orch_plan_update", {"id": "tDep", "title": "Dep Updated", "maxRetries": 2, "timeoutMs": 6000})
+        assert upd_rpc.get("ok") is True and upd_rpc["node"]["title"] == "Dep Updated" and upd_rpc["node"]["maxRetries"] == 2, upd_rpc
+        assert upd_rpc["node"]["state"] == "COMPLETED", upd_rpc
+        upd_cyc_rpc = rpc_call(rpc_url, "orch_plan_update", {"id": "tDep", "dependsOn": ["tGoal"]})
+        assert upd_cyc_rpc.get("ok") is False, upd_cyc_rpc
+
         hist_rpc = rpc_call(rpc_url, "orch_plan_history", {"limit": 10})
         assert hist_rpc.get("ok") is True and hist_rpc.get("returnedCount", 0) >= 2, hist_rpc
         cmp_rpc = rpc_call(rpc_url, "orch_plan_compare", {})

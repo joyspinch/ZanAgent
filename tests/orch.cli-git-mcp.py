@@ -434,6 +434,17 @@ def main():
         assert "MISSING_DEP" in codes and "REPO_UNMOUNTED" in codes
         run_orch("plan", "clear", "--repo", str(repo_a))
 
+        # 2g-5. In-place node update (orch plan update) preserves telemetry/downstream and rejects cycles
+        run_orch("plan", "add", "upd:1", "repo_a", "Root", "--probe", "echo U1", "--repo", str(repo_a), "--repo", str(repo_b))
+        run_orch("plan", "add", "upd:2", "repo_b", "Child", "--deps", "upd:1", "--probe", "echo U2", "--repo", str(repo_a), "--repo", str(repo_b))
+        run_orch("run", "--all", "--repo", str(repo_a), "--repo", str(repo_b))
+        upd_ok = run_orch("plan", "update", "upd:1", "--probe", "echo U1_NEW", "--timeout-ms", "4500", "--retries", "2", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert upd_ok["ok"] is True and upd_ok["node"]["probeCommand"] == "echo U1_NEW" and upd_ok["node"]["timeoutMs"] == 4500
+        assert upd_ok["node"]["state"] == "COMPLETED" and upd_ok["node"]["lastRunAtMs"] > 0
+        upd_cyc = run_orch("plan", "update", "upd:1", "--deps", "upd:2", "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False)
+        assert upd_cyc["ok"] is False
+        run_orch("plan", "clear", "--repo", str(repo_a))
+
         # 2h. Run history snapshots, diff compare, and history-clear
         hist = run_orch("plan", "history", "--limit", "10", "--repo", str(repo_a))
         assert hist["ok"] is True and hist["returnedCount"] >= 2 and hist["totalCount"] >= 2
@@ -504,7 +515,7 @@ def main():
 
         # 4. Verify LLM OpenAI Tool Schemas + LlmDriver.DispatchTool end-to-end
         schemas = run_orch("tools", "schema", "general", "--repo", str(repo_a), "--repo", str(repo_b))
-        assert isinstance(schemas, list) and len(schemas) >= 43
+        assert isinstance(schemas, list) and len(schemas) >= 44
         schema_names = {item["function"]["name"] for item in schemas}
         expected_tools = {
             "git_status", "git_diff", "git_log", "git_summary",
@@ -512,7 +523,7 @@ def main():
             "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts", "mcp_get_prompt",
             "orch_status", "orch_tick", "orch_plan_inspect", "orch_plan_export", "orch_plan_import",
             "orch_plan_history", "orch_plan_compare", "orch_plan_validate",
-            "orch_plan_add", "orch_plan_state", "orch_plan_remove", "orch_plan_retry", "orch_plan_rerun", "orch_plan_resume", "orch_plan_run_target", "orch_plan_clear", "orch_run", "orch_diff_report",
+            "orch_plan_add", "orch_plan_update", "orch_plan_state", "orch_plan_remove", "orch_plan_retry", "orch_plan_rerun", "orch_plan_resume", "orch_plan_run_target", "orch_plan_clear", "orch_run", "orch_diff_report",
         }
         missing = expected_tools - schema_names
         assert not missing, f"Missing LLM tool schemas: {missing}"
@@ -565,6 +576,8 @@ def main():
         assert llm_tgt["ok"] is True and llm_tgt["targetNodeId"] == "llm:a" and llm_tgt["succeededCount"] == 1
         llm_val = run_orch("tools", "call", "orch_plan_validate", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_val["ok"] is True and llm_val["valid"] is True and llm_val["errorCount"] == 0
+        llm_upd = run_orch("tools", "call", "orch_plan_update", '{"id":"llm:a","title":"LLM Node A v2"}', "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_upd["ok"] is True and llm_upd["node"]["title"] == "LLM Node A v2"
         llm_retry = run_orch("tools", "call", "orch_plan_retry", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_retry["ok"] is True and llm_retry["resetCount"] == 0
         run_orch("tools", "call", "orch_plan_clear", "{}", "--repo", str(repo_a), "--repo", str(repo_b))

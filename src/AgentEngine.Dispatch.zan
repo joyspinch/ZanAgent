@@ -1116,6 +1116,9 @@ public partial class AgentEngine {
         if (action == "orch_plan_validate") {
             return CrossRepoOrchestrator.ValidatePlanJson(projectMgr);
         }
+        if (action == "orch_plan_update") {
+            return CrossRepoOrchestrator.UpdateNodeJson(projectMgr, payload);
+        }
         return null;
     }
 

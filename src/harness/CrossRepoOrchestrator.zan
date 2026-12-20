@@ -1267,6 +1267,133 @@ public class CrossRepoOrchestrator {
         return res.ToJson();
     }
 
+    // In-place update of an existing DAG node with cycle & subdir validation, preserving telemetry and downstream edges.
+    public static string UpdateNodeJson(ProjectManager pm, string payloadJson) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        if (payloadJson == null || !payloadJson.Trim().StartsWith("{")) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "orch_plan_update 需要 JSON 参数");
+            return res.ToJson();
+        }
+        JsonValue req = null;
+        try {
+            req = JsonValue.ParseLenient(payloadJson);
+        } catch (Exception ex) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "JSON 解析失败: " + ex.Message);
+            return res.ToJson();
+        }
+        if (req == null || !req.IsObject()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效的 JSON 对象");
+            return res.ToJson();
+        }
+        string key = req.Str("id", "").Trim();
+        if (key.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "缺少节点 id");
+            return res.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        CrossRepoNode found = plan.FindNode(key);
+        if (found == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "节点不存在: " + key);
+            return res.ToJson();
+        }
+        CrossRepoNode node = found;
+        JsonValue updatedFields = JsonValue.NewArray();
+
+        if (req.Has("repoId")) {
+            string nr = req.Str("repoId", "").Trim();
+            if (nr.Length == 0) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "repoId 不能为空");
+                return res.ToJson();
+            }
+            node.repoId = nr;
+            updatedFields.Append(JsonValue.NewStr("repoId"));
+        }
+        if (req.Has("title")) {
+            node.title = req.Str("title", "").Trim();
+            updatedFields.Append(JsonValue.NewStr("title"));
+        }
+        if (req.Has("probeCommand")) {
+            node.probeCommand = req.Str("probeCommand", "").Trim();
+            updatedFields.Append(JsonValue.NewStr("probeCommand"));
+        }
+        if (req.Has("taskId")) {
+            node.taskId = req.Int("taskId", 0);
+            updatedFields.Append(JsonValue.NewStr("taskId"));
+        }
+        if (req.Has("workingSubdir")) {
+            string sub = CrossRepoNode.NormalizeSubdir(req.Str("workingSubdir", ""));
+            if (!CrossRepoNode.IsSafeSubdir(sub)) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "节点 workingSubdir 必须为仓库内安全相对子目录: " + sub);
+                return res.ToJson();
+            }
+            node.workingSubdir = sub;
+            updatedFields.Append(JsonValue.NewStr("workingSubdir"));
+        }
+        if (req.Has("timeoutMs")) {
+            node.timeoutMs = CrossRepoNode.ClampTimeoutMs(req.Int("timeoutMs", 0));
+            updatedFields.Append(JsonValue.NewStr("timeoutMs"));
+        }
+        if (req.Has("maxRetries")) {
+            node.maxRetries = CrossRepoNode.ClampMaxRetries(req.Int("maxRetries", 0));
+            updatedFields.Append(JsonValue.NewStr("maxRetries"));
+        }
+        if (req.Has("requireCleanGit")) {
+            node.requireCleanGit = req.Bool("requireCleanGit", false);
+            updatedFields.Append(JsonValue.NewStr("requireCleanGit"));
+        }
+        if (req.Has("continueOnError")) {
+            node.continueOnError = req.Bool("continueOnError", false);
+            updatedFields.Append(JsonValue.NewStr("continueOnError"));
+        }
+        if (req.Has("dependsOn")) {
+            JsonValue depsArr = req.Get("dependsOn");
+            if (depsArr == null || !depsArr.IsArray()) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "dependsOn 必须为字符串数组");
+                return res.ToJson();
+            }
+            List<string> prevDeps = node.dependsOn;
+            List<string> nextDeps = new List<string>();
+            for (int i = 0; i < depsArr.Count(); i++) {
+                string d = depsArr.At(i).AsString("").Trim();
+                if (d.Length == 0) continue;
+                if (d == node.id) {
+                    res.PutBool("ok", false);
+                    res.PutStr("error", "节点不能依赖自身: " + node.id);
+                    return res.ToJson();
+                }
+                if (!nextDeps.Contains(d)) nextDeps.Add(d);
+            }
+            node.dependsOn = nextDeps;
+            if (plan.HasCycle()) {
+                node.dependsOn = prevDeps;
+                res.PutBool("ok", false);
+                res.PutStr("error", "更新 dependsOn 后检测到跨仓依赖环，已拒绝修改: " + node.id);
+                return res.ToJson();
+            }
+            updatedFields.Append(JsonValue.NewStr("dependsOn"));
+        }
+
+        plan.SaveToFile(planPath);
+        res.PutBool("ok", true);
+        res.Put("updatedFields", updatedFields);
+        res.Put("node", node.ToJson());
+        return res.ToJson();
+    }
+
     // Execute only the specified target node and its unfinished transitive upstream dependencies.
     public static string RunTargetJson(ProjectManager pm, string targetId) {
         return RunTargetJson(pm, targetId, null);

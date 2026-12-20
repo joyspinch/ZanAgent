@@ -752,6 +752,25 @@
     }
   }
 
+  async function updateNode(id, patch) {
+    if (!id) return null;
+    setStatusHint(`正在原位更新节点 ${id}...`, false);
+    try {
+      const payload = Object.assign({}, patch || {}, { id });
+      const res = await invokeOrch("orch_plan_update", payload);
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : `更新节点 ${id} 失败`, true);
+        return res;
+      }
+      toast(`已更新节点 ${id}`, "success");
+      await refresh();
+      return res;
+    } catch (err) {
+      setStatusHint("更新节点异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
   async function clearPlan() {
     setStatusHint("正在清空跨仓 DAG 计划...", false);
     try {
@@ -1259,6 +1278,7 @@
     resumePlan,
     runTarget,
     validatePlan,
+    updateNode,
     clearPlan,
     loadHistory,
     compareRuns,
