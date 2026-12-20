@@ -6,7 +6,7 @@
 > - `CrossRepoOrchestrator` 拆分为 `CrossRepoPlan.zan` / `CrossRepoOrchestrator.zan` / `CrossRepoOrchestrator.Ops.zan`（`40d51d0`）；
 > - `LlmDriver.Tools.zan` 编排/Git/MCP 分发拆分为 `LlmDriver.Tools.Orch.zan`（`192ab50`，主文件 898 行）；
 > - 前端编排拆分为 `app-orchestrator.js`（1,187 行）/ `app-orchestrator-view.js`（439 行）/ `app-orchestrator-mcp.js`（214 行）（`1be5d2b`、`3fa860b`）；
-> - 新增 `orch_plan_batch_state` 批量状态原子更新与前端多选工具栏（`086c53f`、`e150074`）、危险操作二次确认（`f91f4a1`）及 JSC 行为单测 `tests/orch.web-ui.js`（`d881c7b`、`a092504`）。
+> - 新增 `orch_plan_batch_state` / `orch_plan_batch_remove` 批量状态更新与批量删除（自动清理悬空依赖）及前端多选工具栏（`086c53f`、`e150074`、`5d44f54`）、危险操作二次确认（`f91f4a1`）、JSC 行为单测 `tests/orch.web-ui.js`（`d881c7b`、`a092504`）与门禁 5 异步 FAIL 阻断校验。
 
 ## 当前待办
 

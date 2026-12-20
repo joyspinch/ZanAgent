@@ -73,7 +73,12 @@ if [ -x "$JSC_BIN" ]; then
         window.ZanOrchestrator.handleOrchEvent({ type: "wave_done", wave: 1, succeeded: 1, failed: 0, concurrency: 2 });
         print("PASS: JSC frontend module load check passed");
     '
-    "$JSC_BIN" tests/orch.web-ui.js
+    UI_OUT="$("$JSC_BIN" tests/orch.web-ui.js 2>&1)"
+    echo "$UI_OUT"
+    if echo "$UI_OUT" | grep -q "FAIL:" || ! echo "$UI_OUT" | grep -q "PASS: orch.web-ui.js behavior assertions passed"; then
+        echo "ERROR: Frontend JSC behavior assertions failed!" >&2
+        exit 1
+    fi
 else
     echo "SKIP: jsc not present on this platform"
 fi

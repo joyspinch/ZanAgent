@@ -437,8 +437,8 @@ public partial class PublishConfigService {
         string aHex = ProjField(root, "assetkey_a");
         string bHex = ProjField(root, "assetkey_b");
         if (aHex.Length != 64 || bHex.Length != 64) {
-            byte[] a = RandomNumberGenerator.GetBytes(32);
-            byte[] b = RandomNumberGenerator.GetBytes(32);
+            byte[]? a = RandomNumberGenerator.GetBytes(32);
+            byte[]? b = RandomNumberGenerator.GetBytes(32);
             if (a == null || b == null) {
                 if (log != null) log.Add("> 错误：缺少安全随机源，未能启用 .zrp 加密打包。");
                 return false;
