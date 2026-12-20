@@ -982,6 +982,45 @@
     return false;
   }
 
+  function downloadOutput() {
+    const pre = $("orchOutputPre");
+    const head = $("orchOutputTitle");
+    const content = pre ? String(pre.textContent || "") : "";
+    if (!content.trim()) {
+      setStatusHint("当前没有可下载的输出内容", true);
+      return false;
+    }
+    const titleText = head ? String(head.textContent || "") : "orch-output";
+    let ext = ".txt";
+    let mime = "text/plain;charset=utf-8";
+    const trimmed = content.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      ext = ".json";
+      mime = "application/json;charset=utf-8";
+    } else if (titleText.includes("摘要") || /^#\s+/m.test(trimmed)) {
+      ext = ".md";
+      mime = "text/markdown;charset=utf-8";
+    }
+    const base = titleText.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, "-").replace(/^-+|-+$/g, "") || "orch-output";
+    const filename = base.slice(0, 48) + ext;
+    if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function" && typeof document !== "undefined" && document.createElement) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      if (document.body && typeof document.body.appendChild === "function") document.body.appendChild(a);
+      if (typeof a.click === "function") a.click();
+      if (a.parentNode && typeof a.parentNode.removeChild === "function") a.parentNode.removeChild(a);
+      if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+      toast(`已下载 ${filename}`, "success");
+      setStatusHint(`已下载 ${filename}`, false);
+      return true;
+    }
+    setStatusHint("当前环境不支持自动下载，请点击「复制」手动保存", true);
+    return false;
+  }
+
   async function clearPlan() {
     setStatusHint("正在清空跨仓 DAG 计划...", false);
     try {
@@ -1422,6 +1461,7 @@
     $("btnOrchApplyEdges")?.addEventListener("click", applyEditEdges);
     $("btnOrchMcpCall")?.addEventListener("click", callMcpTool);
     $("btnOrchCopyOutput")?.addEventListener("click", copyOutput);
+    $("btnOrchDownloadOutput")?.addEventListener("click", downloadOutput);
     $("btnOrchClearOutput")?.addEventListener("click", () => {
       const box = $("orchOutputBox");
       if (box) box.style.display = "none";
@@ -1512,6 +1552,7 @@
     applyEditEdges,
     loadSummary,
     copyOutput,
+    downloadOutput,
     clearPlan,
     loadHistory,
     compareRuns,
