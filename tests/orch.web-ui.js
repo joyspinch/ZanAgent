@@ -83,6 +83,7 @@
   };
 
   load("web/app-orchestrator-view.js");
+  load("web/app-orchestrator-mcp.js");
   load("web/app-orchestrator.js");
   var orch = globalThis.ZanOrchestrator;
   assert(orch && typeof orch.renderStatus === "function", "ZanOrchestrator exported");
