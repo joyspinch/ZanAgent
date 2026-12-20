@@ -1,0 +1,756 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Json;
+
+// Plan validation, mutation, summary reporting, and targeted/rerun/resume execution.
+public partial class CrossRepoOrchestrator {
+    private static void AddIssue(JsonValue issues, string severity, string code, string nodeId, string message) {
+        JsonValue item = JsonValue.NewObject();
+        item.PutStr("severity", severity);
+        item.PutStr("code", code);
+        if (nodeId != null && nodeId.Length > 0) item.PutStr("nodeId", nodeId);
+        item.PutStr("message", message);
+        issues.Append(item);
+    }
+
+    // Read-only pre-flight audit of the persisted cross-repo DAG plan against mounted repos and Git status.
+    public static string ValidatePlanJson(ProjectManager pm) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(PlanFilePath(pm));
+        plan.SyncFromLedgers(pm);
+
+        JsonValue issues = JsonValue.NewArray();
+        int errorCount = 0;
+        int warningCount = 0;
+
+        if (plan.HasCycle()) {
+            AddIssue(issues, "error", "CYCLE_DETECTED", "", "检测到跨仓 DAG 依赖环");
+            errorCount++;
+        }
+
+        for (int i = 0; i < plan.nodes.Count; i++) {
+            CrossRepoNode n = plan.nodes[i];
+            for (int d = 0; d < n.dependsOn.Count; d++) {
+                string depId = n.dependsOn[d];
+                if (plan.FindNode(depId) == null) {
+                    AddIssue(issues, "error", "MISSING_DEP", n.id, "依赖节点不存在: " + depId);
+                    errorCount++;
+                }
+            }
+            ProjectInstance proj = FindProject(pm, n.repoId);
+            if (proj == null) {
+                AddIssue(issues, "error", "REPO_UNMOUNTED", n.id, "目标仓库未挂载: " + n.repoId);
+                errorCount++;
+                continue;
+            }
+            if (n.workingSubdir.Length > 0) {
+                if (!CrossRepoNode.IsSafeSubdir(n.workingSubdir)) {
+                    AddIssue(issues, "error", "UNSAFE_SUBDIR", n.id, "工作子目录路径不安全: " + n.workingSubdir);
+                    errorCount++;
+                } else {
+                    string fullSub = proj.rootPath.Replace("\\", "/") + "/" + n.workingSubdir;
+                    if (!Directory.Exists(fullSub)) {
+                        AddIssue(issues, "error", "MISSING_SUBDIR", n.id, "工作子目录不存在: " + n.workingSubdir);
+                        errorCount++;
+                    }
+                }
+            }
+            if (SafeExec.WorkspaceBlock(proj.rootPath).Length > 0) {
+                AddIssue(issues, "warning", "WORKSPACE_BUSY", n.id, "目标仓库工作区当前被占用: " + proj.name);
+                warningCount++;
+            }
+            if (n.requireCleanGit && n.state != "COMPLETED") {
+                GitRepoSummary gitInfo = GitBridge.InspectRepo(proj.rootPath);
+                if (gitInfo.isRepo && gitInfo.dirty) {
+                    AddIssue(issues, "warning", "DIRTY_GIT_GUARD", n.id, "节点要求洁净工作区但仓库存在未提交变更: " + proj.name);
+                    warningCount++;
+                }
+            }
+        }
+
+        List<List<CrossRepoNode>> waves = plan.ComputeWaves();
+        res.PutBool("ok", true);
+        res.PutBool("valid", errorCount == 0);
+        res.PutInt("totalNodes", plan.nodes.Count);
+        res.PutInt("waveCount", waves.Count);
+        res.PutInt("errorCount", errorCount);
+        res.PutInt("warningCount", warningCount);
+        res.Put("issues", issues);
+        return res.ToJson();
+    }
+
+    // In-place update of an existing DAG node with cycle & subdir validation, preserving telemetry and downstream edges.
+    public static string UpdateNodeJson(ProjectManager pm, string payloadJson) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        if (payloadJson == null || !payloadJson.Trim().StartsWith("{")) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "orch_plan_update 需要 JSON 参数");
+            return res.ToJson();
+        }
+        JsonValue req = null;
+        try {
+            req = JsonValue.ParseLenient(payloadJson);
+        } catch (Exception ex) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "JSON 解析失败: " + ex.Message);
+            return res.ToJson();
+        }
+        if (req == null || !req.IsObject()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效的 JSON 对象");
+            return res.ToJson();
+        }
+        string key = req.Str("id", "").Trim();
+        if (key.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "缺少节点 id");
+            return res.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        CrossRepoNode found = plan.FindNode(key);
+        if (found == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "节点不存在: " + key);
+            return res.ToJson();
+        }
+        CrossRepoNode node = found;
+        JsonValue updatedFields = JsonValue.NewArray();
+
+        if (req.Has("repoId")) {
+            string nr = req.Str("repoId", "").Trim();
+            if (nr.Length == 0) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "repoId 不能为空");
+                return res.ToJson();
+            }
+            node.repoId = nr;
+            updatedFields.Append(JsonValue.NewStr("repoId"));
+        }
+        if (req.Has("title")) {
+            node.title = req.Str("title", "").Trim();
+            updatedFields.Append(JsonValue.NewStr("title"));
+        }
+        if (req.Has("probeCommand")) {
+            node.probeCommand = req.Str("probeCommand", "").Trim();
+            updatedFields.Append(JsonValue.NewStr("probeCommand"));
+        }
+        if (req.Has("taskId")) {
+            node.taskId = req.Int("taskId", 0);
+            updatedFields.Append(JsonValue.NewStr("taskId"));
+        }
+        if (req.Has("workingSubdir")) {
+            string sub = CrossRepoNode.NormalizeSubdir(req.Str("workingSubdir", ""));
+            if (!CrossRepoNode.IsSafeSubdir(sub)) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "节点 workingSubdir 必须为仓库内安全相对子目录: " + sub);
+                return res.ToJson();
+            }
+            node.workingSubdir = sub;
+            updatedFields.Append(JsonValue.NewStr("workingSubdir"));
+        }
+        if (req.Has("timeoutMs")) {
+            node.timeoutMs = CrossRepoNode.ClampTimeoutMs(req.Int("timeoutMs", 0));
+            updatedFields.Append(JsonValue.NewStr("timeoutMs"));
+        }
+        if (req.Has("maxRetries")) {
+            node.maxRetries = CrossRepoNode.ClampMaxRetries(req.Int("maxRetries", 0));
+            updatedFields.Append(JsonValue.NewStr("maxRetries"));
+        }
+        if (req.Has("requireCleanGit")) {
+            node.requireCleanGit = req.Bool("requireCleanGit", false);
+            updatedFields.Append(JsonValue.NewStr("requireCleanGit"));
+        }
+        if (req.Has("continueOnError")) {
+            node.continueOnError = req.Bool("continueOnError", false);
+            updatedFields.Append(JsonValue.NewStr("continueOnError"));
+        }
+        if (req.Has("dependsOn")) {
+            JsonValue depsArr = req.Get("dependsOn");
+            if (depsArr == null || !depsArr.IsArray()) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "dependsOn 必须为字符串数组");
+                return res.ToJson();
+            }
+            List<string> prevDeps = node.dependsOn;
+            List<string> nextDeps = new List<string>();
+            for (int i = 0; i < depsArr.Count(); i++) {
+                string d = depsArr.At(i).AsString("").Trim();
+                if (d.Length == 0) continue;
+                if (d == node.id) {
+                    res.PutBool("ok", false);
+                    res.PutStr("error", "节点不能依赖自身: " + node.id);
+                    return res.ToJson();
+                }
+                if (!nextDeps.Contains(d)) nextDeps.Add(d);
+            }
+            node.dependsOn = nextDeps;
+            if (plan.HasCycle()) {
+                node.dependsOn = prevDeps;
+                res.PutBool("ok", false);
+                res.PutStr("error", "更新 dependsOn 后检测到跨仓依赖环，已拒绝修改: " + node.id);
+                return res.ToJson();
+            }
+            updatedFields.Append(JsonValue.NewStr("dependsOn"));
+        }
+
+        plan.SaveToFile(planPath);
+        res.PutBool("ok", true);
+        res.Put("updatedFields", updatedFields);
+        res.Put("node", node.ToJson());
+        return res.ToJson();
+    }
+
+    // Batch add/remove dependency edges on an existing DAG node with transactional cycle rollback.
+    public static string EditEdgesJson(ProjectManager pm, string payloadJson) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        if (payloadJson == null || !payloadJson.Trim().StartsWith("{")) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "orch_plan_edges 需要 JSON 参数");
+            return res.ToJson();
+        }
+        JsonValue req = null;
+        try {
+            req = JsonValue.ParseLenient(payloadJson);
+        } catch (Exception ex) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "JSON 解析失败: " + ex.Message);
+            return res.ToJson();
+        }
+        if (req == null || !req.IsObject()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效的 JSON 对象");
+            return res.ToJson();
+        }
+        string key = req.Str("id", "").Trim();
+        if (key.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "缺少节点 id");
+            return res.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        CrossRepoNode found = plan.FindNode(key);
+        if (found == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "节点不存在: " + key);
+            return res.ToJson();
+        }
+        CrossRepoNode node = found;
+
+        List<string> prevDeps = new List<string>();
+        for (int i = 0; i < node.dependsOn.Count; i++) prevDeps.Add(node.dependsOn[i]);
+        List<string> nextDeps = new List<string>();
+        for (int i = 0; i < node.dependsOn.Count; i++) nextDeps.Add(node.dependsOn[i]);
+
+        JsonValue removedArr = JsonValue.NewArray();
+        if (req.Has("remove")) {
+            JsonValue rm = req.Get("remove");
+            if (rm == null || !rm.IsArray()) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "remove 必须为字符串数组");
+                return res.ToJson();
+            }
+            for (int i = 0; i < rm.Count(); i++) {
+                string d = rm.At(i).AsString("").Trim();
+                if (d.Length == 0) continue;
+                int idx = nextDeps.IndexOf(d);
+                if (idx >= 0) {
+                    nextDeps.RemoveAt(idx);
+                    removedArr.Append(JsonValue.NewStr(d));
+                }
+            }
+        }
+
+        JsonValue addedArr = JsonValue.NewArray();
+        if (req.Has("add")) {
+            JsonValue ad = req.Get("add");
+            if (ad == null || !ad.IsArray()) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "add 必须为字符串数组");
+                return res.ToJson();
+            }
+            for (int i = 0; i < ad.Count(); i++) {
+                string d = ad.At(i).AsString("").Trim();
+                if (d.Length == 0) continue;
+                if (d == node.id) {
+                    res.PutBool("ok", false);
+                    res.PutStr("error", "节点不能依赖自身: " + node.id);
+                    return res.ToJson();
+                }
+                if (!nextDeps.Contains(d)) {
+                    nextDeps.Add(d);
+                    addedArr.Append(JsonValue.NewStr(d));
+                }
+            }
+        }
+
+        node.dependsOn = nextDeps;
+        if (plan.HasCycle()) {
+            node.dependsOn = prevDeps;
+            res.PutBool("ok", false);
+            res.PutStr("error", "修改依赖边后检测到跨仓依赖环，已回滚: " + node.id);
+            return res.ToJson();
+        }
+
+        plan.SaveToFile(planPath);
+        JsonValue depsOut = JsonValue.NewArray();
+        for (int i = 0; i < node.dependsOn.Count; i++) depsOut.Append(JsonValue.NewStr(node.dependsOn[i]));
+        res.PutBool("ok", true);
+        res.PutStr("id", node.id);
+        res.Put("added", addedArr);
+        res.Put("removed", removedArr);
+        res.Put("dependsOn", depsOut);
+        res.Put("node", node.ToJson());
+        return res.ToJson();
+    }
+
+    // Read-only compact summary report aggregated by state and repository (with ready-to-share Markdown).
+    public static string GetSummaryJson(ProjectManager pm) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(PlanFilePath(pm));
+        plan.SyncFromLedgers(pm);
+
+        int completed = 0;
+        int failed = 0;
+        int blocked = 0;
+        int running = 0;
+        int pending = 0;
+        int totalDurationMs = 0;
+        int totalRetries = 0;
+
+        JsonValue failingIds = JsonValue.NewArray();
+        List<string> repoOrder = new List<string>();
+        Dictionary<string, int> rTotal = new Dictionary<string, int>();
+        Dictionary<string, int> rDone = new Dictionary<string, int>();
+        Dictionary<string, int> rFail = new Dictionary<string, int>();
+        Dictionary<string, int> rPend = new Dictionary<string, int>();
+        Dictionary<string, int> rDur = new Dictionary<string, int>();
+
+        for (int i = 0; i < plan.nodes.Count; i++) {
+            CrossRepoNode n = plan.nodes[i];
+            if (!repoOrder.Contains(n.repoId)) {
+                repoOrder.Add(n.repoId);
+                rTotal[n.repoId] = 0;
+                rDone[n.repoId] = 0;
+                rFail[n.repoId] = 0;
+                rPend[n.repoId] = 0;
+                rDur[n.repoId] = 0;
+            }
+            rTotal[n.repoId] = rTotal[n.repoId] + 1;
+            if (n.lastRunAtMs > 0) {
+                totalDurationMs += n.lastDurationMs;
+                rDur[n.repoId] = rDur[n.repoId] + n.lastDurationMs;
+            }
+            if (n.attemptCount > 1) totalRetries += (n.attemptCount - 1);
+
+            if (n.state == "COMPLETED") {
+                completed++;
+                rDone[n.repoId] = rDone[n.repoId] + 1;
+            } else if (n.state == "FAILED") {
+                failed++;
+                rFail[n.repoId] = rFail[n.repoId] + 1;
+                failingIds.Append(JsonValue.NewStr(n.id));
+            } else if (n.state == "BLOCKED") {
+                blocked++;
+                rFail[n.repoId] = rFail[n.repoId] + 1;
+                failingIds.Append(JsonValue.NewStr(n.id));
+            } else if (n.state == "RUNNING") {
+                running++;
+                rPend[n.repoId] = rPend[n.repoId] + 1;
+            } else {
+                pending++;
+                rPend[n.repoId] = rPend[n.repoId] + 1;
+            }
+        }
+
+        List<CrossRepoNode> ready = plan.GetReadyNodes(pm);
+        JsonValue readyIds = JsonValue.NewArray();
+        for (int i = 0; i < ready.Count; i++) {
+            readyIds.Append(JsonValue.NewStr(ready[i].id));
+        }
+        List<List<CrossRepoNode>> waves = plan.ComputeWaves();
+
+        JsonValue byRepo = JsonValue.NewArray();
+        string md = "### 跨仓 DAG 执行摘要\n";
+        md += "- 总节点: " + plan.nodes.Count + " (已完成 " + completed + " / 失败 " + failed + " / 阻塞 " + blocked + " / 进行中 " + running + " / 待执行 " + pending + ")\n";
+        md += "- 就绪节点: " + ready.Count + " · 剩余波次: " + waves.Count + " · 累计耗时: " + totalDurationMs + "ms · 重试次数: " + totalRetries + "\n";
+
+        for (int i = 0; i < repoOrder.Count; i++) {
+            string rid = repoOrder[i];
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("repoId", rid);
+            row.PutInt("total", rTotal[rid]);
+            row.PutInt("completed", rDone[rid]);
+            row.PutInt("failed", rFail[rid]);
+            row.PutInt("pending", rPend[rid]);
+            row.PutInt("durationMs", rDur[rid]);
+            byRepo.Append(row);
+            md += "- `" + rid + "`: " + rDone[rid] + "/" + rTotal[rid] + " 完成";
+            if (rFail[rid] > 0) md += ", " + rFail[rid] + " 失败/阻塞";
+            md += " (" + rDur[rid] + "ms)\n";
+        }
+
+        res.PutBool("ok", true);
+        res.PutInt("totalNodes", plan.nodes.Count);
+        res.PutInt("completedNodes", completed);
+        res.PutInt("failedNodes", failed);
+        res.PutInt("blockedNodes", blocked);
+        res.PutInt("runningNodes", running);
+        res.PutInt("pendingNodes", pending);
+        res.PutInt("readyNodes", ready.Count);
+        res.PutInt("waveCount", waves.Count);
+        res.PutInt("totalDurationMs", totalDurationMs);
+        res.PutInt("totalRetries", totalRetries);
+        res.Put("readyIds", readyIds);
+        res.Put("failingIds", failingIds);
+        res.Put("byRepo", byRepo);
+        res.PutStr("markdown", md);
+        return res.ToJson();
+    }
+
+    // Execute only the specified target node and its unfinished transitive upstream dependencies.
+    public static string RunTargetJson(ProjectManager pm, string targetId) {
+        return RunTargetJson(pm, targetId, null);
+    }
+
+    public static string RunTargetJson(ProjectManager pm, string targetId, OrchEventHandler onEvent) {
+        if (pm == null) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "ProjectManager 未初始化");
+            return err.ToJson();
+        }
+        string key = targetId != null ? targetId.Trim() : "";
+        if (key.Length == 0) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "缺少目标节点 id");
+            return err.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        plan.SyncFromLedgers(pm);
+        if (plan.FindNode(key) == null) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "目标节点不存在: " + key);
+            return err.ToJson();
+        }
+        List<string> closure = CollectUpstreamClosure(plan, key);
+        string runJson = RunWaveCore(pm, true, onEvent, closure);
+        JsonValue parsed = null;
+        try {
+            parsed = JsonValue.ParseLenient(runJson);
+        } catch (Exception ex) {}
+        if (parsed != null && parsed.IsObject()) {
+            parsed.PutStr("targetNodeId", key);
+            JsonValue cArr = JsonValue.NewArray();
+            for (int i = 0; i < closure.Count; i++) {
+                cArr.Append(JsonValue.NewStr(closure[i]));
+            }
+            parsed.Put("closureNodeIds", cArr);
+            return parsed.ToJson();
+        }
+        return runJson;
+    }
+
+    private static string RunWaveCore(ProjectManager pm, bool runAllWaves, OrchEventHandler onEvent, List<string> allowedIds) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        long totalStart = Environment.TickCount64;
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        plan.SyncFromLedgers(pm);
+
+        JsonValue executed = JsonValue.NewArray();
+        int wavesRun = 0;
+        int succeeded = 0;
+        int failed = 0;
+        int softFailed = 0;
+        int maxConcurrency = 0;
+        int maxWaves = runAllWaves ? 16 : 1;
+
+        while (wavesRun < maxWaves) {
+            List<CrossRepoNode> rawReady = plan.GetReadyNodes(pm);
+            List<CrossRepoNode> ready = new List<CrossRepoNode>();
+            if (allowedIds == null) {
+                ready = rawReady;
+            } else {
+                for (int r = 0; r < rawReady.Count; r++) {
+                    if (allowedIds.Contains(rawReady[r].id)) ready.Add(rawReady[r]);
+                }
+            }
+            if (ready.Count == 0) break;
+            wavesRun++;
+
+            // Group wave nodes by target repository so distinct repos run in parallel
+            // while same-repo nodes stay serialized to avoid workspace contention.
+            List<WaveNodeJob> jobs = new List<WaveNodeJob>();
+            List<string> bucketKeys = new List<string>();
+            Dictionary<string, List<WaveNodeJob>> buckets = new Dictionary<string, List<WaveNodeJob>>();
+            for (int i = 0; i < ready.Count; i++) {
+                CrossRepoNode node = ready[i];
+                ProjectInstance proj = FindProject(pm, node.repoId);
+                WaveNodeJob job = new WaveNodeJob(node, proj, wavesRun);
+                jobs.Add(job);
+                string bKey = proj != null ? proj.rootPath : ("__missing__:" + node.repoId);
+                if (!buckets.ContainsKey(bKey)) {
+                    buckets[bKey] = new List<WaveNodeJob>();
+                    bucketKeys.Add(bKey);
+                }
+                buckets[bKey].Add(job);
+            }
+
+            int bucketCount = bucketKeys.Count;
+            if (bucketCount > maxConcurrency) maxConcurrency = bucketCount;
+
+            if (bucketCount <= 1) {
+                for (int i = 0; i < jobs.Count; i++) {
+                    ExecuteSingleNode(jobs[i], onEvent, waveEventLock);
+                }
+            } else {
+                List<List<WaveNodeJob>> bucketList = new List<List<WaveNodeJob>>();
+                for (int b = 0; b < bucketCount; b++) {
+                    bucketList.Add(buckets[bucketKeys[b]]);
+                }
+                lock (waveRunLock) {
+                    lock (waveQueueLock) {
+                        wavePendingBuckets = bucketList;
+                        waveNextBucket = 0;
+                        waveRemainingBuckets = bucketCount;
+                        waveActiveHandler = onEvent;
+                    }
+                    for (int b = 0; b < bucketCount; b++) {
+                        bool started = Thread.Start(WaveBucketWorkerProc);
+                        if (!started) {
+                            WaveBucketWorkerProc();
+                        }
+                    }
+                    while (true) {
+                        int left = 0;
+                        lock (waveQueueLock) { left = waveRemainingBuckets; }
+                        if (left <= 0) break;
+                        Thread.Sleep(15);
+                    }
+                    lock (waveQueueLock) {
+                        wavePendingBuckets = null;
+                        waveActiveHandler = null;
+                    }
+                }
+            }
+
+            bool waveHadHardFailure = false;
+            int waveOk = 0;
+            int waveFail = 0;
+            for (int i = 0; i < jobs.Count; i++) {
+                WaveNodeJob job = jobs[i];
+                JsonValue row = JsonValue.NewObject();
+                row.PutStr("id", job.node.id);
+                row.PutStr("repoId", job.node.repoId);
+                row.PutInt("wave", job.wave);
+                row.PutBool("ok", job.ok);
+                row.PutStr("state", job.state);
+                row.PutInt("attempts", job.attempts);
+                if (job.node.continueOnError) row.PutBool("continueOnError", true);
+                if (job.error.Length > 0) {
+                    row.PutStr("error", job.error);
+                }
+                if (job.attempts > 0) {
+                    row.PutInt("exitCode", job.exitCode);
+                    row.PutInt("durationMs", job.durationMs);
+                    row.PutStr("output", job.output);
+                }
+                executed.Append(row);
+                if (job.ok) {
+                    succeeded++;
+                    waveOk++;
+                } else {
+                    failed++;
+                    waveFail++;
+                    if (job.node.continueOnError) softFailed++;
+                    else waveHadHardFailure = true;
+                }
+            }
+
+            JsonValue waveEv = JsonValue.NewObject();
+            waveEv.PutStr("type", "wave_done");
+            waveEv.PutInt("wave", wavesRun);
+            waveEv.PutInt("succeeded", waveOk);
+            waveEv.PutInt("failed", waveFail);
+            waveEv.PutInt("concurrency", bucketCount);
+            EmitOrchEvent(onEvent, waveEventLock, waveEv);
+
+            plan.SaveToFile(planPath);
+            if (!runAllWaves || waveHadHardFailure) break;
+        }
+
+        res.PutBool("ok", (failed - softFailed) == 0);
+        res.PutInt("wavesExecuted", wavesRun);
+        res.PutInt("executedCount", executed.Count());
+        res.PutInt("succeededCount", succeeded);
+        res.PutInt("failedCount", failed);
+        res.PutInt("softFailedCount", softFailed);
+        res.PutBool("parallelWaves", maxConcurrency > 1);
+        res.PutInt("maxWaveConcurrency", maxConcurrency);
+        res.PutInt("totalDurationMs", (int)(Environment.TickCount64 - totalStart));
+        if (wavesRun > 0) {
+            string runId = RecordRunSnapshot(pm, res, executed);
+            res.PutStr("runId", runId);
+        }
+        res.Put("results", executed);
+        res.Put("plan", plan.ToJson(pm));
+        return res.ToJson();
+    }
+
+    // Re-execute a single named node without clearing unrelated/downstream node states.
+    public static string RerunNodeJson(ProjectManager pm, string nodeId) {
+        return RerunNodeJson(pm, nodeId, null);
+    }
+
+    public static string RerunNodeJson(ProjectManager pm, string nodeId, OrchEventHandler onEvent) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        string key = nodeId != null ? nodeId.Trim() : "";
+        if (key.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "缺少节点 id");
+            return res.ToJson();
+        }
+        long totalStart = Environment.TickCount64;
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        plan.SyncFromLedgers(pm);
+
+        CrossRepoNode found = plan.FindNode(key);
+        if (found == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "节点不存在: " + key);
+            return res.ToJson();
+        }
+        CrossRepoNode node = found;
+        ProjectInstance proj = FindProject(pm, node.repoId);
+        WaveNodeJob job = new WaveNodeJob(node, proj, 1);
+        ExecuteSingleNode(job, onEvent, waveEventLock);
+
+        JsonValue executed = JsonValue.NewArray();
+        JsonValue row = JsonValue.NewObject();
+        row.PutStr("id", job.node.id);
+        row.PutStr("repoId", job.node.repoId);
+        row.PutInt("wave", job.wave);
+        row.PutBool("ok", job.ok);
+        row.PutStr("state", job.state);
+        row.PutInt("attempts", job.attempts);
+        if (job.node.continueOnError) row.PutBool("continueOnError", true);
+        if (job.error.Length > 0) row.PutStr("error", job.error);
+        if (job.attempts > 0) {
+            row.PutInt("exitCode", job.exitCode);
+            row.PutInt("durationMs", job.durationMs);
+            row.PutStr("output", job.output);
+        }
+        executed.Append(row);
+
+        JsonValue waveEv = JsonValue.NewObject();
+        waveEv.PutStr("type", "wave_done");
+        waveEv.PutInt("wave", 1);
+        waveEv.PutInt("succeeded", job.ok ? 1 : 0);
+        waveEv.PutInt("failed", job.ok ? 0 : 1);
+        waveEv.PutInt("concurrency", 1);
+        EmitOrchEvent(onEvent, waveEventLock, waveEv);
+
+        plan.SaveToFile(planPath);
+
+        int failed = job.ok ? 0 : 1;
+        int softFailed = (!job.ok && job.node.continueOnError) ? 1 : 0;
+        res.PutBool("ok", (failed - softFailed) == 0);
+        res.PutStr("rerunNodeId", node.id);
+        res.PutInt("wavesExecuted", 1);
+        res.PutInt("executedCount", 1);
+        res.PutInt("succeededCount", job.ok ? 1 : 0);
+        res.PutInt("failedCount", failed);
+        res.PutInt("softFailedCount", softFailed);
+        res.PutBool("parallelWaves", false);
+        res.PutInt("maxWaveConcurrency", 1);
+        res.PutInt("totalDurationMs", (int)(Environment.TickCount64 - totalStart));
+        string runId = RecordRunSnapshot(pm, res, executed);
+        res.PutStr("runId", runId);
+        res.Put("result", row);
+        res.Put("results", executed);
+        res.Put("plan", plan.ToJson(pm));
+        return res.ToJson();
+    }
+
+    // Reset all FAILED/BLOCKED nodes to PENDING and resume wave execution through remaining downstream nodes.
+    public static string ResumeFromFailureJson(ProjectManager pm, bool runAllWaves) {
+        return ResumeFromFailureJson(pm, runAllWaves, null);
+    }
+
+    public static string ResumeFromFailureJson(ProjectManager pm, bool runAllWaves, OrchEventHandler onEvent) {
+        if (pm == null) {
+            JsonValue err = JsonValue.NewObject();
+            err.PutBool("ok", false);
+            err.PutStr("error", "ProjectManager 未初始化");
+            return err.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        plan.SyncFromLedgers(pm);
+
+        JsonValue resumedIds = JsonValue.NewArray();
+        int resumedCount = 0;
+        for (int i = 0; i < plan.nodes.Count; i++) {
+            CrossRepoNode n = plan.nodes[i];
+            if (n.state == "FAILED" || n.state == "BLOCKED") {
+                n.state = "PENDING";
+                n.lastError = "";
+                resumedIds.Append(JsonValue.NewStr(n.id));
+                resumedCount++;
+            }
+        }
+        if (resumedCount > 0) {
+            plan.SaveToFile(planPath);
+        }
+
+        string runJson = RunWaveJson(pm, runAllWaves, onEvent);
+        JsonValue parsed = null;
+        try {
+            parsed = JsonValue.ParseLenient(runJson);
+        } catch (Exception ex) {}
+        if (parsed != null && parsed.IsObject()) {
+            parsed.PutInt("resumedCount", resumedCount);
+            parsed.Put("resumedNodeIds", resumedIds);
+            return parsed.ToJson();
+        }
+        return runJson;
+    }
+}
