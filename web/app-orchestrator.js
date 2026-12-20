@@ -808,6 +808,10 @@
     if (retriesEl) retriesEl.value = Number(node.maxRetries || 0) > 0 ? String(node.maxRetries) : "";
     if (cleanEl) cleanEl.checked = !!node.requireCleanGit;
     if (contEl) contEl.checked = !!node.continueOnError;
+    const edgeAddEl = $("orchEdgeAddInput");
+    const edgeRemEl = $("orchEdgeRemoveInput");
+    if (edgeAddEl) edgeAddEl.value = "";
+    if (edgeRemEl) edgeRemEl.value = "";
     box.style.display = "flex";
     if (titleEl && typeof titleEl.focus === "function") titleEl.focus();
     return true;
@@ -862,6 +866,28 @@
       setStatusHint("调整依赖边异常: " + (err && err.message ? err.message : err), true);
       return null;
     }
+  }
+
+  async function applyEditEdges() {
+    const idEl = $("orchEditNodeId");
+    const id = idEl ? idEl.value.trim() : "";
+    if (!id) return null;
+    const addEl = $("orchEdgeAddInput");
+    const remEl = $("orchEdgeRemoveInput");
+    const addIds = addEl && addEl.value.trim() ? addEl.value.trim().split(/[,，]/).map(x => x.trim()).filter(Boolean) : [];
+    const removeIds = remEl && remEl.value.trim() ? remEl.value.trim().split(/[,，]/).map(x => x.trim()).filter(Boolean) : [];
+    if (!addIds.length && !removeIds.length) {
+      setStatusHint("请填写要追加或移除的依赖节点 ID", true);
+      return null;
+    }
+    const res = await editEdges(id, addIds, removeIds);
+    if (res && res.ok) {
+      if (addEl) addEl.value = "";
+      if (remEl) remEl.value = "";
+      const depsEl = $("orchEditNodeDeps");
+      if (depsEl && Array.isArray(res.dependsOn)) depsEl.value = res.dependsOn.join(", ");
+    }
+    return res;
   }
 
   async function loadSummary() {
@@ -1305,7 +1331,10 @@
     });
 
     $("btnOrchRefresh")?.addEventListener("click", refresh);
-    $("btnOrchDiffReport")?.addEventListener("click", () => inspectDiffReport(false));
+    $("btnOrchDiffReport")?.addEventListener("click", () => {
+      const stagedEl = $("orchDiffStaged");
+      inspectDiffReport(!!(stagedEl && stagedEl.checked));
+    });
     $("btnOrchTick")?.addEventListener("click", runTick);
     $("btnOrchRunNext")?.addEventListener("click", () => runWave(false));
     $("btnOrchRunAll")?.addEventListener("click", () => runWave(true));
@@ -1336,6 +1365,7 @@
     $("btnOrchAddNode")?.addEventListener("click", addNode);
     $("btnOrchCancelEdit")?.addEventListener("click", closeEditNode);
     $("btnOrchSaveEdit")?.addEventListener("click", saveEditNode);
+    $("btnOrchApplyEdges")?.addEventListener("click", applyEditEdges);
     $("btnOrchMcpCall")?.addEventListener("click", callMcpTool);
     $("btnOrchCopyOutput")?.addEventListener("click", copyOutput);
     $("btnOrchClearOutput")?.addEventListener("click", () => {
@@ -1421,6 +1451,7 @@
     closeEditNode,
     saveEditNode,
     editEdges,
+    applyEditEdges,
     loadSummary,
     copyOutput,
     clearPlan,
