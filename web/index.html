@@ -2021,7 +2021,13 @@
           </div>
 
           <div id="orchPlanImportBox" style="display: none; border: 1px solid var(--accent); border-radius: 6px; padding: 10px 12px; background: var(--bg-panel-tint); flex-direction: column; gap: 8px;">
-            <div style="font-size: 11.5px; font-weight: 600; color: var(--text-primary);">导入跨仓 DAG 计划模板 (JSON)</div>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+              <div style="font-size: 11.5px; font-weight: 600; color: var(--text-primary);">导入跨仓 DAG 计划模板 (JSON)</div>
+              <div>
+                <input id="orchPlanImportFile" type="file" accept=".json,application/json" style="display: none;" />
+                <button type="button" id="btnOrchPickImportFile" class="btn btn-xs btn-outline">选择 JSON 文件</button>
+              </div>
+            </div>
             <textarea id="orchPlanImportInput" rows="4" class="form-control font-mono" placeholder='{"version":1,"nodes":[{"id":"a:1","repoId":"repoA","title":"Build","probeCommand":"echo OK"}]}'></textarea>
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
               <div style="display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--text-secondary);">

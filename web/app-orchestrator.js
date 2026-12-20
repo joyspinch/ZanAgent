@@ -1189,6 +1189,31 @@
     }
   }
 
+  async function loadImportFile(file) {
+    if (!file) return false;
+    const inp = $("orchPlanImportInput");
+    if (!inp) return false;
+    try {
+      let text = "";
+      if (typeof file.text === "function") {
+        text = await file.text();
+      } else if (typeof FileReader !== "undefined") {
+        text = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+          reader.readAsText(file, "utf-8");
+        });
+      }
+      inp.value = text;
+      setStatusHint(`已载入模板文件 ${file.name || "template.json"}，请确认选项后点击「确认导入」`, false);
+      return true;
+    } catch (err) {
+      setStatusHint("读取模板文件失败: " + (err && err.message ? err.message : err), true);
+      return false;
+    }
+  }
+
   async function importPlan() {
     const inp = $("orchPlanImportInput");
     const repEl = $("orchPlanImportReplace");
@@ -1444,6 +1469,16 @@
       const box = $("orchPlanImportBox");
       if (box) box.style.display = "none";
     });
+    $("btnOrchPickImportFile")?.addEventListener("click", () => {
+      const f = $("orchPlanImportFile");
+      if (f && typeof f.click === "function") f.click();
+    });
+    $("orchPlanImportFile")?.addEventListener("change", e => {
+      const input = e && e.target ? e.target : null;
+      const file = input && input.files && input.files[0] ? input.files[0] : null;
+      if (file) loadImportFile(file);
+      if (input) input.value = "";
+    });
     $("btnOrchDoImport")?.addEventListener("click", importPlan);
     $("btnOrchToggleHistory")?.addEventListener("click", () => {
       const box = $("orchPlanHistoryBox");
@@ -1535,6 +1570,7 @@
     addNode,
     inspectNode,
     exportPlan,
+    loadImportFile,
     importPlan,
     setNodeState,
     removeNode,
