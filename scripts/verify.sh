@@ -71,6 +71,7 @@ if [ -x "$JSC_BIN" ]; then
         window.ZanOrchestrator.handleOrchEvent({ type: "wave_done", wave: 1, succeeded: 1, failed: 0, concurrency: 2 });
         print("PASS: JSC frontend module load check passed");
     '
+    "$JSC_BIN" tests/orch.web-ui.js
 else
     echo "SKIP: jsc not present on this platform"
 fi
