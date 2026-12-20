@@ -349,6 +349,14 @@ def main():
         t_states = {n["id"]: n["state"] for n in tgt_rpc.get("plan", {}).get("nodes", [])}
         assert t_states.get("tOther") == "PENDING", t_states
 
+        # 6f-4. orch_plan_validate static pre-flight audit via HTTP RPC
+        val_rpc_ok = rpc_call(rpc_url, "orch_plan_validate")
+        assert val_rpc_ok.get("ok") is True and val_rpc_ok.get("valid") is True and val_rpc_ok.get("errorCount") == 0, val_rpc_ok
+        rpc_call(rpc_url, "orch_plan_add", {"id": "vBad", "repoId": "missing_repo", "title": "Bad", "dependsOn": ["missing_node"]})
+        val_rpc_bad = rpc_call(rpc_url, "orch_plan_validate")
+        assert val_rpc_bad.get("ok") is True and val_rpc_bad.get("valid") is False and val_rpc_bad.get("errorCount", 0) >= 2, val_rpc_bad
+        rpc_call(rpc_url, "orch_plan_remove", {"id": "vBad"})
+
         hist_rpc = rpc_call(rpc_url, "orch_plan_history", {"limit": 10})
         assert hist_rpc.get("ok") is True and hist_rpc.get("returnedCount", 0) >= 2, hist_rpc
         cmp_rpc = rpc_call(rpc_url, "orch_plan_compare", {})

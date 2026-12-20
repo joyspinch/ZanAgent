@@ -423,6 +423,15 @@ def main():
         assert tgt_res["succeededCount"] == 2 and tgt_res["wavesExecuted"] == 2
         tgt_nodes = {n["id"]: n for n in tgt_res["plan"]["nodes"]}
         assert tgt_nodes["tg:other"]["state"] == "PENDING"
+
+        # 2g-4. Read-only static plan validation (orch plan validate)
+        val_ok = run_orch("plan", "validate", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert val_ok["ok"] is True and val_ok["valid"] is True and val_ok["errorCount"] == 0
+        run_orch("plan", "add", "bad:dep", "repo_ghost", "Dangling & unmounted", "--deps", "ghost:node", "--repo", str(repo_a), "--repo", str(repo_b))
+        val_bad = run_orch("plan", "validate", "--repo", str(repo_a), "--repo", str(repo_b), expect_ok=False)
+        assert val_bad["ok"] is True and val_bad["valid"] is False and val_bad["errorCount"] >= 2
+        codes = {it["code"] for it in val_bad["issues"]}
+        assert "MISSING_DEP" in codes and "REPO_UNMOUNTED" in codes
         run_orch("plan", "clear", "--repo", str(repo_a))
 
         # 2h. Run history snapshots, diff compare, and history-clear
@@ -495,14 +504,14 @@ def main():
 
         # 4. Verify LLM OpenAI Tool Schemas + LlmDriver.DispatchTool end-to-end
         schemas = run_orch("tools", "schema", "general", "--repo", str(repo_a), "--repo", str(repo_b))
-        assert isinstance(schemas, list) and len(schemas) >= 42
+        assert isinstance(schemas, list) and len(schemas) >= 43
         schema_names = {item["function"]["name"] for item in schemas}
         expected_tools = {
             "git_status", "git_diff", "git_log", "git_summary",
             "mcp_list_servers", "mcp_list_tools", "mcp_call_tool",
             "mcp_list_resources", "mcp_read_resource", "mcp_list_prompts", "mcp_get_prompt",
             "orch_status", "orch_tick", "orch_plan_inspect", "orch_plan_export", "orch_plan_import",
-            "orch_plan_history", "orch_plan_compare",
+            "orch_plan_history", "orch_plan_compare", "orch_plan_validate",
             "orch_plan_add", "orch_plan_state", "orch_plan_remove", "orch_plan_retry", "orch_plan_rerun", "orch_plan_resume", "orch_plan_run_target", "orch_plan_clear", "orch_run", "orch_diff_report",
         }
         missing = expected_tools - schema_names
@@ -554,6 +563,8 @@ def main():
         run_orch("tools", "call", "orch_plan_state", '{"id":"llm:a","state":"PENDING"}', "--repo", str(repo_a), "--repo", str(repo_b))
         llm_tgt = run_orch("tools", "call", "orch_plan_run_target", '{"id":"llm:a"}', "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_tgt["ok"] is True and llm_tgt["targetNodeId"] == "llm:a" and llm_tgt["succeededCount"] == 1
+        llm_val = run_orch("tools", "call", "orch_plan_validate", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
+        assert llm_val["ok"] is True and llm_val["valid"] is True and llm_val["errorCount"] == 0
         llm_retry = run_orch("tools", "call", "orch_plan_retry", "{}", "--repo", str(repo_a), "--repo", str(repo_b))
         assert llm_retry["ok"] is True and llm_retry["resetCount"] == 0
         run_orch("tools", "call", "orch_plan_clear", "{}", "--repo", str(repo_a), "--repo", str(repo_b))

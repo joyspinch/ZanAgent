@@ -724,6 +724,34 @@
     }
   }
 
+  async function validatePlan() {
+    setStatusHint("正在静态校验跨仓 DAG 计划...", false);
+    try {
+      const res = await invokeOrch("orch_plan_validate");
+      if (!res || !res.ok) {
+        setOutput("跨仓 DAG 计划校验失败", (res && res.error) ? res.error : JSON.stringify(res, null, 2));
+        setStatusHint((res && res.error) || "校验计划失败", true);
+        return res;
+      }
+      const issues = Array.isArray(res.issues) ? res.issues : [];
+      const lines = [
+        `结论: ${res.valid ? "通过 (VALID)" : "存在错误 (INVALID)"} · 节点 ${Number(res.totalNodes || 0)} · 波次 ${Number(res.waveCount || 0)} · 错误 ${Number(res.errorCount || 0)} · 警告 ${Number(res.warningCount || 0)}`,
+        ""
+      ];
+      issues.forEach(it => {
+        lines.push(`[${String(it.severity || "info").toUpperCase()}] ${it.code || ""}${it.nodeId ? " (" + it.nodeId + ")" : ""}: ${it.message || ""}`);
+      });
+      if (!issues.length) lines.push("(未发现依赖环、缺失依赖、未挂载仓库或子目录异常)");
+      setOutput("跨仓 DAG 计划校验报告", lines.join("\n"));
+      toast(res.valid ? `计划校验通过 (警告 ${Number(res.warningCount || 0)})` : `计划存在 ${Number(res.errorCount || 0)} 个错误`, res.valid ? "success" : "warning");
+      setStatusHint(res.valid ? "计划校验通过" : `发现 ${Number(res.errorCount || 0)} 个错误`, !res.valid);
+      return res;
+    } catch (err) {
+      setStatusHint("校验计划异常: " + (err && err.message ? err.message : err), true);
+      return null;
+    }
+  }
+
   async function clearPlan() {
     setStatusHint("正在清空跨仓 DAG 计划...", false);
     try {
@@ -1132,6 +1160,7 @@
     $("btnOrchRunAll")?.addEventListener("click", () => runWave(true));
     $("btnOrchRetryFailed")?.addEventListener("click", retryFailed);
     $("btnOrchResume")?.addEventListener("click", () => resumePlan(true));
+    $("btnOrchValidate")?.addEventListener("click", validatePlan);
     $("btnOrchExportPlan")?.addEventListener("click", () => exportPlan(false));
     $("btnOrchToggleImport")?.addEventListener("click", () => {
       const box = $("orchPlanImportBox");
@@ -1229,6 +1258,7 @@
     rerunNode,
     resumePlan,
     runTarget,
+    validatePlan,
     clearPlan,
     loadHistory,
     compareRuns,

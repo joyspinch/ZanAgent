@@ -1187,6 +1187,86 @@ public class CrossRepoOrchestrator {
         return closure;
     }
 
+    private static void AddIssue(JsonValue issues, string severity, string code, string nodeId, string message) {
+        JsonValue item = JsonValue.NewObject();
+        item.PutStr("severity", severity);
+        item.PutStr("code", code);
+        if (nodeId != null && nodeId.Length > 0) item.PutStr("nodeId", nodeId);
+        item.PutStr("message", message);
+        issues.Append(item);
+    }
+
+    // Read-only pre-flight audit of the persisted cross-repo DAG plan against mounted repos and Git status.
+    public static string ValidatePlanJson(ProjectManager pm) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(PlanFilePath(pm));
+        plan.SyncFromLedgers(pm);
+
+        JsonValue issues = JsonValue.NewArray();
+        int errorCount = 0;
+        int warningCount = 0;
+
+        if (plan.HasCycle()) {
+            AddIssue(issues, "error", "CYCLE_DETECTED", "", "检测到跨仓 DAG 依赖环");
+            errorCount++;
+        }
+
+        for (int i = 0; i < plan.nodes.Count; i++) {
+            CrossRepoNode n = plan.nodes[i];
+            for (int d = 0; d < n.dependsOn.Count; d++) {
+                string depId = n.dependsOn[d];
+                if (plan.FindNode(depId) == null) {
+                    AddIssue(issues, "error", "MISSING_DEP", n.id, "依赖节点不存在: " + depId);
+                    errorCount++;
+                }
+            }
+            ProjectInstance proj = FindProject(pm, n.repoId);
+            if (proj == null) {
+                AddIssue(issues, "error", "REPO_UNMOUNTED", n.id, "目标仓库未挂载: " + n.repoId);
+                errorCount++;
+                continue;
+            }
+            if (n.workingSubdir.Length > 0) {
+                if (!CrossRepoNode.IsSafeSubdir(n.workingSubdir)) {
+                    AddIssue(issues, "error", "UNSAFE_SUBDIR", n.id, "工作子目录路径不安全: " + n.workingSubdir);
+                    errorCount++;
+                } else {
+                    string fullSub = proj.rootPath.Replace("\\", "/") + "/" + n.workingSubdir;
+                    if (!Directory.Exists(fullSub)) {
+                        AddIssue(issues, "error", "MISSING_SUBDIR", n.id, "工作子目录不存在: " + n.workingSubdir);
+                        errorCount++;
+                    }
+                }
+            }
+            if (SafeExec.WorkspaceBlock(proj.rootPath).Length > 0) {
+                AddIssue(issues, "warning", "WORKSPACE_BUSY", n.id, "目标仓库工作区当前被占用: " + proj.name);
+                warningCount++;
+            }
+            if (n.requireCleanGit && n.state != "COMPLETED") {
+                GitRepoSummary gitInfo = GitBridge.InspectRepo(proj.rootPath);
+                if (gitInfo.isRepo && gitInfo.dirty) {
+                    AddIssue(issues, "warning", "DIRTY_GIT_GUARD", n.id, "节点要求洁净工作区但仓库存在未提交变更: " + proj.name);
+                    warningCount++;
+                }
+            }
+        }
+
+        List<List<CrossRepoNode>> waves = plan.ComputeWaves();
+        res.PutBool("ok", true);
+        res.PutBool("valid", errorCount == 0);
+        res.PutInt("totalNodes", plan.nodes.Count);
+        res.PutInt("waveCount", waves.Count);
+        res.PutInt("errorCount", errorCount);
+        res.PutInt("warningCount", warningCount);
+        res.Put("issues", issues);
+        return res.ToJson();
+    }
+
     // Execute only the specified target node and its unfinished transitive upstream dependencies.
     public static string RunTargetJson(ProjectManager pm, string targetId) {
         return RunTargetJson(pm, targetId, null);
