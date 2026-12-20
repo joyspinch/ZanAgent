@@ -278,6 +278,17 @@
     .then(function () { return orch.batchSetNodeState(["n1", "n2"], "READY"); })
     .then(function (bsRes) {
       assert(bsRes && bsRes.ok === true, "batchSetNodeState succeeded");
+      orch.selectAllVisibleNodes();
+      assert(orch.getSelectedNodeIds().length === 2, "selectAllVisibleNodes selected 2 nodes");
+      assert(getEl("orchPlanNodes").innerHTML.indexOf("data-orch-batch-state=\"COMPLETED\"") >= 0, "batch toolbar rendered");
+      orch.toggleNodeSelection("n2", false);
+      assert(orch.getSelectedNodeIds().length === 1 && orch.getSelectedNodeIds()[0] === "n1", "toggleNodeSelection unchecked n2");
+      return orch.applyBatchState("COMPLETED");
+    })
+    .then(function (abRes) {
+      assert(abRes && abRes.ok === true, "applyBatchState succeeded");
+      assert(orch.getSelectedNodeIds().length === 0, "applyBatchState cleared selection");
+      orch.clearNodeSelection();
       return orch.runTarget("n2");
     })
     .then(function () { return orch.loadSummary(); })

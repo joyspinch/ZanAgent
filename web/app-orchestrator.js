@@ -14,6 +14,7 @@
     planQuery: "",
     lastStatus: null,
     selectedMcpServer: "",
+    selectedNodeIds: {},
     mcpToolsCache: new Map(),
     busy: false
   };
@@ -359,6 +360,49 @@
     } catch (err) {
       setStatusHint("添加节点异常: " + (err && err.message ? err.message : err), true);
     }
+  }
+
+  function getSelectedNodeIds() {
+    const nodes = (state.lastStatus && state.lastStatus.plan && Array.isArray(state.lastStatus.plan.nodes))
+      ? state.lastStatus.plan.nodes : [];
+    const alive = new Set(nodes.map(n => n && n.id).filter(Boolean));
+    return Object.keys(state.selectedNodeIds || {}).filter(id => state.selectedNodeIds[id] && alive.has(id));
+  }
+
+  function toggleNodeSelection(id, checked) {
+    if (!id) return;
+    if (checked) state.selectedNodeIds[id] = true;
+    else delete state.selectedNodeIds[id];
+    renderPlan(state.lastStatus);
+  }
+
+  function selectAllVisibleNodes() {
+    const nodes = (state.lastStatus && state.lastStatus.plan && Array.isArray(state.lastStatus.plan.nodes))
+      ? state.lastStatus.plan.nodes : [];
+    const q = state.planQuery;
+    nodes.filter(n => {
+      if (!matchesPlanFilter(n, state.planFilter)) return false;
+      if (!q) return true;
+      const hay = [n.id, n.repoId, n.title, n.probeCommand, n.workingSubdir, Array.isArray(n.dependsOn) ? n.dependsOn.join(" ") : ""].join(" ").toLowerCase();
+      return hay.includes(q);
+    }).forEach(n => { if (n && n.id) state.selectedNodeIds[n.id] = true; });
+    renderPlan(state.lastStatus);
+  }
+
+  function clearNodeSelection() {
+    state.selectedNodeIds = {};
+    renderPlan(state.lastStatus);
+  }
+
+  async function applyBatchState(nextState) {
+    const ids = getSelectedNodeIds();
+    if (!ids.length) {
+      setStatusHint("请先勾选至少一个 DAG 节点", true);
+      return { ok: false, error: "未选择节点" };
+    }
+    const res = await batchSetNodeState(ids, nextState);
+    if (res && res.ok) state.selectedNodeIds = {};
+    return res;
   }
 
   async function batchSetNodeState(ids, nextState) {
@@ -1197,9 +1241,20 @@
     });
 
     modal.addEventListener("click", e => {
+      const chk = e.target && e.target.matches && e.target.matches("input[data-orch-node-select]") ? e.target : null;
+      if (chk && chk.dataset) {
+        toggleNodeSelection(chk.dataset.orchNodeSelect || "", !!chk.checked);
+        return;
+      }
       const target = e.target && e.target.closest ? e.target.closest("button") : null;
       if (!target || !target.dataset) return;
-      if (target.dataset.orchGit) {
+      if (target.dataset.orchBatchSelect === "all") {
+        selectAllVisibleNodes();
+      } else if (target.dataset.orchBatchSelect === "none") {
+        clearNodeSelection();
+      } else if (target.dataset.orchBatchState) {
+        applyBatchState(target.dataset.orchBatchState);
+      } else if (target.dataset.orchGit) {
         inspectGit(target.dataset.repoId || "", target.dataset.orchGit);
       } else if (target.dataset.orchFilter) {
         setPlanFilter(target.dataset.orchFilter);
@@ -1268,6 +1323,11 @@
     importPlan,
     setNodeState,
     batchSetNodeState,
+    getSelectedNodeIds,
+    toggleNodeSelection,
+    selectAllVisibleNodes,
+    clearNodeSelection,
+    applyBatchState,
     removeNode,
     retryFailed,
     rerunNode,

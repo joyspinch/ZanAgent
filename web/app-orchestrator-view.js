@@ -175,7 +175,25 @@
       return;
     }
 
-    nodesBox.innerHTML = visibleNodes.map(node => {
+    const selectedMap = (state && state.selectedNodeIds && typeof state.selectedNodeIds === "object") ? state.selectedNodeIds : {};
+    const selectedAlive = Object.keys(selectedMap).filter(k => selectedMap[k] && nodes.some(n => n && n.id === k));
+    const selCount = selectedAlive.length;
+    const disAttr = selCount === 0 ? " disabled" : "";
+    const batchBar = `
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 8px; margin-bottom: 6px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--bg-panel-tint); font-size: 11px;">
+        <div style="display: flex; align-items: center; gap: 6px; color: var(--text-muted);">
+          <span>已选 <strong class="font-mono" style="color: var(--text-primary);">${selCount}</strong> / ${visibleNodes.length}</span>
+          <button type="button" class="btn btn-xs btn-ghost" data-orch-batch-select="all">全选当前</button>
+          <button type="button" class="btn btn-xs btn-ghost" data-orch-batch-select="none"${disAttr}>清空</button>
+        </div>
+        <div style="display: flex; align-items: center; gap: 4px; flex-wrap: wrap;">
+          <button type="button" class="btn btn-xs btn-outline" data-orch-batch-state="COMPLETED"${disAttr}>批量完成</button>
+          <button type="button" class="btn btn-xs btn-ghost" data-orch-batch-state="READY"${disAttr}>批量就绪</button>
+          <button type="button" class="btn btn-xs btn-ghost" style="color: var(--amber);" data-orch-batch-state="BLOCKED"${disAttr}>批量阻塞</button>
+        </div>
+      </div>
+    `;
+    nodesBox.innerHTML = batchBar + visibleNodes.map(node => {
       const deps = Array.isArray(node.dependsOn) && node.dependsOn.length ? node.dependsOn.join(", ") : "无";
       const probe = node.probeCommand ? `<div class="font-mono" style="font-size: 11px; color: var(--accent); margin-top: 4px; word-break: break-all;">$ ${escapeHtml(node.probeCommand)}</div>` : "";
       const hasRun = Number(node.lastRunAtMs || 0) > 0;
@@ -200,6 +218,7 @@
         <div style="border: 1px solid var(--border-subtle); border-radius: 6px; padding: 9px 11px; background: var(--bg-panel-tint); display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;">
           <div style="min-width: 0; flex: 1;">
             <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <input type="checkbox" data-orch-node-select="${escapeHtml(node.id)}"${selectedMap[node.id] ? " checked" : ""} style="cursor: pointer; margin: 0;" title="勾选以批量更新状态" />
               <code class="font-mono" style="font-size: 12px; font-weight: 600; color: var(--text-primary);">${escapeHtml(node.id)}</code>
               <span class="meta-badge font-mono" style="${stateBadgeStyle(node.state)}">${escapeHtml(node.state || "PENDING")}</span>
               <span class="meta-badge font-mono">repo: ${escapeHtml(node.repoId || "-")}</span>
