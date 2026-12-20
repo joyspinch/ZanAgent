@@ -2081,7 +2081,10 @@
             </div>
           </div>
 
-          <div id="orchPlanFilterBar" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;"></div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+            <div id="orchPlanFilterBar" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;"></div>
+            <input id="orchPlanSearchInput" type="search" class="form-control font-mono" style="width: 220px; max-width: 100%; height: 26px; font-size: 11px;" placeholder="搜索节点 ID / 仓库 / 命令..." aria-label="搜索 DAG 节点" />
+          </div>
 
           <div id="orchPlanNodes" style="display: flex; flex-direction: column; gap: 8px;"></div>
         </section>

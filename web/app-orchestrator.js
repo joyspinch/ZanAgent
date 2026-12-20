@@ -11,6 +11,7 @@
   const state = {
     activeTab: "repos",
     planFilter: "ALL",
+    planQuery: "",
     lastStatus: null,
     selectedMcpServer: "",
     mcpToolsCache: new Map(),
@@ -234,6 +235,11 @@
     if (state.lastStatus) renderPlan(state.lastStatus);
   }
 
+  function setPlanQuery(query) {
+    state.planQuery = String(query || "").trim().toLowerCase();
+    if (state.lastStatus) renderPlan(state.lastStatus);
+  }
+
   function renderPlan(data) {
     const wavesBox = $("orchPlanWaves");
     const filterBar = $("orchPlanFilterBar");
@@ -278,7 +284,13 @@
       return;
     }
 
-    const visibleNodes = nodes.filter(n => matchesPlanFilter(n, state.planFilter));
+    const q = state.planQuery;
+    const visibleNodes = nodes.filter(n => {
+      if (!matchesPlanFilter(n, state.planFilter)) return false;
+      if (!q) return true;
+      const hay = [n.id, n.repoId, n.title, n.probeCommand, n.workingSubdir, Array.isArray(n.dependsOn) ? n.dependsOn.join(" ") : ""].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
     if (!visibleNodes.length) {
       nodesBox.innerHTML = `<div class="drawer-empty">当前筛选条件下暂无匹配节点（总节点 ${nodes.length} 个）。</div>`;
       return;
@@ -325,6 +337,7 @@
           <div style="display: flex; gap: 4px; flex-shrink: 0;">
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-inspect="${escapeHtml(node.id)}">详情</button>
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-edit="${escapeHtml(node.id)}">编辑</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-orch-node-clone="${escapeHtml(node.id)}">克隆</button>
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-rerun="${escapeHtml(node.id)}">重跑</button>
             <button type="button" class="btn btn-xs btn-ghost" data-orch-node-target="${escapeHtml(node.id)}">跑至此处</button>
             ${node.state !== "COMPLETED" ? `<button type="button" class="btn btn-xs btn-outline" data-orch-node-state="COMPLETED" data-node-id="${escapeHtml(node.id)}">标记完成</button>` : ""}
@@ -770,6 +783,46 @@
       setStatusHint("更新节点异常: " + (err && err.message ? err.message : err), true);
       return null;
     }
+  }
+
+  function cloneNode(id) {
+    if (!id || !state.lastStatus || !state.lastStatus.plan) return false;
+    const nodes = Array.isArray(state.lastStatus.plan.nodes) ? state.lastStatus.plan.nodes : [];
+    const node = nodes.find(n => n && n.id === id);
+    if (!node) {
+      setStatusHint(`未找到节点 ${id}`, true);
+      return false;
+    }
+    const existingIds = new Set(nodes.map(n => n && n.id).filter(Boolean));
+    let nextId = (node.id || id) + "-copy";
+    let seq = 2;
+    while (existingIds.has(nextId)) {
+      nextId = `${node.id || id}-copy${seq}`;
+      seq++;
+    }
+    const idEl = $("orchNodeId");
+    const repoEl = $("orchNodeRepoId");
+    const titleEl = $("orchNodeTitle");
+    const subdirEl = $("orchNodeSubdir");
+    const depsEl = $("orchNodeDeps");
+    const probeEl = $("orchNodeProbe");
+    const timeoutEl = $("orchNodeTimeoutMs");
+    const retriesEl = $("orchNodeRetries");
+    const cleanEl = $("orchNodeCleanGit");
+    const contEl = $("orchNodeContinueErr");
+    if (idEl) idEl.value = nextId;
+    if (repoEl && node.repoId) repoEl.value = node.repoId;
+    if (titleEl) titleEl.value = node.title ? `${node.title} (副本)` : nextId;
+    if (subdirEl) subdirEl.value = node.workingSubdir || "";
+    if (depsEl) depsEl.value = Array.isArray(node.dependsOn) ? node.dependsOn.join(", ") : "";
+    if (probeEl) probeEl.value = node.probeCommand || "";
+    if (timeoutEl) timeoutEl.value = Number(node.timeoutMs || 0) > 0 ? String(node.timeoutMs) : "";
+    if (retriesEl) retriesEl.value = Number(node.maxRetries || 0) > 0 ? String(node.maxRetries) : "";
+    if (cleanEl) cleanEl.checked = !!node.requireCleanGit;
+    if (contEl) contEl.checked = !!node.continueOnError;
+    if (idEl && typeof idEl.focus === "function") idEl.focus();
+    setStatusHint(`已预填克隆节点 ${nextId}，请确认后点击「添加节点」`, false);
+    return true;
   }
 
   function closeEditNode() {
@@ -1331,6 +1384,7 @@
     });
 
     $("btnOrchRefresh")?.addEventListener("click", refresh);
+    $("orchPlanSearchInput")?.addEventListener("input", e => setPlanQuery(e && e.target ? e.target.value : ""));
     $("btnOrchDiffReport")?.addEventListener("click", () => {
       const stagedEl = $("orchDiffStaged");
       inspectDiffReport(!!(stagedEl && stagedEl.checked));
@@ -1386,6 +1440,8 @@
         inspectNode(target.dataset.orchNodeInspect);
       } else if (target.dataset.orchNodeEdit) {
         openEditNode(target.dataset.orchNodeEdit);
+      } else if (target.dataset.orchNodeClone) {
+        cloneNode(target.dataset.orchNodeClone);
       } else if (target.dataset.orchNodeRerun) {
         rerunNode(target.dataset.orchNodeRerun);
       } else if (target.dataset.orchNodeTarget) {
@@ -1431,6 +1487,7 @@
     refresh,
     switchTab,
     setPlanFilter,
+    setPlanQuery,
     inspectGit,
     inspectDiffReport,
     runTick,
@@ -1448,6 +1505,7 @@
     validatePlan,
     updateNode,
     openEditNode,
+    cloneNode,
     closeEditNode,
     saveEditNode,
     editEdges,
