@@ -323,6 +323,69 @@ public partial class CrossRepoOrchestrator {
     }
 
     // Read-only compact summary report aggregated by state and repository (with ready-to-share Markdown).
+    // Batch update states for multiple DAG nodes in a single atomic plan save.
+    public static string BatchUpdateStateJson(ProjectManager pm, string payloadJson) {
+        JsonValue res = JsonValue.NewObject();
+        if (pm == null) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ProjectManager 未初始化");
+            return res.ToJson();
+        }
+        if (payloadJson == null || payloadJson.Trim().Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "orch_plan_batch_state 需要 JSON 参数");
+            return res.ToJson();
+        }
+        JsonValue req = null;
+        try {
+            req = JsonValue.ParseLenient(payloadJson);
+        } catch (Exception ex) {}
+        if (req == null || !req.IsObject()) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "参数必须为合法 JSON 对象");
+            return res.ToJson();
+        }
+        string nextState = req.Str("state", "").Trim().ToUpper();
+        if (nextState != "PENDING" && nextState != "READY" && nextState != "RUNNING" &&
+            nextState != "COMPLETED" && nextState != "FAILED" && nextState != "BLOCKED") {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效节点状态: " + nextState);
+            return res.ToJson();
+        }
+        JsonValue idsArr = req.Get("ids");
+        if (idsArr == null || !idsArr.IsArray() || idsArr.Count() == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "ids 必须为非空字符串数组");
+            return res.ToJson();
+        }
+        string planPath = PlanFilePath(pm);
+        CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
+        JsonValue updatedIds = JsonValue.NewArray();
+        JsonValue missingIds = JsonValue.NewArray();
+        for (int i = 0; i < idsArr.Count(); i++) {
+            string id = idsArr.At(i) != null ? idsArr.At(i).AsString("").Trim() : "";
+            if (id.Length == 0) continue;
+            if (plan.UpdateState(id, nextState)) {
+                updatedIds.Append(JsonValue.NewStr(id));
+            } else {
+                missingIds.Append(JsonValue.NewStr(id));
+            }
+        }
+        if (updatedIds.Count() > 0) {
+            if (!plan.SaveToFile(planPath)) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "保存计划失败: " + planPath);
+                return res.ToJson();
+            }
+        }
+        res.PutBool("ok", true);
+        res.PutStr("state", nextState);
+        res.PutInt("updatedCount", updatedIds.Count());
+        res.Put("updatedIds", updatedIds);
+        res.Put("missingIds", missingIds);
+        return res.ToJson();
+    }
+
     public static string GetSummaryJson(ProjectManager pm) {
         JsonValue res = JsonValue.NewObject();
         if (pm == null) {

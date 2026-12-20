@@ -275,7 +275,11 @@
     })
     .then(function () { return orch.rerunNode("n2"); })
     .then(function () { return orch.resumePlan(true); })
-    .then(function () { return orch.runTarget("n2"); })
+    .then(function () { return orch.batchSetNodeState(["n1", "n2"], "READY"); })
+    .then(function (bsRes) {
+      assert(bsRes && bsRes.ok === true, "batchSetNodeState succeeded");
+      return orch.runTarget("n2");
+    })
     .then(function () { return orch.loadSummary(); })
     .then(function () {
       assert(getEl("orchOutputPre").textContent.indexOf("# Summary") >= 0, "loadSummary rendered markdown");

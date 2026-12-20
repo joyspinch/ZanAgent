@@ -361,6 +361,25 @@
     }
   }
 
+  async function batchSetNodeState(ids, nextState) {
+    const cleanIds = Array.isArray(ids) ? ids.map((s) => String(s || "").trim()).filter(Boolean) : [];
+    if (!cleanIds.length) return { ok: false, error: "ids 不能为空" };
+    setStatusHint(`正在批量更新 ${cleanIds.length} 个节点状态为 ${nextState}...`, false);
+    try {
+      const res = await invokeOrch("orch_plan_batch_state", { ids: cleanIds, state: nextState });
+      if (!res || !res.ok) {
+        setStatusHint((res && res.error) ? res.error : "批量更新状态失败", true);
+        return res || { ok: false };
+      }
+      setStatusHint(`已批量更新 ${res.updatedCount || 0} 个节点状态为 ${res.state || nextState}`, false);
+      await refresh();
+      return res;
+    } catch (err) {
+      setStatusHint("批量更新状态异常: " + (err && err.message ? err.message : err), true);
+      return { ok: false, error: String(err) };
+    }
+  }
+
   async function setNodeState(id, nextState) {
     if (!id) return;
     setStatusHint(`正在更新节点 ${id} 状态为 ${nextState}...`, false);
@@ -1248,6 +1267,7 @@
     loadImportFile,
     importPlan,
     setNodeState,
+    batchSetNodeState,
     removeNode,
     retryFailed,
     rerunNode,

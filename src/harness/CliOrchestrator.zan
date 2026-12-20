@@ -29,6 +29,8 @@ public class CliOrchestrator {
         string depsArg = "";
         string addDepsArg = "";
         string removeDepsArg = "";
+        string idsArg = "";
+        string stateArg = "";
         string probeArg = "";
         string cwdArg = "";
         int taskIdArg = 0;
@@ -58,6 +60,10 @@ public class CliOrchestrator {
                 addDepsArg = args[++i];
             } else if (a == "--remove" && i + 1 < args.Length) {
                 removeDepsArg = args[++i];
+            } else if (a == "--ids" && i + 1 < args.Length) {
+                idsArg = args[++i];
+            } else if (a == "--state" && i + 1 < args.Length) {
+                stateArg = args[++i];
             } else if (a == "--probe" && i + 1 < args.Length) {
                 probeArg = args[++i];
             } else if ((a == "--cwd" || a == "--subdir") && i + 1 < args.Length) {
@@ -473,6 +479,25 @@ public class CliOrchestrator {
                 JsonValue parsedEdge = JsonValue.ParseLenient(edgeJson);
                 return (parsedEdge != null && parsedEdge.Bool("ok", false)) ? 0 : 1;
             }
+            if (action == "batch-state") {
+                string batchPayload = "";
+                if (pos.Count >= 3 && pos[2].Trim().StartsWith("{")) {
+                    batchPayload = pos[2].Trim();
+                } else {
+                    JsonValue bp = JsonValue.NewObject();
+                    List<string> idList = SplitDeps(idsArg.Length > 0 ? idsArg : (pos.Count >= 3 ? pos[2] : ""));
+                    JsonValue idsJson = JsonValue.NewArray();
+                    for (int bi = 0; bi < idList.Count; bi++) idsJson.Append(JsonValue.NewStr(idList[bi]));
+                    bp.Put("ids", idsJson);
+                    string st = stateArg.Length > 0 ? stateArg : (pos.Count >= 4 ? pos[3] : "");
+                    bp.PutStr("state", st);
+                    batchPayload = bp.ToJson();
+                }
+                string batchJson = CrossRepoOrchestrator.BatchUpdateStateJson(pm, batchPayload);
+                Console.WriteLine(batchJson);
+                JsonValue parsedBatch = JsonValue.ParseLenient(batchJson);
+                return (parsedBatch != null && parsedBatch.Bool("ok", false)) ? 0 : 1;
+            }
             if (action == "summary") {
                 Console.WriteLine(CrossRepoOrchestrator.GetSummaryJson(pm));
                 return 0;
@@ -596,6 +621,6 @@ public class CliOrchestrator {
         Console.WriteLine("  ZanAgent orch mcp read <server> <uri> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp prompts <server> [--repo <path>]");
         Console.WriteLine("  ZanAgent orch mcp prompt <server> <name> [jsonArgs] [--repo <path>]");
-        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|update|edges|state|remove|retry|rerun|resume|run-target|validate|summary|inspect|export|import|history|compare|history-clear] [--cwd <subdir>] [--timeout-ms <ms>] [--retries <n>] [--require-clean-git] [--continue-on-error] [--replace] [--keep-state] [--limit <n>] [--repo <path>]");
+        Console.WriteLine("  ZanAgent orch plan [list|ready|clear|add|update|edges|batch-state|state|remove|retry|rerun|resume|run-target|validate|summary|inspect|export|import|history|compare|history-clear] [--cwd <subdir>] [--timeout-ms <ms>] [--retries <n>] [--require-clean-git] [--continue-on-error] [--replace] [--keep-state] [--limit <n>] [--repo <path>]");
     }
 }

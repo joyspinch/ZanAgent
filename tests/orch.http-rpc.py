@@ -372,6 +372,14 @@ def main():
         e_rm = rpc_call(rpc_url, "orch_plan_edges", {"id": "tOther", "remove": ["tDep"]})
         assert e_rm.get("ok") is True and "tDep" not in e_rm.get("dependsOn", []), e_rm
 
+        # 6f-8. orch_plan_batch_state via HTTP RPC
+        bs_rpc = rpc_call(rpc_url, "orch_plan_batch_state", {"ids": ["tDep", "tGoal", "tNoSuch"], "state": "READY"})
+        assert bs_rpc.get("ok") is True and bs_rpc.get("updatedCount") == 2 and bs_rpc.get("missingIds") == ["tNoSuch"], bs_rpc
+        bs_bad_rpc = rpc_call(rpc_url, "orch_plan_batch_state", {"ids": ["tDep"], "state": "NOPE"})
+        assert bs_bad_rpc.get("ok") is False, bs_bad_rpc
+        bs_back = rpc_call(rpc_url, "orch_plan_batch_state", {"ids": ["tDep", "tGoal"], "state": "COMPLETED"})
+        assert bs_back.get("ok") is True and bs_back.get("updatedCount") == 2, bs_back
+
         # 6f-6. orch_plan_summary aggregated report via HTTP RPC
         sum_rpc = rpc_call(rpc_url, "orch_plan_summary")
         assert sum_rpc.get("ok") is True and sum_rpc.get("totalNodes") == 3 and sum_rpc.get("completedNodes") == 2, sum_rpc

@@ -1122,6 +1122,9 @@ public partial class AgentEngine {
         if (action == "orch_plan_edges") {
             return CrossRepoOrchestrator.EditEdgesJson(projectMgr, payload);
         }
+        if (action == "orch_plan_batch_state") {
+            return CrossRepoOrchestrator.BatchUpdateStateJson(projectMgr, payload);
+        }
         if (action == "orch_plan_summary") {
             return CrossRepoOrchestrator.GetSummaryJson(projectMgr);
         }
