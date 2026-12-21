@@ -92,7 +92,7 @@ internal sealed class TaskEvidenceMonitor {
                 if (proof == null || task.state != 3) continue;
                 if (paths.Length > 0) {
                     bool hit = false;
-                    foreach (string key in proof.files.Keys) if (changed.Contains(key.ToLower())) hit = true;
+                    foreach (string key in proof.files) if (changed.Contains(key.ToLower())) hit = true;
                     if (!hit) continue;
                 }
                 if (incremental && disk.Keys.Count >= 32) { cursor = at; break; }
@@ -105,7 +105,7 @@ internal sealed class TaskEvidenceMonitor {
                 snapshot.assertions = proof.assertions;
                 snapshot.bindings = proof.bindings;
                 string reason = "";
-                foreach (string path in proof.files.Keys) {
+                foreach (string path in proof.files) {
                     if (!disk.ContainsKey(path)) {
                         lock (SafeExec.vfsProbeLock) {
                             // A prior probe may have failed to restore while this scan waited.

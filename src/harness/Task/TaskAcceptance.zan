@@ -105,7 +105,7 @@ internal sealed class TaskAcceptance {
     private void IndexCriteria() {
         if (active != null) return;
         active = new Dictionary<string, int>();
-        foreach (string text in positions.Keys) active.Add(Hex.Encode(Sha256.Hash(text)), positions[text]);
+        foreach (string text in positions) active.Add(Hex.Encode(Sha256.Hash(text)), positions[text]);
     }
 
     internal int MarkerIndex(string hash) {
@@ -132,7 +132,7 @@ internal sealed class TaskAcceptance {
         int line = Displaced(links.priorEntry, links.observed);
         if (line > 0 || !migration || (!markedHere && (links.otherHeader || links.observed.Keys.Count < 2))) return line;
         string linked = TaskEvidence.LinkHash(inputs.all);
-        foreach (string entry in retryBindings.Keys) {
+        foreach (string entry in retryBindings) {
             if (entry == path || !retryAssertions.ContainsKey(entry) || retryAssertions[entry] != digest ||
                 !retryLinks.ContainsKey(entry) || retryLinks[entry] != linked) continue;
             line = Displaced(retryBindings[entry], links.observed);
@@ -181,7 +181,7 @@ internal sealed class TaskAcceptance {
             bindingHash = links.Snapshot();
             if (links.errorLine > 0) { diagnostic = links.error; return links.errorLine; }
             if (bindingHash.Length > 0 || reads) checks = links;
-            foreach (int at in links.names.Keys) {
+            foreach (int at in links.names) {
                 if (!Claim(links.requirements[at], at - 1, path, claims, keys, false, links.names[at]) && bad == 0) bad = at - 1;
             }
             displaced = FindDisplaced(links, path, current.digest, inputs, keys.Keys.Count > 0, migration);
@@ -243,7 +243,7 @@ internal sealed class TaskAcceptance {
                 TaskCheckLinks oldLinks = new TaskCheckLinks(id);
                 TaskAssertions before = new TaskAssertions(original, oldLinks);
                 priorBindings = oldLinks.Snapshot();
-                foreach (int at in oldLinks.names.Keys) Claim(oldLinks.requirements[at], at - 1, path, null, prior, true, oldLinks.names[at]);
+                foreach (int at in oldLinks.names) Claim(oldLinks.requirements[at], at - 1, path, null, prior, true, oldLinks.names[at]);
                 if (prior.Keys.Count > 0) {
                     previous = before.codeHash + string.Join("", prior.Keys);
                     priorConditions = before.digest;
@@ -289,7 +289,7 @@ internal sealed class TaskAcceptance {
         }
         wordingReview = true;
         diagnostic = "需求标记已替换或减少，测试代码未变化。请核对并更新断言，若仅调整措辞可人工复核。";
-        foreach (string key in keys.Keys) if (!previous.Substring(64).Contains(key)) return keys[key];
+        foreach (string key in keys) if (!previous.Substring(64).Contains(key)) return keys[key];
         return firstLine;
     }
 
@@ -310,7 +310,7 @@ internal sealed class TaskAcceptance {
             foreach (string item in map.criteria) rows.AppendStr(item);
             result.Put("criteria", rows);
             JsonValue files = JsonValue.NewArray();
-            if (proof != null) foreach (string path in proof.files.Keys) {
+            if (proof != null) foreach (string path in proof.files) {
                 JsonValue file = JsonValue.NewObject();
                 file.PutStr("path", path);
                 file.PutStr("group", ChangeImpact.Category(path));

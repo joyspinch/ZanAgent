@@ -82,12 +82,12 @@ internal class EditorEditLease {
         string notice = "";
         bool ready = false;
         try {
-            foreach (string key in names.Keys) {
+            foreach (string key in names) {
                 if (this.held.ContainsKey(key)) next.Add(key, this.held[key]);
                 else next.Add(key, EditorSaveOwner.OpenEdit(key));
             }
             // Even an existing editor must report an overlapping writer.
-            foreach (string key in names.Keys) {
+            foreach (string key in names) {
                 int status = EditorSaveOwner.CommitStatus(key);
                 if (status == EditorSaveBatch.Unknown) throw new IOException("无法核对文件写入状态");
                 if (status == EditorSaveBatch.Occupied) {
@@ -98,12 +98,12 @@ internal class EditorEditLease {
             ready = true;
         } finally {
             if (!ready) {
-                foreach (string key in next.Keys) {
+                foreach (string key in next) {
                     if (!this.held.ContainsKey(key)) next[key].Release();
                 }
             }
         }
-        foreach (string key in this.held.Keys) {
+        foreach (string key in this.held) {
             if (!next.ContainsKey(key)) this.held[key].Release();
         }
         this.held = next;
@@ -111,7 +111,7 @@ internal class EditorEditLease {
     }
 
     private void ReleaseAll() {
-        foreach (string key in this.held.Keys) this.held[key].Release();
+        foreach (string key in this.held) this.held[key].Release();
         this.held.Clear();
     }
 

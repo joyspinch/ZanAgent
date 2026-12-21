@@ -66,7 +66,7 @@ internal sealed class TaskRegression {
     // Count distinct texts, independent of line movement and generated headings.
     private static int Difference(TaskAcceptance left, TaskAcceptance right) {
         int count = 0;
-        foreach (string text in left.positions.Keys) if (!right.positions.ContainsKey(text)) count++;
+        foreach (string text in left.positions) if (!right.positions.ContainsKey(text)) count++;
         return count;
     }
 
@@ -77,7 +77,7 @@ internal sealed class TaskRegression {
         plan.PutInt("count", count);
         plan.PutBool("limited", proof != null && proof.limited);
         int markers = 0;
-        if (count > 0) foreach (string path in proof.baselines.Keys) markers += proof.baselines[path].Length / 64 - 1;
+        if (count > 0) foreach (string path in proof.baselines) markers += proof.baselines[path].Length / 64 - 1;
         if (remainingTasks <= 0 || count > remainingEntries || markers > remainingMarkers) {
             plan.PutBool("skipped", true);
             return plan;

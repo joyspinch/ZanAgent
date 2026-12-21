@@ -166,7 +166,7 @@ public class TaskScheduler {
     }
 
     private bool HasConflict(string path, int workerId) {
-        foreach (string key in this.activePathLeases.Keys) {
+        foreach (string key in this.activePathLeases) {
             if (this.activePathLeases[key] != workerId && OverlappingPaths(path, key)) return true;
         }
         return false;
@@ -363,7 +363,7 @@ public class TaskScheduler {
                 if (revisions != null) revisions.Add(id + "/" + parent.reviewVersion + "/" + parent.updatedAtMs);
                 TaskEvidence proof = parent.evidence;
                 if (proof != null) {
-                    foreach (string path in proof.files.Keys) {
+                    foreach (string path in proof.files) {
                         if (TaskEvidence.Disk(workspaceRoot, path) != proof.files[path]) return false;
                     }
                 }

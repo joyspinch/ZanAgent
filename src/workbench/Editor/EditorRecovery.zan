@@ -39,7 +39,7 @@ public class EditorRecovery {
     string lastPath = "";
 
     static void ReleaseDirectory() {
-        foreach (string id in held.Keys) held[id].owner.Release();
+        foreach (string id in held) held[id].owner.Release();
         held.Clear();
         previews.Clear();
         activeDirKey = "";

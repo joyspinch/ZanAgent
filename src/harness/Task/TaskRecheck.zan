@@ -136,7 +136,7 @@ internal sealed class TaskRecheck {
 
     private static bool DraftConflict(ProjectInstance project, TaskEvidence evidence) {
         foreach (string path in project.vfs.GetChangedPaths()) {
-            foreach (string tracked in evidence.files.Keys) if (path.ToLower() == tracked.ToLower()) return true;
+            foreach (string tracked in evidence.files) if (path.ToLower() == tracked.ToLower()) return true;
         }
         return false;
     }
@@ -149,7 +149,7 @@ internal sealed class TaskRecheck {
         if (!project.scheduler.CurrentDependencies(task, revisions)) throw new IOException("请先复核并完成前置任务");
         if (initial) dependencies = string.Join(",", revisions);
         else if (dependencies != string.Join(",", revisions)) throw new IOException("前置任务有变化，请重新复测");
-        foreach (string path in proof.files.Keys) {
+        foreach (string path in proof.files) {
             if (proof.files[path] == "!" || TaskEvidence.Disk(project.rootPath, path) != proof.files[path]) throw new IOException("文件版本已变化，请重新核对 " + path);
         }
         if (DraftConflict(project, proof)) throw new IOException("请先处理关联草稿");

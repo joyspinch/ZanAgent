@@ -361,7 +361,7 @@ public partial class DapClient {
             target = this.targetSource;
             progArgs = this.programArgs;
             stopEntry = this.stopOnEntry;
-            foreach (string k in this.breakpointsByFile.Keys) {
+            foreach (string k in this.breakpointsByFile) {
                 bpSnap[k] = this.breakpointsByFile[k];
             }
         }
@@ -527,7 +527,7 @@ public partial class DapClient {
         }
 
         // 3. setBreakpoints
-        foreach (string bpFile in bpSnap.Keys) {
+        foreach (string bpFile in bpSnap) {
             JsonValue specs = bpSnap[bpFile];
             if (specs != null && specs.Count() > 0) {
                 SendSetBreakpointsRequest(bpFile, specs, false);

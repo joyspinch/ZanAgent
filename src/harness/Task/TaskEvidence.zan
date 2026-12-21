@@ -89,7 +89,7 @@ internal class TaskEvidence {
             result.assertions = inputs.assertions;
             result.bindings = inputs.bindings;
             result.reachedAll = inputs.reachedAll;
-            foreach (string path in inputs.files.Keys) {
+            foreach (string path in inputs.files) {
                 string hash = inputs.files[path];
                 if (Disk(draft.rootPath, path) != hash) throw new IOException("测试输入已变化，请重新验收 " + path);
                 result.Add(path, hash);
@@ -185,7 +185,7 @@ internal class TaskEvidence {
 
     internal string Encode(bool hashes) {
         JsonValue rows = JsonValue.NewArray();
-        foreach (string path in files.Keys) rows.AppendStr(hashes ? (links.ContainsKey(path) ? "@" + links[path] : "") + files[path] + " " + path : path);
+        foreach (string path in files) rows.AppendStr(hashes ? (links.ContainsKey(path) ? "@" + links[path] : "") + files[path] + " " + path : path);
         if (!hashes) return rows.ToJson();
         return kind + (limited ? "!" : "") + ":" + rows.ToJson();
     }

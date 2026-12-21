@@ -192,7 +192,7 @@ public class MemVfs {
 
     public List<string> GetChangedPaths() {
         List<string> result = new List<string>();
-        foreach (string path in this.dirtyFiles.Keys) result.Add(path);
+        foreach (string path in this.dirtyFiles) result.Add(path);
         foreach (string path in this.deletedFiles) result.Add(path);
         return result;
     }
@@ -233,7 +233,7 @@ public class MemVfs {
 
     internal bool HasRead(string path) {
         string key = NormalizePath(path).ToLower();
-        foreach (string file in this.originals.Keys) if (file.ToLower() == key) return true;
+        foreach (string file in this.originals) if (file.ToLower() == key) return true;
         foreach (string file in this.missing) if (file.ToLower() == key) return true;
         return false;
     }
@@ -254,7 +254,7 @@ public class MemVfs {
 
     public bool HasEffectiveChanges() {
         if (!this.trackOriginals && !this.trackDrafts) return HasPendingChanges();
-        foreach (string path in this.dirtyFiles.Keys) {
+        foreach (string path in this.dirtyFiles) {
             if (!this.originals.ContainsKey(path) || this.originals[path] != this.dirtyFiles[path]) return true;
         }
         foreach (string path in this.deletedFiles) {
@@ -656,12 +656,12 @@ public class MemVfs {
         foreach (string path in this.deletedFiles) {
             if (!snap.deletedFiles.Contains(path)) return true;
         }
-        foreach (string path in this.dirtyFiles.Keys) {
+        foreach (string path in this.dirtyFiles) {
             if (snap.dirtyFiles.ContainsKey(path)) {
                 if (this.dirtyFiles[path] != snap.dirtyFiles[path]) return true;
             } else if (!this.originals.ContainsKey(path) || this.dirtyFiles[path] != this.originals[path]) return true;
         }
-        foreach (string path in snap.dirtyFiles.Keys) {
+        foreach (string path in snap.dirtyFiles) {
             if (!this.dirtyFiles.ContainsKey(path)) return true;
         }
         return false;
@@ -771,7 +771,7 @@ public class MemVfs {
         if (!HasPendingChanges()) return null;
         lock (EditorSaveBatch.Gate) {
             if (this.trackOriginals) {
-                foreach (string path in this.originalDigests.Keys) {
+                foreach (string path in this.originalDigests) {
                     if (EditorSaveBatch.Raw(ResolvePhysicalPath(path)) != this.originalDigests[path]) {
                         throw new IOException("已读取的文件已被外部修改，请重试任务 " + path);
                     }

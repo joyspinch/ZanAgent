@@ -346,7 +346,7 @@ public partial class LspClient {
                     if (!this.boundaries.ContainsKey(dir) && !this.listed) this.boundaries[dir] = true;
                     else if (!this.boundaries.ContainsKey(dir) || !this.boundaries[dir]) changed.Add(dir);
                 }
-                foreach (string dir in this.boundaries.Keys) {
+                foreach (string dir in this.boundaries) {
                     if (this.boundaries[dir] && !projects.Contains(dir)) changed.Add(dir);
                 }
                 this.listed = true;
@@ -356,7 +356,7 @@ public partial class LspClient {
             } else {
                 // Recovery and directory moves have no tree snapshot. Include directories
                 // seen only in previous query output, without walking the root.
-                foreach (string file in this.ownership.Keys) {
+                foreach (string file in this.ownership) {
                     string parent = Path.GetDirectoryName(file);
                     if (Under(root, parent)) changed.Add(parent);
                 }
@@ -365,7 +365,7 @@ public partial class LspClient {
             foreach (string dir in changed) ProbeLocked(dir, true, batch);
             List<string> open = new List<string>();
             lock (docLock) {
-                foreach (string uri in this.docVersions.Keys) open.Add(UriToPath(uri));
+                foreach (string uri in this.docVersions) open.Add(UriToPath(uri));
             }
             foreach (string path in open) OwnershipLocked(path, batch);
             if (this.singleFile != "" && open.Count == 0) OwnershipLocked(this.singleFile, batch);

@@ -283,7 +283,7 @@ internal class TaskDocument {
         string newline = lastBreak > 0 && text[lastBreak - 1] == '\r' ? "\r\n" : "\n";
         List<string> tail = new List<string>();
         if (replace) {
-            foreach (int key in starts.Keys) {
+            foreach (int key in starts) {
                 for (int j = starts[key]; j <= ends[key]; j++) lines[j] = null;
             }
         }
@@ -439,7 +439,7 @@ internal class TaskDocument {
             if (tasks.Count == 0) {
                 string target = Directory.Exists(root + "/src") ? "src" : "src/App.zan";
                 string fallback = "zanc " + target + " --auto-stdlib" + ZanSdkLocator.PkgDirArg() + " --check-only";
-                foreach (int id in entries.Keys) {
+                foreach (int id in entries) {
                     TaskRecord t = entries[id];
                     ledger.RegisterTask(id, t.priority, t.title, t.probeCommand.Length > 0 ? t.probeCommand : fallback, t.dependencies, t.requirements, t.writeFiles);
                     ledger.UpdateTaskState(id, t.state == 2 ? 5 : t.state, t.state == 3 ? 100 : 0, 0);
@@ -489,7 +489,7 @@ internal class TaskDocument {
             // Another task can compile or read this file without owning its write scope.
             TaskEvidence proof = task.evidence;
             if (reasons.ContainsKey(task.id) || proof == null || task.state != 3) continue;
-            foreach (string path in proof.files.Keys) {
+            foreach (string path in proof.files) {
                 string key = path.ToLower();
                 if (!files.ContainsKey(key)) continue;
                 reasons.Add(task.id, "验收记录涉及 #" + files[key] + " 的 " + path);
@@ -526,13 +526,13 @@ internal class TaskDocument {
     internal bool Invalidate(ProjectInstance project, Dictionary<int, TaskEvidence> before, Dictionary<int, TaskEvidence> after, Dictionary<int, string> reasons) {
         lock (guard) {
             ZanLedger ledger = project.ledger;
-            foreach (int id in before.Keys) {
+            foreach (int id in before) {
                 TaskRecord task = ledger.GetTask(id);
                 if (task == null || task.state != 3 || task.evidence != before[id]) reasons.Remove(id);
             }
             if (reasons.Keys.Count == 0) return false;
             Propagate(ledger.GetAllTasks(), reasons);
-            foreach (int id in reasons.Keys) {
+            foreach (int id in reasons) {
                 TaskRecord task = ledger.GetTask(id);
                 if (task == null) continue;
                 bool direct = after.ContainsKey(id);
@@ -609,7 +609,7 @@ internal class TaskDocument {
                     }
                     if (mode == "confirm" && reviewed.evidence != null) {
                         TaskEvidence proof = reviewed.evidence;
-                        foreach (string path in proof.files.Keys) {
+                        foreach (string path in proof.files) {
                             if (proof.files[path] == "!") return "{\"ok\":false,\"error\":\"文件无法核对，请恢复后再确认\"}";
                         }
                     }
@@ -620,7 +620,7 @@ internal class TaskDocument {
                     if (mode == "confirm") ledger.ReviewTask(id, "", null, verified);
                     else if (!project.scheduler.RetryTask(id, reviewed.reviewVersion)) return "{\"ok\":false,\"error\":\"任务状态已变化，请重新核对\"}";
                 } else if (mode == "apply") {
-                    foreach (int key in reasons.Keys) {
+                    foreach (int key in reasons) {
                         ledger.ReviewTask(key, reasons[key], entries.ContainsKey(key) ? entries[key] : null);
                     }
                 } else if (mode != "preview") throw new IOException("无效的同步方式");

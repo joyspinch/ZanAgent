@@ -124,7 +124,7 @@ internal sealed class TaskCheckLinks {
             int at = byName[key];
             if (Hex.Encode(Sha256.Hash(requirements[at])) == prior.Substring(i + 64, 64)) continue;
             if (conditions[at] == old[at]) unchanged = at;
-            else foreach (int other in old.Keys) {
+            else foreach (int other in old) {
                 if (conditions[other] == old[at] && conditions[at] == old[other]) swapped = at;
             }
         }
