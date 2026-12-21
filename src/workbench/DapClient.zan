@@ -141,7 +141,7 @@ public partial class DapClient {
 
     void NotifyStatus() {
         if (this.OnStatusChanged != null) {
-            try { this.OnStatusChanged(GetStatusJson()); } catch (Exception ex) {}
+            try { this.OnStatusChanged(GetStatusJson()); } catch (Exception ex) { Console.ErrorWriteLine("[DapClient] " + ex.Message); }
         }
     }
 
@@ -152,7 +152,7 @@ public partial class DapClient {
             if (this.recentOutputs.Count > 400) this.recentOutputs.RemoveAt(0);
         }
         if (this.OnOutput != null) {
-            try { this.OnOutput(category, text); } catch (Exception ex) {}
+            try { this.OnOutput(category, text); } catch (Exception ex) { Console.ErrorWriteLine("[DapClient] " + ex.Message); }
         }
     }
 
@@ -414,11 +414,11 @@ public partial class DapClient {
 
         while (true) {
             if (!this.compiling) {
-                try { comp.Kill(); comp.WaitExitCode(800); comp.Close(); } catch (Exception ex) {}
+                try { comp.Kill(); comp.WaitExitCode(800); comp.Close(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
                 return;
             }
             string chunk = "";
-            try { chunk = comp.ReadAvailable(16384); } catch (Exception ex) {}
+            try { chunk = comp.ReadAvailable(16384); } catch (Exception ex) { Console.ErrorWriteLine("[DapClient] " + ex.Message); }
             if (chunk != null && chunk.Length > 0) {
                 EmitOutput("console", chunk);
             } else {
@@ -430,10 +430,10 @@ public partial class DapClient {
         try {
             string tail = comp.ReadAvailable(16384);
             if (tail != null && tail.Length > 0) EmitOutput("console", tail);
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[DapClient] " + ex.Message); }
 
         int exitCode = comp.WaitExitCode(100);
-        try { comp.Close(); } catch (Exception ex) {}
+        try { comp.Close(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
 
         string types = "{}";
         try {
@@ -441,7 +441,7 @@ public partial class DapClient {
         } catch (Exception ex) {
             EmitOutput("console", "[调试] 类型信息不可用，使用调试器原始变量。\n");
         }
-        try { if (File.Exists(metadataPath)) File.Delete(metadataPath); } catch (Exception ex) {}
+        try { if (File.Exists(metadataPath)) File.Delete(metadataPath); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
 
         if (exitCode != 0 || !File.Exists(outExe)) {
             FinishLaunchError("调试构建失败 (exit=" + exitCode + ")");
@@ -720,7 +720,7 @@ public partial class DapClient {
                 int seq = this.rpc.NextId();
                 JsonValue req = MakeRequest(seq, "disconnect", JsonValue.NewObject());
                 this.rpc.Request("dap:" + seq, req, 800);
-            } catch (Exception ex) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[DapClient] " + ex.Message); }
         }
         this.rpc.Stop();
         ReleaseDebugDir();
@@ -815,7 +815,7 @@ public partial class DapClient {
             if (!BeginFinish(false)) return;
             try { ReleaseDebugDir(); } finally { EndFinish(); }
             if (this.OnTerminated != null) {
-                try { this.OnTerminated(code); } catch (Exception ex) {}
+                try { this.OnTerminated(code); } catch (Exception ex) { Console.ErrorWriteLine("[DapClient] " + ex.Message); }
             }
             return;
         }
@@ -881,7 +881,7 @@ public partial class DapClient {
         string snap = GetStatusJson();
         NotifyStatus();
         if (this.OnStopped != null) {
-            try { this.OnStopped(snap); } catch (Exception ex) {}
+            try { this.OnStopped(snap); } catch (Exception ex) { Console.ErrorWriteLine("[DapClient] " + ex.Message); }
         }
     }
 

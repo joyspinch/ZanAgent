@@ -160,7 +160,7 @@ public class KnowledgeIndex {
                     item.Str("doc", "")
                 ));
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[KnowledgeIndex] " + ex.Message); }
     }
 
     private void LoadGalleryFile(string path) {
@@ -192,7 +192,7 @@ public class KnowledgeIndex {
                     filesText
                 ));
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[KnowledgeIndex] " + ex.Message); }
     }
 
     private void LoadPackagesCatalogFile(string path) {
@@ -227,7 +227,7 @@ public class KnowledgeIndex {
                     desc
                 ));
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[KnowledgeIndex] " + ex.Message); }
     }
 
     public JsonValue Search(string query, int maxSymbols, int maxGallery) {

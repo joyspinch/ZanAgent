@@ -339,7 +339,7 @@ public partial class CrossRepoOrchestrator {
         JsonValue req = null;
         try {
             req = JsonValue.ParseLenient(payloadJson);
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[CrossRepoOrchestrator.Ops] " + ex.Message); }
         if (req == null || !req.IsObject()) {
             res.PutBool("ok", false);
             res.PutStr("error", "参数必须为合法 JSON 对象");
@@ -402,7 +402,7 @@ public partial class CrossRepoOrchestrator {
         JsonValue req = null;
         try {
             req = JsonValue.ParseLenient(payloadJson);
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[CrossRepoOrchestrator.Ops] " + ex.Message); }
         if (req == null || !req.IsObject()) {
             res.PutBool("ok", false);
             res.PutStr("error", "参数必须为合法 JSON 对象");
@@ -583,7 +583,7 @@ public partial class CrossRepoOrchestrator {
         JsonValue parsed = null;
         try {
             parsed = JsonValue.ParseLenient(runJson);
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[CrossRepoOrchestrator.Ops] " + ex.Message); }
         if (parsed != null && parsed.IsObject()) {
             parsed.PutStr("targetNodeId", key);
             JsonValue cArr = JsonValue.NewArray();
@@ -864,7 +864,7 @@ public partial class CrossRepoOrchestrator {
         JsonValue parsed = null;
         try {
             parsed = JsonValue.ParseLenient(runJson);
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[CrossRepoOrchestrator.Ops] " + ex.Message); }
         if (parsed != null && parsed.IsObject()) {
             parsed.PutInt("resumedCount", resumedCount);
             parsed.Put("resumedNodeIds", resumedIds);

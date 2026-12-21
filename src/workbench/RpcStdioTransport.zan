@@ -96,8 +96,8 @@ public class RpcStdioTransport {
     bool CloseChild(ProcessSpawn p) {
         lock (this.readLock) {
             if (!p.HasExitCode()) {
-                try { p.Kill(); } catch (Exception ex) {}
-                try { p.WaitExitCode(400); } catch (Exception ex) {}
+                try { p.Kill(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
+                try { p.WaitExitCode(400); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
             }
         }
         try {
@@ -316,7 +316,7 @@ public class RpcStdioTransport {
             receive = this.OnMessage;
         }
         if (receive != null) {
-            try { receive(msg); } catch (Exception ex) {}
+            try { receive(msg); } catch (Exception ex) { Console.ErrorWriteLine("[RpcStdioTransport] " + ex.Message); }
         }
     }
 

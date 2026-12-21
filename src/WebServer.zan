@@ -47,7 +47,7 @@ public class WebServer {
         if (devMode) {
             string setting = Environment.GetEnvironmentVariable("ZAN_DEV_PORT");
             if (setting != null && setting.Length > 0) {
-                try { preferredPort = int.Parse(setting); } catch (Exception ignored) {}
+                try { preferredPort = int.Parse(setting); } catch (Exception ignored) { /* fallback to default on non-numeric input */ }
             }
         }
         currentPort = 0;
@@ -63,7 +63,7 @@ public class WebServer {
                     currentPort = port;
                     break;
                 }
-            } catch (Exception ex) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[WebServer] " + ex.Message); }
             server.Dispose();
             server = null;
             if (devMode) Console.WriteLine("[zan-webapp] port unavailable, retrying: " + port);
@@ -112,7 +112,7 @@ public class WebServer {
                     candidates.Add(exeDir + "/../web");
                 }
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[WebServer] " + ex.Message); }
         for (int i = 0; i < candidates.Count; i = i + 1) {
             if (Directory.ExistsOnDisk(candidates[i])) {
                 return candidates[i];
@@ -172,7 +172,7 @@ public class WebServer {
                         paramPayload = pVal.IsString() ? pVal.AsString("") : pVal.ToJson();
                     }
                 }
-            } catch (Exception ex) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[WebServer] " + ex.Message); }
 
             string resultJson = "null";
             WebBridge bridge = WebBridge.Instance;

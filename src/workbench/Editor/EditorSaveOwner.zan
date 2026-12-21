@@ -99,7 +99,7 @@ internal class EditorSaveOwner {
         string dir = (home != null && home.Length > 0) ? (home + "/.zan-workbench/locks") : "/tmp/zan-workbench-locks";
         try {
             if (!Directory.ExistsOnDisk(dir)) Directory.CreateDirectoryRecursive(dir);
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[EditorSaveOwner] " + ex.Message); }
         cachedLockDir = dir;
         return dir;
     }

@@ -101,14 +101,14 @@ public partial class RunPublishService {
 
     void NotifyStatus() {
         if (this.OnStatusChanged != null) {
-            try { this.OnStatusChanged(GetStatusJson()); } catch (Exception ex) {}
+            try { this.OnStatusChanged(GetStatusJson()); } catch (Exception ex) { Console.ErrorWriteLine("[RunPublishService] " + ex.Message); }
         }
     }
 
     void EmitOutput(string text) {
         if (text == null || text.Length == 0) return;
         if (this.OnOutput != null) {
-            try { this.OnOutput(text); } catch (Exception ex) {}
+            try { this.OnOutput(text); } catch (Exception ex) { Console.ErrorWriteLine("[RunPublishService] " + ex.Message); }
         }
     }
 
@@ -223,7 +223,7 @@ public partial class RunPublishService {
 
     private void ReleaseDirectory(string dir) {
         if (dir.Length == 0) return;
-        try { if (SafeExec.ReleaseToolDirectory(dir, true)) return; } catch (Exception ex) {}
+        try { if (SafeExec.ReleaseToolDirectory(dir, true)) return; } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         this.cleanupFailed = true;
         EmitOutput("[清理失败] " + dir + "\n");
     }
@@ -437,7 +437,7 @@ public partial class RunPublishService {
         }
 
         string pubBaseDir = root + "/publish";
-        try { Directory.CreateDirectoryRecursive(pubBaseDir); } catch (Exception ex) {}
+        try { Directory.CreateDirectoryRecursive(pubBaseDir); } catch (Exception ex) { Console.ErrorWriteLine("[RunPublishService] " + ex.Message); }
 
         string projName = PublishConfigService.ProjField(root, "name");
         string baseName = projName.Length > 0 ? projName : Path.GetFileName(root);
@@ -481,7 +481,7 @@ public partial class RunPublishService {
             NotifyStatus();
 
             string outDir = pubBaseDir + "/" + id;
-            try { Directory.CreateDirectoryRecursive(outDir); } catch (Exception ex) {}
+            try { Directory.CreateDirectoryRecursive(outDir); } catch (Exception ex) { Console.ErrorWriteLine("[RunPublishService] " + ex.Message); }
             List<string> stepLogs = new List<string>();
             List<string> args = new List<string>();
             args.Add(target);
@@ -684,7 +684,7 @@ public partial class RunPublishService {
             if (parentDir != null && parentDir.Length > 0 && !Directory.ExistsOnDisk(parentDir)) {
                 Directory.CreateDirectoryRecursive(parentDir);
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[RunPublishService] " + ex.Message); }
 
         List<string> args = new List<string>();
         args.Add(target);
@@ -741,7 +741,7 @@ public partial class RunPublishService {
                     break;
                 }
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[RunPublishService] " + ex.Message); }
         zancHapProbed = true;
         return zancHapSupported;
     }
@@ -761,7 +761,7 @@ public partial class RunPublishService {
     static void RestoreEnv(List<SavedEnvEntry> saved) {
         if (saved == null) return;
         for (int i = 0; i < saved.Count; i = i + 1) {
-            try { Environment.SetEnvironmentVariable(saved[i].name, saved[i].val); } catch (Exception ex) {}
+            try { Environment.SetEnvironmentVariable(saved[i].name, saved[i].val); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         }
     }
 

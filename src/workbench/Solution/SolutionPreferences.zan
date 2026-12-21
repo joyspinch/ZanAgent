@@ -17,7 +17,7 @@ public class SolutionPreferences {
                 JsonValue data = JsonValue.Parse(File.ReadAllText(file));
                 if (data != null && data.IsArray()) return data;
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[SolutionPreferences] " + ex.Message); }
         return JsonValue.NewArray();
     }
 
@@ -55,7 +55,7 @@ public class SolutionPreferences {
             File.WriteAllText(tmp, data.ToJson());
             File.Move(tmp, file, true);
         } catch (Exception ex) {
-            try { if (tmp != "" && File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) {}
+            try { if (tmp != "" && File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) { /* best-effort teardown/cleanup */ }
             WorkbenchRouter.OnRunOutput("[联合启动] 未能记住启动配置，本次启动不受影响。\n");
         }
     }

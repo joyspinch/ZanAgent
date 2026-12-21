@@ -56,7 +56,7 @@ public partial class LlmDriver {
         if (payload != null && payload.Trim().StartsWith("{") && toolName != "chunk_patch" && toolName != "batch_patch" &&
             toolName != "multi_chunk_patch" && toolName != "mem_write" && toolName != "write_file") {
             JsonValue args = null;
-            try { args = JsonValue.Parse(payload); } catch (Exception ex) {}
+            try { args = JsonValue.Parse(payload); } catch (Exception ex) { Console.ErrorWriteLine("[LlmDriver.Tools] " + ex.Message); }
             if (args == null || !args.IsObject()) return "ERROR: 工具参数必须是有效的 JSON 对象";
             payload = args.ToJson();
         }
@@ -245,7 +245,7 @@ public partial class LlmDriver {
 
             if (payload != null && payload.Trim().StartsWith("{")) {
                 FilePatchItem item = null;
-                try { item = ParsePatch(JsonValue.Parse(payload)); } catch (Exception ex) {}
+                try { item = ParsePatch(JsonValue.Parse(payload)); } catch (Exception ex) { Console.ErrorWriteLine("[LlmDriver.Tools] " + ex.Message); }
                 if (item == null || item.isWholeFileWrite) return "ERROR: chunk_patch 需要 path 和 replace 字符串，定位方式仅选一种。";
                 path = item.path;
                 search = item.search;
@@ -380,7 +380,7 @@ public partial class LlmDriver {
             string content = "";
             if (payload != null && payload.Trim().StartsWith("{")) {
                 JsonValue obj = null;
-                try { obj = JsonValue.Parse(payload); } catch (Exception ex) {}
+                try { obj = JsonValue.Parse(payload); } catch (Exception ex) { Console.ErrorWriteLine("[LlmDriver.Tools] " + ex.Message); }
                 if (obj == null || !obj.IsObject()) return "ERROR: mem_write 参数无效";
                 path = obj.Str("path", "");
                 string field = obj.Has("content") ? "content" : "text";
@@ -524,7 +524,7 @@ public partial class LlmDriver {
                         string body = await client.GetAsync(path);
                         return "{\"ok\":true,\"engine\":\"native_http\",\"target\":\"" + EscapeJson(targetUrl) + "\",\"output\":\"HTTP 200 OK (Body " + (body != null ? body.Length : 0) + " bytes)\"}";
                     }
-                } catch (Exception e) {}
+                } catch (Exception e) { Console.ErrorWriteLine("[LlmDriver.Tools] " + e.Message); }
             }
 
             // 2. 备用探针
@@ -870,7 +870,7 @@ public partial class LlmDriver {
                             }
                         }
                     }
-                } catch (Exception e) {}
+                } catch (Exception e) { Console.ErrorWriteLine("[LlmDriver.Tools] " + e.Message); }
             }
 
             // 2. 备用外部系统降级通道

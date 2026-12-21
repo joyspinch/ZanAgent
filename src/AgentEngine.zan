@@ -244,7 +244,7 @@ public partial class AgentEngine {
                     return dir.Replace("\\", "/") + "/.zan_agent/role_routing.json";
                 }
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine] " + ex.Message); }
         return ".zan_agent/role_routing.json";
     }
 
@@ -619,7 +619,7 @@ public partial class AgentEngine {
                 long sz = 0;
                 try {
                     sz = File.ReadAllBytes(norm).Length;
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine] " + ex.Message); }
                 outList.Add("{\"path\":\"" + EscapeJson(rel) + "\",\"size\":" + sz + "}");
             }
         }

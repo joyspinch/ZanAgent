@@ -189,7 +189,7 @@ public partial class LlmDriver {
                 this.lastCachedTokens = cached;
                 return true;
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[LlmDriver] " + ex.Message); }
         return false;
     }
 

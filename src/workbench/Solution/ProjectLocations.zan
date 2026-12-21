@@ -39,7 +39,7 @@ public class ProjectLocations {
         try {
             Directory.CreateDirectoryRecursive(dir);
             if (Directory.ExistsOnDisk(dir)) return dir;
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[ProjectLocations] " + ex.Message); }
         return ".";
     }
 
@@ -89,7 +89,7 @@ public class ProjectLocations {
                 JsonValue settings = JsonValue.Parse(File.ReadAllText(file));
                 if (settings != null) return settings;
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[ProjectLocations] " + ex.Message); }
         return JsonValue.NewObject();
     }
 
@@ -107,7 +107,7 @@ public class ProjectLocations {
             File.Move(tmp, file, true);
             return true;
         } catch (Exception ex) {
-            try { if (tmp != "" && File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) {}
+            try { if (tmp != "" && File.Exists(tmp)) File.Delete(tmp); } catch (Exception ignored) { /* best-effort teardown/cleanup */ }
             return false;
         }
     }

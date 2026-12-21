@@ -167,7 +167,7 @@ public partial class PublishConfigService {
         if (!IsGuiTarget(root, sourcePath)) return;
         string src = ResolveGuiSkinsDir();
         if (src.Length == 0 || !Directory.ExistsOnDisk(src)) {
-            if (log != null) log.Add("> WARNING: skins requested but no baseline skins folder found (packages/Zan.Gui/skins).");
+            if (log != null) log.Add("> WARNING: skins requested but no baseline skins folder found (zan-gui/skins).");
             return;
         }
         string dst = outDir + "/skins";

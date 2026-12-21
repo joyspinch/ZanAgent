@@ -406,7 +406,7 @@ public partial class LlmDriver {
             if (aborted) {
                 sink.Dispose();
                 client.Dispose();
-                try { await sseProducer; } catch (Exception ignored) {}
+                try { await sseProducer; } catch (Exception ignored) { /* best-effort teardown/cleanup */ }
                 return "ERROR: Request aborted by user.";
             }
 
@@ -418,7 +418,7 @@ public partial class LlmDriver {
             string errBody = sink.ResponseErrorBody();
             sink.Dispose();
             client.Dispose();
-            try { await sseProducer; } catch (Exception ignored) {}
+            try { await sseProducer; } catch (Exception ignored) { /* best-effort teardown/cleanup */ }
 
             if (statusCode >= 400 || (errBody != null && errBody.Length > 0)) {
                 return "API ERROR: " + (errBody != null && errBody.Length > 0 ? errBody : ("HTTP " + statusCode));

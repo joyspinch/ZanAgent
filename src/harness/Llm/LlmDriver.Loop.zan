@@ -653,7 +653,7 @@ public partial class LlmDriver {
                     if (fnArgs.Length > 0) tcArgs[slot] = tcArgs[slot] + fnArgs;
                 }
             }
-        } catch (Exception e) {}
+        } catch (Exception e) { Console.ErrorWriteLine("[LlmDriver.Loop] " + e.Message); }
     }
 
     private static string FormatAccumulatedToolCalls(List<string> tcNames, List<string> tcArgs) {

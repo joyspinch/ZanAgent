@@ -305,7 +305,7 @@ public partial class GitBridge {
                 curHash = ln.Substring(0, 40);
                 List<string> parts = ln.Split(' ');
                 if (parts.Count >= 3) {
-                    try { curLineNo = int.Parse(parts[2]); } catch (Exception ex) {}
+                    try { curLineNo = int.Parse(parts[2]); } catch (Exception ex) { /* fallback to default on non-numeric input */ }
                 }
             }
         }

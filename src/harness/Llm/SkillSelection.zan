@@ -43,7 +43,7 @@ public class SkillSelection {
                     seen.Add(id);
                     result.Append(JsonValue.NewStr(id));
                 }
-            } catch (Exception ex) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[SkillSelection] " + ex.Message); }
         }
         return result;
     }

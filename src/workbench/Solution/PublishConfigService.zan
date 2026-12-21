@@ -339,13 +339,17 @@ public partial class PublishConfigService {
     public static string ResolveGuiSkinsDir() {
         string pkgDir = ZanSdkLocator.ResolvePackagesDir();
         if (pkgDir != null && pkgDir.Length > 0) {
-            string cand = pkgDir + "/Zan.Gui/skins";
-            if (Directory.ExistsOnDisk(cand)) return cand;
+            string splitCand = pkgDir + "/zan-gui/skins";
+            if (Directory.ExistsOnDisk(splitCand)) return splitCand;
+            string legacyCand = pkgDir + "/Zan.Gui/skins";
+            if (Directory.ExistsOnDisk(legacyCand)) return legacyCand;
         }
         string sdkRoot = ZanSdkLocator.ResolveSdkRoot();
         if (sdkRoot != null && sdkRoot.Length > 0) {
-            string cand = sdkRoot + "/packages/Zan.Gui/skins";
-            if (Directory.ExistsOnDisk(cand)) return cand;
+            string splitSibling = sdkRoot + "/../zan-packages-split/zan-gui/skins";
+            if (Directory.ExistsOnDisk(splitSibling)) return splitSibling;
+            string pkgSplit = sdkRoot + "/packages/zan-gui/skins";
+            if (Directory.ExistsOnDisk(pkgSplit)) return pkgSplit;
         }
         return "";
     }

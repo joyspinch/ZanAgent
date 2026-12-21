@@ -488,7 +488,7 @@ public class EditorRecovery {
                 }
                 if (WorkbenchRouter.GetActiveProjectRoot() == root) return result;
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[EditorRecovery] " + ex.Message); }
         return "{\"ok\":false,\"error\":\"无法访问本地草稿，请检查用户目录或磁盘空间\"}";
     }
 }

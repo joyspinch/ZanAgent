@@ -35,7 +35,7 @@ public partial class CrossRepoOrchestrator {
                     }
                 }
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[CrossRepoOrchestrator] " + ex.Message); }
         return arr;
     }
 
@@ -50,7 +50,7 @@ public partial class CrossRepoOrchestrator {
             root.PutInt("version", 1);
             root.Put("runs", runs);
             File.WriteAllText(histPath, root.ToJson());
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[CrossRepoOrchestrator] " + ex.Message); }
     }
 
     private static string RecordRunSnapshot(ProjectManager pm, JsonValue runRes, JsonValue executed) {
@@ -388,7 +388,7 @@ public partial class CrossRepoOrchestrator {
         if (onEvent == null || payload == null) return;
         string json = payload.ToJson();
         lock (eventLock) {
-            try { onEvent(json); } catch (Exception ex) {}
+            try { onEvent(json); } catch (Exception ex) { Console.ErrorWriteLine("[CrossRepoOrchestrator] " + ex.Message); }
         }
     }
 

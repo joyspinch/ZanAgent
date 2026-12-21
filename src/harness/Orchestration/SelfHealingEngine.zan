@@ -256,7 +256,7 @@ public class SelfHealingEngine {
                                 result.actionLog = result.actionLog + "  + [AUTO-PATCH] 为 " + targetPath + " 注入 using " + missingNamespace + ";\n";
                                 patchedAny = true;
                             }
-                        } catch (Exception ex) {}
+                        } catch (Exception ex) { Console.ErrorWriteLine("[SelfHealingEngine] " + ex.Message); }
                     }
                 }
 

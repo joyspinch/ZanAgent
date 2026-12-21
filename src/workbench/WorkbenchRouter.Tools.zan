@@ -228,7 +228,7 @@ public partial class WorkbenchRouter {
             try {
                 JsonValue v = JsonValue.ParseLenient(trimmed);
                 if (v != null && v.IsObject()) return v.Str(key, "");
-            } catch (Exception ex) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[WorkbenchRouter.Tools] " + ex.Message); }
         }
         return trimmed;
     }

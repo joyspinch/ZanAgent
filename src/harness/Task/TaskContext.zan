@@ -459,20 +459,20 @@ public class SessionRecord {
             if (!"0123456789_".Contains(id.Substring(i, 1))) return null;
         }
         int taskId = 0;
-        try { taskId = int.Parse(parts[1]); } catch (Exception ex) {}
+        try { taskId = int.Parse(parts[1]); } catch (Exception ex) { /* fallback to default on non-numeric input */ }
         long created = 0;
-        try { created = long.Parse(parts[2]); } catch (Exception ex) {}
+        try { created = long.Parse(parts[2]); } catch (Exception ex) { /* fallback to default on non-numeric input */ }
         long updated = created;
         if (parts.Count > 3) {
-            try { updated = long.Parse(parts[3]); } catch (Exception ex) {}
+            try { updated = long.Parse(parts[3]); } catch (Exception ex) { /* fallback to default on non-numeric input */ }
         }
         int msgCount = 0;
         if (parts.Count > 4) {
-            try { msgCount = int.Parse(parts[4]); } catch (Exception ex) {}
+            try { msgCount = int.Parse(parts[4]); } catch (Exception ex) { /* fallback to default on non-numeric input */ }
         }
         long tok = 0;
         if (parts.Count > 5) {
-            try { tok = long.Parse(parts[5]); } catch (Exception ex) {}
+            try { tok = long.Parse(parts[5]); } catch (Exception ex) { /* fallback to default on non-numeric input */ }
         }
         string title = parts.Count > 6 ? parts[6] : "会话";
         string sum = parts.Count > 7 ? parts[7] : "";

@@ -167,7 +167,7 @@ public class PackWeb {
         code.Append("            if (exeDir != null && exeDir.Length > 0) {\n");
         code.Append("                cands = new string[] { \"web_assets.bin\", exeDir + \"/web_assets.bin\", exeDir + \"/../src/web_assets.bin\", \"src/web_assets.bin\" };\n");
         code.Append("            }\n");
-        code.Append("        } catch (Exception ex) {}\n");
+        code.Append("        } catch (Exception ex) { Console.ErrorWriteLine(\"[WebAssets] \" + ex.Message); }\n");
         code.Append("        #endif\n");
         code.Append("        for (int i = 0; i < cands.Length; i++) {\n");
         code.Append("            // Match File.ReadAllBytes precedence for this exact candidate.\n");

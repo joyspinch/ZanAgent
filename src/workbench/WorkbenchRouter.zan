@@ -751,11 +751,11 @@ public partial class WorkbenchRouter {
         SolutionLaunch.Shutdown();
         string root = GetActiveProjectRoot();
         if (dapClient != null) {
-            try { dapClient.Stop(); } catch (Exception ex) {}
+            try { dapClient.Stop(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         }
         if (runSvc != null) {
-            try { runSvc.preview.Stop(); } catch (Exception ex) {}
-            try { runSvc.ResetWorkspace(); } catch (Exception ex) {}
+            try { runSvc.preview.Stop(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
+            try { runSvc.ResetWorkspace(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         }
         lock (outputLogLock) { outputLogRing.Clear(); }
         if (lspClient != null) StartLanguageService(root, "");
@@ -773,20 +773,20 @@ public partial class WorkbenchRouter {
             if (stopping != null) stopping.Retire();
         }
         if (stopping != null) {
-            try { stopping.Stop(); } catch (Exception ex) {}
+            try { stopping.Stop(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         }
         if (dapClient != null) {
-            try { dapClient.Stop(); } catch (Exception ex) {}
+            try { dapClient.Stop(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         }
         if (runSvc != null) {
-            try { runSvc.Shutdown(); } catch (Exception ex) {}
-            try { runSvc.preview.Shutdown(); } catch (Exception ex) {}
+            try { runSvc.Shutdown(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
+            try { runSvc.preview.Shutdown(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         }
         if (aiSvc != null) {
-            try { aiSvc.Stop(); } catch (Exception ex) {}
+            try { aiSvc.Stop(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         }
         if (knowledgeIdx != null) {
-            try { knowledgeIdx.Clear(); } catch (Exception ex) {}
+            try { knowledgeIdx.Clear(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         }
     }
 
@@ -796,9 +796,9 @@ public partial class WorkbenchRouter {
         if (proj == null || proj.rootPath == null || proj.rootPath.Length == 0) return ".";
         string r = proj.rootPath.Replace("\\", "/");
         if (r == ".") {
-            try { r = Directory.GetCurrentDirectory().Replace("\\", "/"); } catch (Exception ex) {}
+            try { r = Directory.GetCurrentDirectory().Replace("\\", "/"); } catch (Exception ex) { Console.ErrorWriteLine("[WorkbenchRouter] " + ex.Message); }
         } else if (r == "..") {
-            try { r = Path.GetFullPath("..").Replace("\\", "/"); } catch (Exception ex) {}
+            try { r = Path.GetFullPath("..").Replace("\\", "/"); } catch (Exception ex) { Console.ErrorWriteLine("[WorkbenchRouter] " + ex.Message); }
         }
         return r;
     }

@@ -658,7 +658,7 @@ public partial class LspClient {
         if (p == null || p.Length == 0) return "";
         string norm = p.Replace("\\", "/");
         if (norm == "." || norm == "..") {
-            try { norm = Path.GetFullPath(norm).Replace("\\", "/"); } catch (Exception ex) {}
+            try { norm = Path.GetFullPath(norm).Replace("\\", "/"); } catch (Exception ex) { Console.ErrorWriteLine("[LspClient.Protocol] " + ex.Message); }
         }
         while (norm.EndsWith("/") && norm.Length > 3) {
             norm = norm.Substring(0, norm.Length - 1);

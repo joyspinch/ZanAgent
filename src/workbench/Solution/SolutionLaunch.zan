@@ -136,8 +136,8 @@ public class SolutionLaunch {
     static void Release(SolutionTarget t) {
         ProcessSpawn? p = t.process;
         if (p == null) return;
-        try { if (!p.HasExitCode()) { p.Kill(); p.WaitExitCode(600); } } catch (Exception ex) {}
-        try { p.Close(); } catch (Exception ex) {}
+        try { if (!p.HasExitCode()) { p.Kill(); p.WaitExitCode(600); } } catch (Exception ex) { /* best-effort teardown/cleanup */ }
+        try { p.Close(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         t.process = null;
     }
 
@@ -310,14 +310,14 @@ public class SolutionLaunch {
             WorkbenchRouter.OnRunOutput("[联合启动] " + ex.Message + "\n");
         } finally {
             if (debuggerClient != null) {
-                try { debuggerClient.Stop(); } catch (Exception ex) {}
+                try { debuggerClient.Stop(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
                 debuggerClient = null;
             }
             foreach (SolutionTarget t in targets) {
                 Release(t);
                 if (t.phase != "failed" && t.phase != "exited") SetPhase(t, "stopped");
             }
-            try { if (dir.Length > 0) SafeExec.ReleaseToolDirectory(dir); } catch (Exception ex) {}
+            try { if (dir.Length > 0) SafeExec.ReleaseToolDirectory(dir); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
             lock (gate) { busy = false; stopping = false; debugRequest = ""; }
         }
     }

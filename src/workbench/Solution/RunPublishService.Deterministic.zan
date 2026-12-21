@@ -151,7 +151,7 @@ public partial class RunPublishService {
         if (projName.Length == 0) projName = "App";
         string binDir = toolDir.Length > 0 ? toolDir : normRoot + "/bin";
         if (toolDir.Length > 0) projName = "ui-test";
-        try { if (m != "check" && !Directory.ExistsOnDisk(binDir)) Directory.CreateDirectoryRecursive(binDir); } catch (Exception ex) {}
+        try { if (m != "check" && !Directory.ExistsOnDisk(binDir)) Directory.CreateDirectoryRecursive(binDir); } catch (Exception ex) { Console.ErrorWriteLine("[RunPublishService.Deterministic] " + ex.Message); }
         string ext = PublishConfigService.IsLibraryProject(normRoot) ? PublishConfigService.LibExtFor(PublishConfigService.HostTargetId()) : ZanSdkLocator.ExeExt();
         string outPath = m == "check" ? "" : (binDir + "/" + projName + ext);
 
@@ -494,7 +494,7 @@ public partial class RunPublishService {
         if (platforms.Count == 0) platforms.Add(PublishConfigService.HostTargetId());
 
         string pubDir = normRoot + "/publish";
-        try { Directory.CreateDirectoryRecursive(pubDir); } catch (Exception ex) {}
+        try { Directory.CreateDirectoryRecursive(pubDir); } catch (Exception ex) { Console.ErrorWriteLine("[RunPublishService.Deterministic] " + ex.Message); }
 
         string projName = PublishConfigService.ProjField(normRoot, "name");
         if (projName.Length == 0) projName = Path.GetFileName(normRoot);
@@ -520,7 +520,7 @@ public partial class RunPublishService {
                 continue;
             }
             string platDir = pubDir + "/" + plat;
-            try { Directory.CreateDirectoryRecursive(platDir); } catch (Exception ex) {}
+            try { Directory.CreateDirectoryRecursive(platDir); } catch (Exception ex) { Console.ErrorWriteLine("[RunPublishService.Deterministic] " + ex.Message); }
             string ext = isLib ? PublishConfigService.LibExtFor(plat) : (plat.StartsWith("win") ? ".exe" : "");
             string artifact = platDir + "/" + projName + ext;
 

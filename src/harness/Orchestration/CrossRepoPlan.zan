@@ -606,7 +606,7 @@ public class CrossRepoPlan {
                 CrossRepoNode n = CrossRepoNode.FromJson(arr.At(i));
                 if (n != null) plan.AddNode(n);
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[CrossRepoPlan] " + ex.Message); }
         return plan;
     }
 }

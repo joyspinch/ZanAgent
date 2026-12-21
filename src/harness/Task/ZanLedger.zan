@@ -313,7 +313,7 @@ public class ZanLedger {
                 if (File.Exists(this.walFilePath)) {
                     File.Delete(this.walFilePath);
                 }
-            } catch (Exception ex) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[ZanLedger] " + ex.Message); }
         }
     }
 

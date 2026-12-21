@@ -137,17 +137,20 @@ public class LspDriver {
                             }
                         }
                     }
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[LspDriver] " + ex.Message); }
             }
 
             // 兜底常用高频包命名空间目录（即使无 catalog 也可秒查）
             if (pkgsDir != null && pkgsDir.Length > 0 && Directory.Exists(pkgsDir)) {
-                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui", pkgsDir + "/Zan.Gui/src/Zan/Gui");
-                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Markup", pkgsDir + "/Zan.Gui/src/Zan/Gui/Markup");
-                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Markup.Forms", pkgsDir + "/Zan.Gui/src/Zan/Gui/Markup/Forms");
-                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Core.Binding", pkgsDir + "/Zan.Gui/src/Zan/Gui/Core/Binding");
-                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Core.Control", pkgsDir + "/Zan.Gui/src/Zan/Gui/Core/Control");
-                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Widget", pkgsDir + "/Zan.Gui/src/Zan/Gui/Widget");
+                string guiPkgRoot = Directory.Exists(pkgsDir + "/zan-gui/src/Zan/Gui")
+                    ? pkgsDir + "/zan-gui"
+                    : pkgsDir + "/Zan.Gui";
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui", guiPkgRoot + "/src/Zan/Gui");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Markup", guiPkgRoot + "/src/Zan/Gui/Markup");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Markup.Forms", guiPkgRoot + "/src/Zan/Gui/Markup/Forms");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Core.Binding", guiPkgRoot + "/src/Zan/Gui/Core/Binding");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Core.Control", guiPkgRoot + "/src/Zan/Gui/Core/Control");
+                AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Gui.Widget", guiPkgRoot + "/src/Zan/Gui/Widget");
                 AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Json", pkgsDir + "/Zan.Json/src/Zan/Json");
                 AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Net.Http", pkgsDir + "/Zan.Net/src/Zan/Net/Http");
                 AddNsDirIfExists(sdkNamespaceDirs, seenDirs, "Zan.Net.Http.Client", pkgsDir + "/Zan.Net/src/Zan/Net/Http/Client");
@@ -179,7 +182,7 @@ public class LspDriver {
                         memorySymbolTable.Add(new LspSymbolInfo(name, kind, ns, file, line, 1, sig, doc));
                     }
                 }
-            } catch (Exception e) {}
+            } catch (Exception e) { Console.ErrorWriteLine("[LspDriver] " + e.Message); }
         }
     }
 
@@ -294,7 +297,7 @@ public class LspDriver {
                                 }
                             }
                         }
-                    } catch (Exception ex) {}
+                    } catch (Exception ex) { Console.ErrorWriteLine("[LspDriver] " + ex.Message); }
                 }
 
                 if (matchedFile.Length > 0) {
@@ -332,7 +335,7 @@ public class LspDriver {
                                 }
                             }
                         }
-                    } catch (Exception ex) {}
+                    } catch (Exception ex) { Console.ErrorWriteLine("[LspDriver] " + ex.Message); }
 
                     bool emittedTypeHeader = false;
                     for (int pfIdx = 0; pfIdx < partialFiles.Count && results.Count < maxItems; pfIdx++) {
@@ -394,7 +397,7 @@ public class LspDriver {
                     outList.Add(new LspSymbolInfo(currentType, kind, ns, filePath, i + 1, 1, header, "namespace " + ns));
                 }
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[LspDriver] " + ex.Message); }
         return emittedTypeHeader;
     }
 
@@ -468,7 +471,7 @@ public class LspDriver {
                         return "{\"ok\":true,\"symbol\":\"" + LspSymbolInfo.EscapeJson(symbol) + "\",\"file\":\"" + LspSymbolInfo.EscapeJson(sourceFile) + "\",\"line\":" + (i + 1) + ",\"source\":\"workspace_file\",\"hover\":\"" + LspSymbolInfo.EscapeJson(preview) + "\"}";
                     }
                 }
-            } catch (Exception) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[LspDriver] " + ex.Message); }
         }
 
         // 在 Rule-18 官方 SDK / 生态包源码中精确提取签名

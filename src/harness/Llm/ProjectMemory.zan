@@ -28,7 +28,7 @@ public class ProjectMemory {
                 JsonValue items = parsed.Get("items");
                 if (items != null && items.IsArray()) return items;
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[ProjectMemory] " + ex.Message); }
         return JsonValue.NewArray();
     }
 

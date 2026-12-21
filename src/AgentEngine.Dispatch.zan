@@ -53,7 +53,7 @@ public partial class AgentEngine {
                                 break;
                             }
                         }
-                    } catch (Exception ex) {}
+                    } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
 
                     // 3. 如果上级未找到，尝试系统常见工作区/下载/桌面目录
                     if (resolved.Length == 0) {
@@ -76,7 +76,7 @@ public partial class AgentEngine {
                                     }
                                 }
                             }
-                        } catch (Exception ex) {}
+                        } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
                     }
                 }
             }
@@ -108,7 +108,7 @@ public partial class AgentEngine {
                         }
                     }
                 }
-            } catch (Exception ex) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
 
             return "{\"ok\":true,\"candidates\":[" + string.Join(",", cands) + "]}";
         }
@@ -437,7 +437,7 @@ public partial class AgentEngine {
             string writeFiles = "";
             if (payload != null && payload.Trim().StartsWith("{")) {
                 JsonValue request = null;
-                try { request = JsonValue.Parse(payload); } catch (Exception ex) {}
+                try { request = JsonValue.Parse(payload); } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
                 if (request == null || !request.IsObject()) return "{\"ok\":false,\"error\":\"任务参数无效\"}";
                 if (request.Has("expectedRoot") && (proj != projectMgr.GetActiveProject() ||
                     request.Str("expectedRoot", "") != WorkbenchRouter.GetActiveProjectRoot())) {
@@ -779,7 +779,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(payload);
                     if (req != null && req.IsObject()) runAll = req.Bool("all", false);
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             } else if (payload != null && payload.Trim().ToLower() == "all") {
                 runAll = true;
             }
@@ -806,7 +806,7 @@ public partial class AgentEngine {
                             if (matched != null) root = matched.rootPath;
                         }
                     }
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             } else if (payload != null && payload.Trim().Length > 0) {
                 mode = payload.Trim().ToLower();
             }
@@ -822,7 +822,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(payload);
                     if (req != null && req.IsObject()) staged = req.Bool("staged", false);
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return GitBridge.CrossRepoDiffReport(projectMgr != null ? projectMgr.projects : null, staged).ToJson();
         }
@@ -835,7 +835,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(server);
                     if (req != null && req.IsObject()) server = req.Str("server", "").Trim();
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return McpClient.ListToolsJson(root, server, 10000);
         }
@@ -852,7 +852,7 @@ public partial class AgentEngine {
                         JsonValue aNode = req.Get("arguments");
                         if (aNode != null && aNode.IsObject()) argsJson = aNode.ToJson();
                     }
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return McpClient.CallToolJson(root, server, tool, argsJson, 15000);
         }
@@ -862,7 +862,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(server);
                     if (req != null && req.IsObject()) server = req.Str("server", "").Trim();
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return McpClient.ListResourcesJson(root, server, 10000);
         }
@@ -876,7 +876,7 @@ public partial class AgentEngine {
                         server = req.Str("server", "").Trim();
                         uri = req.Str("uri", "").Trim();
                     }
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return McpClient.ReadResourceJson(root, server, uri, 10000);
         }
@@ -886,7 +886,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(server);
                     if (req != null && req.IsObject()) server = req.Str("server", "").Trim();
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return McpClient.ListPromptsJson(root, server, 10000);
         }
@@ -903,7 +903,7 @@ public partial class AgentEngine {
                         JsonValue aNode = req.Get("arguments");
                         if (aNode != null && aNode.IsObject()) argsJson = aNode.ToJson();
                     }
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return McpClient.GetPromptJson(root, server, promptName, argsJson, 10000);
         }
@@ -966,7 +966,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(nodeId);
                     if (req != null && req.IsObject()) nodeId = req.Str("id", "").Trim();
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_remove 缺少节点 id\"}";
             string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
@@ -995,7 +995,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(nodeId);
                     if (req != null && req.IsObject()) nodeId = req.Str("id", "").Trim();
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_inspect 缺少节点 id\"}";
             string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
@@ -1009,7 +1009,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(payload);
                     if (req != null && req.IsObject()) includeState = req.Bool("includeState", false);
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
             CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
@@ -1054,7 +1054,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(payload);
                     if (req != null && req.IsObject()) limit = req.Int("limit", 15);
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return CrossRepoOrchestrator.GetHistoryJson(projectMgr, limit);
         }
@@ -1071,7 +1071,7 @@ public partial class AgentEngine {
                         idA = req.Str("runIdA", "").Trim();
                         idB = req.Str("runIdB", "").Trim();
                     }
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return CrossRepoOrchestrator.CompareRunsJson(projectMgr, idA, idB);
         }
@@ -1081,7 +1081,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(nodeId);
                     if (req != null && req.IsObject()) nodeId = req.Str("id", "").Trim();
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_rerun 缺少节点 id\"}";
             return CrossRepoOrchestrator.RerunNodeJson(projectMgr, nodeId, (string evJson) => {
@@ -1094,7 +1094,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(payload);
                     if (req != null && req.IsObject() && req.Has("all")) runAll = req.Bool("all", true);
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             return CrossRepoOrchestrator.ResumeFromFailureJson(projectMgr, runAll, (string evJson) => {
                 Broadcast("orch_event", evJson);
@@ -1106,7 +1106,7 @@ public partial class AgentEngine {
                 try {
                     JsonValue req = JsonValue.ParseLenient(nodeId);
                     if (req != null && req.IsObject()) nodeId = req.Str("id", "").Trim();
-                } catch (Exception ex) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
             }
             if (nodeId.Length == 0) return "{\"ok\":false,\"error\":\"orch_plan_run_target 缺少目标节点 id\"}";
             return CrossRepoOrchestrator.RunTargetJson(projectMgr, nodeId, (string evJson) => {

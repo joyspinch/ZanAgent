@@ -125,7 +125,7 @@ internal class WorkspaceTabs {
             if (WorkbenchRouter.GetActiveProjectRoot() != root) throw new IOException("工程已切换");
             File.Move(temp, file, true);
         } catch (Exception ex) {
-            try { File.Delete(temp); } catch (Exception ignored) {}
+            try { File.Delete(temp); } catch (Exception ignored) { /* best-effort teardown/cleanup */ }
             throw ex;
         }
     }

@@ -340,7 +340,7 @@ public class ArchitectureIndex {
                 if (answer.Length > 3000) return "单条声明过长，无法返回完整位置。";
                 return this.status + "\n" + answer;
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[ArchitectureIndex] " + ex.Message); }
         return "查询参数或静态索引格式无效。";
     }
 }

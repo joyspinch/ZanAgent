@@ -67,7 +67,7 @@ internal sealed class TaskTestInputs {
             try {
                 WorkbenchRouter.ValidateProjectItemPath(root, path, false);
                 if (File.Exists(full) && File.GetSize(full) <= 2097152) continue;
-            } catch (Exception ex) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[TaskTestInputs] " + ex.Message); }
             error = "测试输入缺失、超出 2 MiB 或路径无效 " + path;
             errorLine = declaration[path];
             return errorLine;

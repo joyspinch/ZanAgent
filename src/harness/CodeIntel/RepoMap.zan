@@ -220,7 +220,7 @@ public class RepoMap {
                             }
                         }
                     }
-                } catch (Exception e) {}
+                } catch (Exception e) { Console.ErrorWriteLine("[RepoMap] " + e.Message); }
             }
         }
 

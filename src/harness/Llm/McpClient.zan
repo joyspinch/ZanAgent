@@ -137,7 +137,7 @@ public class McpClient {
                 outList.Add(new McpServerConfig(name, cmd, args, cwd, sourceTag, envMap, envKeys));
                 seen[name] = true;
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[McpClient] " + ex.Message); }
     }
 
     public static McpServerConfig FindServer(string workspaceRoot, string serverName) {
@@ -254,7 +254,7 @@ public class McpClient {
             if (obj != null && obj.IsObject() && obj.Str("jsonrpc", "") == "2.0") {
                 return obj;
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[McpClient] " + ex.Message); }
         return null;
     }
 
@@ -317,8 +317,8 @@ public class McpClient {
                     child.Kill();
                     child.WaitExitCode(300);
                 }
-            } catch (Exception ex) {}
-            try { child.Close(); } catch (Exception ex) {}
+            } catch (Exception ex) { Console.ErrorWriteLine("[McpClient] " + ex.Message); }
+            try { child.Close(); } catch (Exception ex) { /* best-effort teardown/cleanup */ }
         }
     }
 

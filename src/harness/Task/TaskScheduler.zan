@@ -400,7 +400,7 @@ public class TaskScheduler {
             if (paths.Count == 0) return -1;
             WorkerHandoff handoff = null;
             if (testedRevision >= 0) {
-                try { handoff = new WorkerHandoff(owner, changes, suite, audited); } catch (Exception ex) {}
+                try { handoff = new WorkerHandoff(owner, changes, suite, audited); } catch (Exception ex) { Console.ErrorWriteLine("[TaskScheduler] " + ex.Message); }
             }
             TaskEvidence proof = null;
             int committed = 0;

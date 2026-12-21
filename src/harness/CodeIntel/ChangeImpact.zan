@@ -67,7 +67,7 @@ public class ChangeImpact {
             if (agent && SafeExec.abortRequested) return Error("已取消检索");
             if (bytes >= 16777216) { limited = true; break; }
             string source = null;
-            try { source = vfs.SearchText(path); } catch (Exception ex) {}
+            try { source = vfs.SearchText(path); } catch (Exception ex) { Console.ErrorWriteLine("[ChangeImpact] " + ex.Message); }
             if (source == null || source.Length > 1048576) { skipped++; continue; }
             if (bytes + source.Length > 16777216) { limited = true; break; }
             scanned++;

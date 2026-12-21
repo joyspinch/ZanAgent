@@ -398,7 +398,7 @@ public partial class LspClient {
     void NotifyStatusChanged() {
         lock (docLock) {
             if (!this.retired && this.OnStatusChanged != null && this.workspaceRoot == WorkbenchRouter.GetActiveProjectRoot()) {
-                try { this.OnStatusChanged(StatusLocked()); } catch (Exception ex) {}
+                try { this.OnStatusChanged(StatusLocked()); } catch (Exception ex) { Console.ErrorWriteLine("[LspClient] " + ex.Message); }
             }
         }
     }
@@ -584,7 +584,7 @@ public partial class LspClient {
                     return val.Replace("\\", "/");
                 }
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[LspClient] " + ex.Message); }
         return "";
     }
 
@@ -622,7 +622,7 @@ public partial class LspClient {
                     if (topFiles[i].EndsWith(".zan")) return root + "/" + topFiles[i];
                 }
             }
-        } catch (Exception ex) {}
+        } catch (Exception ex) { Console.ErrorWriteLine("[LspClient] " + ex.Message); }
         return "";
     }
 

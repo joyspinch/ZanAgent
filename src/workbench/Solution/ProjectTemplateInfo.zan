@@ -44,7 +44,7 @@ public class ProjectTemplateInfo {
         this.projType = proj.Str("type", meta.Str("type", cat));
         this.sourceEntry = meta.Str("entry", "").Replace("\\", "/");
         this.entry = proj.Str("entry", this.sourceEntry).Replace("\\", "/");
-        try { this.order = int.Parse(meta.Str("order", "1000")); } catch (Exception ex) {}
+        try { this.order = int.Parse(meta.Str("order", "1000")); } catch (Exception ex) { /* fallback to default on non-numeric input */ }
     }
 
     public JsonValue ToJsonValue() {

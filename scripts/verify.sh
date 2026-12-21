@@ -17,25 +17,25 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     ./bin/ZanAgent --version
 
     echo "==> [2/5] Check compiler warning gate (zero S0203/W2210/W2216, 0 repo warnings)"
-    if grep -q "ZanAgent/.*warning: \[S0203\]" "$BUILD_LOG"; then
+    if grep -q "ZanAgent/src/.*warning: \[S0203\]" "$BUILD_LOG"; then
         echo "FAIL: S0203 null-safety warning detected in ZanAgent!" >&2
-        grep "ZanAgent/.*warning: \[S0203\]" "$BUILD_LOG" >&2
+        grep "ZanAgent/src/.*warning: \[S0203\]" "$BUILD_LOG" >&2
         exit 1
     fi
-    if grep -q "ZanAgent/.*warning: \[W2210\]" "$BUILD_LOG"; then
+    if grep -q "ZanAgent/src/.*warning: \[W2210\]" "$BUILD_LOG"; then
         echo "FAIL: W2210 Sendable thread-capture warning detected in ZanAgent!" >&2
-        grep "ZanAgent/.*warning: \[W2210\]" "$BUILD_LOG" >&2
+        grep "ZanAgent/src/.*warning: \[W2210\]" "$BUILD_LOG" >&2
         exit 1
     fi
-    if grep -q "ZanAgent/.*warning: \[W2216\]" "$BUILD_LOG"; then
+    if grep -q "ZanAgent/src/.*warning: \[W2216\]" "$BUILD_LOG"; then
         echo "FAIL: W2216 unguarded exception warning detected!" >&2
-        grep "ZanAgent/.*warning: \[W2216\]" "$BUILD_LOG" >&2
+        grep "ZanAgent/src/.*warning: \[W2216\]" "$BUILD_LOG" >&2
         exit 1
     fi
-    REPO_WARN_COUNT="$(grep -c "ZanAgent/.*warning: \[" "$BUILD_LOG" || true)"
+    REPO_WARN_COUNT="$(grep -c "ZanAgent/src/.*warning: \[" "$BUILD_LOG" || true)"
     if [ "${REPO_WARN_COUNT:-0}" -gt 0 ]; then
         echo "FAIL: ZanAgent compiler warning count regressed ($REPO_WARN_COUNT > 0)" >&2
-        grep "ZanAgent/.*warning: \[" "$BUILD_LOG" >&2
+        grep "ZanAgent/src/.*warning: \[" "$BUILD_LOG" >&2
         exit 1
     fi
     echo "PASS: ZanAgent repo warnings = 0 (0 S0203, 0 W2210, 0 W2216)"

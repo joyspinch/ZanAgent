@@ -380,7 +380,7 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
         if (raw == null || raw.Length == 0) return;
         // Private WebView channel. Never enter the shared HTTP handler table.
         if (raw.StartsWith("zan-edits\t")) {
-            try { HandleEditorEdits(raw.Substring(10)); } catch (Exception ex) {}
+            try { HandleEditorEdits(raw.Substring(10)); } catch (Exception ex) { Console.ErrorWriteLine("[WebBridge] " + ex.Message); }
             return;
         }
 

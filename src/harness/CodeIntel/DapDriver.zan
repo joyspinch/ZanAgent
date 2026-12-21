@@ -173,7 +173,7 @@ public class DapDriver {
                         }
                         list.Add(new DbgStackFrame(frameNum, fn, file, line, addr));
                     }
-                } catch (Exception) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[DapDriver] " + ex.Message); }
                 continue;
             }
 
@@ -215,7 +215,7 @@ public class DapDriver {
                     }
 
                     list.Add(new DbgStackFrame(frameNum, fn, file, line, addr));
-                } catch (Exception) {}
+                } catch (Exception ex) { Console.ErrorWriteLine("[DapDriver] " + ex.Message); }
             }
         }
         return list;
