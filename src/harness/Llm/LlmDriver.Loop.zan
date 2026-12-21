@@ -566,10 +566,6 @@ public partial class LlmDriver {
         return rawOutput.Substring(0, 140) + "\n... [已执行上下文降噪滚动压缩: 省略 " + (rawOutput.Length - 240).ToString() + " 字节中间输出] ...\n" + rawOutput.Substring(rawOutput.Length - 100);
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n").Replace("\t", "\\t").Replace("\0", "");
-    }
 
     private static string UnwrapPayloadField(string payload, string key1, string key2) {
         if (payload == null) return "";

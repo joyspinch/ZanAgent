@@ -100,7 +100,7 @@ public partial class LlmDriver {
             long now = DateTime.Now().epochMs;
             string cId = "cnf_" + now;
 
-            string confirmJson = "{\"tool\":\"ask_user_confirm\",\"confirmId\":\"" + cId + "\",\"action\":\"" + EscapeJson(action) + "\",\"riskLevel\":\"" + EscapeJson(risk) + "\",\"detail\":\"" + EscapeJson(detail) + "\",\"status\":\"pending\"}";
+            string confirmJson = "{\"tool\":\"ask_user_confirm\",\"confirmId\":\"" + cId + "\",\"action\":\"" + Encoding.JsonEscape(action) + "\",\"riskLevel\":\"" + Encoding.JsonEscape(risk) + "\",\"detail\":\"" + Encoding.JsonEscape(detail) + "\",\"status\":\"pending\"}";
             return "[CONFIRM_SUSPENDED]: " + confirmJson;
         }
 
@@ -522,7 +522,7 @@ public partial class LlmDriver {
                     using (HttpClient client = scheme == "https" ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port)) {
                         client.SetTimeout(3000);
                         string body = await client.GetAsync(path);
-                        return "{\"ok\":true,\"engine\":\"native_http\",\"target\":\"" + EscapeJson(targetUrl) + "\",\"output\":\"HTTP 200 OK (Body " + (body != null ? body.Length : 0) + " bytes)\"}";
+                        return "{\"ok\":true,\"engine\":\"native_http\",\"target\":\"" + Encoding.JsonEscape(targetUrl) + "\",\"output\":\"HTTP 200 OK (Body " + (body != null ? body.Length : 0) + " bytes)\"}";
                     }
                 } catch (Exception e) { Console.ErrorWriteLine("[LlmDriver.Tools] " + e.Message); }
             }
@@ -531,7 +531,7 @@ public partial class LlmDriver {
             string probeCmd = "curl -s -i -m 3 " + SafeExec.EscapeArgument(targetUrl);
             ExecResult res = SafeExec.RunGateProbe(probeCmd, this.workspaceRoot);
             bool isHttpOk = res.stdout != null && (res.stdout.Contains("HTTP/1.1 200") || res.stdout.Contains("<html"));
-            return "{\"ok\":" + (isHttpOk ? "true" : "false") + ",\"engine\":\"curl_probe\",\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
+            return "{\"ok\":" + (isHttpOk ? "true" : "false") + ",\"engine\":\"curl_probe\",\"output\":\"" + Encoding.JsonEscape(res.stdout != null ? res.stdout : "") + "\"}";
         }
 
         // 🧠 AI 自主语言服务: 查阅官方语言服务符号真实声明、返回类型与文档 (杜绝猜接口，优先读 VFS)
@@ -552,7 +552,7 @@ public partial class LlmDriver {
                         bool method = at > 1 && !decl.Substring(0, at).Contains("=") && !decl.Substring(0, at).Contains("(") &&
                             !decl.StartsWith(" return ") && !decl.StartsWith(" new ") && !decl.Contains("//") && !decl.Contains(" new ");
                         if (decl.Contains(" class " + sym + " ") || decl.Contains(" interface " + sym + " ") || method) {
-                            return "{\"ok\":true,\"symbol\":\"" + EscapeJson(sym) + "\",\"file\":\"" + relFile + "\",\"line\":" + (i + 1) + ",\"source\":\"vfs_live\",\"hover\":\"" + EscapeJson(l.Trim()) + "\"}";
+                            return "{\"ok\":true,\"symbol\":\"" + Encoding.JsonEscape(sym) + "\",\"file\":\"" + relFile + "\",\"line\":" + (i + 1) + ",\"source\":\"vfs_live\",\"hover\":\"" + Encoding.JsonEscape(l.Trim()) + "\"}";
                         }
                     }
                 }
@@ -766,7 +766,7 @@ public partial class LlmDriver {
                 JsonValue bDoc = JsonValue.ParseLenient(bJson);
                 if (bDoc == null || !bDoc.Bool("ok", false)) {
                     string bOut = bDoc != null ? bDoc.Str("output", bJson) : bJson;
-                    return "{\"ok\":false,\"stage\":\"build\",\"error\":\"UI 构建失败\",\"output\":\"" + EscapeJson(bOut) + "\"}";
+                    return "{\"ok\":false,\"stage\":\"build\",\"error\":\"UI 构建失败\",\"output\":\"" + Encoding.JsonEscape(bOut) + "\"}";
                 }
                 string builtExe = bDoc.Str("outputExe", "");
                 if (builtExe.Length > 0 && File.Exists(builtExe)) exeTarget = builtExe;
@@ -796,10 +796,10 @@ public partial class LlmDriver {
                    ",\"treeGenerated\":" + (treeGen ? "true" : "false") +
                    ",\"regionsGenerated\":" + (File.Exists(outDir + "/regions.json") ? "true" : "false") +
                    ",\"layoutValid\":" + (layoutValid ? "true" : "false") +
-                   ",\"layoutIssues\":\"" + EscapeJson(layoutAudit) + "\"" +
-                   ",\"treePreview\":\"" + EscapeJson(treeSnip) + "\"}";
+                   ",\"layoutIssues\":\"" + Encoding.JsonEscape(layoutAudit) + "\"" +
+                   ",\"treePreview\":\"" + Encoding.JsonEscape(treeSnip) + "\"}";
         } catch (Exception ex) {
-            return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+            return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}";
         } finally {
             if (outDir != null) SafeExec.ReleaseToolDirectory(outDir);
         }
@@ -835,10 +835,10 @@ public partial class LlmDriver {
             }
 
             string reqBody = "{" +
-                "\"model\":\"" + EscapeJson(targetModel) + "\"," +
-                "\"prompt\":\"" + EscapeJson(prompt) + "\"," +
+                "\"model\":\"" + Encoding.JsonEscape(targetModel) + "\"," +
+                "\"prompt\":\"" + Encoding.JsonEscape(prompt) + "\"," +
                 "\"n\":1," +
-                "\"size\":\"" + EscapeJson(size) + "\"" +
+                "\"size\":\"" + Encoding.JsonEscape(size) + "\"" +
                 "}";
 
             // 1. 优先采用原生 HttpClient 发起纯内存请求
@@ -864,7 +864,7 @@ public partial class LlmDriver {
                                 if (ParseEndpointUrl(imgUrl, out imgScheme, out imgHost, out imgPort, out imgPath)) {
                                     await HttpClient.DownloadFileAsync(imgHost, imgPort, imgPath, fullOut);
                                     if (File.Exists(fullOut)) {
-                                        return "{\"ok\":true,\"engine\":\"native_http\",\"model\":\"" + EscapeJson(targetModel) + "\",\"path\":\"" + EscapeJson(outputPath) + "\",\"size\":\"" + size + "\",\"prompt\":\"" + EscapeJson(prompt) + "\"}";
+                                        return "{\"ok\":true,\"engine\":\"native_http\",\"model\":\"" + Encoding.JsonEscape(targetModel) + "\",\"path\":\"" + Encoding.JsonEscape(outputPath) + "\",\"size\":\"" + size + "\",\"prompt\":\"" + Encoding.JsonEscape(prompt) + "\"}";
                                     }
                                 }
                             }
@@ -886,7 +886,7 @@ public partial class LlmDriver {
                     dlArgs.Add(imgUrl);
                     SafeExec.Run("curl", dlArgs, this.workspaceRoot, 30000);
                     if (File.Exists(fullOut)) {
-                        return "{\"ok\":true,\"engine\":\"curl_fallback\",\"model\":\"" + EscapeJson(targetModel) + "\",\"path\":\"" + EscapeJson(outputPath) + "\",\"size\":\"" + size + "\",\"prompt\":\"" + EscapeJson(prompt) + "\"}";
+                        return "{\"ok\":true,\"engine\":\"curl_fallback\",\"model\":\"" + Encoding.JsonEscape(targetModel) + "\",\"path\":\"" + Encoding.JsonEscape(outputPath) + "\",\"size\":\"" + size + "\",\"prompt\":\"" + Encoding.JsonEscape(prompt) + "\"}";
                     }
                 }
             }
@@ -897,6 +897,6 @@ public partial class LlmDriver {
             ? "未配置生图模型 API Key (请在模型配置中为 image_gen 类别模型分配有效账户密钥)"
             : "生图接口请求失败或远程图像下载失败";
 
-        return "{\"ok\":false,\"error\":\"" + EscapeJson(errReason) + "\",\"model\":\"" + EscapeJson(targetModel) + "\",\"prompt\":\"" + EscapeJson(prompt) + "\"}";
+        return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(errReason) + "\",\"model\":\"" + Encoding.JsonEscape(targetModel) + "\",\"prompt\":\"" + Encoding.JsonEscape(prompt) + "\"}";
     }
 }

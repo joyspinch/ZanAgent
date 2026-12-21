@@ -37,17 +37,13 @@ public class LlmAccount {
     }
 
     public string ToJson() {
-        return "{\"id\":\"" + EscapeJson(this.id) + "\"," +
-               "\"name\":\"" + EscapeJson(this.name) + "\"," +
-               "\"baseUrl\":\"" + EscapeJson(this.baseUrl) + "\"," +
-               "\"apiKey\":\"" + EscapeJson(this.apiKey) + "\"," +
+        return "{\"id\":\"" + Encoding.JsonEscape(this.id) + "\"," +
+               "\"name\":\"" + Encoding.JsonEscape(this.name) + "\"," +
+               "\"baseUrl\":\"" + Encoding.JsonEscape(this.baseUrl) + "\"," +
+               "\"apiKey\":\"" + Encoding.JsonEscape(this.apiKey) + "\"," +
                "\"isDefault\":" + (this.isDefault ? "true" : "false") + "}";
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n").Replace("\t", "\\t").Replace("\0", "");
-    }
 }
 
 public class LlmModelProfile {
@@ -72,20 +68,16 @@ public class LlmModelProfile {
     }
 
     public string ToJson() {
-        return "{\"id\":\"" + EscapeJson(this.id) + "\"," +
-               "\"name\":\"" + EscapeJson(this.name) + "\"," +
-               "\"accountId\":\"" + EscapeJson(this.accountId) + "\"," +
-               "\"category\":\"" + EscapeJson(this.category) + "\"," +
-               "\"capabilities\":\"" + EscapeJson(this.capabilities) + "\"," +
+        return "{\"id\":\"" + Encoding.JsonEscape(this.id) + "\"," +
+               "\"name\":\"" + Encoding.JsonEscape(this.name) + "\"," +
+               "\"accountId\":\"" + Encoding.JsonEscape(this.accountId) + "\"," +
+               "\"category\":\"" + Encoding.JsonEscape(this.category) + "\"," +
+               "\"capabilities\":\"" + Encoding.JsonEscape(this.capabilities) + "\"," +
                "\"contextWindow\":" + this.contextWindow + "," +
                "\"maxTokens\":" + this.maxTokens + "," +
                "\"enabled\":" + (this.enabled ? "true" : "false") + "}";
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n").Replace("\t", "\\t").Replace("\0", "");
-    }
 }
 
 public class AgentStepResult {

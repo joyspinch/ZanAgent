@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 
@@ -19,16 +20,12 @@ public class DbgStackFrame {
 
     public string ToJson() {
         return "{\"frame\":" + this.frameIndex + "," +
-               "\"function\":\"" + EscapeJson(this.functionName) + "\"," +
-               "\"file\":\"" + EscapeJson(this.sourceFile) + "\"," +
+               "\"function\":\"" + Encoding.JsonEscape(this.functionName) + "\"," +
+               "\"file\":\"" + Encoding.JsonEscape(this.sourceFile) + "\"," +
                "\"line\":" + this.lineNumber + "," +
-               "\"address\":\"" + EscapeJson(this.address) + "\"}";
+               "\"address\":\"" + Encoding.JsonEscape(this.address) + "\"}";
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r");
-    }
 }
 
 public class DapDriver {
@@ -74,7 +71,7 @@ public class DapDriver {
     // 专治空指针异常 (EXC_BAD_ACCESS / SIGSEGV / 0xC0000005) 与 ARC Use-After-Free 崩溃，杜绝智能体靠猜改代码
     public static string RunGdbBacktrace(string workspaceRoot, string exePath, string programArgs) {
         if (!File.Exists(exePath)) {
-            return "{\"ok\":false,\"error\":\"目标执行文件不存在: " + EscapeJson(exePath) + "\"}";
+            return "{\"ok\":false,\"error\":\"目标执行文件不存在: " + Encoding.JsonEscape(exePath) + "\"}";
         }
 
         bool isLldb = false;
@@ -111,7 +108,7 @@ public class DapDriver {
             if (i > 0) json += ",";
             json += frames[i].ToJson();
         }
-        json += "],\"raw\":\"" + EscapeJson(raw) + "\"}";
+        json += "],\"raw\":\"" + Encoding.JsonEscape(raw) + "\"}";
         return json;
     }
 
@@ -224,21 +221,17 @@ public class DapDriver {
     // 生成标准的 DAP (Debug Adapter Protocol) 调试配置文件
     public static string GenerateDapConfig(string exePath, List<string> breakpoints) {
         string json = "{\"type\":\"zan\",\"request\":\"launch\",\"name\":\"Debug Zan Target\"," +
-                      "\"program\":\"" + EscapeJson(exePath) + "\"," +
-                      "\"dapServer\":\"" + EscapeJson(ResolveDapPath()) + "\"," +
+                      "\"program\":\"" + Encoding.JsonEscape(exePath) + "\"," +
+                      "\"dapServer\":\"" + Encoding.JsonEscape(ResolveDapPath()) + "\"," +
                       "\"breakpoints\":[";
         if (breakpoints != null) {
             for (int i = 0; i < breakpoints.Count; i++) {
                 if (i > 0) json += ",";
-                json += "\"" + EscapeJson(breakpoints[i]) + "\"";
+                json += "\"" + Encoding.JsonEscape(breakpoints[i]) + "\"";
             }
         }
         json += "]}";
         return json;
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r");
-    }
 }

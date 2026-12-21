@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Platform;
 using System.Collections.Generic;
@@ -24,18 +25,14 @@ public class TaskStep {
     public string ToJson() {
         return "{" +
             "\"stepId\":" + this.stepId + "," +
-            "\"title\":\"" + EscapeJson(this.title) + "\"," +
-            "\"actionType\":\"" + EscapeJson(this.actionType) + "\"," +
-            "\"targetFile\":\"" + EscapeJson(this.targetFile) + "\"," +
-            "\"status\":\"" + EscapeJson(this.status) + "\"," +
-            "\"summary\":\"" + EscapeJson(this.summary) + "\"" +
+            "\"title\":\"" + Encoding.JsonEscape(this.title) + "\"," +
+            "\"actionType\":\"" + Encoding.JsonEscape(this.actionType) + "\"," +
+            "\"targetFile\":\"" + Encoding.JsonEscape(this.targetFile) + "\"," +
+            "\"status\":\"" + Encoding.JsonEscape(this.status) + "\"," +
+            "\"summary\":\"" + Encoding.JsonEscape(this.summary) + "\"" +
             "}";
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
-    }
 }
 
 public class TaskRecord {
@@ -205,14 +202,14 @@ public class TaskRecord {
             "\"priority\":\"" + PriorityString() + "\"," +
             "\"state\":\"" + StateString() + "\"," +
             "\"progress\":" + this.progress + "," +
-            "\"phase\":\"" + EscapeJson(this.phase) + "\",\"coverage\":\"" + this.coverage + "\"," +
-            "\"review\":\"" + EscapeJson(this.review) + "\",\"reviewVersion\":" + this.reviewVersion + "," +
+            "\"phase\":\"" + Encoding.JsonEscape(this.phase) + "\",\"coverage\":\"" + this.coverage + "\"," +
+            "\"review\":\"" + Encoding.JsonEscape(this.review) + "\",\"reviewVersion\":" + this.reviewVersion + "," +
             "\"assignedWorker\":" + this.assignedWorker + "," +
-            "\"title\":\"" + EscapeJson(this.title) + "\"," +
-            "\"writeFiles\":\"" + EscapeJson(this.writeFiles) + "\"," +
-            "\"requirements\":\"" + EscapeJson(this.requirements) + "\"," +
-            "\"probeCommand\":\"" + EscapeJson(this.probeCommand) + "\"," +
-            "\"dependencies\":\"" + EscapeJson(this.dependencies) + "\"," +
+            "\"title\":\"" + Encoding.JsonEscape(this.title) + "\"," +
+            "\"writeFiles\":\"" + Encoding.JsonEscape(this.writeFiles) + "\"," +
+            "\"requirements\":\"" + Encoding.JsonEscape(this.requirements) + "\"," +
+            "\"probeCommand\":\"" + Encoding.JsonEscape(this.probeCommand) + "\"," +
+            "\"dependencies\":\"" + Encoding.JsonEscape(this.dependencies) + "\"," +
             evidenceJson + (selected ? "\"impactRows\":" + this.impactRows + "," : "") +
             "\"steps\":" + stepsJson + "," +
             "\"updatedAtMs\":" + this.updatedAtMs +
@@ -225,10 +222,6 @@ public class TaskRecord {
         return s;
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
-    }
 }
 
 public class ZanLedger {

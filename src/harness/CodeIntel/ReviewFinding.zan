@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 
 public class ReviewFinding {
     public string file;
@@ -19,17 +20,13 @@ public class ReviewFinding {
 
     public string ToJson() {
         return "{" +
-            "\"file\":\"" + EscapeJson(this.file) + "\"," +
+            "\"file\":\"" + Encoding.JsonEscape(this.file) + "\"," +
             "\"line\":" + this.line + "," +
             "\"severity\":\"" + this.severity + "\"," +
             "\"ruleId\":\"" + this.ruleId + "\"," +
-            "\"message\":\"" + EscapeJson(this.message) + "\"," +
-            "\"snippet\":\"" + EscapeJson(this.snippet) + "\"" +
+            "\"message\":\"" + Encoding.JsonEscape(this.message) + "\"," +
+            "\"snippet\":\"" + Encoding.JsonEscape(this.snippet) + "\"" +
             "}";
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
-    }
 }

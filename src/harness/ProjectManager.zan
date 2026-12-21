@@ -502,17 +502,13 @@ public class ProjectInstance {
     public string ToJson() {
         return "{" +
             "\"id\":\"" + this.id + "\"," +
-            "\"name\":\"" + EscapeJson(this.name) + "\"," +
-            "\"rootPath\":\"" + EscapeJson(this.rootPath) + "\"," +
+            "\"name\":\"" + Encoding.JsonEscape(this.name) + "\"," +
+            "\"rootPath\":\"" + Encoding.JsonEscape(this.rootPath) + "\"," +
             "\"dirtyFilesCount\":" + this.vfs.GetDirtyPaths().Count + "," +
             "\"tasksCount\":" + this.ledger.GetAllTasks().Count +
             "}";
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
-    }
 }
 
 public class ProjectManager {

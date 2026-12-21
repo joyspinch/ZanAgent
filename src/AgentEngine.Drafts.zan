@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 using System.Threading;
@@ -7,7 +8,7 @@ using Zan.Json;
 
 public partial class AgentEngine {
     private static string DraftError(string message) {
-        return "{\"ok\":false,\"executed\":false,\"finalized\":false,\"committed\":0,\"error\":\"" + EscapeJson(message) + "\"}";
+        return "{\"ok\":false,\"executed\":false,\"finalized\":false,\"committed\":0,\"error\":\"" + Encoding.JsonEscape(message) + "\"}";
     }
 
     // Preserve the original busy, pendingSave and review fields. A rejected
@@ -493,7 +494,7 @@ public partial class AgentEngine {
             if (blocked.Length > 0) return DraftReceipt(blocked);
             if (content == null) content = "// (文件在工作区中暂未创建或为空: " + f + ")";
             string excerpt = content.Length > 800 ? (content.Substring(0, 800) + "\n... [截断]") : content;
-            ctx.AddEntry("tool", "{\"tool\":\"mem_read\",\"target\":\"" + EscapeJson(f) + "\",\"content\":\"" + EscapeJson(excerpt) + "\"}", "mem_read");
+            ctx.AddEntry("tool", "{\"tool\":\"mem_read\",\"target\":\"" + Encoding.JsonEscape(f) + "\",\"content\":\"" + Encoding.JsonEscape(excerpt) + "\"}", "mem_read");
             proj.ledger.UpdateTaskState(tid, 2, 25, 1);
             proj.ledger.UpdateTaskStep(tid, sid, "completed", "已完成源码与契约检索 (" + f + ")");
             ctx.AddEntry("agent", "已完成 Step #" + sid + " 契约分析与上下文检索。目标文件 `" + f + "` 结构已就绪。", "");
@@ -507,7 +508,7 @@ public partial class AgentEngine {
             string changed = DraftBlock(proj, session, revision);
             if (changed != "" || proj.ledger.GetTask(tid) != task || proj.ledger.Revision() != version || task.review != "")
                 return DraftReceipt("{\"ok\":false,\"error\":\"任务或草稿已变化，请重新验证\"}", true, 0, false, res);
-            ctx.AddEntry("tool", "{\"tool\":\"safe_exec\",\"command\":\"" + EscapeJson(probe) + "\",\"exitCode\":" + res.exitCode + ",\"output\":\"" + EscapeJson(res.Summarize()) + "\"}", "safe_exec");
+            ctx.AddEntry("tool", "{\"tool\":\"safe_exec\",\"command\":\"" + Encoding.JsonEscape(probe) + "\",\"exitCode\":" + res.exitCode + ",\"output\":\"" + Encoding.JsonEscape(res.Summarize()) + "\"}", "safe_exec");
             if (res.IsSuccess()) {
                 proj.ledger.UpdateTaskState(tid, 2, 50, 1);
                 proj.ledger.UpdateTaskStep(tid, sid, "completed", "门禁探针通过 (ExitCode 0)");
@@ -531,11 +532,11 @@ public partial class AgentEngine {
             if (llmResp == null || llmResp.StartsWith("ERROR:") || llmResp.StartsWith("API ERROR:") || llmResp.StartsWith("【挂起等待用户确认】")) {
                 proj.ledger.UpdateTaskStep(tid, sid, "failed", "LLM 生成失败: " + (llmResp != null ? llmResp : "空响应"));
                 ctx.AddEntry("error", "执行 Step #" + sid + " 失败: " + llmResp, "");
-                return DraftReceipt("{\"ok\":false,\"status\":\"failed\",\"stepId\":" + sid + ",\"error\":\"" + EscapeJson(llmResp != null ? llmResp : "空响应") + "\"}", true);
+                return DraftReceipt("{\"ok\":false,\"status\":\"failed\",\"stepId\":" + sid + ",\"error\":\"" + Encoding.JsonEscape(llmResp != null ? llmResp : "空响应") + "\"}", true);
             }
             proj.ledger.UpdateTaskState(tid, 2, 75, 1);
             proj.ledger.UpdateTaskStep(tid, sid, "completed", "已通过 LLM 自主循环生成代码补丁");
-            return DraftReceipt("{\"ok\":true,\"status\":\"completed\",\"stepId\":" + sid + ",\"output\":\"" + EscapeJson(llmResp) + "\"}", true);
+            return DraftReceipt("{\"ok\":true,\"status\":\"completed\",\"stepId\":" + sid + ",\"output\":\"" + Encoding.JsonEscape(llmResp) + "\"}", true);
         }
     }
 
@@ -600,7 +601,7 @@ public partial class AgentEngine {
         if (projectMgr.GetActiveProject() != proj) return "{\"ok\":false,\"error\":\"工程已切换，请重新确认\"}";
         bool active = id == proj.activeSessionId;
         string error = remove ? proj.DeleteHistory(id, version) : proj.ClearConfirmedHistory(id, version, total);
-        if (error != "") return "{\"ok\":false,\"error\":\"" + EscapeJson(error) + "\"}";
+        if (error != "") return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(error) + "\"}";
         if (active && llmDriver != null) llmDriver.ResetReadState();
         if (remove) AddLog("[SESSION] Removed session: " + id + " (success)");
         return "{\"ok\":true}";
@@ -658,7 +659,7 @@ public partial class AgentEngine {
                     if (!proj.vfs.DiscardDirtyFile(path)) return "{\"ok\":false,\"error\":\"文件已不在草稿中，请刷新后重试\"}";
                 } else {
                     string error = proj.ClearConfirmedHistory(session, version, total);
-                    if (error != "") return "{\"ok\":false,\"error\":\"" + EscapeJson(error) + "\"}";
+                    if (error != "") return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(error) + "\"}";
                     proj.vfs.DiscardAllDrafts();
                     if (llmDriver != null) llmDriver.ResetReadState();
                 }

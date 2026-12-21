@@ -74,11 +74,11 @@ public class ContextEntry {
             (this.pauseRef != null && !this.archived ? "\"pauseRef\":" + this.pauseRef.ToJson() + "," : "") +
             "\"archived\":" + (this.archived ? "true" : "false") + "," +
             "\"role\":\"" + this.role + "\"," +
-            "\"content\":\"" + EscapeJson(this.content) + "\"," +
-            "\"toolName\":\"" + EscapeJson(this.toolName) + "\"," +
-            "\"attachmentName\":\"" + EscapeJson(this.attachmentName) + "\"," +
-            "\"attachmentType\":\"" + EscapeJson(this.attachmentType) + "\"," +
-            "\"attachmentData\":\"" + (includeAttachment ? EscapeJson(this.attachmentData) : "") + "\"," +
+            "\"content\":\"" + Encoding.JsonEscape(this.content) + "\"," +
+            "\"toolName\":\"" + Encoding.JsonEscape(this.toolName) + "\"," +
+            "\"attachmentName\":\"" + Encoding.JsonEscape(this.attachmentName) + "\"," +
+            "\"attachmentType\":\"" + Encoding.JsonEscape(this.attachmentType) + "\"," +
+            "\"attachmentData\":\"" + (includeAttachment ? Encoding.JsonEscape(this.attachmentData) : "") + "\"," +
             "\"timestampMs\":" + this.timestampMs +
             "}";
     }
@@ -102,10 +102,6 @@ public class ContextEntry {
         } catch (Exception ex) { return null; }
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
-    }
 }
 
 public delegate void EntryAddedHandler(ContextEntry entry);
@@ -432,14 +428,14 @@ public class SessionRecord {
             "\"deleteVersion\":\"" + this.deleteVersion + "\"," +
             "\"temporary\":" + (this.temporary ? "true" : "false") + "," +
             "\"storedBytes\":" + this.storedBytes + "," +
-            "\"storageNotice\":\"" + EscapeJson(notice) + "\"," +
-            "\"title\":\"" + EscapeJson(this.title) + "\"," +
+            "\"storageNotice\":\"" + Encoding.JsonEscape(notice) + "\"," +
+            "\"title\":\"" + Encoding.JsonEscape(this.title) + "\"," +
             "\"taskId\":" + this.taskId + "," +
             "\"createdAt\":" + this.createdAt + "," +
             "\"updatedAt\":" + this.updatedAt + "," +
             "\"messageCount\":" + this.messageCount + "," +
             "\"tokensUsed\":" + this.tokensUsed + "," +
-            "\"summary\":\"" + EscapeJson(this.summary) + "\"" +
+            "\"summary\":\"" + Encoding.JsonEscape(this.summary) + "\"" +
             "}";
     }
 
@@ -486,8 +482,4 @@ public class SessionRecord {
         return rec;
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "").Replace("\t", "\\t");
-    }
 }

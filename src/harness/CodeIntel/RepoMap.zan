@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 
@@ -308,7 +309,7 @@ public class RepoMap {
             for (int s = 0; s < fm.symbols.Count; s++) {
                 if (s > 0) json += ",";
                 SymbolDef sym = fm.symbols[s];
-                json += "{\"kind\":\"" + sym.kind + "\",\"name\":\"" + EscapeJson(sym.name) + "\",\"line\":" + sym.line + "}";
+                json += "{\"kind\":\"" + sym.kind + "\",\"name\":\"" + Encoding.JsonEscape(sym.name) + "\",\"line\":" + sym.line + "}";
             }
             json += "]}";
         }
@@ -399,10 +400,10 @@ public class RepoMap {
         for (int i = 0; i < moduleNames.Count; i++) {
             if (i > 0) modulesJson += ",";
             modulesJson += "{" +
-                "\"name\":\"" + EscapeJson(moduleNames[i]) + "\"," +
-                "\"layer\":\"" + EscapeJson(moduleLayers[i]) + "\"," +
-                "\"file\":\"" + EscapeJson(moduleFiles[i]) + "\"," +
-                "\"role\":\"" + EscapeJson(moduleRoles[i]) + "\"" +
+                "\"name\":\"" + Encoding.JsonEscape(moduleNames[i]) + "\"," +
+                "\"layer\":\"" + Encoding.JsonEscape(moduleLayers[i]) + "\"," +
+                "\"file\":\"" + Encoding.JsonEscape(moduleFiles[i]) + "\"," +
+                "\"role\":\"" + Encoding.JsonEscape(moduleRoles[i]) + "\"" +
                 "}";
         }
         modulesJson += "]";
@@ -444,10 +445,10 @@ public class RepoMap {
                     string risk = (moduleLayers[j] == "客观校验" || moduleLayers[j] == "智能推理") ? "Medium" : "Low";
                     string purpose = "分层协同: " + moduleNames[i] + " -> " + targetType;
                     callGraphJson += "{" +
-                        "\"from\":\"" + EscapeJson(moduleNames[i]) + "\"," +
-                        "\"to\":\"" + EscapeJson(moduleNames[j]) + "\"," +
+                        "\"from\":\"" + Encoding.JsonEscape(moduleNames[i]) + "\"," +
+                        "\"to\":\"" + Encoding.JsonEscape(moduleNames[j]) + "\"," +
                         "\"type\":\"Architectural Call\"," +
-                        "\"purpose\":\"" + EscapeJson(purpose) + "\"," +
+                        "\"purpose\":\"" + Encoding.JsonEscape(purpose) + "\"," +
                         "\"risk\":\"" + risk + "\"" +
                         "}";
                     edgeCount++;
@@ -475,8 +476,4 @@ public class RepoMap {
                t.Contains("picker") || t.Contains("snapshot") || t.Contains("def");
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
-    }
 }

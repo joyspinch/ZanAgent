@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 using System.Threading;
@@ -21,7 +22,7 @@ public partial class AgentEngine {
 
         if (action == "get_repomap") {
             proj.repoMap.ScanWorkspace();
-            return "{\"ok\":true,\"symbols\":" + proj.repoMap.ToJson() + ",\"digest\":\"" + EscapeJson(proj.repoMap.GeneratePromptDigest(100)) + "\"}";
+            return "{\"ok\":true,\"symbols\":" + proj.repoMap.ToJson() + ",\"digest\":\"" + Encoding.JsonEscape(proj.repoMap.GeneratePromptDigest(100)) + "\"}";
         }
 
         if (action == "send_task_message") {
@@ -175,7 +176,7 @@ public partial class AgentEngine {
                     else ctx.AddEntry("user", msg, "");
                     bool ok = result.Bool("ok", false);
                     ctx.AddEntry(ok ? "agent" : "error", "### " + title + "\n\n```json\n" + raw + "\n```", tag);
-                    if (!ok) return "{\"ok\":false,\"error\":\"" + EscapeJson(result.Str("error", "操作未通过，请查看会话报告")) + "\"}";
+                    if (!ok) return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(result.Str("error", "操作未通过，请查看会话报告")) + "\"}";
                     return "{\"ok\":true,\"status\":\"" + status + "\"}";
                 } finally {
                     isTaskRunning = false;
@@ -391,7 +392,7 @@ public partial class AgentEngine {
                 }
 
                 string excerpt = content.Length > 1200 ? (content.Substring(0, 1200) + "\n... [截断，共 " + content.Length + " 字节]") : content;
-                string toolJson = "{\"tool\":\"mem_read\",\"target\":\"" + EscapeJson(targetFile) + "\",\"content\":\"" + EscapeJson(excerpt) + "\"}";
+                string toolJson = "{\"tool\":\"mem_read\",\"target\":\"" + Encoding.JsonEscape(targetFile) + "\",\"content\":\"" + Encoding.JsonEscape(excerpt) + "\"}";
                 ctx.AddEntry("tool", toolJson, "mem_read");
 
                 string response = "<think>\n开发者请求检索工作区文件: " + targetFile + "。\n已通过 Mem-VFS 纯内存读取，正在分析接口规范、依赖契约与实现...\n</think>\n\n" +
@@ -428,7 +429,7 @@ public partial class AgentEngine {
                 string statusStr = pass ? "PASSED (0)" : ("FAILED (" + res.exitCode + ")");
                 string outputSummary = res.Summarize();
 
-                string toolJson = "{\"tool\":\"safe_exec\",\"command\":\"" + EscapeJson(probeCmd) + "\",\"exitCode\":" + res.exitCode + ",\"output\":\"" + EscapeJson(outputSummary) + "\"}";
+                string toolJson = "{\"tool\":\"safe_exec\",\"command\":\"" + Encoding.JsonEscape(probeCmd) + "\",\"exitCode\":" + res.exitCode + ",\"output\":\"" + Encoding.JsonEscape(outputSummary) + "\"}";
                 ctx.AddEntry("tool", toolJson, "safe_exec");
 
                 string response = "<think>\n收到门禁执行指令: " + probeCmd + "。\n正在安全沙箱环境隔离执行并捕获 exitCode 与终端标准输出流...\n探针执行退出码: " + res.exitCode + "。\n</think>\n\n" +
@@ -503,7 +504,7 @@ public partial class AgentEngine {
         if (action == "get_diff") {
             lock (SafeExec.vfsProbeLock) {
                 string diff = payload != null && payload.Trim().Length > 0 ? proj.vfs.GenerateFileDiff(payload.Trim()) : proj.vfs.GenerateUnifiedDiff();
-                return "{\"ok\":true,\"projectId\":\"" + EscapeJson(proj.id) + "\",\"revision\":" + proj.vfs.draftRevision + ",\"diff\":\"" + EscapeJson(diff) + "\"}";
+                return "{\"ok\":true,\"projectId\":\"" + Encoding.JsonEscape(proj.id) + "\",\"revision\":" + proj.vfs.draftRevision + ",\"diff\":\"" + Encoding.JsonEscape(diff) + "\"}";
             }
         }
 
@@ -544,9 +545,9 @@ public partial class AgentEngine {
             string blocked = SafeExec.Preview(proj.vfs, filePath, out content);
             if (blocked.Length > 0) return blocked;
             if (content == null) {
-                return "{\"ok\":false,\"error\":\"File not found or unreadable: " + EscapeJson(filePath) + "\"}";
+                return "{\"ok\":false,\"error\":\"File not found or unreadable: " + Encoding.JsonEscape(filePath) + "\"}";
             }
-            return "{\"ok\":true,\"path\":\"" + EscapeJson(filePath) + "\",\"content\":\"" + EscapeJson(content) + "\"}";
+            return "{\"ok\":true,\"path\":\"" + Encoding.JsonEscape(filePath) + "\",\"content\":\"" + Encoding.JsonEscape(content) + "\"}";
         }
         return null;
     }

@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 using Zan.Json;
@@ -200,14 +201,14 @@ public partial class LlmDriver {
                 string planPath = CrossRepoOrchestrator.PlanFilePath(AgentEngine.projectMgr);
                 CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
                 string err = plan.AddNode(node);
-                if (err.Length > 0) return "{\"ok\":false,\"error\":\"" + EscapeJson(err) + "\"}";
+                if (err.Length > 0) return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(err) + "\"}";
                 plan.SaveToFile(planPath);
                 JsonValue okObj = JsonValue.NewObject();
                 okObj.PutBool("ok", true);
                 okObj.Put("node", node.ToJson());
                 return okObj.ToJson();
             } catch (Exception ex) {
-                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+                return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}";
             }
         }
         if (toolName == "orch_plan_state") {
@@ -222,9 +223,9 @@ public partial class LlmDriver {
                 CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
                 if (!plan.UpdateState(nodeId, st)) return "{\"ok\":false,\"error\":\"节点不存在或状态无效\"}";
                 plan.SaveToFile(planPath);
-                return "{\"ok\":true,\"id\":\"" + EscapeJson(nodeId) + "\",\"state\":\"" + EscapeJson(st.ToUpper()) + "\"}";
+                return "{\"ok\":true,\"id\":\"" + Encoding.JsonEscape(nodeId) + "\",\"state\":\"" + Encoding.JsonEscape(st.ToUpper()) + "\"}";
             } catch (Exception ex) {
-                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+                return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}";
             }
         }
         if (toolName == "orch_plan_remove") {

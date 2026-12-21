@@ -27,20 +27,16 @@ public class LspSymbolInfo {
     }
 
     public string ToJson() {
-        return "{\"name\":\"" + EscapeJson(this.name) + "\"," +
-               "\"kind\":\"" + EscapeJson(this.kind) + "\"," +
-               "\"ns\":\"" + EscapeJson(this.ns) + "\"," +
-               "\"file\":\"" + EscapeJson(this.file) + "\"," +
+        return "{\"name\":\"" + Encoding.JsonEscape(this.name) + "\"," +
+               "\"kind\":\"" + Encoding.JsonEscape(this.kind) + "\"," +
+               "\"ns\":\"" + Encoding.JsonEscape(this.ns) + "\"," +
+               "\"file\":\"" + Encoding.JsonEscape(this.file) + "\"," +
                "\"line\":" + this.line + "," +
                "\"column\":" + this.column + "," +
-               "\"signature\":\"" + EscapeJson(this.signature) + "\"," +
-               "\"doc\":\"" + EscapeJson(this.doc) + "\"}";
+               "\"signature\":\"" + Encoding.JsonEscape(this.signature) + "\"," +
+               "\"doc\":\"" + Encoding.JsonEscape(this.doc) + "\"}";
     }
 
-    public static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n").Replace("\t", "\\t").Replace("\0", "");
-    }
 }
 
 public class SdkNamespaceDir {
@@ -455,7 +451,7 @@ public class LspDriver {
 
             if (matches.Count > 0) {
                 string summary = string.Join("\n", matches);
-                return "{\"ok\":true,\"symbol\":\"" + LspSymbolInfo.EscapeJson(symbol) + "\",\"source\":\"memory_cache\",\"hover\":\"" + LspSymbolInfo.EscapeJson(summary) + "\"}";
+                return "{\"ok\":true,\"symbol\":\"" + Encoding.JsonEscape(symbol) + "\",\"source\":\"memory_cache\",\"hover\":\"" + Encoding.JsonEscape(summary) + "\"}";
             }
         }
 
@@ -468,7 +464,7 @@ public class LspDriver {
                     string l = lines[i];
                     if (l.Contains("class " + symbol) || l.Contains("struct " + symbol) || l.Contains("void " + symbol) || l.Contains("public " + symbol) || l.Contains(symbol + "(")) {
                         string preview = l.Trim();
-                        return "{\"ok\":true,\"symbol\":\"" + LspSymbolInfo.EscapeJson(symbol) + "\",\"file\":\"" + LspSymbolInfo.EscapeJson(sourceFile) + "\",\"line\":" + (i + 1) + ",\"source\":\"workspace_file\",\"hover\":\"" + LspSymbolInfo.EscapeJson(preview) + "\"}";
+                        return "{\"ok\":true,\"symbol\":\"" + Encoding.JsonEscape(symbol) + "\",\"file\":\"" + Encoding.JsonEscape(sourceFile) + "\",\"line\":" + (i + 1) + ",\"source\":\"workspace_file\",\"hover\":\"" + Encoding.JsonEscape(preview) + "\"}";
                     }
                 }
             } catch (Exception ex) { Console.ErrorWriteLine("[LspDriver] " + ex.Message); }
@@ -478,10 +474,10 @@ public class LspDriver {
         List<LspSymbolInfo> sdkHits = LookupOfficialSymbols(symbol, 14);
         if (sdkHits.Count > 0) {
             string apiSummary = QueryOfficialApi(symbol);
-            return "{\"ok\":true,\"symbol\":\"" + LspSymbolInfo.EscapeJson(symbol) + "\",\"namespace\":\"" + LspSymbolInfo.EscapeJson(sdkHits[0].ns) + "\",\"source\":\"sdk_source\",\"hover\":\"" + LspSymbolInfo.EscapeJson(apiSummary) + "\"}";
+            return "{\"ok\":true,\"symbol\":\"" + Encoding.JsonEscape(symbol) + "\",\"namespace\":\"" + Encoding.JsonEscape(sdkHits[0].ns) + "\",\"source\":\"sdk_source\",\"hover\":\"" + Encoding.JsonEscape(apiSummary) + "\"}";
         }
 
-        return "{\"ok\":false,\"symbol\":\"" + LspSymbolInfo.EscapeJson(symbol) + "\",\"error\":\"未找到符号定义\"}";
+        return "{\"ok\":false,\"symbol\":\"" + Encoding.JsonEscape(symbol) + "\",\"error\":\"未找到符号定义\"}";
     }
 
     // 2. 导出声明与语义元数据 (zanc --gen-meta，替代旧版已移除的 --dump-ast)
@@ -510,7 +506,7 @@ public class LspDriver {
             }
             bool exported = metaContent != null && metaContent.Length > 0;
             if (res.IsSuccess() && !exported) {
-                return "{\"ok\":false,\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ast\":\"\",\"error\":\"无法读取本次导出的语法树\"}";
+                return "{\"ok\":false,\"file\":\"" + Encoding.JsonEscape(filePath) + "\",\"ast\":\"\",\"error\":\"无法读取本次导出的语法树\"}";
             }
             if (!exported) {
                 metaContent = res.stdout != null ? res.stdout : "";
@@ -518,9 +514,9 @@ public class LspDriver {
             if (metaContent.Length > 12000) {
                 metaContent = metaContent.Substring(0, 12000) + "...(truncated)";
             }
-            return "{\"ok\":" + (res.IsSuccess() ? "true" : "false") + ",\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ast\":\"" + LspSymbolInfo.EscapeJson(metaContent) + "\"}";
+            return "{\"ok\":" + (res.IsSuccess() ? "true" : "false") + ",\"file\":\"" + Encoding.JsonEscape(filePath) + "\",\"ast\":\"" + Encoding.JsonEscape(metaContent) + "\"}";
         } catch (Exception ex) {
-            return "{\"ok\":false,\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ast\":\"\",\"error\":\"" + LspSymbolInfo.EscapeJson(ex.Message) + "\"}";
+            return "{\"ok\":false,\"file\":\"" + Encoding.JsonEscape(filePath) + "\",\"ast\":\"\",\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}";
         } finally {
             if (dir != null) SafeExec.ReleaseToolDirectory(dir);
         }
@@ -537,7 +533,7 @@ public class LspDriver {
         ExecResult res = vfs != null
             ? SafeExec.RunGateProbeWithVfs(cmd, workspaceRoot, vfs)
             : SafeExec.RunGateProbe(cmd, workspaceRoot);
-        return "{\"ok\":" + (res.exitCode == 0 ? "true" : "false") + ",\"file\":\"" + LspSymbolInfo.EscapeJson(filePath) + "\",\"ir\":\"" + LspSymbolInfo.EscapeJson(res.stdout) + "\"}";
+        return "{\"ok\":" + (res.exitCode == 0 ? "true" : "false") + ",\"file\":\"" + Encoding.JsonEscape(filePath) + "\",\"ir\":\"" + Encoding.JsonEscape(res.stdout) + "\"}";
     }
 
     // 4. ARC 内存泄漏检测门禁 (zanc --check-leaks)
@@ -557,7 +553,7 @@ public class LspDriver {
             dir = SafeExec.CreateToolDirectory();
             return RunLeakCheck(root, zanc, target, vfs, dir + "/check" + ZanSdkLocator.ExeExt());
         } catch (Exception ex) {
-            return "{\"ok\":false,\"error\":\"" + LspSymbolInfo.EscapeJson(ex.Message) + "\"}";
+            return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}";
         } finally {
             if (dir != null) SafeExec.ReleaseToolDirectory(dir);
         }
@@ -571,11 +567,11 @@ public class LspDriver {
             ? SafeExec.RunGateProbeWithVfs(compileCmd, root, vfs)
             : SafeExec.RunGateProbe(compileCmd, root);
         if (compRes.exitCode != 0) {
-            return "{\"ok\":false,\"error\":\"编译泄漏探针失败\",\"details\":\"" + LspSymbolInfo.EscapeJson(compRes.stdout) + "\"}";
+            return "{\"ok\":false,\"error\":\"编译泄漏探针失败\",\"details\":\"" + Encoding.JsonEscape(compRes.stdout) + "\"}";
         }
 
         ExecResult runRes = SafeExec.RunGateProbe(SafeExec.EscapeArgument(outExe), root);
         bool hasLeak = runRes.stdout != null && (runRes.stdout.Contains("unreleased object") || runRes.stdout.Contains("leak:"));
-        return "{\"ok\":" + (runRes.IsSuccess() ? "true" : "false") + ",\"hasLeak\":" + (hasLeak ? "true" : "false") + ",\"output\":\"" + LspSymbolInfo.EscapeJson(runRes.stdout) + "\"}";
+        return "{\"ok\":" + (runRes.IsSuccess() ? "true" : "false") + ",\"hasLeak\":" + (hasLeak ? "true" : "false") + ",\"output\":\"" + Encoding.JsonEscape(runRes.stdout) + "\"}";
     }
 }

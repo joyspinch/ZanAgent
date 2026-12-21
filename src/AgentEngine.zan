@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 using System.Threading;
@@ -122,12 +123,12 @@ public partial class AgentEngine {
 
     private static string BuildLiveFlowJsonUnlocked() {
         return "{" +
-            "\"stage\":\"" + EscapeJson(liveFlowStage) + "\"," +
-            "\"role\":\"" + EscapeJson(liveFlowRole) + "\"," +
-            "\"model\":\"" + EscapeJson(liveFlowModel) + "\"," +
+            "\"stage\":\"" + Encoding.JsonEscape(liveFlowStage) + "\"," +
+            "\"role\":\"" + Encoding.JsonEscape(liveFlowRole) + "\"," +
+            "\"model\":\"" + Encoding.JsonEscape(liveFlowModel) + "\"," +
             "\"taskId\":" + liveFlowTaskId + "," +
-            "\"taskTitle\":\"" + EscapeJson(liveFlowTaskTitle) + "\"," +
-            "\"detail\":\"" + EscapeJson(liveFlowDetail) + "\"," +
+            "\"taskTitle\":\"" + Encoding.JsonEscape(liveFlowTaskTitle) + "\"," +
+            "\"detail\":\"" + Encoding.JsonEscape(liveFlowDetail) + "\"," +
             "\"updatedMs\":" + liveFlowUpdatedMs +
             "}";
     }
@@ -204,7 +205,7 @@ public partial class AgentEngine {
                 ctx.AddEntry("error", "模型执行失败: " + errText, pause.Length > 0 ? "pause_analysis" : "llm_error");
                 AddLog("[LLM ERROR] Task #" + tid + ": " + errText);
                 SetLiveFlow("blocked", "coder", llmDriver.GetModelName(), tid, "任务 #" + tid, "执行失败: " + errText);
-                Broadcast("task_finished", "{\"ok\":false,\"status\":\"LLM_ERROR\",\"error\":\"" + EscapeJson(errText) + "\"}");
+                Broadcast("task_finished", "{\"ok\":false,\"status\":\"LLM_ERROR\",\"error\":\"" + Encoding.JsonEscape(errText) + "\"}");
             } else if (pause.Length == 0 && llmResp.StartsWith("【挂起等待用户确认】")) {
                 AddLog("[LLM] Task #" + tid + " suspended awaiting user confirmation.");
                 SetLiveFlow("blocked", "coder", llmDriver.GetModelName(), tid, "任务 #" + tid, "等待人工审批高危操作");
@@ -218,13 +219,13 @@ public partial class AgentEngine {
             ctx.AddEntry("error", ex.Message, "probe_blocked");
             AddLog("[PROBE_BLOCKED] Task #" + tid + " " + ex.Message);
             SetLiveFlow("blocked", "coder", llmDriver.GetModelName(), tid, "任务 #" + tid, ex.Message);
-            Broadcast("task_finished", "{\"ok\":false,\"status\":\"PROBE_BLOCKED\",\"error\":\"" + EscapeJson(ex.Message) + "\"}");
+            Broadcast("task_finished", "{\"ok\":false,\"status\":\"PROBE_BLOCKED\",\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}");
         } catch (Exception ex) {
             string errMsg = pause.Length > 0 ? "暂停分析失败，请检查模型配置与连接" : "后台 LLM 执行异常: " + ex.Message;
             ctx.AddEntry("error", errMsg, pause.Length > 0 ? "pause_analysis" : "llm_exception");
             AddLog("[LLM EXCEPTION] " + errMsg);
             SetLiveFlow("blocked", "coder", llmDriver.GetModelName(), tid, "任务 #" + tid, errMsg);
-            Broadcast("task_finished", "{\"ok\":false,\"status\":\"LLM_ERROR\",\"error\":\"" + EscapeJson(errMsg) + "\"}");
+            Broadcast("task_finished", "{\"ok\":false,\"status\":\"LLM_ERROR\",\"error\":\"" + Encoding.JsonEscape(errMsg) + "\"}");
         } finally {
             llmDriver.ClearPendingImage();
             if (switchedModel && prevModel.Length > 0) {
@@ -290,7 +291,7 @@ public partial class AgentEngine {
             trace.Add("impact", checklist.audit.Length);
         }
         string msgs = "[{\"role\":\"system\",\"content\":\"你是严格但务实的独立代码审计验收官，只输出纯 JSON 裁决。\"}," +
-                      "{\"role\":\"user\",\"content\":\"" + EscapeJson(prompt) + "\"}]";
+                      "{\"role\":\"user\",\"content\":\"" + Encoding.JsonEscape(prompt) + "\"}]";
         auditorDriver.activityTask = candidate.id;
         string raw = auditorDriver.CallLlmApi(msgs, "", false, trace);
         if (raw == null || raw.StartsWith("ERROR:") || raw.StartsWith("API ERROR:")) {
@@ -311,7 +312,7 @@ public partial class AgentEngine {
             "最近报错摘要:\n" + errClip + "\n\n" +
             "请给出 3 条以内极简精准的根因定位与修复指令（不超过 250 字，直击要害，不要写大段代码）。";
         string msgs = "[{\"role\":\"system\",\"content\":\"你是系统架构师，擅长快速定位编译与逻辑根因。\"}," +
-                      "{\"role\":\"user\",\"content\":\"" + EscapeJson(prompt) + "\"}]";
+                      "{\"role\":\"user\",\"content\":\"" + Encoding.JsonEscape(prompt) + "\"}]";
         archDriver.activityTask = candidate.id;
         string guidance = archDriver.CallLlmApi(msgs);
         if (guidance != null && guidance.Length > 0 && !guidance.StartsWith("ERROR:") && !guidance.StartsWith("API ERROR:")) {
@@ -590,10 +591,6 @@ public partial class AgentEngine {
         }
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n").Replace("\t", "\\t").Replace("\0", "");
-    }
 
     private static void ScanDirRecursive(string rootDir, string currentDir, List<string> outList) {
         if (!Directory.Exists(currentDir) || Pal.FileSystem.IsReparsePoint(currentDir)) return;
@@ -620,7 +617,7 @@ public partial class AgentEngine {
                 try {
                     sz = File.ReadAllBytes(norm).Length;
                 } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine] " + ex.Message); }
-                outList.Add("{\"path\":\"" + EscapeJson(rel) + "\",\"size\":" + sz + "}");
+                outList.Add("{\"path\":\"" + Encoding.JsonEscape(rel) + "\",\"size\":" + sz + "}");
             }
         }
     }

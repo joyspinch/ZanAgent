@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 using System.Threading;
@@ -86,13 +87,13 @@ public partial class AgentEngine {
             }
             resolved = resolved.Replace("\\", "/");
             if (folderName.Length == 0) folderName = Path.GetFileName(resolved);
-            return "{\"ok\":true,\"path\":\"" + EscapeJson(resolved) + "\",\"name\":\"" + EscapeJson(folderName) + "\"}";
+            return "{\"ok\":true,\"path\":\"" + Encoding.JsonEscape(resolved) + "\",\"name\":\"" + Encoding.JsonEscape(folderName) + "\"}";
         }
 
         if (action == "list_project_candidates" || action == "list_directories") {
             List<string> cands = new List<string>();
             string currentAbs = Directory.GetCurrentDirectory().Replace("\\", "/");
-            cands.Add("{\"name\":\"" + EscapeJson(Path.GetFileName(currentAbs)) + "\",\"path\":\"" + EscapeJson(currentAbs) + "\"}");
+            cands.Add("{\"name\":\"" + Encoding.JsonEscape(Path.GetFileName(currentAbs)) + "\",\"path\":\"" + Encoding.JsonEscape(currentAbs) + "\"}");
 
             // 扫描上级目录的所有兄弟工程
             try {
@@ -104,7 +105,7 @@ public partial class AgentEngine {
                     if (sName != "." && sName != ".." && !sName.StartsWith(".")) {
                         string abs = Path.GetFullPath(s).Replace("\\", "/");
                         if (abs != currentAbs) {
-                            cands.Add("{\"name\":\"" + EscapeJson(sName) + "\",\"path\":\"" + EscapeJson(abs) + "\"}");
+                            cands.Add("{\"name\":\"" + Encoding.JsonEscape(sName) + "\",\"path\":\"" + Encoding.JsonEscape(abs) + "\"}");
                         }
                     }
                 }
@@ -130,7 +131,7 @@ public partial class AgentEngine {
 
         if (action == "inspect_task_acceptance") {
             try { return TaskAcceptance.Inspect(proj, JsonValue.Parse(payload)); }
-            catch (Exception ex) { return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}"; }
+            catch (Exception ex) { return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}"; }
         }
         if (action == "recheck_task") {
             try { return proj.recheck.Request(JsonValue.Parse(payload)); }
@@ -256,7 +257,7 @@ public partial class AgentEngine {
                     llmDriver.Configure(llmApiKey, llmBaseUrl, llmModelName);
                 }
                 AddLog("[LLM] Switched active model to: " + m);
-                return "{\"ok\":true,\"model\":\"" + EscapeJson(m) + "\"}";
+                return "{\"ok\":true,\"model\":\"" + Encoding.JsonEscape(m) + "\"}";
             }
             return "{\"ok\":false}";
         }
@@ -312,7 +313,7 @@ public partial class AgentEngine {
         if (action == "select_session") {
             string sessId = payload != null ? payload.Trim() : "";
             string error = proj.SelectSessionError(sessId);
-            if (error != "") return "{\"ok\":false,\"error\":\"" + EscapeJson(error) + "\",\"activeSessionId\":\"" + proj.activeSessionId + "\"}";
+            if (error != "") return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(error) + "\",\"activeSessionId\":\"" + proj.activeSessionId + "\"}";
             if (llmDriver != null && !bgChatRunning) llmDriver.ResetReadState();
             SessionRecord s = proj.GetActiveSession();
             if (s != null && s.taskId > 0) activeTaskId = s.taskId;
@@ -343,7 +344,7 @@ public partial class AgentEngine {
             for (int i = 0; i < proj.sessions.Count; i++) {
                 if (proj.sessions[i].taskId == tid) {
                     string error = proj.SelectSessionError(proj.sessions[i].id, false);
-                    if (error != "") return "{\"ok\":false,\"error\":\"" + EscapeJson(error) + "\"}";
+                    if (error != "") return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(error) + "\"}";
                     foundSess = true;
                     break;
                 }
@@ -398,10 +399,10 @@ public partial class AgentEngine {
             if (taskNotice.Length > 0) completed = 0;
             string res = "{" +
                 "\"ok\":true," +
-                "\"taskSyncNotice\":\"" + EscapeJson(taskNotice) + "\"," +
+                "\"taskSyncNotice\":\"" + Encoding.JsonEscape(taskNotice) + "\"," +
                 "\"summary\":{" +
-                "\"projectName\":\"" + EscapeJson(proj.name) + "\"," +
-                "\"rootPath\":\"" + EscapeJson(proj.rootPath) + "\"," +
+                "\"projectName\":\"" + Encoding.JsonEscape(proj.name) + "\"," +
+                "\"rootPath\":\"" + Encoding.JsonEscape(proj.rootPath) + "\"," +
                 "\"totalTasks\":" + total + "," +
                 "\"completedTasks\":" + completed + "," +
                 "\"runningTasks\":" + running + "," +
@@ -497,7 +498,7 @@ public partial class AgentEngine {
             AddLog("[TASK] Created Task #" + newId + " [" + title + "] Priority: P" + pri);
             string syncNotice = proj.document.Status(true);
             if (syncNotice.Length > 0) {
-                return "{\"ok\":true,\"taskId\":" + newId + ",\"synced\":false,\"warning\":\"任务已登记，请勿重复提交。" + EscapeJson(syncNotice) + "\"}";
+                return "{\"ok\":true,\"taskId\":" + newId + ",\"synced\":false,\"warning\":\"任务已登记，请勿重复提交。" + Encoding.JsonEscape(syncNotice) + "\"}";
             }
             return "{\"ok\":true,\"taskId\":" + newId + "}";
         }
@@ -555,8 +556,8 @@ public partial class AgentEngine {
                 string notice = proj.document.Status(true);
                 if (notice.Length > 0) throw new IOException(notice);
                 AddLog("[SPEC PLANNER] 已更新任务清单，共 " + count + " 项");
-                return "{\"ok\":true,\"msg\":\"已更新任务清单和 TASKS.md，共 " + count + " 项\",\"count\":" + count + ",\"requirement\":\"" + EscapeJson(requirement) + "\"}";
-            } catch (Exception ex) { return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}"; }
+                return "{\"ok\":true,\"msg\":\"已更新任务清单和 TASKS.md，共 " + count + " 项\",\"count\":" + count + ",\"requirement\":\"" + Encoding.JsonEscape(requirement) + "\"}";
+            } catch (Exception ex) { return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}"; }
         }
 
         if (action == "plan_task_steps") {
@@ -601,9 +602,9 @@ public partial class AgentEngine {
                     "]";
                 dataContract = "public class GuiViewState {\n    public int viewId;      // 4-byte 视窗唯一标识\n    public int activeTab;   // 4-byte 当前激活选项卡枚举 (0=主页, 1=列表, 2=设置)\n    public int layoutFlags; // 4-byte 位域标记 (0x1=折叠, 0x2=全屏, 0x4=忙碌)\n    public int titleStrId;  // 4-byte 外置 StringTable 标题文本索引\n}";
                 stepsJson = "[" +
-                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + EscapeJson(goal) + " 视觉层与状态机接口\",\"actionType\":\"explore\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"分析组件树拓扑与布局约束\"}," +
-                    "{\"stepId\":2,\"title\":\"门禁配置: 编写 UiDriver 无头视窗与布局约束探针\",\"actionType\":\"verify\",\"targetFile\":\"" + EscapeJson(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 自动化无头测试\"}," +
-                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 实施 UI 布局与交互状态恢复\",\"actionType\":\"patch\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 零磁盘 I/O 隔离修改\"}," +
+                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + Encoding.JsonEscape(goal) + " 视觉层与状态机接口\",\"actionType\":\"explore\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"分析组件树拓扑与布局约束\"}," +
+                    "{\"stepId\":2,\"title\":\"门禁配置: 编写 UiDriver 无头视窗与布局约束探针\",\"actionType\":\"verify\",\"targetFile\":\"" + Encoding.JsonEscape(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 自动化无头测试\"}," +
+                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 实施 UI 布局与交互状态恢复\",\"actionType\":\"patch\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 零磁盘 I/O 隔离修改\"}," +
                     "{\"stepId\":4,\"title\":\"客观裁决: 运行 UiDriver 导出 tree.json 验收全绿并落盘\",\"actionType\":\"commit\",\"targetFile\":\"\",\"status\":\"pending\",\"summary\":\"门禁全绿后自动原子落盘并解锁下游\"}" +
                     "]";
             } else if (domain == "server") {
@@ -621,9 +622,9 @@ public partial class AgentEngine {
                     "]";
                 dataContract = "public class ServerSessionState {\n    public int sessionId;   // 4-byte 会话全局自增 ID\n    public int userId;      // 4-byte 关联用户 ID\n    public int status;      // 4-byte 状态码 (0=待验, 1=激活, 2=封禁)\n    public int tokenStrId;  // 4-byte Token 字符索引 (外置 StringPool)\n}";
                 stepsJson = "[" +
-                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + EscapeJson(goal) + " REST/RPC 路由与数据流\",\"actionType\":\"explore\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索网络路由与请求管道\"}," +
-                    "{\"stepId\":2,\"title\":\"门禁配置: 编写 HTTP 200 状态与接口幂等性探针\",\"actionType\":\"verify\",\"targetFile\":\"" + EscapeJson(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 端点嗅探门禁\"}," +
-                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 实施四层单向依赖路由与异步处理\",\"actionType\":\"patch\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 零阻塞异步逻辑编写\"}," +
+                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + Encoding.JsonEscape(goal) + " REST/RPC 路由与数据流\",\"actionType\":\"explore\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索网络路由与请求管道\"}," +
+                    "{\"stepId\":2,\"title\":\"门禁配置: 编写 HTTP 200 状态与接口幂等性探针\",\"actionType\":\"verify\",\"targetFile\":\"" + Encoding.JsonEscape(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 端点嗅探门禁\"}," +
+                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 实施四层单向依赖路由与异步处理\",\"actionType\":\"patch\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 零阻塞异步逻辑编写\"}," +
                     "{\"stepId\":4,\"title\":\"客观裁决: 运行端点嗅探与压力测试门禁全绿后落盘\",\"actionType\":\"commit\",\"targetFile\":\"\",\"status\":\"pending\",\"summary\":\"测试通过后原子持久化并更新 DAG\"}" +
                     "]";
             } else if (domain == "game") {
@@ -641,9 +642,9 @@ public partial class AgentEngine {
                     "]";
                 dataContract = "public struct GameEntityRecord {\n    public int entityId;    // 4-byte 实体索引\n    public int posXFixed;   // 4-byte 定点数坐标 X (16.16 精度)\n    public int posYFixed;   // 4-byte 定点数坐标 Y (16.16 精度)\n    public int stateFlags;  // 4-byte 状态位 (0x1=接地, 0x2=跳跃, 0x4=无敌)\n}";
                 stepsJson = "[" +
-                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + EscapeJson(goal) + " 实体系统与物理碰撞层\",\"actionType\":\"explore\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索帧循环与实体池生命周期\"}," +
-                    "{\"stepId\":2,\"title\":\"门禁配置: 记录代表性场景的帧时间和内存基线\",\"actionType\":\"verify\",\"targetFile\":\"" + EscapeJson(testFile) + "\",\"status\":\"pending\",\"summary\":\"核对帧时间分布和操作反馈\"}," +
-                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 实施玩法并优化实测热点\",\"actionType\":\"patch\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"pending\",\"summary\":\"核对运行结果与资源生命周期\"}," +
+                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + Encoding.JsonEscape(goal) + " 实体系统与物理碰撞层\",\"actionType\":\"explore\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索帧循环与实体池生命周期\"}," +
+                    "{\"stepId\":2,\"title\":\"门禁配置: 记录代表性场景的帧时间和内存基线\",\"actionType\":\"verify\",\"targetFile\":\"" + Encoding.JsonEscape(testFile) + "\",\"status\":\"pending\",\"summary\":\"核对帧时间分布和操作反馈\"}," +
+                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 实施玩法并优化实测热点\",\"actionType\":\"patch\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"pending\",\"summary\":\"核对运行结果与资源生命周期\"}," +
                     "{\"stepId\":4,\"title\":\"客观裁决: 复核玩法、输入反馈与目标帧预算后落盘\",\"actionType\":\"commit\",\"targetFile\":\"\",\"status\":\"pending\",\"summary\":\"性能门禁达标后落盘解锁\"}" +
                     "]";
             } else if (domain == "data") {
@@ -661,9 +662,9 @@ public partial class AgentEngine {
                     "]";
                 dataContract = "public struct CompactDataRecord {\n    public int id;          // 4-byte 记录主键\n    public int categoryId;  // 4-byte 业务分类外键\n    public int valueAmount; // 4-byte 数值定长 (分/毫厘单位)\n    public int payloadStrId;// 4-byte 变长字符串附表引用索引\n}";
                 stepsJson = "[" +
-                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + EscapeJson(goal) + " 实体关系与内存布局基线\",\"actionType\":\"explore\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索实体字段与内存排布\"}," +
-                    "{\"stepId\":2,\"title\":\"门禁配置: 验证边界值、重开和旧数据兼容\",\"actionType\":\"verify\",\"targetFile\":\"" + EscapeJson(testFile) + "\",\"status\":\"pending\",\"summary\":\"对照输入输出\"}," +
-                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 完善模型与存取逻辑\",\"actionType\":\"patch\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"pending\",\"summary\":\"核对消费方和存储映射\"}," +
+                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + Encoding.JsonEscape(goal) + " 实体关系与内存布局基线\",\"actionType\":\"explore\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索实体字段与内存排布\"}," +
+                    "{\"stepId\":2,\"title\":\"门禁配置: 验证边界值、重开和旧数据兼容\",\"actionType\":\"verify\",\"targetFile\":\"" + Encoding.JsonEscape(testFile) + "\",\"status\":\"pending\",\"summary\":\"对照输入输出\"}," +
+                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 完善模型与存取逻辑\",\"actionType\":\"patch\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"pending\",\"summary\":\"核对消费方和存储映射\"}," +
                     "{\"stepId\":4,\"title\":\"客观裁决: 数据一致性与性能检查通过后落盘\",\"actionType\":\"commit\",\"targetFile\":\"\",\"status\":\"pending\",\"summary\":\"契约测试全绿后落盘解锁\"}" +
                     "]";
             } else if (domain == "debug") {
@@ -681,9 +682,9 @@ public partial class AgentEngine {
                     "]";
                 dataContract = "public struct CrashContextRecord {\n    public int crashCode;   // 4-byte 异常编码 (如 0xC0000005)\n    public int sourceLine;  // 4-byte 发生故障源文件物理行号\n    public int threadId;    // 4-byte 崩溃线程 ID\n    public int fileStrId;   // 4-byte 对应源文件路径索引\n}";
                 stepsJson = "[" +
-                    "{\"stepId\":1,\"title\":\"契约分析: 捕获崩溃源级行号与符号调用堆栈\",\"actionType\":\"explore\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索源级行号与崩溃断点\"}," +
-                    "{\"stepId\":2,\"title\":\"门禁配置: 编写稳定复现缺陷的最小测试探针用例\",\"actionType\":\"verify\",\"targetFile\":\"" + EscapeJson(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 缺陷复现探针\"}," +
-                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 在根本故障行实施内存或指针自愈\",\"actionType\":\"patch\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 精准修补\"}," +
+                    "{\"stepId\":1,\"title\":\"契约分析: 捕获崩溃源级行号与符号调用堆栈\",\"actionType\":\"explore\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索源级行号与崩溃断点\"}," +
+                    "{\"stepId\":2,\"title\":\"门禁配置: 编写稳定复现缺陷的最小测试探针用例\",\"actionType\":\"verify\",\"targetFile\":\"" + Encoding.JsonEscape(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 缺陷复现探针\"}," +
+                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 在根本故障行实施内存或指针自愈\",\"actionType\":\"patch\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 精准修补\"}," +
                     "{\"stepId\":4,\"title\":\"客观裁决: 验证复现用例已全绿通过且 ARC 零泄漏\",\"actionType\":\"commit\",\"targetFile\":\"\",\"status\":\"pending\",\"summary\":\"排障验收后落盘\"}" +
                     "]";
             } else if (domain == "migration") {
@@ -701,9 +702,9 @@ public partial class AgentEngine {
                     "]";
                 dataContract = "public struct MigrationMappingRecord {\n    public int mappingId;   // 4-byte 复刻映射条目 ID\n    public int origFuncId;  // 4-byte 原版函数符号索引\n    public int status;      // 4-byte 移植状态 (0=未动, 1=对齐, 2=全绿)\n    public int testCaseId;  // 4-byte 挂载的双向比对测试用例 ID\n}";
                 stepsJson = "[" +
-                    "{\"stepId\":1,\"title\":\"契约分析: 建立原版功能清单与 Zan 接口双账本\",\"actionType\":\"explore\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索原版功能点与依赖契约\"}," +
-                    "{\"stepId\":2,\"title\":\"门禁配置: 编写原版与新版输入输出一致性比对探针\",\"actionType\":\"verify\",\"targetFile\":\"" + EscapeJson(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 行为双向比对门禁\"}," +
-                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 一行一实体映射并小步对齐实现\",\"actionType\":\"patch\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 增量对齐\"}," +
+                    "{\"stepId\":1,\"title\":\"契约分析: 建立原版功能清单与 Zan 接口双账本\",\"actionType\":\"explore\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索原版功能点与依赖契约\"}," +
+                    "{\"stepId\":2,\"title\":\"门禁配置: 编写原版与新版输入输出一致性比对探针\",\"actionType\":\"verify\",\"targetFile\":\"" + Encoding.JsonEscape(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 行为双向比对门禁\"}," +
+                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 一行一实体映射并小步对齐实现\",\"actionType\":\"patch\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 增量对齐\"}," +
                     "{\"stepId\":4,\"title\":\"客观裁决: 双向回归比对通过率 100% 后原子落盘\",\"actionType\":\"commit\",\"targetFile\":\"\",\"status\":\"pending\",\"summary\":\"双账本核验全绿后落盘\"}" +
                     "]";
             } else {
@@ -721,9 +722,9 @@ public partial class AgentEngine {
                     "]";
                 dataContract = "public struct CliTaskRecord {\n    public int taskId;      // 4-byte 任务流水号\n    public int exitCode;    // 4-byte 目标执行状态门禁\n    public int flags;       // 4-byte 控制标志位\n    public int nameStrId;   // 4-byte 名称字典索引\n}";
                 stepsJson = "[" +
-                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + EscapeJson(goal) + " 命令行契约与数据流\",\"actionType\":\"explore\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索相关模块与数据流拓扑\"}," +
-                    "{\"stepId\":2,\"title\":\"门禁配置: 编写针对 " + EscapeJson(goal) + " 的自动化验证探针\",\"actionType\":\"verify\",\"targetFile\":\"" + EscapeJson(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 自动化客观门禁\"}," +
-                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 纯内存块级语义置换实施\",\"actionType\":\"patch\",\"targetFile\":\"" + EscapeJson(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 零磁盘 I/O 隔离修改\"}," +
+                    "{\"stepId\":1,\"title\":\"契约分析: 定位 " + Encoding.JsonEscape(goal) + " 命令行契约与数据流\",\"actionType\":\"explore\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"in_progress\",\"summary\":\"检索相关模块与数据流拓扑\"}," +
+                    "{\"stepId\":2,\"title\":\"门禁配置: 编写针对 " + Encoding.JsonEscape(goal) + " 的自动化验证探针\",\"actionType\":\"verify\",\"targetFile\":\"" + Encoding.JsonEscape(testFile) + "\",\"status\":\"pending\",\"summary\":\"配置 exitCode 0 自动化客观门禁\"}," +
+                    "{\"stepId\":3,\"title\":\"业务实施: ChunkPatch 纯内存块级语义置换实施\",\"actionType\":\"patch\",\"targetFile\":\"" + Encoding.JsonEscape(targetFile) + "\",\"status\":\"pending\",\"summary\":\"Mem-VFS 零磁盘 I/O 隔离修改\"}," +
                     "{\"stepId\":4,\"title\":\"客观裁决: 运行门禁探针、通过后原子落盘并解锁下游\",\"actionType\":\"commit\",\"targetFile\":\"\",\"status\":\"pending\",\"summary\":\"门禁全绿后自动持久化并更新 DAG\"}" +
                     "]";
             }
@@ -734,12 +735,12 @@ public partial class AgentEngine {
 
             string resJson = "{" +
                 "\"ok\":true," +
-                "\"domain\":\"" + EscapeJson(domain) + "\"," +
-                "\"domainName\":\"" + EscapeJson(domainName) + "\"," +
-                "\"probeCmd\":\"" + EscapeJson(probeCmd) + "\"," +
+                "\"domain\":\"" + Encoding.JsonEscape(domain) + "\"," +
+                "\"domainName\":\"" + Encoding.JsonEscape(domainName) + "\"," +
+                "\"probeCmd\":\"" + Encoding.JsonEscape(probeCmd) + "\"," +
                 "\"risks\":" + risksJson + "," +
                 "\"advisory\":" + advisoryJson + "," +
-                "\"dataContract\":\"" + EscapeJson(dataContract) + "\"," +
+                "\"dataContract\":\"" + Encoding.JsonEscape(dataContract) + "\"," +
                 "\"steps\":" + stepsJson +
                 "}";
 
@@ -933,14 +934,14 @@ public partial class AgentEngine {
                 string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
                 CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
                 string err = plan.AddNode(node);
-                if (err.Length > 0) return "{\"ok\":false,\"error\":\"" + EscapeJson(err) + "\"}";
+                if (err.Length > 0) return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(err) + "\"}";
                 plan.SaveToFile(planPath);
                 JsonValue okObj = JsonValue.NewObject();
                 okObj.PutBool("ok", true);
                 okObj.Put("node", node.ToJson());
                 return okObj.ToJson();
             } catch (Exception ex) {
-                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+                return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}";
             }
         }
         if (action == "orch_plan_state") {
@@ -955,9 +956,9 @@ public partial class AgentEngine {
                 CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
                 if (!plan.UpdateState(nodeId, st)) return "{\"ok\":false,\"error\":\"节点不存在或状态无效\"}";
                 plan.SaveToFile(planPath);
-                return "{\"ok\":true,\"id\":\"" + EscapeJson(nodeId) + "\",\"state\":\"" + EscapeJson(st.ToUpper()) + "\"}";
+                return "{\"ok\":true,\"id\":\"" + Encoding.JsonEscape(nodeId) + "\",\"state\":\"" + Encoding.JsonEscape(st.ToUpper()) + "\"}";
             } catch (Exception ex) {
-                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+                return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}";
             }
         }
         if (action == "orch_plan_remove") {
@@ -1039,7 +1040,7 @@ public partial class AgentEngine {
                         }
                     }
                 } catch (Exception ex) {
-                    return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+                    return "{\"ok\":false,\"error\":\"" + Encoding.JsonEscape(ex.Message) + "\"}";
                 }
             }
             string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);

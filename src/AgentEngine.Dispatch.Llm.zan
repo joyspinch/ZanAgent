@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 using System.Threading;
@@ -10,13 +11,13 @@ public partial class AgentEngine {
         if (action == "get_llm_config") {
             string imgM = llmDriver != null ? llmDriver.imageModelName : "dall-e-3";
             return "{" +
-                "\"provider\":\"" + EscapeJson(llmProvider) + "\"," +
-                "\"baseUrl\":\"" + EscapeJson(llmBaseUrl) + "\"," +
-                "\"apiKey\":\"" + EscapeJson(llmApiKey) + "\"," +
-                "\"modelName\":\"" + EscapeJson(llmModelName) + "\"," +
+                "\"provider\":\"" + Encoding.JsonEscape(llmProvider) + "\"," +
+                "\"baseUrl\":\"" + Encoding.JsonEscape(llmBaseUrl) + "\"," +
+                "\"apiKey\":\"" + Encoding.JsonEscape(llmApiKey) + "\"," +
+                "\"modelName\":\"" + Encoding.JsonEscape(llmModelName) + "\"," +
                 "\"visionEnabled\":" + (llmVisionEnabled ? "true" : "false") + "," +
-                "\"visionModel\":\"" + EscapeJson(llmVisionModel) + "\"," +
-                "\"imageModelName\":\"" + EscapeJson(imgM) + "\"" +
+                "\"visionModel\":\"" + Encoding.JsonEscape(llmVisionModel) + "\"," +
+                "\"imageModelName\":\"" + Encoding.JsonEscape(imgM) + "\"" +
                 "}";
         }
 
@@ -79,7 +80,7 @@ public partial class AgentEngine {
                     llmDriver.accounts.Add(new LlmAccount(accId, accName, accUrl, accKey, isDef));
                 }
                 AddLog("[CONFIG] Saved provider account: " + accName + " (" + accId + ")");
-                return "{\"ok\":true,\"id\":\"" + EscapeJson(accId) + "\"}";
+                return "{\"ok\":true,\"id\":\"" + Encoding.JsonEscape(accId) + "\"}";
             }
             return "{\"ok\":false,\"error\":\"Invalid account payload\"}";
         }
@@ -134,7 +135,7 @@ public partial class AgentEngine {
                     llmDriver.models.Add(new LlmModelProfile(mId, mName, accId, cat, caps, ctxWin, maxTok, en));
                 }
                 AddLog("[CONFIG] Saved model profile: " + mName + " [" + cat + "] (Context: " + ctxWin + " tokens)");
-                return "{\"ok\":true,\"id\":\"" + EscapeJson(mId) + "\"}";
+                return "{\"ok\":true,\"id\":\"" + Encoding.JsonEscape(mId) + "\"}";
             }
             return "{\"ok\":false,\"error\":\"Invalid model payload\"}";
         }
@@ -306,7 +307,7 @@ public partial class AgentEngine {
             curlArgs.Add(endpoint);
             ExecResult res = SafeExec.Run("curl", curlArgs, proj.rootPath, 8000, null);
             bool isSuccess = res.exitCode == 0 && res.stdout != null && (res.stdout.Contains("200 OK") || res.stdout.Contains("HTTP/2 200") || res.stdout.Contains("\"data\"") || res.stdout.Contains("\"models\""));
-            return "{\"ok\":" + (isSuccess ? "true" : "false") + ",\"protocol\":\"" + proto + "\",\"output\":\"" + EscapeJson(res.stdout != null ? res.stdout : "") + "\"}";
+            return "{\"ok\":" + (isSuccess ? "true" : "false") + ",\"protocol\":\"" + proto + "\",\"output\":\"" + Encoding.JsonEscape(res.stdout != null ? res.stdout : "") + "\"}";
         }
         return null;
     }

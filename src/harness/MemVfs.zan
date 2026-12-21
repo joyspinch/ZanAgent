@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 using Zan.Json;
@@ -707,16 +708,12 @@ public class MemVfs {
             if (i > 0) json += ",";
             VfsSnapshot s = this.snapshots[i];
             int count = s.dirtyFiles != null ? s.dirtyFiles.Count : 0;
-            json += "{\"index\":" + i + ",\"label\":\"" + EscapeJson(s.label) + "\",\"timestampMs\":" + s.timestampMs + ",\"dirtyCount\":" + count + "}";
+            json += "{\"index\":" + i + ",\"label\":\"" + Encoding.JsonEscape(s.label) + "\",\"timestampMs\":" + s.timestampMs + ",\"dirtyCount\":" + count + "}";
         }
         json += "]";
         return json;
     }
 
-    private static string EscapeJson(string s) {
-        if (s == null) return "";
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "\\n").Replace("\t", "\\t");
-    }
 
     // 单文件内存脏页丢弃（放弃某单个文件的修改）
     public bool DiscardDirtyFile(string path) {

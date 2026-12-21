@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.IO;
 using System.Collections.Generic;
 using System.Threading;
@@ -12,13 +13,13 @@ public partial class AgentEngine {
 
         // 挂载实时流式推送与探针终端滚屏回调
         SafeExec.OnOutputChunk = (string chunk) => {
-            Broadcast("probe_stream", "{\"activeTaskId\":" + activeTaskId + ",\"chunk\":\"" + EscapeJson(chunk) + "\"}");
+            Broadcast("probe_stream", "{\"activeTaskId\":" + activeTaskId + ",\"chunk\":\"" + Encoding.JsonEscape(chunk) + "\"}");
         };
 
         LlmDriver.OnStreamChunk = (string chunk, bool isThinking) => {
             string isThinkStr = isThinking ? "true" : "false";
             string scope = bgChatRunning ? bgChatScope : "";
-            Broadcast("llm_stream", "{\"scope\":\"" + EscapeJson(scope) + "\",\"activeTaskId\":" + activeTaskId + ",\"chunk\":\"" + EscapeJson(chunk) + "\",\"isThinking\":" + isThinkStr + "}");
+            Broadcast("llm_stream", "{\"scope\":\"" + Encoding.JsonEscape(scope) + "\",\"activeTaskId\":" + activeTaskId + ",\"chunk\":\"" + Encoding.JsonEscape(chunk) + "\",\"isThinking\":" + isThinkStr + "}");
         };
 
         string envKey = Environment.GetEnvironmentVariable("LLM_API_KEY");
@@ -407,15 +408,15 @@ public partial class AgentEngine {
             if (notice.Length == 0) return "{\"taskSyncNotice\":\"\"}";
             return "{" +
                 "\"activeProjectId\":\"" + proj.id + "\"," +
-                "\"activeProjectRoot\":\"" + EscapeJson(proj.rootPath) + "\"," +
-                "\"taskWorkspace\":\"" + EscapeJson(WorkbenchRouter.GetActiveProjectRoot()) + "\"," +
+                "\"activeProjectRoot\":\"" + Encoding.JsonEscape(proj.rootPath) + "\"," +
+                "\"taskWorkspace\":\"" + Encoding.JsonEscape(WorkbenchRouter.GetActiveProjectRoot()) + "\"," +
                 "\"activeSessionId\":\"" + activeSessionId + "\"," +
                 "\"activeSession\":" + activeSessionJson + "," +
                 "\"activeTaskId\":" + activeTaskId + "," +
                 "\"activeTask\":" + activeTaskJson + "," +
                 "\"tasks\":" + tasksJson + "," +
                 "\"taskRecheck\":" + proj.recheck.Snapshot() + "," +
-                "\"taskSyncNotice\":\"" + EscapeJson(notice) + "\"," +
+                "\"taskSyncNotice\":\"" + Encoding.JsonEscape(notice) + "\"," +
                 "\"system\":{\"completedTasks\":0}}";
         }
 
@@ -467,7 +468,7 @@ public partial class AgentEngine {
         dirtyFilesJsonBuilder.Append("[");
         for (int i = 0; i < dirtyPaths.Count; i++) {
             if (i > 0) dirtyFilesJsonBuilder.Append(",");
-            string quotedPath = "\"" + EscapeJson(dirtyPaths[i]) + "\"";
+            string quotedPath = "\"" + Encoding.JsonEscape(dirtyPaths[i]) + "\"";
             dirtyFilesJsonBuilder.Append(quotedPath);
             if (proj.vfs.IsDeleted(dirtyPaths[i])) deletedFiles.Add(quotedPath);
         }
@@ -486,7 +487,7 @@ public partial class AgentEngine {
         logs.Append("[");
         for (int i = 0; i < snapshot.Count; i++) {
             if (i > 0) logs.Append(",");
-            logs.Append("\"" + EscapeJson(snapshot[i]) + "\"");
+            logs.Append("\"" + Encoding.JsonEscape(snapshot[i]) + "\"");
         }
         logs.Append("]");
         string logsJson = logs.ToString();
@@ -498,12 +499,12 @@ public partial class AgentEngine {
 
         return "{" +
             "\"activeProjectId\":\"" + proj.id + "\"," +
-            "\"activeProjectName\":\"" + EscapeJson(proj.name) + "\"," +
-            "\"activeProjectRoot\":\"" + EscapeJson(proj.rootPath) + "\"," +
+            "\"activeProjectName\":\"" + Encoding.JsonEscape(proj.name) + "\"," +
+            "\"activeProjectRoot\":\"" + Encoding.JsonEscape(proj.rootPath) + "\"," +
             "\"projects\":" + projectsJson + "," +
-            "\"taskWorkspace\":\"" + EscapeJson(WorkbenchRouter.GetActiveProjectRoot()) + "\"," +
+            "\"taskWorkspace\":\"" + Encoding.JsonEscape(WorkbenchRouter.GetActiveProjectRoot()) + "\"," +
             "\"taskRecheck\":" + proj.recheck.Snapshot() + "," +
-            "\"taskSyncNotice\":\"" + EscapeJson(taskNotice) + "\"," +
+            "\"taskSyncNotice\":\"" + Encoding.JsonEscape(taskNotice) + "\"," +
             (pendingDocument > 0 && taskNotice.Length == 0 ? "\"taskDocumentPending\":" + pendingDocument + "," : "") +
             "\"tasks\":" + tasksJson + "," +
             "\"historyBytes\":" + proj.historyBytes + "," +
@@ -562,7 +563,7 @@ public partial class AgentEngine {
             if (archDriver == null || !archDriver.HasApiKey()) archDriver = llmDriver;
             AddLog("[ARCHITECT_PLAN] 使用架构师模型 (" + archDriver.GetModelName() + ") 拆解需求 DAG...");
             SetLiveFlow("architect", "architect", archDriver.GetModelName(), 0, "架构规划与 DAG 拆解", "架构师正在拆解需求为并行研发任务图...");
-            string resp = archDriver.CallLlmApi("[{\"role\":\"system\",\"content\":\"" + EscapeJson(sys) + "\"},{\"role\":\"user\",\"content\":\"" + EscapeJson(user) + "\"}]", "");
+            string resp = archDriver.CallLlmApi("[{\"role\":\"system\",\"content\":\"" + Encoding.JsonEscape(sys) + "\"},{\"role\":\"user\",\"content\":\"" + Encoding.JsonEscape(user) + "\"}]", "");
 
             if (resp == null || resp.Length == 0) return null;
             if (resp.StartsWith("ERROR:") || resp.StartsWith("API ERROR:")) return null;

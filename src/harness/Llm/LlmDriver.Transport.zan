@@ -233,7 +233,7 @@ public partial class LlmDriver {
 
     private string BuildChatRequestBody(string messagesJson, string toolsJson) {
         string body = "{" +
-            "\"model\":\"" + EscapeJson(this.modelName) + "\"," +
+            "\"model\":\"" + Encoding.JsonEscape(this.modelName) + "\"," +
             "\"messages\":" + messagesJson + "," +
             "\"stream\":true," +
             "\"temperature\":0.3";
@@ -643,18 +643,18 @@ public partial class LlmDriver {
         }
         AppendNormalizedMessage(roles, contents, "user", userPrompt);
 
-        string msgsJson = "[{\"role\":\"system\",\"content\":\"" + EscapeJson(systemPrompt) + "\"}";
+        string msgsJson = "[{\"role\":\"system\",\"content\":\"" + Encoding.JsonEscape(systemPrompt) + "\"}";
         string imgUrl = this.pendingImageDataUrl != null ? this.pendingImageDataUrl.Trim() : "";
         if (imgUrl.Length > 0) this.pendingImageDataUrl = "";
         for (int i = 0; i < roles.Count; i++) {
             bool attachImg = (i == roles.Count - 1 && roles[i] == "user" && imgUrl.Length > 0);
             if (attachImg) {
                 msgsJson += ",{\"role\":\"user\",\"content\":[" +
-                    "{\"type\":\"text\",\"text\":\"" + EscapeJson(contents[i]) + "\"}," +
-                    "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + EscapeJson(imgUrl) + "\"}}" +
+                    "{\"type\":\"text\",\"text\":\"" + Encoding.JsonEscape(contents[i]) + "\"}," +
+                    "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + Encoding.JsonEscape(imgUrl) + "\"}}" +
                     "]}";
             } else {
-                msgsJson += ",{\"role\":\"" + roles[i] + "\",\"content\":\"" + EscapeJson(contents[i]) + "\"}";
+                msgsJson += ",{\"role\":\"" + roles[i] + "\",\"content\":\"" + Encoding.JsonEscape(contents[i]) + "\"}";
             }
         }
         msgsJson += "]";
@@ -718,8 +718,8 @@ public partial class LlmDriver {
             trace.Add("graph", answers.Length);
             if (asked.Length == 0) asked = "zan_graph";
             messages = messages.Substring(0, messages.Length - 1) +
-                ",{\"role\":\"assistant\",\"content\":\"" + EscapeJson(asked) + "\"}" +
-                ",{\"role\":\"user\",\"content\":\"" + EscapeJson(answers) + "\"}]";
+                ",{\"role\":\"assistant\",\"content\":\"" + Encoding.JsonEscape(asked) + "\"}" +
+                ",{\"role\":\"user\",\"content\":\"" + Encoding.JsonEscape(answers) + "\"}]";
         }
         return "ERROR: 未取得查询结果。";
     }
