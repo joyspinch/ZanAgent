@@ -94,18 +94,16 @@
         if (match) {
           index();
           const rel = global.ZanRelations;
-          const ct = rel.canonType || (t => t);
           const {text, positions} = tokens;
           const i = ends.get(key(end.line, end.character));
           const [,actual, variable, declared] = match;
           d.summary = `不能将 ${actual} 赋给 ${declared} 类型的 ${variable}`;
-          if (i >= 4 && ['{',';','}'].includes(text[i-4]) && ct(text[i-3]) === ct(declared) && text[i-2] === variable &&
-              text[i-1] === '=' && text[i+1] === ';' && ct(rel.literalType(text[i])) === ct(actual) &&
-              compare(span(i).start, start) === 0 && ct(actual) !== ct(declared)) {
+          if (i >= 4 && ['{',';','}'].includes(text[i-4]) && text[i-3] === declared && text[i-2] === variable &&
+              text[i-1] === '=' && text[i+1] === ';' && rel.literalType(text[i]) === actual &&
+              compare(span(i).start, start) === 0 && actual !== declared) {
             localOffsets ??= new Set(rel.analyze(source).bodies.flatMap(body => body.variables.map(v => v.start.offset)));
             if (localOffsets.has(positions[i-2].offset)) {
-              const fixType = global.ZanActions?.formatType?.(ct(actual), !!rel.detectChineseStyle?.(source)) || actual;
-              d.fix = {title:`将局部变量 ${variable} 的类型改为 ${fixType}`, range:span(i-3), text:fixType};
+              d.fix = {title:`将局部变量 ${variable} 的类型改为 ${actual}`, range:span(i-3), text:actual};
             }
           }
         }

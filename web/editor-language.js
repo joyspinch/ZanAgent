@@ -57,17 +57,7 @@
         "break", "continue", "return", "try", "catch", "finally", "throw", "lock",
         "async", "await", "ref", "out", "params", "is", "as", "typeof", "sizeof",
         "partial", "abstract", "virtual", "override", "sealed", "extern", "operator",
-        "implicit", "explicit", "yield", "checked", "unchecked", "DllImport",
-        "命名空间", "引入", "类", "结构体", "接口", "枚举", "委托",
-        "公开", "私有", "保护", "内部", "静态", "虚拟", "重写", "抽象", "密封",
-        "只读", "常量", "异步", "等待", "外部", "不安全", "弱引用",
-        "如果", "否则", "循环", "遍历", "当", "执行", "匹配", "分支", "默认",
-        "返回", "跳出", "继续", "尝试", "捕获", "最终", "抛出", "延迟", "锁定", "跳转",
-        "无返回", "空", "布尔", "字节", "有符号字节", "窄整", "短整数", "短整", "无符号短整数", "无短",
-        "整数", "无符号整数", "无整", "长整数", "长整", "无符号长整数", "无长", "原生整数", "指整",
-        "单精度", "浮点", "双精度", "小数", "高精度", "高精", "字符", "字符串", "文本", "对象", "自动", "绑定",
-        "新建", "当前", "基类", "真", "假", "空值", "属于", "转为", "在", "引用", "输出",
-        "类型信息", "字节大小", "运算符", "约束", "条件", "非", "栈分配", "固定", "读取", "写入"
+        "implicit", "explicit", "yield", "checked", "unchecked", "DllImport"
       ],
       tokenizer: {
         root: [
@@ -773,9 +763,8 @@
         const actions = [];
         const text = model.getValue();
         const lines = text.split(/\r?\n/);
-        const isCn = !!global.ZanRelations?.detectChineseStyle?.(text);
         // Automatic lightbulb requests inside method bodies should not defeat the edit debounce.
-        if (tab && !state.indexing && (manual || /(?:\b(?:class|struct)\b|(?:^|[^A-Za-z0-9_\u4e00-\u9fff])(?:类|结构体)(?![A-Za-z0-9_\u4e00-\u9fff]))/.test(lines[range.startLineNumber - 1]) ||
+        if (tab && !state.indexing && (manual || /\b(?:class|struct)\b/.test(lines[range.startLineNumber - 1]) ||
             global.ZanRelations.declarationAt(tab.path, range.startLineNumber, range.startColumn) ||
             global.ZanRelations.fieldOwnerAt(tab.path, range.startLineNumber, range.startColumn) ||
             global.ZanRelations.callAt(tab.path, range.startLineNumber, range.startColumn, text))) {
@@ -796,15 +785,13 @@
             const cursor=model.getOffsetAt(range.getStartPosition());
             for(const body of syntax.bodies) for(const b of body.variables){
               if(!b.inferred || b.declaration.line!==range.startLineNumber) continue;
-              const before=text.slice(0,b.declaration.offset), match=/(?:\bvar|自动)\s+$/.exec(before);
+              const before=text.slice(0,b.declaration.offset), match=/\bvar\s+$/.exec(before);
               if(!match || cursor<match.index || cursor>b.declaration.offset+b.name.length) continue;
               const actual=global.ZanIntelliSense.inferredType(model,b);
               if(!actual || !/^[a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf][\w\u4e00-\u9fff\u3400-\u4dbf]*(?:<[a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf, <>\[\]]+>)?(?:\[\])*$/.test(actual) || ['var','void'].includes(actual)) continue;
-              const kwLen=match[0].trim().length;
-              const displayType=(isCn && global.ZanIntelliSenseCatalog?.EN_TO_CN_ALIASES?.[actual]?.[0]) || actual;
               const at=model.getPositionAt(match.index);
-              actions.push({title:'使用显式类型 '+displayType,kind:'refactor.rewrite',edit:{edits:[{resource:model.uri,
-                versionId:model.getVersionId(),textEdit:{range:new monaco.Range(at.lineNumber,at.column,at.lineNumber,at.column+kwLen),text:displayType}}]}});
+              actions.push({title:'使用显式类型 '+actual,kind:'refactor.rewrite',edit:{edits:[{resource:model.uri,
+                versionId:model.getVersionId(),textEdit:{range:new monaco.Range(at.lineNumber,at.column,at.lineNumber,at.column+3),text:actual}}]}});
             }
           }
           const method = global.ZanActions.generateMethod(...args);
@@ -834,20 +821,19 @@
         if (word) {
           const offset = model.getOffsetAt({lineNumber:range.startLineNumber,column:word.startColumn});
           const plan = global.ZanRelations.importPlan(syntax, offset, word.word, ZAN_TYPE_TO_NS);
-          const importKw = isCn ? '引入' : 'using';
           for (const ns of plan?.namespaces || []) {
             actions.push({
-              title: `添加 ${importKw} ${ns};`, kind: 'quickfix', isPreferred: plan.namespaces.length === 1,
+              title: `添加 using ${ns};`, kind: 'quickfix', isPreferred: plan.namespaces.length === 1,
               edit: { edits: [{ resource: model.uri, versionId: model.getVersionId(),
-                textEdit: { range: new monaco.Range(plan.line, 1, plan.line, 1), text: `${importKw} ${ns};${model.getEOL()}` }
+                textEdit: { range: new monaco.Range(plan.line, 1, plan.line, 1), text: `using ${ns};${model.getEOL()}` }
               }] }
             });
           }
         }
         // Never replace comments, declarations or separate scopes between imports.
         if (usingLines.length >= 2 && usingLines.every((u, i) => u.line === usingLines[0].line + i &&
-            /^(?:using|引入)\s+[A-Za-z0-9_.\u4e00-\u9fff\u3400-\u4dbf]+\s*;$/.test(u.raw) &&
-            (lines[u.line - 1].startsWith('using') || lines[u.line - 1].startsWith('引入')))) {
+            /^using\s+[A-Za-z0-9_.\u4e00-\u9fff\u3400-\u4dbf]+\s*;$/.test(u.raw) &&
+            lines[u.line - 1].startsWith('using'))) {
           const firstLn = usingLines[0].line;
           const lastLn = usingLines[usingLines.length - 1].line;
           const uniqueSorted = Array.from(new Set(usingLines.map(u => u.raw))).sort();
@@ -855,7 +841,7 @@
           const newBlock = uniqueSorted.join("\n");
           if (curBlock !== newBlock) {
             actions.push({
-              title: isCn ? "整理 引入 / using 指令（去重并排序）" : "整理 using 指令（去重并排序）",
+              title: "整理 using 指令（去重并排序）",
               kind: "source.organizeImports",
               edit: {
                 edits: [{
@@ -918,7 +904,7 @@
               if (addImport) {
                 const meta = global.ZanIntelliSense.syntaxForModel(model, tab.path).meta;
                 if (!meta.safe || meta.namespace === addImport[1] || meta.imports.some(u => u.name === addImport[1]) ||
-                    localActions.some(f => f.title === `添加 using ${addImport[1]};` || f.title === `添加 引入 ${addImport[1]};`)) return false;
+                    localActions.some(f => f.title === `添加 using ${addImport[1]};`)) return false;
               }
               // Reject an unverified typo edit targeting an argument, punctuation,
               // or another word. Prefer the checked, version-bound local action.

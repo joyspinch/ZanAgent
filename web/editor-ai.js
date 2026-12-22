@@ -255,7 +255,6 @@
     function htmlViewBinding(zanPath, zanCode) {
       const fp = String(zanPath || "").trim();
       const dir = fp.slice(0, Math.max(fp.lastIndexOf("/"), fp.lastIndexOf("\\")) + 1);
-      const kw = global.ZanRelations?.canonKeyword || (w => w);
       const {text} = global.ZanRelations.tokenize(fp, String(zanCode || ""));
       for (let i=0; i<text.length; i++) {
         if (text[i]!=="[" || text[i+1]!=="HtmlView" || text[i+2]!=="(" ||
@@ -265,8 +264,8 @@
         const relative = normPath(literal[1].trim());
         const path = /^(\/|[A-Za-z]:\/)/.test(relative) ? relative : dir + relative;
         let n = i+6;
-        while (["public","internal","partial","sealed","abstract"].includes(kw(text[n]))) n++;
-        return {path, className:kw(text[n])==="class" ? text[n+1] : ""};
+        while (["public","internal","partial","sealed","abstract"].includes(text[n])) n++;
+        return {path, className:text[n]==="class" ? text[n+1] : ""};
       }
       return {path:fp.replace(/\.zan$/i, ".html")};
     }
@@ -291,16 +290,15 @@
         return "";
       }
       if (lowerPath.endsWith(".zan")) {
-        const kw = global.ZanRelations?.canonKeyword || (w => w);
         const keywords = new Set(["if", "for", "foreach", "while", "switch", "catch", "lock", "using", "return", "new", "typeof", "sizeof", "nameof"]);
-        const methodRe = /^\s*(?:(?:public|private|protected|internal|static|async|virtual|override|公开|私有|保护|内部|静态|异步|虚拟|重写)\s+)*(?:void|空|[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>,\s\[\]?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*\(/;
+        const methodRe = /^\s*(?:(?:public|private|protected|internal|static|async|virtual|override)\s+)*(?:void|[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>,\s\[\]?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*\(/;
         for (let i = idx; i >= 0; i--) {
           const raw = lines[i] || "";
           const trimmed = raw.trim();
           if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) continue;
-          if (/^\s*(?:public|private|internal|公开|私有|内部)?\s*(?:partial\s+)?(?:class|类)\s+/.test(raw)) break;
+          if (/^\s*(?:public|private|internal)?\s*(?:partial\s+)?class\s+/.test(raw)) break;
           const m = raw.match(methodRe);
-          if (m && m[1] && !keywords.has(kw(m[1]))) return m[1];
+          if (m && m[1] && !keywords.has(m[1])) return m[1];
         }
       }
       return "";

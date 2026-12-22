@@ -155,6 +155,11 @@ test('Chinese member completion, general completion, hover, definition and signa
     assert.ok(generalMap.has('订单管理器'), 'general completion should include class 订单管理器');
     assert.ok(generalMap.get('订单管理器').filterText.includes('ddglq'), '订单管理器 filterText should include ddglq');
 
+    // Main branch must NOT suggest Chinese syntax keywords or Chinese keyword snippets
+    for (const cnKw of ['公开', '类', '文本', '引入', '如果', '返回', '属性', '窗体']) {
+        assert.equal(generalMap.has(cnKw), false, `main branch must not include Chinese syntax keyword/snippet: ${cnKw}`);
+    }
+
     // 3. Hover on Chinese method call `管理器.计算总价(12.5, 3)`
     const callLine = sampleSource.split('\n').findIndex(l => l.includes('管理器.计算总价(')) + 1;
     const callCol = model.getLineContent(callLine).indexOf('计算总价') + 2;
@@ -187,8 +192,9 @@ test('Chinese member completion, general completion, hover, definition and signa
     assert.ok(window.ZanRelations.browseTypes('jszj').some(e => e.members.some(m => m.symbol.name === '计算总价')));
 });
 
-test('editor-language.js configures Chinese wordPattern and Monarch tokenizer rules', () => {
+test('editor-language.js configures Chinese wordPattern and excludes Chinese syntax keywords on main', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'web', 'editor-language.js'), 'utf8');
     assert.match(src, /wordPattern:\s*\/\[A-Za-z_\\u4e00-\\u9fff/);
     assert.match(src, /ZanPinyin\.filterText/);
+    assert.doesNotMatch(src, /"公开"|"引入"|"命名空间"/);
 });

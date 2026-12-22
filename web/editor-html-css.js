@@ -156,8 +156,8 @@
   function findClassInsertOffset(zanSource, className) {
     const src = String(zanSource || "");
     const classRe = className
-      ? new RegExp("(?:^|[^A-Za-z0-9_\\u4e00-\\u9fff\\u3400-\\u4dbf])(?:class|类)\\s+" + className.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![A-Za-z0-9_\\u4e00-\\u9fff\\u3400-\\u4dbf])")
-      : /(?:^|[^A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])(?:class|类)\s+[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*/;
+      ? new RegExp("\\bclass\\s+" + className.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![A-Za-z0-9_\\u4e00-\\u9fff\\u3400-\\u4dbf])")
+      : /\bclass\s+[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*/;
     const cm = classRe.exec(src);
     if (!cm) return -1;
     const openBrace = src.indexOf("{", cm.index + cm[0].length);
@@ -202,8 +202,7 @@
       const eol = model.getEOL();
       const opts = model.getOptions();
       const unit = opts.insertSpaces ? " ".repeat(opts.tabSize) : "\t";
-      const isCn = !!global.ZanRelations?.detectChineseStyle?.(src);
-      const header = isCn ? `公开 空 ${req.methodName}() {` : `public void ${req.methodName}() {`;
+      const header = `public void ${req.methodName}() {`;
       const snippet = `${eol}${unit}${header}${eol}${unit}${unit}${eol}${unit}}${eol}`;
       const pos = model.getPositionAt(insertAt);
       state.editor.pushUndoStop();

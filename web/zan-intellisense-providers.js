@@ -6,8 +6,8 @@
     "use strict";
 
     function createProviders(ctx, docs) {
-        const { anglePair, bindMethods, canonKeyword, detectChineseStyle, genericSuffix, literalType, selectOverload, tokenize, typeRef } = window.ZanRelations;
-        const { EN_TO_CN_ALIASES, TYPE_CATALOG, ZAN_KEYWORDS, ZAN_PRIMITIVES, ZAN_SNIPPETS } = window.ZanIntelliSenseCatalog;
+        const { anglePair, bindMethods, genericSuffix, literalType, selectOverload, tokenize, typeRef } = window.ZanRelations;
+        const { TYPE_CATALOG, ZAN_KEYWORDS, ZAN_PRIMITIVES, ZAN_SNIPPETS } = window.ZanIntelliSenseCatalog;
         const {
             bindingContext,
             bindingSuggestions,
@@ -86,7 +86,7 @@
         // position order locals by recency without claiming an exact match.
         const tokens=analysis.syntax.tokens;
         let fallbackStop;
-        if (!expected && analysis.scope && ['(',',','=','return'].includes(canonKeyword(tokens.text[end-1]))) {
+        if (!expected && analysis.scope && ['(',',','=','return'].includes(tokens.text[end-1])) {
             const start=tokens.text[end-1]==='(' ? chainStart(tokens,end-2) : end-1;
             // The receiver in account.Save( is not evidence that account is
             // the best argument. Measure distance before the receiver chain.
@@ -179,7 +179,7 @@
 
         // Case A: Member access completion (`foo.bar` or `Form.`)
         const memberMatch = /\.\s*[\w\u4e00-\u9fff\u3400-\u4dbf]*$/.exec(linePrefix);
-        if (memberMatch && !/^\s*(?:using|引入)\s+/.test(linePrefix)) {
+        if (memberMatch && !/^\s*using\s+/.test(linePrefix)) {
             const field=monaco.languages.CompletionItemKind.Field;
             const overload=suggestions.some(item=>item.kind===field) ? {} : null;
             const resolved = receiver(memberPrefix(linePrefix.slice(0,memberMatch.index+1),analysis,position.lineNumber),analysis,0,overload);
@@ -187,7 +187,7 @@
             // members exclusive to the other declaration or hidden by access rules.
             const receiverName = typeRef(resolved?.typeName)?.name.split('.').at(-1);
             const sources = classFiles.get(receiverName);
-            if ((!analysis.owner || analysis.scope?.method.modifiers.includes('static')) && /(?:\b(?:this|base)|(?:当前|基类))\s*\??\.\s*[\w\u4e00-\u9fff\u3400-\u4dbf]*$/.test(linePrefix)) {
+            if ((!analysis.owner || analysis.scope?.method.modifiers.includes('static')) && /\b(?:this|base)\s*\??\.\s*[\w\u4e00-\u9fff\u3400-\u4dbf]*$/.test(linePrefix)) {
                 return {suggestions:[],suppressed:true};
             }
             if (resolved?.hidden && suggestions.length) {
@@ -212,8 +212,8 @@
             return rankedList();
         }
 
-        // Case B: `using ` / `引入 ` namespace completion
-        if (/^\s*(?:using|引入)\s+[A-Za-z0-9_.\u4e00-\u9fff\u3400-\u4dbf]*$/.test(linePrefix)) {
+        // Case B: `using ` namespace completion
+        if (/^\s*using\s+[A-Za-z0-9_.\u4e00-\u9fff\u3400-\u4dbf]*$/.test(linePrefix)) {
             const namespaces = [
                 { ns: "Zan.Gui", doc: "Zan 原生跨平台桌面窗口与控件库" },
                 { ns: "Zan.Net", doc: "HTTP/TCP 网络通信库" },
@@ -240,7 +240,7 @@
                     documentation: { value: item.doc },
                     insertText: item.ns + semicolon,
                     sortText: "0_" + item.ns,
-                    range: { ...range, endColumn: position.column + tail.length, startColumn: linePrefix.match(/^\s*(?:using|引入)\s+/)[0].length + 1 }
+                    range: { ...range, endColumn: position.column + tail.length, startColumn: linePrefix.match(/^\s*using\s+/)[0].length + 1 }
                 });
             }
             return { suggestions };
@@ -311,13 +311,8 @@
             });
         });
 
-        // 根据当前文件的中/英文风格动态调整补全排序（双语始终均可搜索）
-        const isChineseFile = typeof detectChineseStyle === "function" && detectChineseStyle(model.getValue());
-        const hasCjk = s => /[\u4e00-\u9fff\u3400-\u4dbf]/.test(s);
-
-        // 2) VS C#-style & Chinese Snippets
+        // 2) VS C#-style Snippets
         for (const sn of ZAN_SNIPPETS) {
-            const matchStyle = hasCjk(sn.label) === isChineseFile;
             pushUnique({
                 label: sn.label,
                 kind: monaco.languages.CompletionItemKind.Snippet,
@@ -325,7 +320,7 @@
                 documentation: { value: sn.doc },
                 insertText: sn.insertText,
                 insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
-                sortText: (matchStyle ? "2a_" : "2b_") + sn.label,
+                sortText: "2_" + sn.label,
                 range
             });
         }
@@ -356,27 +351,23 @@
 
         // 4) Primitives & Keywords
         for (const p of ZAN_PRIMITIVES) {
-            const cnAliases = EN_TO_CN_ALIASES?.[p];
             pushUnique({
                 label: p,
                 kind: monaco.languages.CompletionItemKind.Keyword,
-                detail: cnAliases ? `内置基础类型 (${cnAliases.join("/")})` : "内置基础类型",
+                detail: "内置基础类型",
                 insertText: p,
-                sortText: (isChineseFile ? "4b_" : "4a_") + p,
+                sortText: "4_" + p,
                 range
             });
         }
         for (const kw of ZAN_KEYWORDS) {
-            const matchStyle = hasCjk(kw.label) === isChineseFile;
-            const cnAliases = EN_TO_CN_ALIASES?.[kw.label];
-            const detail = cnAliases ? `${kw.detail} (${cnAliases.join("/")})` : kw.detail;
             const item = pushUnique({
                 label: kw.label,
                 kind: monaco.languages.CompletionItemKind.Keyword,
-                detail,
+                detail: kw.detail,
                 documentation: { value: kw.doc },
                 insertText: kw.label,
-                sortText: (matchStyle ? "5a_" : "5b_") + kw.label,
+                sortText: "5_" + kw.label,
                 range
             });
             if (expected && !existingParen && literalType(kw.label)) promote(item,literalType(kw.label),5);
@@ -467,27 +458,23 @@
             };
         }
 
-        // Keyword & primitive bidirectional hover
+        // Keyword & primitive hover
         const kw = ZAN_KEYWORDS.find((k) => k.label === word.word);
         if (kw) {
-            const cnAliases = EN_TO_CN_ALIASES?.[kw.label];
-            const aliasNote = cnAliases ? `\n\n中文别名：${cnAliases.map(a => "`" + a + "`").join(" / ")}` : "";
             return {
                 range: new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn),
                 contents: [
                     { value: "```zan\n" + kw.label + "\n```" },
-                    { value: kw.detail + " — " + kw.doc + aliasNote }
+                    { value: kw.detail + " — " + kw.doc }
                 ]
             };
         }
         if (ZAN_PRIMITIVES.includes(word.word)) {
-            const cnAliases = EN_TO_CN_ALIASES?.[word.word];
-            const aliasNote = cnAliases ? `\n\n中文别名：${cnAliases.map(a => "`" + a + "`").join(" / ")}` : "";
             return {
                 range: new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn),
                 contents: [
                     { value: "```zan\n" + word.word + "\n```" },
-                    { value: "内置基础类型" + aliasNote }
+                    { value: "内置基础类型" }
                 ]
             };
         }

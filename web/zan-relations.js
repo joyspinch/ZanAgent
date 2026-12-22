@@ -4,61 +4,8 @@
   const files = new Map(), listeners = new Set();
   const key = path => path.replace(/\\/g, '/').toLowerCase();
   const identifier = s => !!s && /^[a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(s);
-  const CN_PRIMITIVE_TO_EN = Object.assign(Object.create(null), {
-    '无返回': 'void', '空': 'void',
-    '布尔': 'bool', '字节': 'byte',
-    '有符号字节': 'sbyte', '窄整': 'sbyte',
-    '短整数': 'short', '短整': 'short',
-    '无符号短整数': 'ushort', '无短': 'ushort',
-    '整数': 'int',
-    '无符号整数': 'uint', '无整': 'uint',
-    '长整数': 'long', '长整': 'long',
-    '无符号长整数': 'ulong', '无长': 'ulong',
-    '原生整数': 'nint', '指整': 'nint',
-    '单精度': 'float', '浮点': 'float',
-    '双精度': 'double', '小数': 'double',
-    '高精度': 'decimal', '高精': 'decimal',
-    '字符': 'char',
-    '字符串': 'string', '文本': 'string',
-    '对象': 'object'
-  });
-  const CN_TO_EN_KW = Object.assign(Object.create(null), CN_PRIMITIVE_TO_EN, {
-    '命名空间': 'namespace', '引入': 'using',
-    '类': 'class', '结构体': 'struct', '接口': 'interface', '枚举': 'enum', '委托': 'delegate',
-    '公开': 'public', '私有': 'private', '保护': 'protected', '内部': 'internal',
-    '静态': 'static', '虚拟': 'virtual', '重写': 'override', '抽象': 'abstract', '密封': 'sealed',
-    '只读': 'readonly', '常量': 'const', '异步': 'async', '等待': 'await', '外部': 'extern',
-    '不安全': 'unsafe', '弱引用': 'weak',
-    '如果': 'if', '否则': 'else', '循环': 'for', '遍历': 'foreach', '当': 'while', '执行': 'do',
-    '匹配': 'switch', '分支': 'case', '默认': 'default',
-    '返回': 'return', '跳出': 'break', '继续': 'continue',
-    '尝试': 'try', '捕获': 'catch', '最终': 'finally', '抛出': 'throw',
-    '延迟': 'defer', '锁定': 'lock', '跳转': 'goto',
-    '自动': 'var', '绑定': 'let', '新建': 'new', '当前': 'this', '基类': 'base',
-    '真': 'true', '假': 'false', '空值': 'null',
-    '属于': 'is', '转为': 'as', '在': 'in', '引用': 'ref', '输出': 'out',
-    '类型信息': 'typeof', '字节大小': 'sizeof', '运算符': 'operator',
-    '约束': 'where', '条件': 'when', '非': 'not', '栈分配': 'stackalloc', '固定': 'fixed',
-    '读取': 'get', '写入': 'set'
-  });
-  const canonKeyword = w => (typeof w === 'string' && CN_TO_EN_KW[w]) || w;
-  const typeNameTokenRe = /[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*/g;
-  function canonType(raw) {
-    if (typeof raw !== 'string' || !raw) return raw;
-    if (CN_PRIMITIVE_TO_EN[raw]) return CN_PRIMITIVE_TO_EN[raw];
-    if (!/[\u4e00-\u9fff\u3400-\u4dbf]/.test(raw)) return raw;
-    return raw.replace(typeNameTokenRe, tok => CN_PRIMITIVE_TO_EN[tok] || tok);
-  }
-  const CN_STYLE_RE = /(?:^|[^A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])(?:命名空间|引入|公开|私有|保护|内部|静态|类|结构体|接口|枚举|自动|空|无返回|文本|字符串|整数|长整|短整|小数|浮点|布尔|新建|当前|基类|如果|循环|遍历|返回)(?![A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])/g;
-  const EN_STYLE_RE = /\b(?:namespace|using|public|private|protected|internal|static|class|struct|interface|enum|var|void|string|int|long|short|double|float|bool|new|this|base|if|for|foreach|return)\b/g;
-  function detectChineseStyle(source) {
-    if (typeof source !== 'string' || !source) return false;
-    const stripped = source.replace(/\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|@"(?:""|[^"])*"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/g, ' ');
-    const cn = (stripped.match(CN_STYLE_RE) || []).length;
-    if (!cn) return false;
-    const en = (stripped.match(EN_STYLE_RE) || []).length;
-    return cn >= en;
-  }
+  const canonKeyword = w => w;
+  const canonType = raw => raw;
   const keywords = new Set('return throw new if else for foreach while do switch catch using lock typeof sizeof nameof await is as in'.split(' '));
   let graph = null, declarations = null, importsByType = null, revision = 0;
   let duplicates, resolvedNames, partialParts, qualifiedParts, partialTargets;
@@ -193,7 +140,7 @@
     if (/^'/.test(value)) return 'char';
     if (/^[+-]?\d+$/.test(value) || (/^0x[\da-f]+$/i.test(value) && Number(value)<=2147483647)) return 'int';
     if (/^[+-]?\d+\.\d+$/.test(value)) return 'double';
-    if (value === 'true' || value === 'false' || value === '真' || value === '假') return 'bool';
+    if (value === 'true' || value === 'false') return 'bool';
     return null;
   }
 
@@ -478,7 +425,7 @@
         namespace = name;
       } else {
         if (namespace) valid = false;
-        if (positions[start].line !== line || !/^\s*(?:using\b|引入(?=\s))/.test(lines[line-1]) ||
+        if (positions[start].line !== line || !/^\s*using\b/.test(lines[line-1]) ||
             !/^\s*(?:\/\/.*)?$/.test(lines[line-1].slice(positions[i].column))) safe = false;
         imports.push({name,line});
       }
@@ -2112,7 +2059,6 @@
   }
 
   global.ZanRelations = {
-    CN_PRIMITIVE_TO_EN, CN_TO_EN_KW, canonKeyword, canonType, detectChineseStyle,
     outline, browseTypes, memberLabel, importPlan, delegateFor, matchesDelegate, simpleDelegate, typeRef, elementType, anglePair, specialize, scopedType, scopedMember,
     // Completion must also work for edits that have not reached the workspace index yet.
     parseDeclarations: (path, source, tokens) => parse(path, source, true, tokens),

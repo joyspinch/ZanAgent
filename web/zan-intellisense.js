@@ -4,7 +4,7 @@
  */
 (function () {
     "use strict";
-    const { canonKeyword, canonType, tokenize, genericSuffix, bindMethods, selectOverload, valueExpression, operatorType, groupedValue, literalType, typeRef, elementType, anglePair, hierarchy, specialize, scopedType, scopedMember } = window.ZanRelations;
+    const { tokenize, genericSuffix, bindMethods, selectOverload, valueExpression, operatorType, groupedValue, literalType, typeRef, elementType, anglePair, hierarchy, specialize, scopedType, scopedMember } = window.ZanRelations;
 
     if (typeof require === "function") {
         if (!window.ZanPinyin) require("./zan-pinyin.js");
@@ -19,11 +19,11 @@
     // =========================================================================
     function normalizeBaseType(rawType) {
         if (!rawType) return "";
-        let t = canonType(rawType.trim().replace(/\?$/, "").replace(/\[\]$/, ""));
+        let t = rawType.trim().replace(/\?$/, "").replace(/\[\]$/, "");
         const lt = t.indexOf("<");
         if (lt > 0) t = t.slice(0, lt);
         if (t === "String") return "string";
-        return canonType(t);
+        return t;
     }
 
     const htmlViewControlsByFile = new Map();
@@ -81,11 +81,11 @@
         let pendingHtmlView = "";
 
         const htmlViewAttrRe = /\[\s*HtmlView\s*\(\s*["']([^"']+)["']\s*\)\s*\]/;
-        const classRe = /^\s*(?:(?:public|private|protected|internal|static|abstract|sealed|partial|公开|私有|保护|内部|静态|抽象|密封)\s+)*(?:class|struct|interface|enum|类|结构体|接口|枚举)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)(?:\s*:\s*([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>]*))?/;
-        const methodRe = /^\s*(?:(?:public|private|protected|internal|公开|私有|保护|内部)\s+)?(?:(?:static|静态)\s+)?(?:(?:virtual|override|abstract|async|虚拟|重写|抽象|异步)\s+)?([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]\?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*\(([^)]*)\)/;
-        const fieldRe = /^\s*(?:public|private|protected|internal|公开|私有|保护|内部)\s+(?:(?:static|静态)\s+)?(?:(?:readonly|const|只读|常量)\s+)?([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]\?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*(?:=|;|\{)/;
+        const classRe = /^\s*(?:(?:public|private|protected|internal|static|abstract|sealed|partial)\s+)*(?:class|struct|interface|enum)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)(?:\s*:\s*([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>]*))?/;
+        const methodRe = /^\s*(?:(?:public|private|protected|internal)\s+)?(?:static\s+)?(?:(?:virtual|override|abstract|async)\s+)?([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]\?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*\(([^)]*)\)/;
+        const fieldRe = /^\s*(?:public|private|protected|internal)\s+(?:static\s+)?(?:(?:readonly|const)\s+)?([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]\?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*(?:=|;|\{)/;
         const localDeclRe = /(?:^|[^A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]\?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*=\s*(\S.*?);/;
-        const newExprRe = /(?:^|[^A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])(?:new|新建)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]]*)\s*\(/;
+        const newExprRe = /\bnew\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]]*)\s*\(/;
         const staticCreateRe = /(?:^|[^A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\.Create\s*\(/;
 
         const controlKeywords = new Set(["if", "for", "foreach", "while", "switch", "catch", "return", "else", "using", "new"]);
@@ -104,8 +104,8 @@
             const cm = classRe.exec(line);
             if (cm) {
                 currentClass = cm[1];
-                const keyword = /(?:^|\s)(class|struct|interface|enum|类|结构体|接口|枚举)\s+/.exec(line);
-                if (keyword) declare(currentClass, canonKeyword(keyword[1]), null, i, keyword.index + keyword[0].length);
+                const keyword = /\b(class|struct|interface|enum)\s+/.exec(line);
+                if (keyword) declare(currentClass, keyword[1], null, i, keyword.index + keyword[0].length);
                 const baseType = cm[2] ? normalizeBaseType(cm[2]) : "";
                 if (!classes.has(currentClass)) {
                     classes.set(currentClass, { members: [], baseType: baseType, htmlView: pendingHtmlView });
@@ -143,8 +143,8 @@
             }
 
             const mm = methodRe.exec(line);
-            if (mm && mm[2] !== currentClass && !controlKeywords.has(canonKeyword(mm[1])) && !controlKeywords.has(canonKeyword(mm[2]))) {
-                const retType = canonType(mm[1]);
+            if (mm && mm[2] !== currentClass && !controlKeywords.has(mm[1]) && !controlKeywords.has(mm[2])) {
+                const retType = mm[1];
                 const mName = mm[2];
                 const paramsRaw = (mm[3] || "").trim();
                 declare(mName, "method", currentClass, i, line.slice(0, line.indexOf("(")).lastIndexOf(mName), "(" + paramsRaw + ")");
@@ -177,18 +177,18 @@
             }
 
             const fm = fieldRe.exec(line);
-            if (fm && !controlKeywords.has(canonKeyword(fm[1])) && !controlKeywords.has(canonKeyword(fm[2]))) {
-                const rawFieldType = canonType(fm[1]);
+            if (fm && !controlKeywords.has(fm[1]) && !controlKeywords.has(fm[2])) {
+                const rawFieldType = fm[1];
                 const fType = normalizeBaseType(rawFieldType);
                 const fName = fm[2];
                 const kind = fm[0].endsWith("{") ? "property" : "field";
                 declare(fName, kind, currentClass, i, fm[0].lastIndexOf(fName));
                 varTypes.set(fName, fType);
                 if (currentClass && classes.has(currentClass)) {
-                    const rawMods = fm[0].match(/(?:^|\s)(?:private|protected|public|internal|static|const|私有|保护|公开|内部|静态|常量)(?=\s)/g) || [];
+                    const rawMods = fm[0].match(/\b(?:private|protected|public|internal|static|const)\b/g) || [];
                     classes.get(currentClass).members.push({
                         name: fName, line: i + 1,
-                        kind, owner: currentClass, modifiers: rawMods.map(m => canonKeyword(m.trim())),
+                        kind, owner: currentClass, modifiers: rawMods,
                         type: rawFieldType,
                         doc: currentClass + (kind === "property" ? " 属性 (" : " 成员字段 (") + fm[1] + ")"
                     });
@@ -198,18 +198,17 @@
             }
 
             const lm = localDeclRe.exec(line);
-            if (lm && !controlKeywords.has(canonKeyword(lm[1])) && !controlKeywords.has(canonKeyword(lm[2]))) {
+            if (lm && !controlKeywords.has(lm[1]) && !controlKeywords.has(lm[2])) {
                 let declaredType = lm[1];
                 const varName = lm[2];
                 const rhs = lm[3] || "";
-                const declKw = canonKeyword(declaredType);
-                if (declKw === "var" || declKw === "let") {
+                if (declaredType === "var" || declaredType === "let") {
                     const nm = newExprRe.exec(rhs);
                     const sc = staticCreateRe.exec(rhs);
                     if (nm) declaredType = nm[1];
                     else if (sc) declaredType = sc[1];
                     else if (/^\s*"/.test(rhs)) declaredType = "string";
-                    else if (/^\s*(?:true|false|真|假)(?![A-Za-z0-9_\u4e00-\u9fff])/.test(rhs)) declaredType = "bool";
+                    else if (/^\s*(?:true|false)\b/.test(rhs)) declaredType = "bool";
                     else if (/^\s*\d+\.\d+/.test(rhs)) declaredType = "double";
                     else if (/^\s*\d+/.test(rhs)) declaredType = "int";
                 }
@@ -892,7 +891,7 @@
         if (!ref) return null;
         const name = ref.name === "String" && !analysis.classes.has("String") && !classFiles.has("String") && !hasSourceCatalog("String") ? "string" : ref.name;
         const typeName = ref.args.length ? `${name}<${ref.args.join(", ")}>` : name;
-        if (canonKeyword(name) === "this") return null;
+        if (name === "this") return null;
         const getClass = key => {
             const local=analysis.classes.get(key);
             if (local && !window.ZanRelations.classParts(local.declaration)) return {cls:local};
@@ -1053,14 +1052,13 @@
     function valueType(tokens,start,end,analysis,depth=0,overload) {
         if (depth>10) return null;
         const {text}=tokens;
-        const dirKw = canonKeyword(text[start]);
-        if (end===start+2 && ['out','ref','in'].includes(dirKw)) {
+        if (end===start+2 && ['out','ref','in'].includes(text[start])) {
             const type=variableType(text[start+1],analysis,depth);
-            return type ? dirKw+' '+type : null;
+            return type ? text[start]+' '+type : null;
         }
         return valueExpression(tokens,start,end,(a,b)=>{
             if (b===a+1) return literalType(text[a]) || variableType(text[a],analysis,depth) || null;
-            if (b===a+3 && canonKeyword(text[a])==='this' && text[a+1]==='.') {
+            if (b===a+3 && text[a]==='this' && text[a+1]==='.') {
                 return analysis.owner?.fields.get(text[a+2]) || siblingField(text[a+2],analysis) || null;
             }
             return receiver(tokens.render(a,b)+'.',analysis,depth+1,a===start && b===end ? overload : null)?.rawType || null;
@@ -1164,12 +1162,11 @@
             }
             return selected;
         }
-        const rootKw = canonKeyword(root.name);
         let rawType = root.type || root.name;
         if (!root.type && !root.call) {
             if (literalType(root.name)==="string") rawType="string";
-            else if (rootKw === "this" && analysis.owner) rawType = analysis.owner.name;
-            else if (rootKw === "base" && analysis.owner) {
+            else if (root.name === "this" && analysis.owner) rawType = analysis.owner.name;
+            else if (root.name === "base" && analysis.owner) {
                 const base = (window.ZanRelations.classParts(analysis.owner)?.[0] || analysis.owner).bases[0];
                 rawType = base?.args.length ? `${base.name}<${base.args.join(",")}>` : base?.name;
             }
@@ -1180,13 +1177,13 @@
                 const inherited = callOwner("",analysis)?.members.find(m=>m.name === root.name && m.kind !== "method");
                 if (inherited) rawType = inherited.type;
             }
-        } else if (root.call && canonKeyword(text[i]) !== "new") {
+        } else if (root.call && text[i] !== "new") {
             if (analysis.scope?.bindings.has(typeRef(root.name)?.name)) return null;
             let group = callMethods(callOwner("", analysis), root.name, root.args,analysis);
             if (analysis.scope?.method.modifiers.includes('static')) group=group.filter(m=>m.modifiers?.includes('static'));
             rawType = pick(group,root)?.ret;
         }
-        const staticOnly = !root.call && rawType === root.name && !["this", "base"].includes(rootKw) && !analysis.varTypes.has(root.name);
+        const staticOnly = !root.call && rawType === root.name && !["this", "base"].includes(root.name) && !analysis.varTypes.has(root.name);
         for (let n = 0; n < root.indexed; n++) rawType = elementType(rawType);
         let current = resolveTypedReceiver(rawType, analysis, staticOnly);
         while (current && chain.length) {
@@ -1301,7 +1298,7 @@
         let open=lo+1;
         if (text[open]==='<') open=Math.max(open,anglePair(text,open)+1);
         const args=text[open]==='(' && pair[open] ? argumentsOf(tokens,open+1,pair[open],analysis) : null;
-        return {args,ctor:canonKeyword(text[lo-1])==='new',type:canonType(text.slice(lo,open).join(''))};
+        return {args,ctor:text[lo-1]==='new',type:text.slice(lo,open).join('')};
     }
 
     // An unqualified call can cross files via inheritance or another part of
@@ -1311,7 +1308,7 @@
         if ((!parts && !analysis.owner?.parents.length) || !analysis.scope || analysis.scope.bindings.has(word.word)) return null;
         const {text,positions}=analysis.syntax.tokens;
         const i=tokenAtPosition(positions,position.lineNumber,word.startColumn);
-        if (text[i]!==word.word || text[i+1]!=='(' || ['new','.','?.'].includes(canonKeyword(text[i-1]))) return null;
+        if (text[i]!==word.word || text[i+1]!=='(' || ['new','.','?.'].includes(text[i-1])) return null;
         const owner=callOwner('',analysis);
         if (!owner) return null;
         const candidates=owner.members.filter(m=>m.name===word.word);

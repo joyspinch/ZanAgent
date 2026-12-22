@@ -7,26 +7,7 @@
   const paramTypeRe = /^(?:(?:ref|out|in|params) )?[A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf.<>?,\[\]]+$/;
   const typeTokenRe = /[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*(?:\.[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)*/g;
   const { substitute, generationType } = relations;
-  const canonKeyword = relations.canonKeyword || (w => w);
-  const isCnStyle = src => !!relations.detectChineseStyle?.(src);
-  const EN_PRIM_TO_CN = Object.assign(Object.create(null), {
-    void: '空', bool: '布尔', byte: '字节', sbyte: '窄整',
-    short: '短整', ushort: '无短', int: '整数', uint: '无整',
-    long: '长整', ulong: '无长', nint: '指整', float: '浮点',
-    double: '小数', decimal: '高精', char: '字符', string: '文本', object: '对象',
-    ref: '引用', out: '输出', in: '在'
-  });
-  const EN_MOD_TO_CN = Object.assign(Object.create(null), {
-    public: '公开', private: '私有', protected: '保护', internal: '内部',
-    static: '静态', override: '重写', async: '异步', virtual: '虚拟', abstract: '抽象'
-  });
-  function formatType(type, cn) {
-    const clean = String(type || '').replace(/,/g, ', ');
-    if (!cn) return clean;
-    return clean.replace(/\b(?:void|bool|byte|sbyte|short|ushort|int|uint|long|ulong|nint|float|double|decimal|char|string|object|ref|out|in)\b/g,
-      tok => EN_PRIM_TO_CN[tok] || tok);
-  }
-  const formatMod = (mod, cn) => cn ? (EN_MOD_TO_CN[mod] || mod) : mod;
+  const formatType = type => String(type || '').replace(/,/g, ', ');
   const generationHierarchy = type => relations.hierarchy(type, [], generationType);
 
   function missingMethods(target) {
@@ -95,16 +76,14 @@
     const target = relations.declarationAt(path, line, column, source);
     const methods = missingMethods(target);
     if (!methods.length) return null;
-    const cn = isCnStyle(source);
     const kind = methods.every(m => m.override) ? '实现抽象方法' : methods.some(m => m.override) ? '实现接口和抽象方法' : '实现接口方法';
     return insertMembers(target, source, indentUnit, `${kind}（${methods.length} 项）`, ({ indent, inner, eol }) =>
       methods.map(m => {
-        const params = m.params.map(p => formatType(p.type, cn) + ' ' + p.name).join(', ');
-        const mods = [m.access, m.override ? 'override' : '', m.async ? 'async' : ''].filter(Boolean).map(x => formatMod(x, cn)).join(' ');
-        const throwStmt = cn ? `抛出 新建 System.Exception("TODO ${target.name}.${m.name}");` : `throw new System.Exception("TODO ${target.name}.${m.name}");`;
+        const params = m.params.map(p => formatType(p.type) + ' ' + p.name).join(', ');
+        const mods = [m.access, m.override ? 'override' : '', m.async ? 'async' : ''].filter(Boolean).join(' ');
         return [
-          `${indent}${mods} ${formatType(m.ret, cn)} ${m.name}(${params}) {`,
-          `${inner}${throwStmt}`,
+          `${indent}${mods} ${formatType(m.ret)} ${m.name}(${params}) {`,
+          `${inner}throw new System.Exception("TODO ${target.name}.${m.name}");`,
           `${indent}}`
         ].join(eol);
       }).join(eol + eol));
@@ -112,7 +91,7 @@
 
   // Zan.Compiler.Frontend.TokenTable. Stripping an underscore or changing case can create a keyword.
   const reserved = new Set(`abstract as async await base bool break byte case catch char class const continue decimal default defer delegate do double else enum extern false finally fixed float for foreach get goto if in int interface internal is let lock long namespace nameof new nint not null nuint object operator out override params partial private protected public readonly ref return sbyte sealed set short sizeof stackalloc static string struct switch this throw true try typeof uint ulong unsafe ushort using value var virtual void weak when where while`.split(' '));
-  const isReserved = name => reserved.has(name) || !!relations.CN_TO_EN_KW?.[name];
+  const isReserved = name => reserved.has(name);
   function parameterName(field, used) {
     const stem = field.replace(/^_+/, '').replace(/^[A-Z]+(?=[A-Z][a-z]|[^A-Z]|$)/, c => c.toLowerCase());
     const base = ident.test(stem) && !isReserved(stem) ? stem : field;
@@ -155,15 +134,13 @@
     if (existing.some(c => c.params.length === fields.length && c.params.every((p, i) => p.type === fields[i].type))) return null;
     const used = new Set(target.parameters);
     const params = fields.map(f => ({ field: f.name, type: f.type, name: parameterName(f.name, used) }));
-    const cn = isCnStyle(source);
-    const pub = formatMod('public', cn), self = cn ? '当前' : 'this';
     return insertMembers(target, source, indentUnit, `生成构造函数（${fields.length} 个字段）`, ({ indent, inner, eol }) => {
-      const args = params.map(p => formatType(p.type, cn) + ' ' + p.name).join(', ');
+      const args = params.map(p => formatType(p.type) + ' ' + p.name).join(', ');
       const lines = [];
       // The first explicit constructor removes the implicit parameterless constructor (E2018).
-      if (!existing.length) lines.push(`${indent}${pub} ${target.name}() {}`, '');
-      lines.push(`${indent}${pub} ${target.name}(${args}) {`);
-      for (const p of params) lines.push(`${inner}${self}.${p.field} = ${p.name};`);
+      if (!existing.length) lines.push(`${indent}public ${target.name}() {}`, '');
+      lines.push(`${indent}public ${target.name}(${args}) {`);
+      for (const p of params) lines.push(`${inner}this.${p.field} = ${p.name};`);
       lines.push(`${indent}}`);
       return lines.join(eol);
     });
@@ -188,14 +165,12 @@
       properties.push({ name, field });
     }
     if (!properties.length) return null;
-    const cn = isCnStyle(source);
-    const pub = formatMod('public', cn), self = cn ? '当前' : 'this';
     return insertMembers(target, source, indentUnit, `生成公开属性（${properties.length} 项）`, ({ indent, inner, eol }) =>
       properties.map(({ name, field }) => {
-        const lines = [`${indent}${pub} ${formatType(field.type, cn)} ${name} {`,
-          cn ? `${inner}读取 { 返回 ${self}.${field.name}; }` : `${inner}get { return ${self}.${field.name}; }`];
+        const lines = [`${indent}public ${formatType(field.type)} ${name} {`,
+          `${inner}get { return this.${field.name}; }`];
         if (!field.modifiers.includes('readonly')) {
-          lines.push(cn ? `${inner}写入 { ${self}.${field.name} = value; }` : `${inner}set { ${self}.${field.name} = value; }`);
+          lines.push(`${inner}set { this.${field.name} = value; }`);
         }
         lines.push(`${indent}}`);
         return lines.join(eol);
@@ -207,13 +182,13 @@
     const { text, pair } = tokens;
     const after = pair[call.index + 1] + 1;
     const before = text[start - 1];
-    if (before === '(' && pair[start - 1] === after && ['if', 'while'].includes(canonKeyword(text[start - 2]))) return 'bool';
+    if (before === '(' && pair[start - 1] === after && ['if', 'while'].includes(text[start - 2])) return 'bool';
     if (text[after] !== ';') return null;
     if ([';', '{', '}'].includes(before)) return 'void';
-    if (canonKeyword(before) === 'return') return call.caller.ctor || call.caller.ret === 'void' ? null : call.caller.ret;
+    if (before === 'return') return call.caller.ctor || call.caller.ret === 'void' ? null : call.caller.ret;
     if (before !== '=' || !ident.test(text[start - 2])) return null;
     const name = text[start - 2];
-    if (text[start - 3] === '.') return canonKeyword(text[start - 4]) === 'this' ? field(scope.owner, name) : null;
+    if (text[start - 3] === '.') return text[start - 4] === 'this' ? field(scope.owner, name) : null;
     if (scope.variables.has(name)) {
       const type = scope.variables.get(name);
       return typeof type === 'string' ? type : null;
@@ -238,7 +213,7 @@
     function expressionType(expr) {
       if (!expr) return null;
       if ('type' in expr) return expr.type;
-      if (canonKeyword(expr.name) === 'this') return owner.name;
+      if (expr.name === 'this') return owner.name;
       if (expr.name) return field(owner, expr.name);
       if (expr.member) return field(generationType(expressionType(expr.object), owner), expr.member);
       if ('call' in expr) {
@@ -276,7 +251,7 @@
     let target = owner, isStatic = call.caller.modifiers.includes('static');
     if (call.qualified) {
       const typeName = expressionType(call.target);
-      isStatic = !typeName && !!call.target?.name && canonKeyword(call.target.name) !== 'this';
+      isStatic = !typeName && !!call.target?.name && call.target.name !== 'this';
       target = generationType(isStatic ? call.target.name : typeName, owner);
     } else if (scope.variables.has(call.name)) return null;
     if (!target?.close || target.kind !== 'class' || target.modifiers.includes('partial') ||
@@ -293,9 +268,9 @@
     if (call.qualified) {
       if (text[i - 1] !== '.') return null;
       first -= 2;
-      if (text[i - 3] === '.' && canonKeyword(text[i - 4]) === 'this') first -= 2;
-      if (!ident.test(text[first]) || canonKeyword(text[first]) === 'base' ||
-          (canonKeyword(text[first]) === 'this' && call.caller.modifiers.includes('static'))) return null;
+      if (text[i - 3] === '.' && text[i - 4] === 'this') first -= 2;
+      if (!ident.test(text[first]) || text[first] === 'base' ||
+          (text[first] === 'this' && call.caller.modifiers.includes('static'))) return null;
     }
     const ret = expectedReturn(tokens, call, first, scope, field);
     const valid = type => typeof type === 'string' && typeRe.test(type) &&
@@ -305,7 +280,6 @@
     if (text[close - 1] === ',') return null;
     const spans = parts(i + 2, close, false);
     const targetSource = relations.sourceOf(target.path);
-    const cn = isCnStyle(targetSource);
     const used = new Set(target.parameters), params = [];
     for (let n = 0; n < call.args.length; n++) {
       const type = expressionType(call.args[n]);
@@ -313,12 +287,12 @@
       const [a, b] = spans[n];
       const word = text[b - 1];
       const hint = (b === a + 1 || text[b - 2] === '.') && ident.test(word) && !isReserved(word) ? word : 'arg' + (n + 1);
-      params.push(formatType(type, cn) + ' ' + parameterName(hint, used));
+      params.push(formatType(type) + ' ' + parameterName(hint, used));
     }
-    const access = formatMod(target === owner ? 'private' : 'public', cn);
-    const staticMod = isStatic ? ' ' + formatMod('static', cn) : '';
-    const signature = `${access}${staticMod} ${formatType(ret, cn)} ${call.name}(${params.join(', ')})`;
-    const placeholder = cn ? `抛出 新建 System.Exception("TODO ${target.name}.${call.name}");` : `throw new System.Exception("TODO ${target.name}.${call.name}");`;
+    const access = target === owner ? 'private' : 'public';
+    const staticMod = isStatic ? ' static' : '';
+    const signature = `${access}${staticMod} ${formatType(ret)} ${call.name}(${params.join(', ')})`;
+    const placeholder = `throw new System.Exception("TODO ${target.name}.${call.name}");`;
     const edit = insertMembers(target, targetSource, indentUnit, `生成方法 ${target.name}.${call.name}`, ({ indent, inner, eol }) =>
       [`${indent}${signature} {`, inner + placeholder, indent + '}'].join(eol));
     return { ...edit, path: target.path, signature, placeholder };
@@ -338,7 +312,6 @@
       for (const name of type.genericMethods) used.add(name);
       for (const m of type.methods) used.add(m.name);
     }
-    const cn=isCnStyle(source);
     const stripped=field.replace(/^_+/,'');
     const hasCjk=/[\u4e00-\u9fff\u3400-\u4dbf]/.test(stripped);
     let base;
@@ -354,10 +327,10 @@
     const params=delegate.params.map((p,i)=>{
       const label=isReserved(p.name) || names.has(p.name) ? parameterName('arg'+(i+1),names) : p.name;
       names.add(label);
-      return formatType(p.type,cn)+' '+label;
+      return formatType(p.type)+' '+label;
     });
-    const staticMod=scope.method.modifiers.includes('static')?' '+formatMod('static',cn):'';
-    const signature=`${formatMod('private',cn)}${staticMod} ${formatType('void',cn)} ${name}(${params.join(', ')})`;
+    const staticMod=scope.method.modifiers.includes('static')?' static':'';
+    const signature=`private${staticMod} void ${name}(${params.join(', ')})`;
     const placeholder=`// TODO ${target.name}.${name}`;
     const edit=insertMembers(target,source,indentUnit,`生成处理方法 ${name}`,({indent,inner,eol})=>
       [`${indent}${signature} {`,inner+placeholder,indent+'}'].join(eol));

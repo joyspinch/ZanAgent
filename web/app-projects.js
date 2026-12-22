@@ -1177,32 +1177,7 @@
       "</html>",
       ""
     ].join("\n");
-    const zanContent = (useCn ? [
-      "引入 System;",
-      "引入 Zan.Gui;",
-      "引入 Zan.Gui.Core.Binding;",
-      "引入 Zan.Gui.Markup;",
-      "引入 Zan.Gui.Markup.Forms;",
-      "",
-      "命名空间 Views;",
-      "",
-      "[HtmlView(\"" + htmlFile + "\")]",
-      "公开 partial 类 " + cls + " : Form",
-      "{",
-      "    公开 Signal<文本> " + statusProp + " = 新建 Signal<文本>(\"就绪\");",
-      "",
-      "    公开 空 " + clickHandler + "()",
-      "    {",
-      "        当前." + statusProp + ".Set(\"已执行操作\");",
-      "    }",
-      "",
-      "    公开 空 " + changeHandler + "()",
-      "    {",
-      "        // TODO: 处理 txtInput @change",
-      "    }",
-      "}",
-      ""
-    ] : [
+    const zanContent = [
       "using System;",
       "using Zan.Gui;",
       "using Zan.Gui.Core.Binding;",
@@ -1214,20 +1189,20 @@
       "[HtmlView(\"" + htmlFile + "\")]",
       "public partial class " + cls + " : Form",
       "{",
-      "    public Signal<string> StatusText = new Signal<string>(\"就绪\");",
+      "    public Signal<string> " + statusProp + " = new Signal<string>(\"就绪\");",
       "",
-      "    public void OnActionClick()",
+      "    public void " + clickHandler + "()",
       "    {",
-      "        this.StatusText.Set(\"已执行操作\");",
+      "        this." + statusProp + ".Set(\"已执行操作\");",
       "    }",
       "",
-      "    public void OnInputChanged()",
+      "    public void " + changeHandler + "()",
       "    {",
       "        // TODO: handle txtInput @change",
       "    }",
       "}",
       ""
-    ]).join("\n");
+    ].join("\n");
     return { className: cls, htmlPath: htmlPath, zanPath: zanPath, htmlContent: htmlContent, zanContent: zanContent };
   }
 
@@ -1242,7 +1217,7 @@
     if (itemKind==='file' || itemKind==='folder') return {kind:itemKind,path,content:''};
     const type = name.replace(itemKind==='window' ? /\.(zan|html)$/i : /\.zan$/i,'');
     const isReserved = window.ZanActions?.isReserved ? window.ZanActions.isReserved(type) :
-      (/^(namespace|class|interface|struct|enum|void|public|private|static|int|string|bool|return|new|this|using|if|for|while|true|false|null)$/.test(type) || !!window.ZanRelations?.CN_TO_EN_KW?.[type]);
+      /^(namespace|class|interface|struct|enum|void|public|private|static|int|string|bool|return|new|this|using|if|for|while|true|false|null)$/.test(type);
     if (!/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(type) || isReserved) {
       throw new Error('类型名须以字母、汉字或下划线开头，不能使用关键字');
     }
@@ -1250,11 +1225,7 @@
       const form = buildGuiFormScaffold(dir,type);
       return {kind:'window',path:form.zanPath,content:form.zanContent,html:form.htmlContent,view:form.htmlPath,line:16,column:9};
     }
-    const cnKindMap = { class: '类', struct: '结构体', interface: '接口', enum: '枚举' };
-    const useCn = /[\u4e00-\u9fff\u3400-\u4dbf]/.test(type) && cnKindMap[itemKind];
-    const content = useCn
-      ? `引入 System;\n\n公开 ${cnKindMap[itemKind]} ${type} {\n    \n}\n`
-      : `using System;\n\npublic ${itemKind} ${type} {\n    \n}\n`;
+    const content = `using System;\n\npublic ${itemKind} ${type} {\n    \n}\n`;
     return {kind:'file',path:dir+type+'.zan',content,line:4,column:5};
   }
   function previewNewItem() {

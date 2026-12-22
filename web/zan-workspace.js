@@ -371,7 +371,7 @@
           s.params.length===member.params.length+1 && s.params.map(p=>normType(p.type)).join(',')===targetSig)))
         throw Error('追加参数后会与现有重载签名冲突');
     }
-    const allowed={int:/^(?:0|[1-9]\d{0,9})$/,bool:/^(?:true|false|真|假)$/,string:/^"[^"\\\r\n]*"$/};
+    const allowed={int:/^(?:0|[1-9]\d{0,9})$/,bool:/^(?:true|false)$/,string:/^"[^"\\\r\n]*"$/};
     if(!Object.hasOwn(allowed,type) || !allowed[type].test(value) || (type==='int' && Number(value)>2147483647))
       throw Error('请填写与参数类型一致的字面量，例如 1、true 或 "文本"');
     const sites=new Map();
@@ -448,8 +448,7 @@
             (isDecl && text.slice(open+1,close).some(t=>['=','params','ref','out','in'].includes(kw(t)))) ||
             (!isDecl && text.slice(open+1,close).includes(':'))) throw Error('不支持命名实参、可选参数或不完整调用');
         const {line,column}=positions[close];
-        const declType=isDecl ? (global.ZanActions?.formatType?.(type, !!rel.detectChineseStyle?.(source)) || type) : type;
-        const inserted=(member.params.length?', ':'')+(isDecl?declType+' '+name:value);
+        const inserted=(member.params.length?', ':'')+(isDecl?type+' '+name:value);
         edits.push(edit(line-1,column-1,0,inserted));sites.delete(id);
         if(!rows.has(line))rows.set(line,{line,before:lines[line-1],after:lines[line-1]});
       }
