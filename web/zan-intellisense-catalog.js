@@ -59,7 +59,102 @@
         { label: "as", detail: "安全类型转换", doc: "尝试转换类型，失败返回 null" },
         { label: "typeof", detail: "类型反射", doc: "获取类型元数据" },
         { label: "nameof", detail: "符号名常量", doc: "获取变量、类型或成员的名称字符串" },
-        { label: "extern", detail: "外部函数声明", doc: "声明原生/FFI 外部实现" }
+        { label: "extern", detail: "外部函数声明", doc: "声明原生/FFI 外部实现" },
+        // 官方中文关键字与内置类型别名（与编译器 TokenTable.zan 保持一致）
+        { label: "命名空间", detail: "命名空间声明 (namespace)", doc: "定义逻辑命名空间（等同于 `namespace`）" },
+        { label: "引入", detail: "导入命名空间 (using)", doc: "导入模块或命名空间，如 `引入 Zan.Gui;`（等同于 `using`）" },
+        { label: "类", detail: "类声明 (class)", doc: "定义引用类型（等同于 `class`）" },
+        { label: "结构体", detail: "结构体声明 (struct)", doc: "定义值类型（等同于 `struct`）" },
+        { label: "接口", detail: "接口声明 (interface)", doc: "定义契约接口（等同于 `interface`）" },
+        { label: "枚举", detail: "枚举声明 (enum)", doc: "定义命名整型常量集合（等同于 `enum`）" },
+        { label: "委托", detail: "委托声明 (delegate)", doc: "定义函数签名委托类型（等同于 `delegate`）" },
+        { label: "公开", detail: "访问修饰符 (public)", doc: "公开可见成员（等同于 `public`）" },
+        { label: "私有", detail: "访问修饰符 (private)", doc: "仅当前类型内部可见（等同于 `private`）" },
+        { label: "保护", detail: "访问修饰符 (protected)", doc: "当前类型及派生类型可见（等同于 `protected`）" },
+        { label: "内部", detail: "访问修饰符 (internal)", doc: "当前程序集内可见（等同于 `internal`）" },
+        { label: "静态", detail: "静态修饰符 (static)", doc: "属于类型本身而非实例（等同于 `static`）" },
+        { label: "虚拟", detail: "虚方法修饰符 (virtual)", doc: "允许派生类重写（等同于 `virtual`）" },
+        { label: "重写", detail: "重写修饰符 (override)", doc: "重写基类虚方法或抽象方法（等同于 `override`）" },
+        { label: "抽象", detail: "抽象修饰符 (abstract)", doc: "抽象类或无实现成员（等同于 `abstract`）" },
+        { label: "密封", detail: "密封修饰符 (sealed)", doc: "禁止继承或重写（等同于 `sealed`）" },
+        { label: "只读", detail: "只读修饰符 (readonly)", doc: "仅可在声明或构造函数中赋值（等同于 `readonly`）" },
+        { label: "常量", detail: "常量修饰符 (const)", doc: "编译期常量（等同于 `const`）" },
+        { label: "异步", detail: "异步修饰符 (async)", doc: "声明异步方法（等同于 `async`）" },
+        { label: "等待", detail: "异步等待 (await)", doc: "等待 Task 完成并解包结果（等同于 `await`）" },
+        { label: "外部", detail: "外部函数声明 (extern)", doc: "声明原生/FFI 外部实现（等同于 `extern`）" },
+        { label: "不安全", detail: "不安全上下文 (unsafe)", doc: "允许指针与底层内存操作（等同于 `unsafe`）" },
+        { label: "弱引用", detail: "弱引用修饰符 (weak)", doc: "声明弱引用避免循环引用（等同于 `weak`）" },
+        { label: "如果", detail: "条件分支 (if)", doc: "条件判断（等同于 `if`）" },
+        { label: "否则", detail: "否则分支 (else)", doc: "条件不成立时执行（等同于 `else`）" },
+        { label: "循环", detail: "计数循环 (for)", doc: "标准 for 循环（等同于 `for`）" },
+        { label: "遍历", detail: "集合遍历 (foreach)", doc: "遍历可枚举集合（等同于 `foreach`）" },
+        { label: "当", detail: "条件循环 (while)", doc: "条件为真时循环执行（等同于 `while`）" },
+        { label: "执行", detail: "后置条件循环 (do)", doc: "至少执行一次的循环（等同于 `do`）" },
+        { label: "匹配", detail: "多路分支 (switch)", doc: "基于值或模式匹配分发（等同于 `switch`）" },
+        { label: "分支", detail: "分支标签 (case)", doc: "switch 分支项（等同于 `case`）" },
+        { label: "默认", detail: "默认分支 / 默认值 (default)", doc: "switch 默认分支或类型默认值（等同于 `default`）" },
+        { label: "返回", detail: "返回语句 (return)", doc: "从当前方法返回（等同于 `return`）" },
+        { label: "跳出", detail: "跳出循环/匹配 (break)", doc: "终止最内层循环或匹配（等同于 `break`）" },
+        { label: "继续", detail: "继续下一次迭代 (continue)", doc: "跳过本次循环剩余语句（等同于 `continue`）" },
+        { label: "尝试", detail: "异常捕获块 (try)", doc: "包裹可能抛出异常的代码（等同于 `try`）" },
+        { label: "捕获", detail: "异常处理块 (catch)", doc: "捕获并处理异常（等同于 `catch`）" },
+        { label: "最终", detail: "最终执行块 (finally)", doc: "无论是否异常都会执行的清理块（等同于 `finally`）" },
+        { label: "抛出", detail: "抛出异常 (throw)", doc: "抛出异常对象（等同于 `throw`）" },
+        { label: "延迟", detail: "延迟执行 (defer)", doc: "离开当前作用域时执行清理（等同于 `defer`）" },
+        { label: "锁定", detail: "互斥锁块 (lock)", doc: "获取对象互斥锁（等同于 `lock`）" },
+        { label: "跳转", detail: "标签跳转 (goto)", doc: "跳转到指定标签（等同于 `goto`）" },
+        { label: "无返回", detail: "内置类型 (void)", doc: "方法不返回任何值（等同于 `void`）" },
+        { label: "空", detail: "内置类型 (void)", doc: "方法不返回任何值（等同于 `void`）" },
+        { label: "布尔", detail: "内置类型 (bool)", doc: "布尔类型（等同于 `bool`）" },
+        { label: "字节", detail: "内置类型 (byte)", doc: "8 位无符号整数（等同于 `byte`）" },
+        { label: "有符号字节", detail: "内置类型 (sbyte)", doc: "8 位有符号整数（等同于 `sbyte`）" },
+        { label: "窄整", detail: "内置类型 (sbyte)", doc: "8 位有符号整数（等同于 `sbyte`）" },
+        { label: "短整数", detail: "内置类型 (short)", doc: "16 位有符号整数（等同于 `short`）" },
+        { label: "短整", detail: "内置类型 (short)", doc: "16 位有符号整数（等同于 `short`）" },
+        { label: "无符号短整数", detail: "内置类型 (ushort)", doc: "16 位无符号整数（等同于 `ushort`）" },
+        { label: "无短", detail: "内置类型 (ushort)", doc: "16 位无符号整数（等同于 `ushort`）" },
+        { label: "整数", detail: "内置类型 (int)", doc: "32 位有符号整数（等同于 `int`）" },
+        { label: "无符号整数", detail: "内置类型 (uint)", doc: "32 位无符号整数（等同于 `uint`）" },
+        { label: "无整", detail: "内置类型 (uint)", doc: "32 位无符号整数（等同于 `uint`）" },
+        { label: "长整数", detail: "内置类型 (long)", doc: "64 位有符号整数（等同于 `long`）" },
+        { label: "长整", detail: "内置类型 (long)", doc: "64 位有符号整数（等同于 `long`）" },
+        { label: "无符号长整数", detail: "内置类型 (ulong)", doc: "64 位无符号整数（等同于 `ulong`）" },
+        { label: "无长", detail: "内置类型 (ulong)", doc: "64 位无符号整数（等同于 `ulong`）" },
+        { label: "原生整数", detail: "内置类型 (nint)", doc: "指针宽度有符号整数（等同于 `nint`）" },
+        { label: "指整", detail: "内置类型 (nint)", doc: "指针宽度有符号整数（等同于 `nint`）" },
+        { label: "单精度", detail: "内置类型 (float)", doc: "32 位浮点数（等同于 `float`）" },
+        { label: "浮点", detail: "内置类型 (float)", doc: "32 位浮点数（等同于 `float`）" },
+        { label: "双精度", detail: "内置类型 (double)", doc: "64 位浮点数（等同于 `double`）" },
+        { label: "小数", detail: "内置类型 (double)", doc: "64 位浮点数（等同于 `double`）" },
+        { label: "高精度", detail: "内置类型 (decimal)", doc: "高精度十进制数（等同于 `decimal`）" },
+        { label: "高精", detail: "内置类型 (decimal)", doc: "高精度十进制数（等同于 `decimal`）" },
+        { label: "字符", detail: "内置类型 (char)", doc: "Unicode 字符（等同于 `char`）" },
+        { label: "字符串", detail: "内置类型 (string)", doc: "UTF-8 不可变字符串（等同于 `string`）" },
+        { label: "文本", detail: "内置类型 (string)", doc: "UTF-8 不可变字符串（等同于 `string`）" },
+        { label: "对象", detail: "内置类型 (object)", doc: "所有类型的根基类（等同于 `object`）" },
+        { label: "自动", detail: "隐式类型推断 (var)", doc: "由编译器根据初始化表达式推断局部变量类型（等同于 `var`）" },
+        { label: "绑定", detail: "不可变绑定 (let)", doc: "声明只读局部变量绑定（等同于 `let`）" },
+        { label: "新建", detail: "实例化对象 (new)", doc: "创建类型实例或数组（等同于 `new`）" },
+        { label: "当前", detail: "当前实例引用 (this)", doc: "指向当前对象实例（等同于 `this`）" },
+        { label: "基类", detail: "基类引用 (base)", doc: "访问基类成员或构造函数（等同于 `base`）" },
+        { label: "真", detail: "布尔真值 (true)", doc: "布尔字面量 true（等同于 `true`）" },
+        { label: "假", detail: "布尔假值 (false)", doc: "布尔字面量 false（等同于 `false`）" },
+        { label: "空值", detail: "空引用字面量 (null)", doc: "表示无对象引用（等同于 `null`）" },
+        { label: "属于", detail: "类型检查 (is)", doc: "检查表达式运行时类型（等同于 `is`）" },
+        { label: "转为", detail: "安全类型转换 (as)", doc: "尝试转换类型，失败返回空值（等同于 `as`）" },
+        { label: "在", detail: "遍历/泛型修饰 (in)", doc: "用于遍历迭代或逆变（等同于 `in`）" },
+        { label: "引用", detail: "引用参数 (ref)", doc: "按引用传递参数（等同于 `ref`）" },
+        { label: "输出", detail: "输出参数 (out)", doc: "按引用传递输出参数（等同于 `out`）" },
+        { label: "类型信息", detail: "类型反射 (typeof)", doc: "获取类型元数据（等同于 `typeof`）" },
+        { label: "字节大小", detail: "类型大小 (sizeof)", doc: "获取类型占用字节数（等同于 `sizeof`）" },
+        { label: "运算符", detail: "运算符重载 (operator)", doc: "声明自定义运算符重载（等同于 `operator`）" },
+        { label: "约束", detail: "泛型约束 (where)", doc: "指定泛型类型参数约束（等同于 `where`）" },
+        { label: "条件", detail: "模式/异常守卫 (when)", doc: "为分支或异常捕获附加条件（等同于 `when`）" },
+        { label: "非", detail: "逻辑非模式 (not)", doc: "模式取反（等同于 `not`）" },
+        { label: "栈分配", detail: "栈内存分配 (stackalloc)", doc: "在调用栈上分配连续内存（等同于 `stackalloc`）" },
+        { label: "固定", detail: "固定指针块 (fixed)", doc: "固定托管对象地址以供指针访问（等同于 `fixed`）" },
+        { label: "读取", detail: "属性读取器 (get)", doc: "属性 getter 访问器（等同于 `get`）" },
+        { label: "写入", detail: "属性写入器 (set)", doc: "属性 setter 访问器（等同于 `set`）" }
     ];
 
     const ZAN_PRIMITIVES = [
@@ -68,6 +163,33 @@
         "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
         "float32", "float64", "usize", "isize"
     ];
+
+    // 英文关键字 / 内置类型 -> 官方中文别名（短别名优先）
+    const EN_TO_CN_ALIASES = {
+        using: ["引入"], namespace: ["命名空间"],
+        class: ["类"], struct: ["结构体"], interface: ["接口"], enum: ["枚举"], delegate: ["委托"],
+        public: ["公开"], private: ["私有"], protected: ["保护"], internal: ["内部"],
+        static: ["静态"], virtual: ["虚拟"], override: ["重写"], abstract: ["抽象"], sealed: ["密封"],
+        readonly: ["只读"], const: ["常量"], async: ["异步"], await: ["等待"], extern: ["外部"],
+        unsafe: ["不安全"], weak: ["弱引用"],
+        if: ["如果"], else: ["否则"], for: ["循环"], foreach: ["遍历"], while: ["当"], do: ["执行"],
+        switch: ["匹配"], case: ["分支"], default: ["默认"],
+        return: ["返回"], break: ["跳出"], continue: ["继续"],
+        try: ["尝试"], catch: ["捕获"], finally: ["最终"], throw: ["抛出"],
+        defer: ["延迟"], lock: ["锁定"], goto: ["跳转"],
+        void: ["空", "无返回"], bool: ["布尔"], byte: ["字节"], sbyte: ["窄整", "有符号字节"],
+        short: ["短整", "短整数"], ushort: ["无短", "无符号短整数"],
+        int: ["整数"], uint: ["无整", "无符号整数"],
+        long: ["长整", "长整数"], ulong: ["无长", "无符号长整数"], nint: ["指整", "原生整数"],
+        float: ["浮点", "单精度"], double: ["小数", "双精度"], decimal: ["高精", "高精度"],
+        char: ["字符"], string: ["文本", "字符串"], object: ["对象"],
+        var: ["自动"], let: ["绑定"], new: ["新建"], this: ["当前"], base: ["基类"],
+        true: ["真"], false: ["假"], null: ["空值"],
+        is: ["属于"], as: ["转为"], in: ["在"], ref: ["引用"], out: ["输出"],
+        typeof: ["类型信息"], sizeof: ["字节大小"], operator: ["运算符"],
+        where: ["约束"], when: ["条件"], not: ["非"], stackalloc: ["栈分配"], fixed: ["固定"],
+        get: ["读取"], set: ["写入"]
+    };
 
     // =========================================================================
     // 2. Visual Studio C#-Style Live Snippets
@@ -174,6 +296,109 @@
             detail: "public void OnControlClick() [Zan.Gui Snippet]",
             doc: "声明伴生 HTML @click / @change 事件响应方法",
             insertText: "public void On${1:Action}Click() {\n\t$0\n}"
+        },
+        // 中文编程快捷代码片段（支持拼音与中文首字母搜索）
+        {
+            label: "输出",
+            detail: "Console.WriteLine(...) [中文片段]",
+            doc: "快速输出一行文本到控制台",
+            insertText: "Console.WriteLine(${1:\"你好\"});$0"
+        },
+        {
+            label: "属性",
+            detail: "公开 文本 名称 { 读取; 写入; } [中文片段]",
+            doc: "定义中文风格自动属性",
+            insertText: "公开 ${1:文本} ${2:属性名} { 读取; 写入; }$0"
+        },
+        {
+            label: "构造",
+            detail: "公开 类名() { ... } [中文片段]",
+            doc: "生成中文风格类构造函数",
+            insertText: "公开 ${1:类名}(${2}) {\n\t$0\n}"
+        },
+        {
+            label: "类模板",
+            detail: "公开 类 ... [中文片段]",
+            doc: "定义新类（中文风格）",
+            insertText: "公开 类 ${1:我的类} {\n\t$0\n}"
+        },
+        {
+            label: "结构体模板",
+            detail: "公开 结构体 ... [中文片段]",
+            doc: "定义结构体（中文风格）",
+            insertText: "公开 结构体 ${1:我的结构体} {\n\t公开 ${2:整数} ${3:数值};\n\t$0\n}"
+        },
+        {
+            label: "接口模板",
+            detail: "公开 接口 ... [中文片段]",
+            doc: "定义接口（中文风格）",
+            insertText: "公开 接口 ${1:服务接口} {\n\t${2:空} ${3:执行}();\n}"
+        },
+        {
+            label: "枚举模板",
+            detail: "公开 枚举 ... [中文片段]",
+            doc: "定义枚举（中文风格）",
+            insertText: "公开 枚举 ${1:状态} {\n\t${2:待处理},\n\t${3:运行中},\n\t${4:已完成}\n}"
+        },
+        {
+            label: "循环模板",
+            detail: "循环 (整数 i = 0; i < 数量; i++) [中文片段]",
+            doc: "标准计数循环（中文风格）",
+            insertText: "循环 (整数 ${1:i} = 0; ${1:i} < ${2:数量}; ${1:i}++) {\n\t$0\n}"
+        },
+        {
+            label: "遍历模板",
+            detail: "遍历 (自动 项 在 集合) [中文片段]",
+            doc: "集合遍历循环（中文风格）",
+            insertText: "遍历 (自动 ${1:项} 在 ${2:集合}) {\n\t$0\n}"
+        },
+        {
+            label: "如果模板",
+            detail: "如果 (条件) { ... } [中文片段]",
+            doc: "条件分支（中文风格）",
+            insertText: "如果 (${1:条件}) {\n\t$0\n}"
+        },
+        {
+            label: "如果否则",
+            detail: "如果 (...) { ... } 否则 { ... } [中文片段]",
+            doc: "双路条件分支（中文风格）",
+            insertText: "如果 (${1:条件}) {\n\t$2\n} 否则 {\n\t$0\n}"
+        },
+        {
+            label: "尝试模板",
+            detail: "尝试 { ... } 捕获 (Exception 异常) { ... } [中文片段]",
+            doc: "异常捕获结构（中文风格）",
+            insertText: "尝试 {\n\t$1\n} 捕获 (Exception ${2:异常}) {\n\tConsole.WriteLine(${2:异常}.Message);\n\t$0\n}"
+        },
+        {
+            label: "主函数",
+            detail: "公开 静态 整数 Main(文本[] args) [中文片段]",
+            doc: "Zan 中文风格程序入口",
+            insertText: "公开 类 Program {\n\t公开 静态 整数 Main(文本[] args) {\n\t\t$0\n\t\t返回 0;\n\t}\n}"
+        },
+        {
+            label: "异步方法",
+            detail: "公开 异步 Task<文本> ...() [中文片段]",
+            doc: "中文风格异步方法模板",
+            insertText: "公开 异步 Task<${1:文本}> ${2:获取数据Async}(${3}) {\n\t$0\n}"
+        },
+        {
+            label: "窗体",
+            detail: "Zan.Gui [HtmlView] 中文窗体模板 [中文片段]",
+            doc: "创建中文风格 Zan.Gui [HtmlView] 响应式桌面窗口",
+            insertText: "引入 System;\n引入 Zan.Gui;\n引入 Zan.Gui.Core.Binding;\n引入 Zan.Gui.Markup;\n引入 Zan.Gui.Markup.Forms;\n\n[HtmlView(\"${1:主窗体}.html\")]\n公开 partial 类 ${1:主窗体} : Form {\n\t公开 Signal<文本> ${2:状态文本} = 新建 Signal<文本>(\"${3:就绪}\");\n\n\t公开 空 ${4:点击执行}() {\n\t\t当前.${2:状态文本}.Set(\"已执行\");\n\t\t$0\n\t}\n}\n\n类 Program {\n\t公开 静态 空 Main() {\n\t\t自动 窗体 = 新建 ${1:主窗体}();\n\t\t窗体.Show();\n\t}\n}"
+        },
+        {
+            label: "信号",
+            detail: "公开 Signal<文本> 名称 = 新建 Signal<文本>(...) [中文片段]",
+            doc: "声明中文风格 Zan.Gui 响应式状态 Signal<T>",
+            insertText: "公开 Signal<${1:文本}> ${2:状态文本} = 新建 Signal<${1:文本}>(${3:\"\"});$0"
+        },
+        {
+            label: "事件",
+            detail: "公开 空 点击事件() [中文片段]",
+            doc: "声明中文风格伴生 HTML @click 事件响应方法",
+            insertText: "公开 空 ${1:点击处理}() {\n\t$0\n}"
         }
     ];
 
@@ -469,6 +694,7 @@
     window.ZanIntelliSenseCatalog = {
         ZAN_KEYWORDS,
         ZAN_PRIMITIVES,
+        EN_TO_CN_ALIASES,
         ZAN_SNIPPETS,
         CONTROL_BASE_MEMBERS,
         TYPE_CATALOG

@@ -2124,7 +2124,8 @@
     if (box.open) box.querySelector('div').innerHTML = rows.map(d => {
       const loc = [d.file,d.line,d.col].filter(Boolean).join(':');
       const label = ['','错误','警告','信息','提示'][d.severity] || '提示';
-      return `<div><span class="problem-sev sev-${d.severity}">${label} ${escapeHtml(d.code)}</span> ${escapeHtml(d.message)}<br><span class="problem-loc font-mono">${escapeHtml(loc)}</span></div>`;
+      const copyText = [label, d.code, d.message, loc].filter(Boolean).join(' ');
+      return `<div><div class="problem-extra-body"><span class="problem-sev sev-${d.severity}">${label} ${escapeHtml(d.code)}</span> ${escapeHtml(d.message)}${loc ? `<br><span class="problem-loc font-mono">${escapeHtml(loc)}</span>` : ''}</div><button type="button" class="problem-copy" data-copy="${escapeHtml(copyText)}" title="复制报错信息">复制</button></div>`;
     }).join('');
     return rows.length;
   }
@@ -2164,13 +2165,14 @@
       const label = ['','错误','警告','信息','提示'][d.severity] || '提示';
       const code = escapeHtml(d.code == null ? '' : String(d.code));
       const path = escapeHtml(tab.path), message = escapeHtml(d.message);
+      const copyText = `${label} ${d.code || ''} ${d.message || ''} (${tab.path}:${line}:${column})`.trim();
       const fix = d.fix ? `<button class="problem-fix" title="${escapeHtml(d.fix.title)}">${escapeHtml(d.fix.title)}</button>` : '';
       return `<div class="problem-item${selectedProblem === d ? ' selected' : ''}" data-row="${i}" data-path="${path}" data-line="${line}" data-col="${column}">
         <button class="problem-jump" title="${message} · ${path}:${line}:${column}">
           <span class="problem-sev sev-${d.severity}">${label} ${code}</span>
           <span class="problem-msg">${escapeHtml(d.summary || d.message)}</span>
           <span class="problem-loc font-mono">${group ? `工程 · ${path}` : escapeHtml(tab.name)}:${line}:${column}</span>
-        </button>${fix}</div>`;
+        </button>${fix}<button type="button" class="problem-copy" data-copy="${escapeHtml(copyText)}" title="复制报错信息">复制</button></div>`;
     }).join('');
   }
 
@@ -2409,8 +2411,10 @@
     if (res==null && current()) res=await read();
     if (!current()) return null;
     if (!validFileRead(res,norm)) {
-      appendRunOutput(`[打开失败] ${norm}: ${res && res.error ? res.error : "无法读取"}`);
+      const errMsg = res && res.error ? res.error : "无法读取";
+      appendRunOutput(`[打开失败] ${norm}: ${errMsg}`);
       if (diskBlocked(res)) showDiskWarning(res);
+      else global.showToast?.(`无法打开文件 ${norm}: ${errMsg}`, 'warning');
       return null;
     }
     return tabFromRead(norm,res);
@@ -2419,22 +2423,39 @@
   // Only ordinary foreground reads compete for focus. History and pickers have
   // their own guards, and restoreListedTabs reads background buffers directly.
   let openIntent=0;
+  let openingPathKey='';
+  let openingPromise=null;
   function cancelPendingOpen(event) {
     if (event?.type==='keydown' && /^(Control|Shift|Alt|Meta)$/.test(event.key)) return;
+    if (event?.type==='pointerdown' && openingPathKey) {
+      const node = event.target?.closest?.('.file-tree-node[data-path]');
+      if (node && pathKey(relPathFromAny(node.dataset.path)) === openingPathKey) return;
+    }
     openIntent++;
   }
-  for (const type of ['pointerdown','focusin','input','keydown']) {
+  for (const type of ['pointerdown','input','keydown']) {
     document.addEventListener(type,cancelPendingOpen,true);
   }
 
   async function openFile(filePath, targetLine, targetCol, fromHistory = false, canNavigate = null, onActivated = null) {
     const norm = relPathFromAny(filePath);
-    if (!norm) return;
+    if (!norm) return false;
+    const normKey = pathKey(norm);
 
-    const intent=++openIntent, revision=workspaceRevision;
     if (typeof global.switchMainMode === "function") {
       global.switchMainMode("editor");
     }
+
+    // Deduplicate rapid click + click + dblclick on the same file so the second
+    // click or dblclick does not cancel the in-flight open request.
+    if (openingPromise && openingPathKey === normKey && !targetLine && !targetCol && !canNavigate && !onActivated) {
+      return await openingPromise;
+    }
+
+    const intent=++openIntent, revision=workspaceRevision;
+    openingPathKey = normKey;
+    const run = (async () => {
+    try {
     if (!state.monaco || !state.editor) {
       // Keep the original intent and callbacks instead of replaying an old
       // request as a fresh user choice after Monaco starts.
@@ -2481,6 +2502,15 @@
     if (onActivated) onActivated();
     else navigation.commit(previous);
     return true;
+    } finally {
+      if (openingPathKey === normKey && intent === openIntent) {
+        openingPathKey = '';
+        openingPromise = null;
+      }
+    }
+    })();
+    openingPromise = run;
+    return await run;
   }
 
   function fileReplyMatches(reply,path) {
@@ -3992,6 +4022,7 @@
     ed.onDidChangeCursorPosition(()=>relationsMod.getReferenceMark()?.clear());
     ed.onDidChangeModelContent(()=>relationsMod.getReferenceMark()?.clear());
     guardAutomaticCodeActions(ed);
+    global.ZanEditorLanguage?.attachPunctuationConverter?.(monaco, ed, state);
     // Embedded editors inherit the main editor's writable option. Only the
     // normal tab has dirty-state tracking and save/undo controls.
     monaco.editor.onDidCreateEditor(child=>{
@@ -4081,11 +4112,19 @@
     });
     ed.addAction({
       id: "zan.switchCompanionFile",
-      label: "切换伴生视图 (.zan ↔ .html)",
-      keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.KeyO],
+      label: "切换伴生视图 (.zan ↔ .html / .css)",
+      keybindings: [monaco.KeyCode.F7, monaco.KeyMod.Alt | monaco.KeyCode.KeyO],
       contextMenuGroupId: "navigation",
       contextMenuOrder: 1.6,
       run: () => switchCompanionViewFile()
+    });
+    ed.addAction({
+      id: "zan.openCompanionCss",
+      label: "打开伴生样式表 (.css)",
+      keybindings: [monaco.KeyMod.Alt | monaco.KeyMod.Shift | monaco.KeyCode.KeyC],
+      contextMenuGroupId: "navigation",
+      contextMenuOrder: 1.65,
+      run: () => aiMod?.openCompanionCssFile?.()
     });
     ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => {
       const tab = getActiveTab();
@@ -4218,9 +4257,31 @@
     el('problemNext')?.addEventListener('click', () => navigateProblem(1));
     el('problemPrev')?.addEventListener('click', () => navigateProblem(-1));
     for (const id of ['problemErrorsOnly','problemCurrentOnly']) el(id)?.addEventListener('change', renderProblemsPanel);
+    const copyDiag = async (text) => {
+      if (!text) return;
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else throw new Error('fallback');
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); } catch {}
+        ta.remove();
+      }
+      global.showToast?.('已复制诊断信息');
+    };
     el('problemRows')?.addEventListener('click', e => {
+      const copyBtn = e.target.closest('.problem-copy');
+      if (copyBtn) { e.stopPropagation(); copyDiag(copyBtn.dataset.copy); return; }
+      if (global.getSelection?.()?.toString()) return;
       const row = e.target.closest('.problem-item');
       if (row) visitProblem(visibleProblems()[Number(row.dataset.row)], !!e.target.closest('.problem-fix'));
+    });
+    el('problemExtra')?.addEventListener('click', e => {
+      const copyBtn = e.target.closest('.problem-copy');
+      if (copyBtn) { e.stopPropagation(); copyDiag(copyBtn.dataset.copy); }
     });
 
     bindClassView();
@@ -5190,7 +5251,7 @@
       if (seq !== _wsIndexSeq || !Array.isArray(files)) return;
       const index = global.ZanIntelliSense;
       const paths = files.map(f => typeof f === 'string' ? f : f.path)
-        .filter(p => /\.(zan|html?)$/i.test(p) && !outsideProject(p) && !/(^|\/)(\.zan-packages|\.zanbuild|build)\//.test(p));
+        .filter(p => /\.(zan|html?|css)$/i.test(p) && !outsideProject(p) && !/(^|\/)(\.zan-packages|\.zanbuild|build)\//.test(p));
       state.quickOpenFiles = files;
       for (const path of paths) removedSourcePaths.delete(pathKey(path));
       index.retainWorkspaceFiles([...paths, ...state.tabs.filter(t=>!outsideProject(t.path)).map(t => t.path)]);
@@ -5543,7 +5604,17 @@
         "vs/nls": { availableLanguages: { "*": "zh-cn" } }
       });
       global.require(["vs/editor/editor.main"], function (monacoMod) {
-        createMonacoInstance(monacoMod || global.monaco);
+        try {
+          createMonacoInstance(monacoMod || global.monaco);
+        } catch (err) {
+          console.error('[ZanEditor] createMonacoInstance failed:', err);
+          global.showToast?.('代码编辑器初始化失败: ' + (err?.message || err), 'warning');
+          markEditorReady?.();
+        }
+      }, function (err) {
+        console.error('[ZanEditor] Monaco load failed:', err);
+        global.showToast?.('代码编辑器资源加载失败: ' + (err?.message || err), 'warning');
+        markEditorReady?.();
       });
     }
 
@@ -5600,6 +5671,7 @@
   languageMod = global.ZanEditorLanguage.init({
     state, tools, navigation, watchPresentation,
     completionEdits: lspMod.completionEdits,
+    ZAN_KNOWN_STD_TYPES,
     ambiguityAtPosition: (...a) => relationsMod.ambiguityAtPosition(...a),
     ensureModelsForPaths, findTabByModel,
     flushPendingIndexEdits: (...a) => relationsMod.flushPendingIndexEdits(...a),

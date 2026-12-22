@@ -43,7 +43,7 @@ public class WebServer {
 
         // Start is async. A failed bind can complete its task without throwing to
         // this caller. Publish only a listener that has reached the accept loop.
-        int preferredPort = 0;
+        int preferredPort = 45719;
         if (devMode) {
             string setting = Environment.GetEnvironmentVariable("ZAN_DEV_PORT");
             if (setting != null && setting.Length > 0) {
@@ -53,7 +53,9 @@ public class WebServer {
         currentPort = 0;
         Random rnd = new Random();
         for (int attempt = 0; attempt < 20; attempt++) {
-            int port = attempt == 0 && preferredPort >= 45000 && preferredPort < 60000 ? preferredPort : rnd.Between(45000, 60000);
+            int port = (attempt < 10 && preferredPort >= 45000 && preferredPort + attempt < 60000)
+                ? (preferredPort + attempt)
+                : rnd.Between(45000, 60000);
             server = new HttpServer("127.0.0.1", port);
             try {
                 server.SetMaxRequestBytes(33554432);

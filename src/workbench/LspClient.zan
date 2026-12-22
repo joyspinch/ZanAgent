@@ -662,14 +662,38 @@ public partial class LspClient {
             this.searchRoots.Add(NormalizePath(stdlibDir));
         }
         // zan-lsp rereads each extra search root on every analysis. Reuse the editor's
-        // import set instead of sending the entire installed package catalog.
-        List<string> imports = this.packageNames;
-        for (int i = 0; i < imports.Count; i++) {
-            string source = ZanPackageCatalog.FindSource(this.workspaceRoot, imports[i], null);
-            if (source.Length > 0) {
+        // import set (or scan src/ usings on initial boot) and expand transitive zan.pkg deps.
+        List<string> queue = new List<string>();
+        HashSet<string> visitedPkg = new HashSet<string>();
+        List<string> seeds = this.packageNames;
+        if (seeds.Count == 0 && !this.single && this.workspaceRoot.Length > 0) {
+            seeds = ZanPackageCatalog.ScanWorkspacePackages(this.workspaceRoot);
+            if (seeds.Count > 0) this.packageNames = seeds;
+        }
+        for (int i = 0; i < seeds.Count; i++) {
+            string k = ZanPackageCatalog.NormalizeKey(seeds[i]);
+            if (k.Length > 0 && !visitedPkg.Contains(k)) {
+                visitedPkg.Add(k);
+                queue.Add(seeds[i]);
+            }
+        }
+        for (int i = 0; i < queue.Count; i++) {
+            string source = ZanPackageCatalog.FindSource(this.workspaceRoot, queue[i], null);
+            if (source.Length == 0) continue;
+            string normSource = NormalizePath(source);
+            if (!this.searchRoots.Contains(normSource)) {
                 args.Add("--search-root");
                 args.Add(source);
-                this.searchRoots.Add(NormalizePath(source));
+                this.searchRoots.Add(normSource);
+            }
+            string pkgDir = Path.GetFileName(normSource) == "src" ? Path.GetDirectoryName(normSource) : normSource;
+            List<string> deps = ZanPackageCatalog.ReadDependencies(pkgDir);
+            for (int d = 0; d < deps.Count; d++) {
+                string dk = ZanPackageCatalog.NormalizeKey(deps[d]);
+                if (dk.Length > 0 && !visitedPkg.Contains(dk)) {
+                    visitedPkg.Add(dk);
+                    queue.Add(deps[d]);
+                }
             }
         }
         if (!this.rpc.Start(lspExe, args, cwd)) {

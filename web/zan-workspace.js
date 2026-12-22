@@ -2,6 +2,8 @@
 (function(global){
   'use strict';
   const rel=global.ZanRelations, intel=global.ZanIntelliSense;
+  const idRe=/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/;
+  const kw=w=>rel.canonKeyword?rel.canonKeyword(w):w;
   const key=path=>path.replaceAll('\\','/').toLowerCase();
   const position=(p,offset=0)=>({lineNumber:p.line,column:p.column+offset});
   const edit=(line,start,length,newText)=>({range:{start:{line,character:start},end:{line,character:start+length}},newText});
@@ -49,7 +51,7 @@
     let line=1,col=1;
     for(let i=0;i<text.length;i++){
       const word=text[i];
-      if(!/^[a-zA-Z_]\w*$/.test(word)||keywords.has(word)) continue;
+      if(!idRe.test(word)||keywords.has(word)||keywords.has(kw(word))) continue;
       const p=positions[i],token=tokens.get(p.line+':'+p.column);
       if(!token||token.length!==word.length) continue;
       data.push(p.line-line,p.line===line?p.column-col:p.column-1,word.length,token.id,0);
@@ -90,7 +92,7 @@
         const param=method.params[i];
         if(!p || !param?.name || !visible(p,range) || p.name===param.name) return;
         // Literal arguments and positional flags benefit most. Keep named arguments and variables clean.
-        if(!rel.literalType(p.name) && !['null','new','-','+'].includes(p.name)) return;
+        if(!rel.literalType(p.name) && !['null','new','-','+'].includes(kw(p.name))) return;
         result.push({position:position(p),kind:2,label:param.name+':',paddingRight:true,
           tooltip:method.owner+'.'+method.name+' · '+param.label});
         sites.set(result.at(-1),{index:call.index,parameter:i});
@@ -124,11 +126,11 @@
       if(h.kind===1){
         const p=positions[i-1];
         if(p?.line!==lineNumber || p.column+text[i-1].length!==column ||
-           !/^[A-Za-z_]\w*$/.test(text[i-1]) || !['var','let'].includes(text[i-2])) continue;
+           !idRe.test(text[i-1]) || !['var','let'].includes(kw(text[i-2]))) continue;
       }else if(h.kind===2){
         const p=positions[i],literal=text[i];
         if(p?.line!==lineNumber || p.column!==column || !['(',','].includes(text[i-1])) continue;
-        if(!rel.literalType(literal) && literal!=='null' && !/^\d/.test(literal) &&
+        if(!rel.literalType(literal) && kw(literal)!=='null' && !/^\d/.test(literal) &&
            !(['-','+'].includes(literal) && /^\d/.test(text[i+1]))) continue;
       }else continue;
       const label=typeof h.label==='string'?h.label:Array.isArray(h.label)?h.label.map(part=>part?.value||'').join(''):'';
@@ -276,8 +278,12 @@
       if(binding.kind==='parameter' && (method.docs?.params?.[oldName] || method.modifiers.includes('override')))
         throw Error('参数涉及文档或重写，请使用语言服务重命名');
       const tokens=checkLocalName(local,source,newName);
-      if(binding.kind==='parameter') for(const d of rel.documents()) {
-        if(d.source.includes(oldName) && new RegExp('\\b'+oldName+'\\s*:').test(d.source)) throw Error('工程中可能存在命名实参，请使用语言服务');
+      if(binding.kind==='parameter') {
+        const escOld=oldName.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+        const namedArgRe=new RegExp('(?:^|[^A-Za-z0-9_\\u4e00-\\u9fff\\u3400-\\u4dbf])'+escOld+'\\s*:');
+        for(const d of rel.documents()) {
+          if(d.source.includes(oldName) && namedArgRe.test(d.source)) throw Error('工程中可能存在命名实参，请使用语言服务');
+        }
       }
       add(binding.declaration);binding.uses.forEach(add);
       for(let i=0;i<tokens.text.length;i++){
@@ -365,7 +371,7 @@
           s.params.length===member.params.length+1 && s.params.map(p=>normType(p.type)).join(',')===targetSig)))
         throw Error('追加参数后会与现有重载签名冲突');
     }
-    const allowed={int:/^(?:0|[1-9]\d{0,9})$/,bool:/^(?:true|false)$/,string:/^"[^"\\\r\n]*"$/};
+    const allowed={int:/^(?:0|[1-9]\d{0,9})$/,bool:/^(?:true|false|真|假)$/,string:/^"[^"\\\r\n]*"$/};
     if(!Object.hasOwn(allowed,type) || !allowed[type].test(value) || (type==='int' && Number(value)>2147483647))
       throw Error('请填写与参数类型一致的字面量，例如 1、true 或 "文本"');
     const sites=new Map();
@@ -405,10 +411,10 @@
         if(kind==='delegate'){
           let start=i;
           while(start>=2 && text[start-1]==='.'){
-            if(/^[A-Za-z_]\w*$/.test(text[start-2])){start-=2;continue;}
+            if(idRe.test(text[start-2])){start-=2;continue;}
             if(text[start-2]==='>'){
               const lt=rel.anglePair(text,start-2);
-              if(lt>0 && /^[A-Za-z_]\w*$/.test(text[lt-1])){start=lt-1;continue;}
+              if(lt>0 && idRe.test(text[lt-1])){start=lt-1;continue;}
             }
             throw Error(`${path} 第 ${point.line} 行委托方法组包含复杂接收者表达式，无法安全包装为 Lambda`);
           }
@@ -417,7 +423,7 @@
           const rootId=start<i?text[start]:'';
           const used=new Set(rootId?[rootId]:[]);
           const fwdParams=member.params.map((p,idx)=>{
-            let pname=p.name && /^[A-Za-z_]\w*$/.test(p.name) ? p.name : 'p'+(idx+1);
+            let pname=p.name && idRe.test(p.name) ? p.name : 'p'+(idx+1);
             if(used.has(pname)){
               let n=1;
               pname='_p'+(idx+1);
@@ -439,10 +445,11 @@
         const close=open>i?pair[open]:0;
         const isDecl=kind==='decl';
         if(open<=i || text[open]!=='(' || !close || text[close-1]===',' || parts(open+1,close,isDecl).length!==member.params.length ||
-            (isDecl && text.slice(open+1,close).some(t=>['=','params','ref','out','in'].includes(t))) ||
+            (isDecl && text.slice(open+1,close).some(t=>['=','params','ref','out','in'].includes(kw(t)))) ||
             (!isDecl && text.slice(open+1,close).includes(':'))) throw Error('不支持命名实参、可选参数或不完整调用');
         const {line,column}=positions[close];
-        const inserted=(member.params.length?', ':'')+(isDecl?type+' '+name:value);
+        const declType=isDecl ? (global.ZanActions?.formatType?.(type, !!rel.detectChineseStyle?.(source)) || type) : type;
+        const inserted=(member.params.length?', ':'')+(isDecl?declType+' '+name:value);
         edits.push(edit(line-1,column-1,0,inserted));sites.delete(id);
         if(!rows.has(line))rows.set(line,{line,before:lines[line-1],after:lines[line-1]});
       }

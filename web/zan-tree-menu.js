@@ -220,7 +220,7 @@
         button.onclick=async()=>{
           if (workspace!==root() || (row && !row.isConnected)) return close();
           if (button===trigger) return openSub(true);
-          close(true);
+          close(id!=='open' && id!=='companion');
           try {await run();} catch(error) {notice(error.message);}
         };
         return button;

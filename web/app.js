@@ -2127,9 +2127,13 @@ document.addEventListener("DOMContentLoaded", function () {
   btnSendTaskMsg.addEventListener("click", submitTaskMessage);
 
   // --- Workspace Project Drawer Controller ---
-  function renderProjectDrawerList() {
+  let lastProjectDrawerSig = "";
+  function renderProjectDrawerList(force = false) {
     if (!drawerProjectList) return;
     const q = (projectSearchInput ? projectSearchInput.value.trim().toLowerCase() : "");
+    const sig = q + "|" + activeProjectId + "|" + cachedProjects.map(p => `${p.id}:${p.name}:${p.rootPath}`).join("|");
+    if (!force && sig === lastProjectDrawerSig && drawerProjectList.childElementCount > 0) return;
+    lastProjectDrawerSig = sig;
     const filtered = cachedProjects.filter(p => {
       if (!q) return true;
       return (p.name && p.name.toLowerCase().includes(q)) || (p.rootPath && p.rootPath.toLowerCase().includes(q));
@@ -2154,16 +2158,16 @@ document.addEventListener("DOMContentLoaded", function () {
           <div class="drawer-proj-path" title="${escapeHtml(p.rootPath)}">${escapeHtml(p.rootPath)}</div>
         </div>
         <div class="drawer-proj-actions" data-no-drag>
-          ${!isActive && cachedProjects.length > 1 ? `<button class="btn-remove-proj" title="卸载并移除该工作区" data-proj-id="${escapeHtml(p.id)}">卸载</button>` : ''}
+          ${cachedProjects.length > 1 ? `<button class="btn-remove-proj" title="卸载并移除该工作区" data-proj-id="${escapeHtml(p.id)}">卸载</button>` : ''}
         </div>
       `;
 
       card.addEventListener("click", async (e) => {
         if (e.target.closest(".btn-remove-proj")) return;
-        if (p.id !== activeProjectId) {
-          if (!await changeProject('dispatchAction','switch_project:'+p.id)) return;
-        }
         closeProjectDrawer();
+        if (p.id !== activeProjectId) {
+          await changeProject('dispatchAction', 'switch_project:' + p.id);
+        }
       });
 
       const btnRemove = card.querySelector(".btn-remove-proj");
@@ -2172,10 +2176,19 @@ document.addEventListener("DOMContentLoaded", function () {
           e.stopPropagation();
           const targetId = btnRemove.getAttribute("data-proj-id");
           if (confirm(`确定要从工作区卸载工程 [${p.name}] 吗？\n(这仅从工作区移除引用，不会删除磁盘上的源码文件)`)) {
-            await callNative("dispatchAction", "remove_project:" + targetId);
-            await fetchState();
-            await fetchDiff();
-            if (viewTopology && viewTopology.style.display !== "none") fetchTopology();
+            if (targetId === activeProjectId) {
+              if (!await changeProject('dispatchAction', 'remove_project:' + targetId)) return;
+            } else {
+              const res = await callNative("dispatchAction", "remove_project:" + targetId);
+              if (res && res.ok === false) {
+                window.showToast && window.showToast(res.error || "卸载工作区失败", "warning");
+                return;
+              }
+              await fetchState();
+              await fetchDiff();
+              if (viewTopology && viewTopology.style.display !== "none") fetchTopology();
+            }
+            window.showToast && window.showToast(`已卸载工程目录: ${p.name}`);
           }
         });
       }
@@ -2236,14 +2249,10 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   if (btnDrawerAddProj) {
-    btnDrawerAddProj.addEventListener("click", () => {
+    btnDrawerAddProj.addEventListener("click", async () => {
       closeProjectDrawer();
-      if (projectsMod.dropSuccessInfo) projectsMod.dropSuccessInfo.style.display = "none";
-      if (modalAddProj) {
-        newProjName.value = "";
-        newProjPath.value = "";
-        modalAddProj.style.display = "flex";
-      }
+      if (modalAddProj) modalAddProj.style.display = "none";
+      await callNative("browse_folder");
     });
   }
 
@@ -2280,12 +2289,9 @@ document.addEventListener("DOMContentLoaded", function () {
 
   const btnOpenProjectFolder = document.getElementById("btnOpenProjectFolder");
   if (btnOpenProjectFolder) {
-    btnOpenProjectFolder.addEventListener("click", () => {
-      if (modalAddProj) {
-        newProjName.value = "";
-        newProjPath.value = "";
-        modalAddProj.style.display = "flex";
-      }
+    btnOpenProjectFolder.addEventListener("click", async () => {
+      if (modalAddProj) modalAddProj.style.display = "none";
+      await callNative("browse_folder");
     });
   }
 

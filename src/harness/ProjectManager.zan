@@ -3,6 +3,7 @@ using System.IO;
 using System.Text;
 using System.Collections.Generic;
 using System.Platform;
+using Zan.Json;
 
 public class ProjectInstance {
     public string id;
@@ -514,23 +515,120 @@ public class ProjectInstance {
 public class ProjectManager {
     public List<ProjectInstance> projects;
     public int activeProjectIndex;
+    private bool loadingWorkspaces = false;
+
+    static string WorkspacesFile() {
+        string settings = ProjectLocations.SettingsFile();
+        if (settings == null || settings.Length == 0) return "";
+        return Path.GetDirectoryName(settings) + "/workspaces.json";
+    }
+
+    static bool IsUnusableDefaultRoot(string full) {
+        if (full == null || full.Length == 0) return true;
+        string norm = LspClient.NormalizePath(full);
+        if (norm == "/" || norm == "") return true;
+        string low = norm.ToLower();
+        string appDir = LspClient.NormalizePath(ZanSdkLocator.AppDirectory()).ToLower();
+        if (appDir.Length > 0 && low == appDir) return true;
+        if (low.Contains(".app/contents")) return true;
+        return false;
+    }
+
+    void LoadWorkspaces() {
+        string file = WorkspacesFile();
+        if (file == "" || !File.Exists(file)) return;
+        try {
+            JsonValue doc = JsonValue.Parse(File.ReadAllText(file));
+            if (doc == null || !doc.IsObject()) return;
+            JsonValue arr = doc.Get("projects");
+            string activeRoot = LspClient.NormalizePath(doc.Str("activeRootPath", ""));
+            if (arr != null && arr.IsArray()) {
+                this.loadingWorkspaces = true;
+                try {
+                    for (int i = 0; i < arr.Count(); i++) {
+                        JsonValue item = arr.At(i);
+                        if (item == null || !item.IsObject()) continue;
+                        string root = item.Str("rootPath", "").Trim();
+                        if (root.Length == 0 || root == "/" || !Directory.ExistsOnDisk(root)) continue;
+                        string name = item.Str("name", "").Trim();
+                        if (name.Length == 0) name = Path.GetFileName(Path.GetFullPath(root));
+                        if (name == null || name.Length == 0) name = "Zan Workspace";
+                        RegisterProject(name, root);
+                    }
+                } finally {
+                    this.loadingWorkspaces = false;
+                }
+            }
+            if (activeRoot.Length > 0) {
+                for (int i = 0; i < this.projects.Count; i++) {
+                    #if WINDOWS
+                    if (this.projects[i].rootPath.ToLower() == activeRoot.ToLower()) {
+                        this.activeProjectIndex = i;
+                        break;
+                    }
+                    #else
+                    if (this.projects[i].rootPath == activeRoot) {
+                        this.activeProjectIndex = i;
+                        break;
+                    }
+                    #endif
+                }
+            }
+        } catch (Exception ex) {
+            Console.ErrorWriteLine("[ProjectManager] LoadWorkspaces failed: " + ex.Message);
+        }
+    }
+
+    public void SaveWorkspaces() {
+        if (this.loadingWorkspaces) return;
+        string file = WorkspacesFile();
+        if (file == "") return;
+        try {
+            string dir = Path.GetDirectoryName(file);
+            if (dir != null && dir.Length > 0 && !Directory.ExistsOnDisk(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            JsonValue doc = JsonValue.NewObject();
+            ProjectInstance active = GetActiveProject();
+            doc.PutStr("activeRootPath", active != null ? active.rootPath : "");
+            JsonValue arr = JsonValue.NewArray();
+            for (int i = 0; i < this.projects.Count; i++) {
+                JsonValue item = JsonValue.NewObject();
+                item.PutStr("name", this.projects[i].name);
+                item.PutStr("rootPath", this.projects[i].rootPath);
+                arr.Add(item);
+            }
+            doc.Put("projects", arr);
+            File.WriteAllText(file, doc.ToJson());
+        } catch (Exception ex) {
+            Console.ErrorWriteLine("[ProjectManager] SaveWorkspaces failed: " + ex.Message);
+        }
+    }
 
     public ProjectManager() {
         this.projects = new List<ProjectInstance>();
         this.activeProjectIndex = 0;
 
-        // 默认预注册当前工作区项目 (智能兼容从工程根目录或从 bin 目录启动)
+        // 优先恢复上次打开过的工程目录列表与激活工作区
+        LoadWorkspaces();
+        if (this.projects.Count > 0) return;
+
+        // 默认预注册当前工作区项目 (智能兼容从工程根目录、bin 目录或 Finder .app 启动)
         string defaultRoot = ".";
-        if (!File.Exists("./zan.proj") && !File.Exists("./TASKS.md")) {
+        string fullCwd = LspClient.NormalizePath(Path.GetFullPath("."));
+        if (IsUnusableDefaultRoot(fullCwd)) {
+            defaultRoot = ProjectLocations.StartWorkspace();
+        } else if (!File.Exists("./zan.proj") && !File.Exists("./TASKS.md")) {
             if (File.Exists("../zan.proj") || File.Exists("../TASKS.md")) {
                 defaultRoot = "..";
-            } else if (File.Exists("sdk/.zanagent-sdk") &&
-                       LspClient.NormalizePath(Path.GetFullPath(".")).ToLower() == ZanSdkLocator.AppDirectory().ToLower()) {
+            } else if (File.Exists("sdk/.zanagent-sdk")) {
                 // Opening an unpacked distribution must not index the bundled SDK as user code.
                 defaultRoot = ProjectLocations.StartWorkspace();
             }
         }
-        RegisterProject(Path.GetFileName(Path.GetFullPath(defaultRoot)), defaultRoot);
+        string defaultName = Path.GetFileName(Path.GetFullPath(defaultRoot));
+        if (defaultName == null || defaultName.Length == 0) defaultName = "Zan Workspace";
+        RegisterProject(defaultName, defaultRoot);
     }
 
     // Only explicit manifests establish a project boundary. Listing is read-only.
@@ -556,8 +654,11 @@ public class ProjectManager {
         }
         string id = "proj_" + this.nextId;
         this.nextId++;
-        ProjectInstance p = new ProjectInstance(id, name, norm);
+        string displayName = (name != null && name.Trim().Length > 0) ? name.Trim() : Path.GetFileName(norm);
+        if (displayName == null || displayName.Length == 0) displayName = "Zan Workspace";
+        ProjectInstance p = new ProjectInstance(id, displayName, norm);
         this.projects.Add(p);
+        SaveWorkspaces();
         return p;
     }
 
@@ -573,6 +674,7 @@ public class ProjectManager {
         for (int i = 0; i < this.projects.Count; i++) {
             if (this.projects[i].id == id) {
                 this.activeProjectIndex = i;
+                SaveWorkspaces();
                 return true;
             }
         }
@@ -589,6 +691,7 @@ public class ProjectManager {
                 if (this.activeProjectIndex >= this.projects.Count) {
                     this.activeProjectIndex = this.projects.Count - 1;
                 }
+                SaveWorkspaces();
                 return true;
             }
         }

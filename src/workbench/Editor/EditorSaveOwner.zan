@@ -108,16 +108,32 @@ internal class EditorSaveOwner {
         return LockDir() + "/" + prefix + Hex.Encode(Sha256.Hash(key)) + ".lock";
     }
 
+    [DllImport("crt", EntryPoint = "open", Variadic = true)]
+    private static extern int PosixOpen(string path, int flags);
+    [DllImport("crt", EntryPoint = "flock")]
+    private static extern int PosixFlock(int fd, int operation);
+    [DllImport("crt", EntryPoint = "close")]
+    private static extern int PosixClose(int fd);
+
     static long TryLockFile(string key, string prefix) {
         string path = LockFile(key, prefix);
         return File.TryLock(path);
     }
 
+    // Read-only probe: never create a lock file or take LOCK_EX (which blocks
+    // concurrent readers in the same process and exhausts the 32-slot lock table).
     static int ProbeFileStatus(string key, string prefix) {
-        long h = TryLockFile(key, prefix);
-        if (h == 0) return EditorSaveBatch.Occupied;
-        File.Unlock(h);
-        return EditorSaveBatch.Idle;
+        string path = LockFile(key, prefix);
+        if (!File.Exists(path)) return EditorSaveBatch.Idle;
+        #if MACOS
+        int fd = PosixOpen(path, 0x01000000); // O_RDONLY | O_CLOEXEC
+        #else
+        int fd = PosixOpen(path, 0x00080000); // O_RDONLY | O_CLOEXEC
+        #endif
+        if (fd < 0) return EditorSaveBatch.Idle;
+        int rc = PosixFlock(fd, 5); // LOCK_SH(1) | LOCK_NB(4)
+        PosixClose(fd);
+        return rc == 0 ? EditorSaveBatch.Idle : EditorSaveBatch.Occupied;
     }
 
     internal static int Status(string key) {

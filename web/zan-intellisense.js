@@ -4,9 +4,10 @@
  */
 (function () {
     "use strict";
-    const { tokenize, genericSuffix, bindMethods, selectOverload, valueExpression, operatorType, groupedValue, literalType, typeRef, elementType, anglePair, hierarchy, specialize, scopedType, scopedMember } = window.ZanRelations;
+    const { canonKeyword, canonType, tokenize, genericSuffix, bindMethods, selectOverload, valueExpression, operatorType, groupedValue, literalType, typeRef, elementType, anglePair, hierarchy, specialize, scopedType, scopedMember } = window.ZanRelations;
 
     if (typeof require === "function") {
+        if (!window.ZanPinyin) require("./zan-pinyin.js");
         if (!window.ZanIntelliSenseCatalog) require("./zan-intellisense-catalog.js");
         if (!window.ZanIntelliSenseDocs) require("./zan-intellisense-docs.js");
         if (!window.ZanIntelliSenseProviders) require("./zan-intellisense-providers.js");
@@ -18,11 +19,11 @@
     // =========================================================================
     function normalizeBaseType(rawType) {
         if (!rawType) return "";
-        let t = rawType.trim().replace(/\?$/, "").replace(/\[\]$/, "");
+        let t = canonType(rawType.trim().replace(/\?$/, "").replace(/\[\]$/, ""));
         const lt = t.indexOf("<");
         if (lt > 0) t = t.slice(0, lt);
         if (t === "String") return "string";
-        return t;
+        return canonType(t);
     }
 
     const htmlViewControlsByFile = new Map();
@@ -38,7 +39,7 @@
             for (const attr of match[2].matchAll(attrs)) {
                 if (attr[1].toLowerCase() !== 'id') continue;
                 const id = attr[2] ?? attr[3];
-                if (!id || !/^[A-Za-z_]\w*$/.test(id)) break;
+                if (!id || !/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(id)) break;
                 if (controls.has(id)) { duplicates.add(id); break; }
                 const offset = match.index + 1 + match[1].length + attr.index + attr[0].length - id.length - 1;
                 for (let next; (next=html.indexOf('\n',start))>=0 && next<offset;) { start=next+1; line++; }
@@ -80,12 +81,12 @@
         let pendingHtmlView = "";
 
         const htmlViewAttrRe = /\[\s*HtmlView\s*\(\s*["']([^"']+)["']\s*\)\s*\]/;
-        const classRe = /^\s*(?:(?:public|private|protected|internal|static|abstract|sealed|partial)\s+)*(?:class|struct|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([A-Za-z_][A-Za-z0-9_<>]*))?/;
-        const methodRe = /^\s*(?:(?:public|private|protected|internal)\s+)?(?:static\s+)?(?:virtual\s+|override\s+|abstract\s+|async\s+)?([A-Za-z_][A-Za-z0-9_<>\[\]\?]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/;
-        const fieldRe = /^\s*(?:public|private|protected|internal)\s+(?:static\s+)?(?:readonly\s+|const\s+)?([A-Za-z_][A-Za-z0-9_<>\[\]\?]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\{)/;
-        const localDeclRe = /\b([A-Za-z_][A-Za-z0-9_<>\[\]\?]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S.*?);/;
-        const newExprRe = /\bnew\s+([A-Za-z_][A-Za-z0-9_<>\[\]]*)\s*\(/;
-        const staticCreateRe = /\b([A-Za-z_][A-Za-z0-9_]*)\.Create\s*\(/;
+        const classRe = /^\s*(?:(?:public|private|protected|internal|static|abstract|sealed|partial|公开|私有|保护|内部|静态|抽象|密封)\s+)*(?:class|struct|interface|enum|类|结构体|接口|枚举)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)(?:\s*:\s*([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>]*))?/;
+        const methodRe = /^\s*(?:(?:public|private|protected|internal|公开|私有|保护|内部)\s+)?(?:(?:static|静态)\s+)?(?:(?:virtual|override|abstract|async|虚拟|重写|抽象|异步)\s+)?([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]\?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*\(([^)]*)\)/;
+        const fieldRe = /^\s*(?:public|private|protected|internal|公开|私有|保护|内部)\s+(?:(?:static|静态)\s+)?(?:(?:readonly|const|只读|常量)\s+)?([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]\?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*(?:=|;|\{)/;
+        const localDeclRe = /(?:^|[^A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]\?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*=\s*(\S.*?);/;
+        const newExprRe = /(?:^|[^A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])(?:new|新建)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>\[\]]*)\s*\(/;
+        const staticCreateRe = /(?:^|[^A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\.Create\s*\(/;
 
         const controlKeywords = new Set(["if", "for", "foreach", "while", "switch", "catch", "return", "else", "using", "new"]);
 
@@ -103,8 +104,8 @@
             const cm = classRe.exec(line);
             if (cm) {
                 currentClass = cm[1];
-                const keyword = /\b(class|struct|interface|enum)\s+/.exec(line);
-                declare(currentClass, keyword[1], null, i, keyword.index + keyword[0].length);
+                const keyword = /(?:^|\s)(class|struct|interface|enum|类|结构体|接口|枚举)\s+/.exec(line);
+                if (keyword) declare(currentClass, canonKeyword(keyword[1]), null, i, keyword.index + keyword[0].length);
                 const baseType = cm[2] ? normalizeBaseType(cm[2]) : "";
                 if (!classes.has(currentClass)) {
                     classes.set(currentClass, { members: [], baseType: baseType, htmlView: pendingHtmlView });
@@ -142,8 +143,8 @@
             }
 
             const mm = methodRe.exec(line);
-            if (mm && mm[2] !== currentClass && !controlKeywords.has(mm[1]) && !controlKeywords.has(mm[2])) {
-                const retType = mm[1];
+            if (mm && mm[2] !== currentClass && !controlKeywords.has(canonKeyword(mm[1])) && !controlKeywords.has(canonKeyword(mm[2]))) {
+                const retType = canonType(mm[1]);
                 const mName = mm[2];
                 const paramsRaw = (mm[3] || "").trim();
                 declare(mName, "method", currentClass, i, line.slice(0, line.indexOf("(")).lastIndexOf(mName), "(" + paramsRaw + ")");
@@ -166,7 +167,7 @@
                         if (parts.length >= 2) {
                             const pName = parts[parts.length - 1];
                             const pType = normalizeBaseType(parts[parts.length - 2]);
-                            if (/^[A-Za-z_]/.test(pName) && pType) {
+                            if (/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf]/.test(pName) && pType) {
                                 varTypes.set(pName, pType);
                             }
                         }
@@ -176,17 +177,19 @@
             }
 
             const fm = fieldRe.exec(line);
-            if (fm && !controlKeywords.has(fm[1]) && !controlKeywords.has(fm[2])) {
-                const fType = normalizeBaseType(fm[1]);
+            if (fm && !controlKeywords.has(canonKeyword(fm[1])) && !controlKeywords.has(canonKeyword(fm[2]))) {
+                const rawFieldType = canonType(fm[1]);
+                const fType = normalizeBaseType(rawFieldType);
                 const fName = fm[2];
                 const kind = fm[0].endsWith("{") ? "property" : "field";
                 declare(fName, kind, currentClass, i, fm[0].lastIndexOf(fName));
                 varTypes.set(fName, fType);
                 if (currentClass && classes.has(currentClass)) {
+                    const rawMods = fm[0].match(/(?:^|\s)(?:private|protected|public|internal|static|const|私有|保护|公开|内部|静态|常量)(?=\s)/g) || [];
                     classes.get(currentClass).members.push({
                         name: fName, line: i + 1,
-                        kind, owner: currentClass, modifiers: fm[0].match(/\b(?:private|protected|public|internal|static|const)\b/g) || [],
-                        type: fm[1],
+                        kind, owner: currentClass, modifiers: rawMods.map(m => canonKeyword(m.trim())),
+                        type: rawFieldType,
                         doc: currentClass + (kind === "property" ? " 属性 (" : " 成员字段 (") + fm[1] + ")"
                     });
                 }
@@ -195,22 +198,23 @@
             }
 
             const lm = localDeclRe.exec(line);
-            if (lm && !controlKeywords.has(lm[1]) && !controlKeywords.has(lm[2])) {
+            if (lm && !controlKeywords.has(canonKeyword(lm[1])) && !controlKeywords.has(canonKeyword(lm[2]))) {
                 let declaredType = lm[1];
                 const varName = lm[2];
                 const rhs = lm[3] || "";
-                if (declaredType === "var") {
+                const declKw = canonKeyword(declaredType);
+                if (declKw === "var" || declKw === "let") {
                     const nm = newExprRe.exec(rhs);
                     const sc = staticCreateRe.exec(rhs);
                     if (nm) declaredType = nm[1];
                     else if (sc) declaredType = sc[1];
                     else if (/^\s*"/.test(rhs)) declaredType = "string";
-                    else if (/^\s*(true|false)\b/.test(rhs)) declaredType = "bool";
+                    else if (/^\s*(?:true|false|真|假)(?![A-Za-z0-9_\u4e00-\u9fff])/.test(rhs)) declaredType = "bool";
                     else if (/^\s*\d+\.\d+/.test(rhs)) declaredType = "double";
                     else if (/^\s*\d+/.test(rhs)) declaredType = "int";
                 }
                 const normType = normalizeBaseType(declaredType);
-                if (normType && normType !== "var") {
+                if (normType && normType !== "var" && normType !== "let") {
                     varTypes.set(varName, normType);
                     topSymbols.push({ name: varName, kind: "variable", detail: declaredType, type: normType });
                 }
@@ -261,7 +265,42 @@
         return { classes, varTypes, topSymbols, defs, syntax };
     }
 
-    const workspaceIndex = new Map(), htmlSources = new Map(), classFiles = new Map();
+    const workspaceIndex = new Map(), htmlSources = new Map(), cssSources = new Map(), classFiles = new Map();
+
+    function resolveRelativePath(basePath, target) {
+        if (!target) return "";
+        const normTarget = String(target).replace(/\\/g, "/").trim();
+        if (/^(\/|[A-Za-z]:\/)/.test(normTarget)) return normTarget;
+        const parts = String(basePath || "").replace(/\\/g, "/").split("/").slice(0, -1);
+        for (const part of normTarget.split("/")) {
+            if (part === "." || !part) continue;
+            if (part === "..") { if (parts.length) parts.pop(); }
+            else parts.push(part);
+        }
+        return parts.join("/");
+    }
+
+    function parseCssClasses(css, path) {
+        const src = String(css || "");
+        const masked = src.replace(/\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/g,
+            tok => tok.replace(/[^\r\n]/g, " "));
+        const found = new Map();
+        let line = 1, lineStart = 0;
+        const re = /(?:^|[^A-Za-z0-9_\-\u4e00-\u9fff])\.([A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\-\u4e00-\u9fff]*)/g;
+        let m;
+        while ((m = re.exec(masked)) !== null) {
+            const name = m[1];
+            const dotIdx = m.index + m[0].length - name.length - 1;
+            const nextBrace = masked.indexOf("{", dotIdx + name.length + 1);
+            if (nextBrace < 0) continue;
+            const between = masked.slice(dotIdx + name.length + 1, nextBrace);
+            if (between.includes(";") || between.includes("}")) continue;
+            if (found.has(name)) continue;
+            for (let next; (next = src.indexOf("\n", lineStart)) >= 0 && next < dotIdx;) { lineStart = next + 1; line++; }
+            found.set(name, { name, path, line, column: dotIdx - lineStart + 1 });
+        }
+        return [...found.values()];
+    }
 
     // Publish one complete SDK snapshot. A partial download must never make a
     // conflicting name look unique. SDK declarations do not enter the project graph.
@@ -502,7 +541,9 @@
     // Digest and text share a lifetime. Editing, eviction or switching workspaces
     // must never let the server validate a different buffer with an old digest.
     function indexedSource(path) {
-        return /\.html?$/i.test(path) ? htmlSources.get(path) : workspaceIndex.get(path);
+        if (/\.html?$/i.test(path)) return htmlSources.get(path);
+        if (/\.css$/i.test(path)) return cssSources.get(path);
+        return workspaceIndex.get(path);
     }
 
     function indexWorkspaceFile(filePath, sourceText, digest) {
@@ -517,6 +558,15 @@
             htmlSources.set(normPath, {source:sourceText,digest});
             catalogRevision++;
             htmlViewControlsByFile.set(normPath, parseHtmlControlIds(sourceText,normPath));
+            return;
+        }
+        if (/\.css$/i.test(normPath)) {
+            const previous = cssSources.get(normPath);
+            if (previous?.source === sourceText) {
+                if (digest) previous.digest = digest;
+                return;
+            }
+            cssSources.set(normPath, {source:sourceText,digest,classes:parseCssClasses(sourceText,normPath)});
             return;
         }
         const previous = workspaceIndex.get(normPath);
@@ -554,7 +604,9 @@
             const item = {path, name, namespace, owner:owner || null, kind, group, qualified, signature,
                 type:kind==='constructor' ? '' : symbol.ret || symbol.type || '', line, column, offset, identity};
             rows.push({item, ownerGeneric, full:plain.toLowerCase(), simple:name.toLowerCase(),
-                initials:name.replace(/[^A-Z0-9]/g,'').toLowerCase(), generic:compact(generic),
+                initials:name.replace(/[^A-Z0-9]/g,'').toLowerCase(),
+                pinyinInitials:window.ZanPinyin?.initialsList(name) || [],
+                generic:compact(generic),
                 types:params && compact(types), labels:params && compact(signature.slice(generic.length))});
         }
         const parameters=new Map();
@@ -605,8 +657,8 @@
                 else if (simple.startsWith(q)) rank=2;
                 else if (qualified && (full.startsWith(q) || full.includes('.'+q))) rank=3;
                 else if (simple.includes(q)) rank=4;
-                else if (row.initials.startsWith(q)) rank=5;
-                else if (!qualified && full.includes(q)) rank=6;
+                else if (row.initials.startsWith(q) || row.pinyinInitials?.some(p => p.startsWith(q))) rank=5;
+                else if (!qualified && (full.includes(q) || row.pinyinInitials?.some(p => p.includes(q)))) rank=6;
                 else continue;
                 const exactCase=rank<=0 && (item.name===query || item.qualified===query || item.qualified.endsWith('.'+query));
                 matches.push({rank:exactCase?rank-1:rank,item});
@@ -632,23 +684,136 @@
         workspaceIndex.delete(norm);
         window.ZanRelations?.remove(norm);
         htmlSources.delete(norm);
+        cssSources.delete(norm);
         if (htmlViewControlsByFile.delete(norm)) catalogRevision++;
     }
 
     function retainWorkspaceFiles(paths) {
         const keep = new Set(paths.map(p => p.replace(/\\/g, '/')));
-        for (const index of [workspaceIndex, htmlSources]) {
+        for (const index of [workspaceIndex, htmlSources, cssSources]) {
             for (const path of index.keys()) if (!keep.has(path)) removeWorkspaceFile(path);
         }
     }
 
     function clearWorkspaceIndex() {
         htmlSources.clear();
+        cssSources.clear();
         workspaceIndex.clear();
         classFiles.clear();
         window.ZanRelations?.clear();
         htmlViewControlsByFile.clear();
         catalogRevision++;
+    }
+
+    function findHtmlViewHost(htmlPath) {
+        if (!htmlPath) return null;
+        const target = String(htmlPath).replace(/\\/g, "/");
+        const targetLow = target.toLowerCase();
+        for (const entry of workspaceIndex.values()) {
+            for (const [className, cls] of entry.classes.entries()) {
+                if (!cls.htmlView) continue;
+                const resolved = resolveRelativePath(entry.path, cls.htmlView);
+                if (resolved === target || resolved.toLowerCase() === targetLow) {
+                    return { zanPath: entry.path, className, cls, entry };
+                }
+            }
+        }
+        const stemZan = target.replace(/\.html?$/i, ".zan");
+        const stemLow = stemZan.toLowerCase();
+        for (const entry of workspaceIndex.values()) {
+            if (entry.path === stemZan || entry.path.toLowerCase() === stemLow) {
+                const first = entry.classes.entries().next().value;
+                if (first) return { zanPath: entry.path, className: first[0], cls: first[1], entry };
+                return { zanPath: entry.path, className: "", cls: null, entry };
+            }
+        }
+        return null;
+    }
+
+    function getHtmlControls(htmlPath, liveHtml) {
+        if (!htmlPath) return [];
+        const norm = String(htmlPath).replace(/\\/g, "/");
+        if (typeof liveHtml === "string") return parseHtmlControlIds(liveHtml, norm);
+        if (htmlViewControlsByFile.has(norm)) return htmlViewControlsByFile.get(norm);
+        const low = norm.toLowerCase();
+        for (const [k, v] of htmlViewControlsByFile.entries()) {
+            if (k.toLowerCase() === low) return v;
+        }
+        return [];
+    }
+
+    function getHtmlLinkedCssPaths(htmlPath, liveHtml) {
+        if (!htmlPath) return [];
+        const norm = String(htmlPath).replace(/\\/g, "/");
+        const src = typeof liveHtml === "string" ? liveHtml : (htmlSources.get(norm)?.source || "");
+        const out = [];
+        const seen = new Set();
+        const add = p => {
+            if (!p) return;
+            const k = p.toLowerCase();
+            if (seen.has(k)) return;
+            seen.add(k);
+            out.push(p);
+        };
+        const linkRe = /<link\b[^>]*\bhref\s*=\s*(?:"([^"]+\.css)"|'([^']+\.css)')/gi;
+        let m;
+        while ((m = linkRe.exec(src)) !== null) {
+            const href = (m[1] || m[2] || "").trim();
+            if (href && !/^https?:/i.test(href)) add(resolveRelativePath(norm, href));
+        }
+        const sameStem = norm.replace(/\.html?$/i, ".css");
+        for (const k of cssSources.keys()) {
+            if (k.toLowerCase() === sameStem.toLowerCase()) add(k);
+        }
+        return out;
+    }
+
+    function getCssClasses(cssPaths) {
+        const results = [];
+        const seen = new Set();
+        const addFrom = entry => {
+            if (!entry?.classes) return;
+            for (const c of entry.classes) {
+                const k = c.name + "@" + c.path;
+                if (seen.has(k)) continue;
+                seen.add(k);
+                results.push(c);
+            }
+        };
+        if (Array.isArray(cssPaths) && cssPaths.length) {
+            for (const p of cssPaths) {
+                const low = String(p).replace(/\\/g, "/").toLowerCase();
+                for (const [k, entry] of cssSources.entries()) {
+                    if (k.toLowerCase() === low) addFrom(entry);
+                }
+            }
+        }
+        if (!results.length) {
+            for (const entry of cssSources.values()) addFrom(entry);
+        }
+        return results;
+    }
+
+    function findHtmlForCss(cssPath) {
+        if (!cssPath) return [];
+        const norm = String(cssPath).replace(/\\/g, "/");
+        const low = norm.toLowerCase();
+        const matched = [];
+        const seen = new Set();
+        for (const [hp, hEntry] of htmlSources.entries()) {
+            const linked = getHtmlLinkedCssPaths(hp, hEntry.source);
+            if (linked.some(p => p.toLowerCase() === low)) {
+                seen.add(hp.toLowerCase());
+                matched.push(hp);
+            }
+        }
+        const sameStem = norm.replace(/\.css$/i, ".html");
+        for (const hp of htmlSources.keys()) {
+            if (hp.toLowerCase() === sameStem.toLowerCase() && !seen.has(hp.toLowerCase())) {
+                matched.push(hp);
+            }
+        }
+        return matched;
     }
 
     function workspaceClass(entry,name) {
@@ -727,7 +892,7 @@
         if (!ref) return null;
         const name = ref.name === "String" && !analysis.classes.has("String") && !classFiles.has("String") && !hasSourceCatalog("String") ? "string" : ref.name;
         const typeName = ref.args.length ? `${name}<${ref.args.join(", ")}>` : name;
-        if (name === "this") return null;
+        if (canonKeyword(name) === "this") return null;
         const getClass = key => {
             const local=analysis.classes.get(key);
             if (local && !window.ZanRelations.classParts(local.declaration)) return {cls:local};
@@ -880,7 +1045,7 @@
             const scope = window.ZanRelations.scopeAt(analysis.syntax,{lineNumber:line,column:column-1});
             if (scope) context = {...analysis,scope,varTypes:scopedVariableTypes(analysis,scope),requireKnownType:true};
         }
-        const inferred = valueType(tokens,0,tokens.text.length,context,depth+1,type.call!=null ? overload : null) || (!context.requireKnownType && /^([A-Za-z_]\w*)\.Create\(/.exec(type.expression)?.[1]) || null;
+        const inferred = valueType(tokens,0,tokens.text.length,context,depth+1,type.call!=null ? overload : null) || (!context.requireKnownType && /^([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\.Create\(/.exec(type.expression)?.[1]) || null;
         analysis.varTypes.set(name, inferred);
         return inferred;
     }
@@ -888,13 +1053,14 @@
     function valueType(tokens,start,end,analysis,depth=0,overload) {
         if (depth>10) return null;
         const {text}=tokens;
-        if (end===start+2 && ['out','ref','in'].includes(text[start])) {
+        const dirKw = canonKeyword(text[start]);
+        if (end===start+2 && ['out','ref','in'].includes(dirKw)) {
             const type=variableType(text[start+1],analysis,depth);
-            return type ? text[start]+' '+type : null;
+            return type ? dirKw+' '+type : null;
         }
         return valueExpression(tokens,start,end,(a,b)=>{
             if (b===a+1) return literalType(text[a]) || variableType(text[a],analysis,depth) || null;
-            if (b===a+3 && text[a]==='this' && text[a+1]==='.') {
+            if (b===a+3 && canonKeyword(text[a])==='this' && text[a+1]==='.') {
                 return analysis.owner?.fields.get(text[a+2]) || siblingField(text[a+2],analysis) || null;
             }
             return receiver(tokens.render(a,b)+'.',analysis,depth+1,a===start && b===end ? overload : null)?.rawType || null;
@@ -983,7 +1149,7 @@
             }
             const last = i;
             if (text[i] === ">") i = anglePair(text,i)-1;
-            if (!/^[A-Za-z_]\w*$/.test(text[i] || "") && literalType(text[i])!=="string") return null;
+            if (!/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(text[i] || "") && literalType(text[i])!=="string") return null;
             chain.push({ name: text.slice(i,last+1).join(""), call, args, indexed });
             i--;
         }
@@ -998,11 +1164,12 @@
             }
             return selected;
         }
+        const rootKw = canonKeyword(root.name);
         let rawType = root.type || root.name;
         if (!root.type && !root.call) {
             if (literalType(root.name)==="string") rawType="string";
-            else if (root.name === "this" && analysis.owner) rawType = analysis.owner.name;
-            else if (root.name === "base" && analysis.owner) {
+            else if (rootKw === "this" && analysis.owner) rawType = analysis.owner.name;
+            else if (rootKw === "base" && analysis.owner) {
                 const base = (window.ZanRelations.classParts(analysis.owner)?.[0] || analysis.owner).bases[0];
                 rawType = base?.args.length ? `${base.name}<${base.args.join(",")}>` : base?.name;
             }
@@ -1013,13 +1180,13 @@
                 const inherited = callOwner("",analysis)?.members.find(m=>m.name === root.name && m.kind !== "method");
                 if (inherited) rawType = inherited.type;
             }
-        } else if (root.call && text[i] !== "new") {
+        } else if (root.call && canonKeyword(text[i]) !== "new") {
             if (analysis.scope?.bindings.has(typeRef(root.name)?.name)) return null;
             let group = callMethods(callOwner("", analysis), root.name, root.args,analysis);
             if (analysis.scope?.method.modifiers.includes('static')) group=group.filter(m=>m.modifiers?.includes('static'));
             rawType = pick(group,root)?.ret;
         }
-        const staticOnly = !root.call && rawType === root.name && !["this", "base"].includes(root.name) && !analysis.varTypes.has(root.name);
+        const staticOnly = !root.call && rawType === root.name && !["this", "base"].includes(rootKw) && !analysis.varTypes.has(root.name);
         for (let n = 0; n < root.indexed; n++) rawType = elementType(rawType);
         let current = resolveTypedReceiver(rawType, analysis, staticOnly);
         while (current && chain.length) {
@@ -1092,7 +1259,7 @@
     function isCodeWord(model,position) {
         const word = model.getWordAtPosition(position);
         if (!word) return false;
-        if (!/^[A-Za-z_]\w*$/.test(word.word)) return true;
+        if (!/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(word.word)) return true;
         const {positions,text} = modelAnalysis(model).syntax.tokens;
         const lo=tokenAtPosition(positions,position.lineNumber,word.startColumn);
         return positions[lo]?.line===position.lineNumber && positions[lo].column===word.startColumn && text[lo]===word.word;
@@ -1134,7 +1301,7 @@
         let open=lo+1;
         if (text[open]==='<') open=Math.max(open,anglePair(text,open)+1);
         const args=text[open]==='(' && pair[open] ? argumentsOf(tokens,open+1,pair[open],analysis) : null;
-        return {args,ctor:text[lo-1]==='new',type:text.slice(lo,open).join('')};
+        return {args,ctor:canonKeyword(text[lo-1])==='new',type:canonType(text.slice(lo,open).join(''))};
     }
 
     // An unqualified call can cross files via inheritance or another part of
@@ -1144,7 +1311,7 @@
         if ((!parts && !analysis.owner?.parents.length) || !analysis.scope || analysis.scope.bindings.has(word.word)) return null;
         const {text,positions}=analysis.syntax.tokens;
         const i=tokenAtPosition(positions,position.lineNumber,word.startColumn);
-        if (text[i]!==word.word || text[i+1]!=='(' || ['new','.','?.'].includes(text[i-1])) return null;
+        if (text[i]!==word.word || text[i+1]!=='(' || ['new','.','?.'].includes(canonKeyword(text[i-1]))) return null;
         const owner=callOwner('',analysis);
         if (!owner) return null;
         const candidates=owner.members.filter(m=>m.name===word.word);
@@ -1285,6 +1452,7 @@
         },
         removeWorkspaceFile,
         clearWorkspaceIndex, retainWorkspaceFiles,
-        findDefinition, definitionAt, searchSymbols, resolveSearchSymbol
+        findDefinition, definitionAt, searchSymbols, resolveSearchSymbol,
+        resolveRelativePath, parseCssClasses, findHtmlViewHost, getHtmlControls, getHtmlLinkedCssPaths, getCssClasses, findHtmlForCss
     };
 })();

@@ -255,6 +255,7 @@
     function htmlViewBinding(zanPath, zanCode) {
       const fp = String(zanPath || "").trim();
       const dir = fp.slice(0, Math.max(fp.lastIndexOf("/"), fp.lastIndexOf("\\")) + 1);
+      const kw = global.ZanRelations?.canonKeyword || (w => w);
       const {text} = global.ZanRelations.tokenize(fp, String(zanCode || ""));
       for (let i=0; i<text.length; i++) {
         if (text[i]!=="[" || text[i+1]!=="HtmlView" || text[i+2]!=="(" ||
@@ -264,8 +265,8 @@
         const relative = normPath(literal[1].trim());
         const path = /^(\/|[A-Za-z]:\/)/.test(relative) ? relative : dir + relative;
         let n = i+6;
-        while (["public","internal","partial","sealed","abstract"].includes(text[n])) n++;
-        return {path, className:text[n]==="class" ? text[n+1] : ""};
+        while (["public","internal","partial","sealed","abstract"].includes(kw(text[n]))) n++;
+        return {path, className:kw(text[n])==="class" ? text[n+1] : ""};
       }
       return {path:fp.replace(/\.zan$/i, ".html")};
     }
@@ -282,23 +283,24 @@
       if (lowerPath.endsWith(".html") || lowerPath.endsWith(".htm")) {
         for (let i = idx; i >= Math.max(0, idx - 3); i--) {
           const ln = lines[i] || "";
-          const idM = ln.match(/\bid\s*=\s*["']([A-Za-z_][A-Za-z0-9_-]*)["']/i);
+          const idM = ln.match(/\bid\s*=\s*["']([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf_-]*)["']/i);
           if (idM) return idM[1];
-          const evM = ln.match(/@(?:click|change)\s*=\s*["']([A-Za-z_][A-Za-z0-9_]*)["']/i);
+          const evM = ln.match(/@(?:click|change)\s*=\s*["']([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf_]*)["']/i);
           if (evM) return evM[1];
         }
         return "";
       }
       if (lowerPath.endsWith(".zan")) {
+        const kw = global.ZanRelations?.canonKeyword || (w => w);
         const keywords = new Set(["if", "for", "foreach", "while", "switch", "catch", "lock", "using", "return", "new", "typeof", "sizeof", "nameof"]);
-        const methodRe = /^\s*(?:(?:public|private|protected|internal|static|async|virtual|override)\s+)*(?:void|[A-Za-z_][A-Za-z0-9_<>,\s\[\]?]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/;
+        const methodRe = /^\s*(?:(?:public|private|protected|internal|static|async|virtual|override|公开|私有|保护|内部|静态|异步|虚拟|重写)\s+)*(?:void|空|[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf<>,\s\[\]?]*)\s+([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*\(/;
         for (let i = idx; i >= 0; i--) {
           const raw = lines[i] || "";
           const trimmed = raw.trim();
           if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) continue;
-          if (/^\s*(?:public|private|internal)?\s*(?:partial\s+)?class\s+/.test(raw)) break;
+          if (/^\s*(?:public|private|internal|公开|私有|内部)?\s*(?:partial\s+)?(?:class|类)\s+/.test(raw)) break;
           const m = raw.match(methodRe);
-          if (m && m[1] && !keywords.has(m[1])) return m[1];
+          if (m && m[1] && !keywords.has(kw(m[1]))) return m[1];
         }
       }
       return "";
@@ -369,30 +371,72 @@
       if (!active || !active.path) return false;
       const activeModel = state.modelsByKey[pathKey(active.path)];
       const activeCode = (activeModel && !activeModel.isDisposed()) ? activeModel.getValue() : (active.content || "");
-      let targetPath = "";
+      let candidates = [];
       if (/\.zan$/i.test(active.path)) {
-        targetPath = resolveHtmlViewCompanionPath(active.path, activeCode);
+        candidates.push(resolveHtmlViewCompanionPath(active.path, activeCode));
       } else if (/\.html?$/i.test(active.path)) {
-        targetPath = active.path.replace(/\.html?$/i, ".zan");
+        const host = global.ZanIntelliSense?.findHtmlViewHost?.(active.path);
+        if (host?.zanPath) candidates.push(host.zanPath);
+        candidates.push(active.path.replace(/\.html?$/i, ".zan"));
+      } else if (/\.css$/i.test(active.path)) {
+        const htmls = global.ZanIntelliSense?.findHtmlForCss?.(active.path) || [];
+        candidates.push(...htmls, active.path.replace(/\.css$/i, ".html"), active.path.replace(/\.css$/i, ".zan"));
       } else {
-        if (typeof global.showToast === "function") global.showToast("当前文件不是 .zan 或 .html 视图文件");
+        if (typeof global.showToast === "function") global.showToast("当前文件不是 .zan / .html / .css 视图文件");
         return false;
       }
-      if (!targetPath || targetPath === active.path) return false;
-      try {
-        const check = await rpcInvoke("wb_read_file", { path: targetPath });
-        if (diskBlocked(check)) {showDiskWarning(check);return false;}
-        if (!check || check.ok === false) {
-          if (typeof global.showToast === "function") {
-            global.showToast("未找到伴生文件: " + targetPath);
+      const unique = [...new Set(candidates.filter(p => p && p !== active.path))];
+      for (const targetPath of unique) {
+        try {
+          const check = await rpcInvoke("wb_read_file", { path: targetPath });
+          if (diskBlocked(check)) { showDiskWarning(check); return false; }
+          if (check && check.ok !== false) {
+            await openFile(targetPath, 1, 1);
+            return true;
           }
-          return false;
+        } catch (_) {}
+      }
+      if (typeof global.showToast === "function") {
+        global.showToast("未找到伴生文件: " + (unique[0] || ""));
+      }
+      return false;
+    }
+
+    async function openCompanionCssFile() {
+      const active = getActiveTab();
+      if (!active || !active.path) return false;
+      const activeModel = state.modelsByKey[pathKey(active.path)];
+      const activeCode = (activeModel && !activeModel.isDisposed()) ? activeModel.getValue() : (active.content || "");
+      const candidates = [];
+      if (/\.html?$/i.test(active.path)) {
+        const linked = global.ZanIntelliSense?.getHtmlLinkedCssPaths?.(active.path, activeCode) || [];
+        candidates.push(...linked, active.path.replace(/\.html?$/i, ".css"));
+      } else if (/\.zan$/i.test(active.path)) {
+        const htmlPath = resolveHtmlViewCompanionPath(active.path, activeCode);
+        if (htmlPath) {
+          const linked = global.ZanIntelliSense?.getHtmlLinkedCssPaths?.(htmlPath) || [];
+          candidates.push(...linked, htmlPath.replace(/\.html?$/i, ".css"));
         }
-        await openFile(targetPath, 1, 1);
-        return true;
-      } catch (_) {
+        candidates.push(active.path.replace(/\.zan$/i, ".css"));
+      } else {
+        if (typeof global.showToast === "function") global.showToast("请在 .zan 或 .html 视图文件中使用");
         return false;
       }
+      const unique = [...new Set(candidates.filter(Boolean))];
+      for (const targetPath of unique) {
+        try {
+          const check = await rpcInvoke("wb_read_file", { path: targetPath });
+          if (diskBlocked(check)) { showDiskWarning(check); return false; }
+          if (check && check.ok !== false) {
+            await openFile(targetPath, 1, 1);
+            return true;
+          }
+        } catch (_) {}
+      }
+      if (typeof global.showToast === "function") {
+        global.showToast("未找到伴生样式表 (.css)");
+      }
+      return false;
     }
 
     // A pending edit needs both its exact buffer and its original disk baseline.
@@ -474,7 +518,7 @@
       return `已替换第 ${start.lineNumber} 行，尚未保存`;
     }
 
-    return { updateAiContextBadges, toggleAiDrawer, runKnowledgeSearch, handleAiCodeAction, renderAiStatus, runAiAssist, handleFilePickedEvent, resolveHtmlViewCompanionPath, detectDesignerTargetAtLine, openActiveInDesigner, switchCompanionViewFile, verifyWorkflowEdits, workflowEdit };
+    return { updateAiContextBadges, toggleAiDrawer, runKnowledgeSearch, handleAiCodeAction, renderAiStatus, runAiAssist, handleFilePickedEvent, resolveHtmlViewCompanionPath, detectDesignerTargetAtLine, openActiveInDesigner, switchCompanionViewFile, openCompanionCssFile, verifyWorkflowEdits, workflowEdit };
   }
 
   global.ZanEditorAi = { init };

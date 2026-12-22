@@ -6,7 +6,8 @@
     "use strict";
 
     function createDocs(ctx) {
-        const { anglePair, bindMethods, genericSuffix, groupedValue, literalType, typeRef } = window.ZanRelations;
+        const { anglePair, bindMethods, canonKeyword, genericSuffix, groupedValue, literalType, typeRef } = window.ZanRelations;
+        const kw = canonKeyword || (w => w);
         const {
             argumentsOf,
             callOwner,
@@ -90,11 +91,11 @@
     function callSignatures(analysis,model,open) {
         const {text} = analysis.syntax.tokens;
         const first = text[open-1] === ">" ? anglePair(text,open-1)-1 : open-1;
-        if (first < 0 || !/^[A-Za-z_]\w*$/.test(text[first])) return null;
+        if (first < 0 || !/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(text[first])) return null;
         const raw = text.slice(first,open).join("");
         const name=text[first];
         let owner, methods, explicit;
-        if (text[first-1] === "new") {
+        if (kw(text[first-1]) === "new") {
             owner = resolveMembersForIdentifier(raw, analysis);
             methods = owner?.constructors || [];
         } else {
@@ -102,7 +103,7 @@
             const implicit = !['.','?.'].includes(text[first-1]);
             const start=chainStart(analysis.syntax.tokens,first);
             const stat=analysis.scope?.method.modifiers.includes('static');
-            if (start<0 || (stat && ['this','base'].includes(text[start]))) return null;
+            if (start<0 || (stat && ['this','base'].includes(kw(text[start])))) return null;
             owner = callOwner(analysis.syntax.tokens.render(start,first), analysis);
             const invoke=name==='Invoke' && ['.','?.'].includes(text[first-1]);
             const field=invoke ? first-2 : first;
@@ -144,7 +145,7 @@
         const {scope,syntax}=analysis;
         if (!scope) return null;
         const {text,pair}=syntax.tokens;
-        const id=word=>!!word && /^[a-zA-Z_]\w*$/.test(word);
+        const id=word=>!!word && /^[a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(word);
         let eq=low-1;
         while (text[eq]==='.' && id(text[eq-1])) eq-=2;
         if (text[eq]!=='=') return null;
@@ -164,7 +165,7 @@
                 while (start>0 && last-start<512 && ![';','{','}','=',','].includes(text[start-1])) {
                     if (pair[start-1]<start-1) start=pair[start-1]; else start--;
                 }
-                if (isStatic && ['this','base'].includes(text[start])) return null;
+                if (isStatic && ['this','base'].includes(kw(text[start]))) return null;
             }
             const target=callOwner(syntax.tokens.render(start,last),analysis);
             const field=target?.members.find(m=>m.kind==='field' && m.name===name);
@@ -174,7 +175,7 @@
         }
         if (!signature) return null;
         const explicit=eq+1<low;
-        const invalid=isStatic && ['this','base'].includes(text[eq+1]);
+        const invalid=isStatic && ['this','base'].includes(kw(text[eq+1]));
         const target=invalid ? null : callOwner(syntax.tokens.render(eq+1,low),analysis);
         return {name,fieldOwner,signature,raw,explicit,target,staticOnly:!explicit && isStatic,remove:text[eq-1]==='-'};
     }
@@ -205,8 +206,8 @@
         }
         // Names affect ordering only. They never override a signature mismatch
         // or resolve a declaration in the call index.
-        const words=id=>new Set((id?.match(/[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+/g) || [])
-            .map(word=>word.toLowerCase()).filter(word=>!['on','handle','handler'].includes(word)));
+        const words=id=>new Set((id?.match(/[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+|[\u4e00-\u9fff\u3400-\u4dbf]+/g) || [])
+            .map(word=>word.toLowerCase()).filter(word=>!['on','handle','handler','处理'].includes(word)));
         const fieldWords=words(name), ownerWords=words(context.fieldOwner);
         function rank(m) {
             const parts=words(m.name);
@@ -262,6 +263,7 @@
                     command:{id:'zan.selectHandler',title:'编辑新处理方法',arguments:[model.uri?.toString(),stub.signature,stub.placeholder]}});
             }
         }
+        if (window.ZanPinyin) suggestions.forEach(item => window.ZanPinyin.applyToCompletionItem(item));
         return {suggestions,suppressed:true};
     }
 
@@ -278,8 +280,8 @@
                 i=pair[i]-1;
             }
             if (text[i]==='>') i=anglePair(text,i)-1;
-            if (i<0 || (!/^[A-Za-z_]\w*$/.test(text[i]) && literalType(text[i])!=="string")) return -1;
-            if (text[i-1]==='new') return i-1;
+            if (i<0 || (!/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(text[i]) && literalType(text[i])!=="string")) return -1;
+            if (kw(text[i-1])==='new') return i-1;
         }
         return i;
     }
@@ -293,13 +295,13 @@
             if (typeof type!=='string' || !type || /^(?:void|var|unknown|ref|out|in|params)\b/.test(type)) return null;
             return {type,source,name,exclude,start};
         };
-        if (prev==='return') {
+        if (kw(prev)==='return') {
             if (scope.inLambda || scope.method.ctor) return null;
             return result(scope.method.ret,'返回值');
         }
         if (prev==='=') {
             const last=start-2, name=text[last];
-            if (!/^[A-Za-z_]\w*$/.test(name || '') || text[last-1]==='?.' || text[start]==='=') return null;
+            if (!/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(name || '') || text[last-1]==='?.' || text[start]==='=') return null;
             const qualified=text[last-1]==='.';
             if (!qualified && scope.inInitializer) return null;
             const local=!qualified && assignmentBinding(scope,name,positions[last]);
@@ -312,7 +314,7 @@
                 return result(variableType(name,analysis),'赋值 '+name,name,start===end && name);
             }
             const first=chainStart(tokens,last), stat=scope.method.modifiers.includes('static');
-            if (first<0 || (stat && ['this','base'].includes(text[first]))) return null;
+            if (first<0 || (stat && ['this','base'].includes(kw(text[first])))) return null;
             const owner=callOwner(tokens.render(first,last),analysis);
             const target=owner?.members.find(m=>m.name===name && ['field','property'].includes(m.kind));
             if (!target || (!qualified && stat && !target.modifiers?.includes('static'))) return null;
@@ -320,7 +322,7 @@
             // local hides x. Preserve other.x and inherited base.x as choices.
             const localName=scope.bindings.has(name);
             const self=(a,b)=>a===b ? !localName : b===a+2 &&
-                (text[a]==='this' || (text[a]===scope.owner.name && !analysis.varTypes.has(text[a]) &&
+                (kw(text[a])==='this' || (text[a]===scope.owner.name && !analysis.varTypes.has(text[a]) &&
                     target.modifiers?.includes('static')));
             const sameReceiver=text.slice(first,last).join('')===text.slice(start,end).join('') ||
                 (self(first,last) && self(start,end));
@@ -383,7 +385,7 @@
     // Tie breakers only apply to values whose type has already been checked.
     // Split complete words so that filePath and file_path match, unlike profilePath.
     function nameWords(name) {
-        return name?.match(/[A-Z]+(?=[A-Z][a-z]|\d|_|$)|[A-Z]?[a-z]+|\d+/g)?.map(w=>w.toLowerCase()) || [];
+        return name?.match(/[A-Z]+(?=[A-Z][a-z]|\d|_|$)|[A-Z]?[a-z]+|\d+|[\u4e00-\u9fff\u3400-\u4dbf]+/g)?.map(w=>w.toLowerCase()) || [];
     }
 
     // A repeated argument is evidence only when it belongs to the same
@@ -391,7 +393,7 @@
     // enclosing method or use later expressions in an edited document.
     function repeatedArgument(scope,tokens,first,open,index) {
         const {text,pair,positions,parts}=tokens;
-        if (first<0 || ![1,3].includes(open-first) || text[first-1]==='new') return;
+        if (first<0 || ![1,3].includes(open-first) || kw(text[first-1])==='new') return;
         const receiver=open-first===3 && scope.bindings.get(text[first]);
         const call=text.slice(first,open);
         const refersTo=(binding,offset)=>binding?.uses[tokenBoundary(binding.uses,offset)]?.offset===offset;
@@ -401,7 +403,7 @@
             if (text[i]!=='(' || text[i-1]!==text[open-1] || !(pair[i]<open)) continue;
             const start=i-call.length;
             if (chainStart(tokens,i-1)!==start || !call.every((v,j)=>text[start+j]===v)) continue;
-            if (text[start-1]==='new') continue;
+            if (kw(text[start-1])==='new') continue;
             if (receiver && !refersTo(receiver,positions[start].offset)) return;
             const arg=parts(i+1,pair[i],false)[index];
             if (!arg || arg[0]+1!==arg[1]) return;
@@ -418,7 +420,7 @@
         const {scope,syntax:{tokens}}=analysis;
         const {text,pair}=tokens;
         const stop=expected.start-2;
-        if (text[expected.start-1]!=='return' || text[stop]!==';') return;
+        if (kw(text[expected.start-1])!=='return' || text[stop]!==';') return;
         let first=stop-1;
         while (first>=0 && ![';','{','}'].includes(text[first])) {
             if (stop-first>128 || text[first]==='=>') return;
@@ -432,7 +434,7 @@
         // On read-modify-write, the caller may be returning a saved old value.
         if (text.slice(lhs+2,stop).includes(name)) return;
         const isStatic=scope.owner.fieldDefs.find(f=>f.name===name)?.modifiers.includes('static');
-        const self=i=>isStatic ? text[i]===scope.owner.name && !analysis.varTypes.has(text[i]) : text[i]==='this';
+        const self=i=>isStatic ? text[i]===scope.owner.name && !analysis.varTypes.has(text[i]) : kw(text[i])==='this';
         if (qualified ? !self(first) : scope.bindings.has(name)) return;
         if (end===expected.start ? scope.bindings.has(name) : end!==expected.start+2 || !self(expected.start)) return;
         return name;
@@ -467,16 +469,16 @@
     // This is a tie breaker for compatible values, never a binding rule.
     function priorArgumentNames(analysis,first,open,index,arity) {
         const counts=new Map(), {text,positions,pair,parts}=analysis.syntax.tokens;
-        if (first<0 || ![1,3].includes(open-first) || text[first-1]==='new') return counts;
+        if (first<0 || ![1,3].includes(open-first) || kw(text[first-1])==='new') return counts;
         const call=text.slice(first,open), stop=Math.max(open-6000,call.length);
         for(let i=first-1;i>=stop && positions[i].offset>analysis.owner.offset;i--) {
             if(text[i]!=='(' || text[i-1]!==text[open-1] || !(pair[i]<first)) continue;
             const start=i-call.length;
-            if(!call.every((v,j)=>text[start+j]===v) || ['new','.','?.'].includes(text[start-1])) continue;
+            if(!call.every((v,j)=>text[start+j]===v) || ['new','.','?.'].includes(kw(text[start-1]))) continue;
             const args=parts(i+1,pair[i],false);
             if(args.length!==arity) continue;
             const [a,b]=args[index] || [];
-            if(a+1!==b || !/^[A-Za-z_]\w*$/.test(text[a])) continue;
+            if(a+1!==b || !/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(text[a])) continue;
             const name=text[a],binding=analysis.scope.bindings.get(name);
             // An out-of-scope homonym in this method must not boost a local.
             if(positions[a].offset>analysis.scope.method.offset && binding &&
@@ -499,7 +501,7 @@
         const derived=bare && expected.name && open!=null && rankName===expected.name && derivedArgument(scope,rankName,limit);
         const repeated=bare && expected.repeatIndex!=null && repeatedArgument(scope,tokens,start,open,expected.repeatIndex);
         const previous=bare && expected.repeatIndex!=null ? priorArgumentNames(analysis,start,open,expected.repeatIndex,expected.arity) : null;
-        const returning=bare && tokens.text[expected.start-1]==='return';
+        const returning=bare && kw(tokens.text[expected.start-1])==='return';
         // Formatting a named field into a JSON string, e.g. "\"count\":" + Format(...).
         const key=bare && open!=null && tokens.text[start-1]==='+' &&
             /\\"([a-zA-Z_]\w*)\\"\s*:\s*(?:\\")?"$/.exec(tokens.text[start-2] || '')?.[1];
@@ -533,7 +535,7 @@
                 (parts.length===words.length && words.every((w,i)=>w===parts[i] || (parts[i].length<w.length && w.startsWith(parts[i]))) && common>0));
             const suffix=related && words.length===1 && words[0].length>=3 && parts.length>1;
             const prefix=open!=null && words.length>1 && parts.length===1 && parts[0].length>2 && words[0]===parts[0];
-            const resultName=returning && binding?.kind==='local' && /^(?:res|result|output|response|retval)$/i.test(label);
+            const resultName=returning && binding?.kind==='local' && /^(?:res|result|output|response|retval|结果|返回值)$/i.test(label);
             let group;
             if (repeated===label && !reused) {
                 group=0;

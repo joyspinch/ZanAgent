@@ -6,6 +6,7 @@ using System.Collections.Generic;
 public class ZanSdkLocator {
     private static string cachedSdkRoot = null;
     private static bool bundled = false;
+    private static string initialUserPackagesPath = "";
 
     public static string ExeExt() {
         #if WINDOWS
@@ -61,6 +62,8 @@ public class ZanSdkLocator {
         Environment.SetEnvironmentVariable("ZAN_HOME", root);
         Environment.SetEnvironmentVariable("ZAN_SDK_PATH", root);
         Environment.SetEnvironmentVariable("ZAN_TOOLCHAIN_DIR", root + "/toolchain");
+        string existingPkgs = Environment.GetEnvironmentVariable("ZAN_PACKAGES_PATH");
+        if (existingPkgs != null && existingPkgs.Trim().Length > 0) initialUserPackagesPath = existingPkgs.Trim();
         Environment.SetEnvironmentVariable("ZAN_STDLIB_DIR", root + "/stdlib");
         Environment.SetEnvironmentVariable("ZAN_PACKAGES_PATH", root + "/packages");
         Environment.SetEnvironmentVariable("ZAN_TEMPLATES_PATH", root + "/templates");
@@ -174,25 +177,59 @@ public class ZanSdkLocator {
     public static string SharedPackagesDir() { return AppDirectory() + "/packages"; }
     public static string ResolveStdlibDir() { return Folder("ZAN_STDLIB_DIR", "stdlib"); }
 
+    private static void AddPackageRootIfValid(List<string> roots, string candidate) {
+        if (candidate == null || candidate.Trim().Length == 0) return;
+        try {
+            string norm = NormalizeDir(Path.GetFullPath(candidate.Trim()));
+            if (norm.Length == 0 || !Directory.ExistsOnDisk(norm)) return;
+            if (!roots.Contains(norm)) roots.Add(norm);
+        } catch (Exception ex) { /* ignore invalid candidate path */ }
+    }
+
+    private static void AddPackageRootList(List<string> roots, string raw) {
+        if (raw == null || raw.Trim().Length == 0) return;
+        #if WINDOWS
+        char sep = ';';
+        #else
+        char sep = ':';
+        #endif
+        List<string> parts = raw.Split(sep);
+        for (int i = 0; i < parts.Count; i++) AddPackageRootIfValid(roots, parts[i]);
+    }
+
     public static List<string> PackageRoots() {
+        return PackageRootsFor("");
+    }
+
+    public static List<string> PackageRootsFor(string projectRoot) {
         List<string> roots = new List<string>();
-        string sdk = ResolvePackagesDir();
-        string shared = SharedPackagesDir();
-        if (sdk.Length > 0 && Directory.ExistsOnDisk(sdk)) roots.Add(sdk);
-        if (sdk != shared && Directory.ExistsOnDisk(shared)) roots.Add(shared);
+        AddPackageRootIfValid(roots, ResolvePackagesDir());
+        AddPackageRootIfValid(roots, SharedPackagesDir());
+        AddPackageRootList(roots, initialUserPackagesPath);
+        AddPackageRootList(roots, Environment.GetEnvironmentVariable("ZAN_EXTRA_PACKAGES_PATH"));
+        AddPackageRootList(roots, Environment.GetEnvironmentVariable("KEYWORD_PKG_DIR"));
+        if (projectRoot != null && projectRoot.Trim().Length > 0) {
+            string normProj = NormalizeDir(projectRoot.Trim());
+            string parent = NormalizeDir(Path.GetDirectoryName(normProj));
+            if (parent.Length > 0 && parent != normProj) {
+                AddPackageRootIfValid(roots, parent + "/zan-private/packages");
+                AddPackageRootIfValid(roots, parent + "/zan-packages-split");
+                AddPackageRootIfValid(roots, parent + "/packages");
+            }
+        }
         return roots;
     }
 
-    public static void AppendPackageArgs(List<string> args) {
-        List<string> roots = PackageRoots();
+    public static void AppendPackageArgs(List<string> args, string projectRoot = "") {
+        List<string> roots = PackageRootsFor(projectRoot);
         for (int i = 0; i < roots.Count; i++) {
             args.Add("--pkg-dir");
             args.Add(roots[i]);
         }
     }
 
-    public static string PkgDirArg() {
-        List<string> roots = PackageRoots();
+    public static string PkgDirArg(string projectRoot = "") {
+        List<string> roots = PackageRootsFor(projectRoot);
         string flags = "";
         for (int i = 0; i < roots.Count; i++) flags += " --pkg-dir " + SafeExec.EscapeArgument(roots[i]);
         return flags;
@@ -252,6 +289,28 @@ public class ZanSdkLocator {
         #endif
 
         return "gdb" + ext;
+    }
+
+    public static string ResolveLldbDapPath() {
+        string path = OverridePath("LLDB_DAP_PATH", false);
+        if (path.Length > 0) return path;
+        #if !WINDOWS
+        string[] candidates = new string[] {
+            "/Library/Developer/CommandLineTools/usr/bin/lldb-dap",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/lldb-dap",
+            "/usr/bin/lldb-dap",
+            "/opt/homebrew/opt/llvm/bin/lldb-dap",
+            "/usr/local/opt/llvm/bin/lldb-dap",
+            "/opt/homebrew/bin/lldb-dap",
+            "/usr/local/bin/lldb-dap"
+        };
+        for (int i = 0; i < candidates.Length; i++) {
+            if (File.Exists(candidates[i])) {
+                return candidates[i];
+            }
+        }
+        #endif
+        return "";
     }
 
     private static string NormalizeDir(string d) {

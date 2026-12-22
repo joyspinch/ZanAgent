@@ -499,7 +499,7 @@
       flushPendingIndexEdits();
       const offline=!state.lspStatus.warmed;
       const at = editor.getPosition(), word = model.getWordAtPosition(at);
-      if (!word || !/^[A-Za-z_]\w*$/.test(word.word)) return global.showToast?.('请将光标放在要重命名的符号上');
+      if (!word || !/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(word.word)) return global.showToast?.('请将光标放在要重命名的符号上');
       const params = lspPosFromMonaco(model, {lineNumber: at.lineNumber, column: word.startColumn});
       if (!params) return;
       const root = state.workspaceRoot, indexRevision = global.ZanRelations.revision;

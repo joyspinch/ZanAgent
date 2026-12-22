@@ -6,7 +6,7 @@ using Zan.Json;
 using Zan.Gui;
 using Zan.Gui.Markup.Forms;
 using Zan.Gui.WebView;
-using Zan.Gui.Workplace;
+using Zan.Gui.Dialogs;
 
 public delegate string BridgeHandler(string payload);
 
@@ -20,7 +20,7 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     bool lastMaximized;
     bool closeGuardReady;
     bool closeApproved;
-    public FilePicker filePicker;
+    bool nativePickerOpen = false;
     public string pickerPurpose = "project_folder";
 
     #if MACOS
@@ -34,6 +34,8 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     static nint macFnObjcGetClass = 0;
     static nint macFnSelRegister = 0;
     static nint macFnObjcMsgSend = 0;
+    static nint macFnPoolPush = 0;
+    static nint macFnPoolPop = 0;
     static nint macRectBuf = 0;
     #endif
 
@@ -96,11 +98,12 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
         #endif
 
         #if MACOS
-        // macOS 无边框窗口保留可拖拽缩放能力
+        // macOS 无边框窗口保留可拖拽缩放与键盘焦点能力（避免 styleMask=0 导致 canBecomeKeyWindow=NO 无法输入代码）
         if (this.win != null) {
             this.win.SetResizable(true);
             this.win.SetMaximizable(true);
         }
+        MacEnsureKeyableBorderless();
         #endif
 
         RegisterBuiltinHandlers();
@@ -148,32 +151,66 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
         return "{\"isMaximized\":" + (lastMaximized ? "true" : "false") + "}";
     }
 
-    void EnsureFilePicker() {
-        if (this.filePicker == null) {
-            this.filePicker = new FilePicker();
-        }
-        ChildWindows.RegisterComponentPicker(this.filePicker);
-        if (this.form != null && this.form.GetApp() != null) {
-            this.form.GetApp().RequestRedraw();
-        }
+    public bool IsFilePickerOpen() {
+        return this.nativePickerOpen;
     }
 
     public void OpenZanFolderPicker() {
-        if (filePicker != null && filePicker.IsOpen()) return;
+        if (this.nativePickerOpen) return;
+        this.nativePickerOpen = true;
         this.pickerPurpose = "project_folder";
-        EnsureFilePicker();
+        FileDialogOptions opts = new FileDialogOptions();
+        opts.Title = "选择工程根目录";
         string startDir = ProjectLocations.PickerParent();
-        this.filePicker.BeginFolder(startDir, "选择工程根目录 - Zan 原生选择器");
+        if (startDir != null && startDir.Length > 0 && Directory.ExistsOnDisk(startDir)) {
+            opts.InitialDirectory = startDir;
+        }
+        opts.Owner = this.hwnd;
+        try {
+            FileDialog.PickFolder(opts, (FileDialogResult res) => {
+                this.nativePickerOpen = false;
+                if (res != null && res.Ok && res.Path != null && res.Path.Length > 0) {
+                    HandleFilePickerResult(res.Path);
+                }
+            });
+        } catch (Exception ex) {
+            this.nativePickerOpen = false;
+            Console.ErrorWriteLine("[WebBridge] OpenZanFolderPicker failed: " + ex.Message);
+        }
     }
 
     public void OpenZanFilePicker(string purpose, string startDir, string extFilter, string title) {
-        if (filePicker != null && filePicker.IsOpen()) return;
-        this.pickerPurpose = (purpose != null && purpose.Length > 0) ? purpose : "file";
-        EnsureFilePicker();
+        if (this.nativePickerOpen) return;
+        this.nativePickerOpen = true;
+        string capturedPurpose = (purpose != null && purpose.Length > 0) ? purpose : "file";
+        this.pickerPurpose = capturedPurpose;
+        FileDialogOptions opts = new FileDialogOptions();
+        opts.Title = (title != null && title.Length > 0) ? title : "选择文件";
         string initDir = (startDir != null && startDir.Length > 0 && Directory.ExistsOnDisk(startDir)) ? startDir : Directory.GetCurrentDirectory();
-        string ext = extFilter != null ? extFilter : "";
-        string dlgTitle = (title != null && title.Length > 0) ? title : "选择文件 - Zan 原生选择器";
-        this.filePicker.BeginOpenFile(initDir, ext, dlgTitle);
+        opts.InitialDirectory = initDir;
+        opts.Owner = this.hwnd;
+        if (extFilter != null && extFilter.Trim().Length > 0) {
+            FileDialogFilter filter = new FileDialogFilter(opts.Title);
+            List<string> parts = extFilter.Replace(";", ",").Split(',');
+            for (int i = 0; i < parts.Count; i++) {
+                string ext = parts[i].Trim();
+                if (ext.Length > 0) filter.Add(ext);
+            }
+            if (filter.Extensions.Count > 0) opts.Filters.Add(filter);
+        }
+        try {
+            FileDialog.OpenFile(opts, (FileDialogResult res) => {
+                this.nativePickerOpen = false;
+                string picked = (res != null && res.Ok && res.Path != null) ? res.Path : "";
+                if (!PackageGrantPicker.Finish(capturedPurpose, picked) && picked.Length > 0) {
+                    HandleFilePickerResult(picked);
+                }
+            });
+        } catch (Exception ex) {
+            this.nativePickerOpen = false;
+            PackageGrantPicker.Finish(capturedPurpose, "");
+            Console.ErrorWriteLine("[WebBridge] OpenZanFilePicker failed: " + ex.Message);
+        }
     }
 
     public void HandleFilePickerResult(string picked) {
@@ -190,7 +227,13 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     }
 
     void InitNativeBridge() {
-        this.webViewBox.View().AddMessageHandler("zan");
+        WebView view = this.webViewBox.View();
+        view.AddMessageHandler("zan");
+        #if MACOS
+        view.AlertRequested = (string msg) => { MacRunAlert(msg); };
+        view.ConfirmRequested = (string msg) => { return MacRunConfirm(msg); };
+        view.PromptRequested = (string msg, string defText) => { return MacRunPrompt(msg, defText); };
+        #endif
         InitEditorEdits();
         // Form.Every requests a full native redraw even when no messages arrived.
         // A loop participant gets the same UI-thread affinity without idle repainting.
@@ -203,19 +246,6 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     public void Tick(App app, int now) {
         if (now < nextPoll) return;
         nextPoll = now + 16;
-        // The native close event can finish a picker between ticks. Consume its
-        // result before a queued request can change the purpose or reset it.
-        if (filePicker != null) {
-            bool active = filePicker.IsOpen();
-            if (active) filePicker.RenderWindow();
-            int result = filePicker.TakeResult();
-            if (result != 0) {
-                filePicker.SweepClosed();
-                string picked = result == 1 ? filePicker.SelectedPath() : "";
-                if (!PackageGrantPicker.Finish(this.pickerPurpose, picked) && result == 1) HandleFilePickerResult(picked);
-            }
-            if (active || result != 0) app.RequestRedraw();
-        }
         PollMessages();
     }
 
@@ -236,8 +266,140 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
         macFnObjcGetClass = Interop.Symbol(objcLib, "objc_getClass");
         macFnSelRegister = Interop.Symbol(objcLib, "sel_registerName");
         macFnObjcMsgSend = Interop.Symbol(objcLib, "objc_msgSend");
+        macFnPoolPush = Interop.Symbol(objcLib, "objc_autoreleasePoolPush");
+        macFnPoolPop = Interop.Symbol(objcLib, "objc_autoreleasePoolPop");
         macRectBuf = NativeMemory.Alloc(32);
         return macFnObjcGetClass != 0 && macFnSelRegister != 0 && macFnObjcMsgSend != 0 && macRectBuf != 0;
+    }
+
+    void MacEnsureKeyableBorderless() {
+        if (this.hwnd == 0 || !MacEnsureObjc()) return;
+        // FullSizeContentView (32768) + Titled|Closable|Miniaturizable|Resizable (15) = 32783
+        // 既保持无系统标题栏全画幅 WebView，又让 NSWindow.canBecomeKeyWindow 返回 YES，确保编辑器可正常键盘输入
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, this.hwnd, MacSel("setStyleMask:"), 32783L);
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, this.hwnd, MacSel("setTitlebarAppearsTransparent:"), 1);
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, this.hwnd, MacSel("setTitleVisibility:"), 1);
+        for (long idx = 0L; idx < 3L; idx++) {
+            nint btn = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, this.hwnd, MacSel("standardWindowButton:"), idx);
+            if (btn != 0) {
+                NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, btn, MacSel("setHidden:"), 1);
+            }
+        }
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, this.hwnd, MacSel("makeKeyAndOrderFront:"), (nint)0);
+        MacInstallEditMenu();
+    }
+
+    static void MacAddEditItem(nint menu, string title, string actionSel, string keyEquiv) {
+        nint itemCls = MacCls("NSMenuItem");
+        if (itemCls == 0 || menu == 0) return;
+        nint alloc = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, itemCls, MacSel("alloc"));
+        nint item = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, alloc,
+            MacSel("initWithTitle:action:keyEquivalent:"), MacNsStr(title), MacSel(actionSel), MacNsStr(keyEquiv));
+        if (item != 0) {
+            NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, menu, MacSel("addItem:"), item);
+            NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, item, MacSel("release"));
+        }
+    }
+
+    static void MacInstallEditMenu() {
+        if (!MacEnsureObjc()) return;
+        nint nsApp = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, MacCls("NSApplication"), MacSel("sharedApplication"));
+        if (nsApp == 0) return;
+        nint bar = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, nsApp, MacSel("mainMenu"));
+        if (bar == 0) return;
+        long count = NativeMemory.InvokeWithCC<long>("c", macFnObjcMsgSend, bar, MacSel("numberOfItems"));
+        if (count >= 2L) return;
+        nint menuCls = MacCls("NSMenu");
+        nint itemCls = MacCls("NSMenuItem");
+        if (menuCls == 0 || itemCls == 0) return;
+        nint editItem = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend,
+            NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, itemCls, MacSel("alloc")), MacSel("init"));
+        nint editMenu = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend,
+            NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, menuCls, MacSel("alloc")),
+            MacSel("initWithTitle:"), MacNsStr("Edit"));
+        if (editItem == 0 || editMenu == 0) return;
+        MacAddEditItem(editMenu, "Undo", "undo:", "z");
+        MacAddEditItem(editMenu, "Redo", "redo:", "Z");
+        MacAddEditItem(editMenu, "Cut", "cut:", "x");
+        MacAddEditItem(editMenu, "Copy", "copy:", "c");
+        MacAddEditItem(editMenu, "Paste", "paste:", "v");
+        MacAddEditItem(editMenu, "Select All", "selectAll:", "a");
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, editItem, MacSel("setSubmenu:"), editMenu);
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, bar, MacSel("addItem:"), editItem);
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, editMenu, MacSel("release"));
+        NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, editItem, MacSel("release"));
+    }
+
+    static string MacReadNsStr(nint ns) {
+        if (ns == 0 || !MacEnsureObjc()) return "";
+        nint utf8 = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, ns, MacSel("UTF8String"));
+        if (utf8 == 0) return "";
+        string? s = Marshal.PtrToStringUtf8(utf8);
+        return s != null ? s : "";
+    }
+
+    static void MacRunAlert(string message) {
+        if (!MacEnsureObjc()) return;
+        nint pool = macFnPoolPush != 0 ? NativeMemory.InvokeWithCC<nint>("c", macFnPoolPush) : (nint)0;
+        try {
+            nint alert = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, MacCls("NSAlert"), MacSel("alloc"));
+            alert = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, alert, MacSel("init"));
+            if (alert == 0) return;
+            NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, alert, MacSel("setMessageText:"), MacNsStr("ZanAgent"));
+            NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, alert, MacSel("setInformativeText:"), MacNsStr(message != null ? message : ""));
+            NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, alert, MacSel("addButtonWithTitle:"), MacNsStr("确定"));
+            NativeMemory.InvokeWithCC<long>("c", macFnObjcMsgSend, alert, MacSel("runModal"));
+        } finally {
+            if (pool != 0 && macFnPoolPop != 0) NativeMemory.InvokeWithCC<int>("c", macFnPoolPop, pool);
+        }
+    }
+
+    static bool MacRunConfirm(string message) {
+        if (!MacEnsureObjc()) return false;
+        nint pool = macFnPoolPush != 0 ? NativeMemory.InvokeWithCC<nint>("c", macFnPoolPush) : (nint)0;
+        try {
+            nint alert = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, MacCls("NSAlert"), MacSel("alloc"));
+            alert = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, alert, MacSel("init"));
+            if (alert == 0) return false;
+            NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, alert, MacSel("setMessageText:"), MacNsStr("ZanAgent"));
+            NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, alert, MacSel("setInformativeText:"), MacNsStr(message != null ? message : ""));
+            NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, alert, MacSel("addButtonWithTitle:"), MacNsStr("确定"));
+            NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, alert, MacSel("addButtonWithTitle:"), MacNsStr("取消"));
+            long resp = NativeMemory.InvokeWithCC<long>("c", macFnObjcMsgSend, alert, MacSel("runModal"));
+            return resp == 1000L;
+        } finally {
+            if (pool != 0 && macFnPoolPop != 0) NativeMemory.InvokeWithCC<int>("c", macFnPoolPop, pool);
+        }
+    }
+
+    static string MacRunPrompt(string message, string defaultText) {
+        if (!MacEnsureObjc()) return null;
+        nint pool = macFnPoolPush != 0 ? NativeMemory.InvokeWithCC<nint>("c", macFnPoolPush) : (nint)0;
+        try {
+            nint alert = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, MacCls("NSAlert"), MacSel("alloc"));
+            alert = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, alert, MacSel("init"));
+            if (alert == 0) return null;
+            NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, alert, MacSel("setMessageText:"), MacNsStr("ZanAgent"));
+            NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, alert, MacSel("setInformativeText:"), MacNsStr(message != null ? message : ""));
+            nint field = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, MacCls("NSTextField"), MacSel("textFieldWithString:"), MacNsStr(defaultText != null ? defaultText : ""));
+            if (field != 0) {
+                NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, field, MacSel("setEditable:"), 1);
+                NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, field, MacSel("setSelectable:"), 1);
+                NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, field, MacSel("setBezeled:"), 1);
+                NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, field, MacSel("setDrawsBackground:"), 1);
+                NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, field, MacSel("setFrameSize:"), 320.0, 24.0);
+                NativeMemory.InvokeWithCC<int>("c", macFnObjcMsgSend, alert, MacSel("setAccessoryView:"), field);
+            }
+            NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, alert, MacSel("addButtonWithTitle:"), MacNsStr("确定"));
+            NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, alert, MacSel("addButtonWithTitle:"), MacNsStr("取消"));
+            long resp = NativeMemory.InvokeWithCC<long>("c", macFnObjcMsgSend, alert, MacSel("runModal"));
+            if (resp != 1000L) return null;
+            if (field == 0) return "";
+            nint val = NativeMemory.InvokeWithCC<nint>("c", macFnObjcMsgSend, field, MacSel("stringValue"));
+            return MacReadNsStr(val);
+        } finally {
+            if (pool != 0 && macFnPoolPop != 0) NativeMemory.InvokeWithCC<int>("c", macFnPoolPop, pool);
+        }
     }
 
     static nint MacCls(string name) {

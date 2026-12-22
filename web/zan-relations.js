@@ -3,7 +3,62 @@
 (function (global) {
   const files = new Map(), listeners = new Set();
   const key = path => path.replace(/\\/g, '/').toLowerCase();
-  const identifier = s => !!s && /^[a-zA-Z_]\w*$/.test(s);
+  const identifier = s => !!s && /^[a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(s);
+  const CN_PRIMITIVE_TO_EN = Object.assign(Object.create(null), {
+    '无返回': 'void', '空': 'void',
+    '布尔': 'bool', '字节': 'byte',
+    '有符号字节': 'sbyte', '窄整': 'sbyte',
+    '短整数': 'short', '短整': 'short',
+    '无符号短整数': 'ushort', '无短': 'ushort',
+    '整数': 'int',
+    '无符号整数': 'uint', '无整': 'uint',
+    '长整数': 'long', '长整': 'long',
+    '无符号长整数': 'ulong', '无长': 'ulong',
+    '原生整数': 'nint', '指整': 'nint',
+    '单精度': 'float', '浮点': 'float',
+    '双精度': 'double', '小数': 'double',
+    '高精度': 'decimal', '高精': 'decimal',
+    '字符': 'char',
+    '字符串': 'string', '文本': 'string',
+    '对象': 'object'
+  });
+  const CN_TO_EN_KW = Object.assign(Object.create(null), CN_PRIMITIVE_TO_EN, {
+    '命名空间': 'namespace', '引入': 'using',
+    '类': 'class', '结构体': 'struct', '接口': 'interface', '枚举': 'enum', '委托': 'delegate',
+    '公开': 'public', '私有': 'private', '保护': 'protected', '内部': 'internal',
+    '静态': 'static', '虚拟': 'virtual', '重写': 'override', '抽象': 'abstract', '密封': 'sealed',
+    '只读': 'readonly', '常量': 'const', '异步': 'async', '等待': 'await', '外部': 'extern',
+    '不安全': 'unsafe', '弱引用': 'weak',
+    '如果': 'if', '否则': 'else', '循环': 'for', '遍历': 'foreach', '当': 'while', '执行': 'do',
+    '匹配': 'switch', '分支': 'case', '默认': 'default',
+    '返回': 'return', '跳出': 'break', '继续': 'continue',
+    '尝试': 'try', '捕获': 'catch', '最终': 'finally', '抛出': 'throw',
+    '延迟': 'defer', '锁定': 'lock', '跳转': 'goto',
+    '自动': 'var', '绑定': 'let', '新建': 'new', '当前': 'this', '基类': 'base',
+    '真': 'true', '假': 'false', '空值': 'null',
+    '属于': 'is', '转为': 'as', '在': 'in', '引用': 'ref', '输出': 'out',
+    '类型信息': 'typeof', '字节大小': 'sizeof', '运算符': 'operator',
+    '约束': 'where', '条件': 'when', '非': 'not', '栈分配': 'stackalloc', '固定': 'fixed',
+    '读取': 'get', '写入': 'set'
+  });
+  const canonKeyword = w => (typeof w === 'string' && CN_TO_EN_KW[w]) || w;
+  const typeNameTokenRe = /[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*/g;
+  function canonType(raw) {
+    if (typeof raw !== 'string' || !raw) return raw;
+    if (CN_PRIMITIVE_TO_EN[raw]) return CN_PRIMITIVE_TO_EN[raw];
+    if (!/[\u4e00-\u9fff\u3400-\u4dbf]/.test(raw)) return raw;
+    return raw.replace(typeNameTokenRe, tok => CN_PRIMITIVE_TO_EN[tok] || tok);
+  }
+  const CN_STYLE_RE = /(?:^|[^A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])(?:命名空间|引入|公开|私有|保护|内部|静态|类|结构体|接口|枚举|自动|空|无返回|文本|字符串|整数|长整|短整|小数|浮点|布尔|新建|当前|基类|如果|循环|遍历|返回)(?![A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf])/g;
+  const EN_STYLE_RE = /\b(?:namespace|using|public|private|protected|internal|static|class|struct|interface|enum|var|void|string|int|long|short|double|float|bool|new|this|base|if|for|foreach|return)\b/g;
+  function detectChineseStyle(source) {
+    if (typeof source !== 'string' || !source) return false;
+    const stripped = source.replace(/\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|@"(?:""|[^"])*"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/g, ' ');
+    const cn = (stripped.match(CN_STYLE_RE) || []).length;
+    if (!cn) return false;
+    const en = (stripped.match(EN_STYLE_RE) || []).length;
+    return cn >= en;
+  }
   const keywords = new Set('return throw new if else for foreach while do switch catch using lock typeof sizeof nameof await is as in'.split(' '));
   let graph = null, declarations = null, importsByType = null, revision = 0;
   let duplicates, resolvedNames, partialParts, qualifiedParts, partialTargets;
@@ -12,8 +67,8 @@
   function tokenize(path, source, script=false) {
     const excluded = [], text = [], positions = [], pair = [], starts = { '(': [], '{': [], '[': [] };
     const ends = { ')': '(', '}': '{', ']': '[' };
-    const pattern = script ? /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|`(?:\\.|[^`\\])*`?|@"(?:""|[^"])*(?:"|$)|"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[a-zA-Z_]\w*|0[xX][a-fA-F0-9]+|\d+(?:\.\d+)?|=>|\?\.|\S/g :
-      /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|@"(?:""|[^"])*(?:"|$)|"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[a-zA-Z_]\w*|0[xX][a-fA-F0-9]+|\d+(?:\.\d+)?|=>|\?\.|\S/g;
+    const pattern = script ? /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|`(?:\\.|[^`\\])*`?|@"(?:""|[^"])*(?:"|$)|"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*|0[xX][a-fA-F0-9]+|\d+(?:\.\d+)?|=>|\?\.|\S/g :
+      /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|@"(?:""|[^"])*(?:"|$)|"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*|0[xX][a-fA-F0-9]+|\d+(?:\.\d+)?|=>|\?\.|\S/g;
     let line = 1, lineStart = 0, newline = source.indexOf('\n');
     for (const match of source.matchAll(pattern)) {
       const word = match[0];
@@ -46,7 +101,7 @@
       let depth = 0;
       for (let i = start; i < end; i++) {
         if (pair[i] > i) i = pair[i];
-        else if (text[i] === '<' && (generic || depth || text[i - 2] === 'new' || expressionAngles(text,i)>i)) depth++;
+        else if (text[i] === '<' && (generic || depth || canonKeyword(text[i - 2]) === 'new' || expressionAngles(text,i)>i)) depth++;
         else if (text[i] === '>' && depth) depth--;
         else if (!depth && text[i] === ',') { result.push([start, i]); start = i + 1; }
       }
@@ -81,7 +136,7 @@
   const typeName = value => value.includes('.') ? value.split('.').every(identifier) : identifier(value);
   function typeRef(raw) {
     if (typeof raw !== 'string' || !raw || raw.length > 4096) return null;
-    const value = raw.replace(/\s+/g, '').replace(/\?$/, '');
+    const value = canonType(raw.replace(/\s+/g, '').replace(/\?$/, ''));
     const left = value.indexOf('<');
     if (left < 0) return typeName(value) ? {name:value, args:[]} : null;
     const name = value.slice(0,left);
@@ -104,7 +159,7 @@
   }
   function elementType(raw) {
     if (typeof raw !== 'string') return null;
-    const value = raw.replace(/\?$/, '');
+    const value = canonType(raw.replace(/\?$/, ''));
     if (value.endsWith('[]')) return value.slice(0,-2);
     if (value === 'string' || value === 'String') return 'char';
     const ref = typeRef(value);
@@ -138,7 +193,7 @@
     if (/^'/.test(value)) return 'char';
     if (/^[+-]?\d+$/.test(value) || (/^0x[\da-f]+$/i.test(value) && Number(value)<=2147483647)) return 'int';
     if (/^[+-]?\d+\.\d+$/.test(value)) return 'double';
-    if (value === 'true' || value === 'false') return 'bool';
+    if (value === 'true' || value === 'false' || value === '真' || value === '假') return 'bool';
     return null;
   }
 
@@ -158,7 +213,7 @@
         if (!(pair[i]>i && pair[i]<end)) return null;
         i=pair[i];operand=false;continue;
       }
-      if (op==='<' && (text[i-2]==='new' || expressionAngles(text,i)>i)) {
+      if (op==='<' && (canonKeyword(text[i-2])==='new' || expressionAngles(text,i)>i)) {
         const close=anglePair(text,i);
         if (close<0 || close>=end) return null;
         i=close;continue;
@@ -196,8 +251,8 @@
     if (split>=0) {
       const next=split+operator.length;
       if (operator==='==' || operator==='!=') {
-        if (next+1===end && text[next]==='null') return combine('nullTest',parse(start,split));
-        if (start+1===split && text[start]==='null') return combine('nullTest',parse(next,end));
+        if (next+1===end && canonKeyword(text[next])==='null') return combine('nullTest',parse(start,split));
+        if (start+1===split && canonKeyword(text[start])==='null') return combine('nullTest',parse(next,end));
       }
       return combine(operator,parse(start,split),parse(next,end));
     }
@@ -205,12 +260,12 @@
     // Verify that the entire range is one receiver chain. In particular, do
     // not infer the type of a comparison from its final call or indexer.
     let i=start;
-    if (text[i]==='new') i++;
+    if (canonKeyword(text[i])==='new') i++;
     if (text[i]==='(') i=pair[i]+1;
     else {
       if (!identifier(text[i]) && !literalType(text[i])) return null;
       i++;
-      if (text[start]==='new' && text[i]==='<') i=anglePair(text,i)+1;
+      if (canonKeyword(text[start])==='new' && text[i]==='<') i=anglePair(text,i)+1;
     }
     while (i<end) {
       // Invoking a returned function or an indexed delegate needs its own signature.
@@ -258,7 +313,7 @@
   function groupedValue(text,open) {
     const before=text[open-1];
     if (before===')' || before===']' || (before==='>' && anglePair(text,open-1)>0)) return false;
-    return !identifier(before) || ['return','throw','in'].includes(before);
+    return !identifier(before) || ['return','throw','in'].includes(canonKeyword(before));
   }
 
   // A closed call may omit only a contiguous suffix of parameters with defaults.
@@ -313,7 +368,7 @@
   // positions; only a resolved project name can change its spelling. An
   // ambiguous element must not silently send the call to an object overload.
   const constructed = raw => typeof raw==='string' && (raw.includes('<') || raw.endsWith('[]'));
-  const typeNames = /[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*/g;
+  const typeNames = /[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*(?:\.[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)*/g;
   function constructedKey(raw,scope) {
     const types=typeIndex();
     let ambiguous=false;
@@ -331,6 +386,8 @@
   function conversion(actual, expected, scope) {
     if (!actual) return 0;
     if (typeof actual!=='string' || !expected) return -1;
+    actual = canonType(actual);
+    expected = canonType(expected);
     if (scope && constructed(actual) && (actual!==expected || duplicates?.size)) {
       const arg=constructedKey(actual,scope);
       if (!arg) return -1;
@@ -389,7 +446,7 @@
     const clean = value => (value || '').replace(/<(?:see|paramref)\s+(?:cref|name)=["']([^"']+)["']\s*\/>/gi,'$1')
       .replace(/<\/?(?:c|para|code)>/gi,' ').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').replace(/\s+/g,' ').trim();
     const params = Object.create(null);
-    for (const m of text.matchAll(/<param\s+name=["'](\w+)["']\s*>([\s\S]*?)<\/param>/gi)) params[m[1]] = clean(m[2]);
+    for (const m of text.matchAll(/<param\s+name=["']([A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]+)["']\s*>([\s\S]*?)<\/param>/gi)) params[m[1]] = clean(m[2]);
     const returns = clean(text.match(/<returns>([\s\S]*?)<\/returns>/i)?.[1]);
     const summary = clean(text.match(/<summary>([\s\S]*?)<\/summary>/i)?.[1] ?? text.split(/<(?:param\s|returns>|example>)/i)[0]);
     const example = clean(text.match(/<example>([\s\S]*?)<\/example>/i)?.[1]);
@@ -408,8 +465,8 @@
     const {text, positions} = tokens;
     const imports = [];
     let i = 0, namespace = '', safe = true, valid = true;
-    while (text[i] === 'using' || text[i] === 'namespace') {
-      const start = i++, kind = text[start];
+    while (canonKeyword(text[i]) === 'using' || canonKeyword(text[i]) === 'namespace') {
+      const start = i++, kind = canonKeyword(text[start]);
       if (!identifier(text[i])) { valid = false; break; }
       const first = i;
       i = qualifiedLast(text,first)+1;
@@ -421,13 +478,13 @@
         namespace = name;
       } else {
         if (namespace) valid = false;
-        if (positions[start].line !== line || !/^\s*using\b/.test(lines[line-1]) ||
+        if (positions[start].line !== line || !/^\s*(?:using\b|引入(?=\s))/.test(lines[line-1]) ||
             !/^\s*(?:\/\/.*)?$/.test(lines[line-1].slice(positions[i].column))) safe = false;
         imports.push({name,line});
       }
       i++;
     }
-    if (text[i] === '#' || text.indexOf('namespace',i) !== -1) valid = false;
+    if (text[i] === '#' || text.findIndex((t, idx) => idx >= i && canonKeyword(t) === 'namespace') !== -1) valid = false;
     let insert = imports.at(-1)?.line || 0;
     if (!insert) {
       // Preserve the file header and leave documentation attached to its type.
@@ -487,13 +544,13 @@
     }
     // Start at the head of a possible declaration, never inside a member chain.
     function variableIndex(i) {
-      if (dot(i-1) || text[i-1]==='new') return -1;
+      if (dot(i-1) || canonKeyword(text[i-1])==='new') return -1;
       let j = typeLast(i) + 1;
       if (!j) return -1;
       if (text[j] === '?') j++;
       if (text[j] === '[' && text[j + 1] === ']') j += 2;
-      const caught = text[i-2] === 'catch' && text[i-1] === '(' && text[j+1] === ')';
-      return identifier(text[j]) && (caught || ['=', ';', 'in'].includes(text[j + 1])) ? j : -1;
+      const caught = canonKeyword(text[i-2]) === 'catch' && text[i-1] === '(' && text[j+1] === ')';
+      return identifier(text[j]) && (caught || ['=', ';', 'in'].includes(canonKeyword(text[j + 1]))) ? j : -1;
     }
     function readBody(method, start, end, params, paramNames) {
       const locals = new Map(), scopes = [], variables = [], pendingLocals = new Map();
@@ -541,7 +598,7 @@
           if (text[first]==='>') first=anglePair(text,first)-1;
           if (first<0) break;
         }
-        const prev=text[first-1];
+        const prev=canonKeyword(text[first-1]);
         const compound = doubled(index+1) || doubled(first-2) || prev === 'ref' ||
           (['?','<','>'].includes(next) && text[index+2] === next && text[index+3] === '=') ||
           (['+','-','*','/','%','&','|','^'].includes(next) && text[index+2] === '=');
@@ -550,13 +607,13 @@
       }
       function use(index,binding) {
         const prev=text[index-1], next=text[index+1];
-        if (dot(index-1) || prev === 'new' || next === ':' && ['(',','].includes(prev)) return;
+        if (dot(index-1) || canonKeyword(prev) === 'new' || next === ':' && ['(',','].includes(prev)) return;
         binding.uses.push({...place(index),access:accessAt(index)});
       }
       const calleeIndex = last => text[last]==='>' ? anglePair(text,last)-1 : last;
       function constructedType(last, callee) {
         const head=qualifiedFirst(callee,start);
-        return identifier(text[head]) && text[head-1]==='new' ? text.slice(head,last+1).join('') : null;
+        return identifier(text[head]) && canonKeyword(text[head-1])==='new' ? canonType(text.slice(head,last+1).join('')) : null;
       }
       function initializerType(open) {
         const last=text[open-1]===')' && pair[open-1]!=null ? pair[open-1]-1 : open-1;
@@ -591,9 +648,10 @@
       }
       function argument(a,b,depth=0) {
         if (depth>16) return null;
-        if (b===a+2 && ['out','ref','in'].includes(text[a]) && locals.has(text[a+1])) {
+        const dirA = canonKeyword(text[a]);
+        if (b===a+2 && ['out','ref','in'].includes(dirA) && locals.has(text[a+1])) {
           const type=locals.get(text[a+1]).type;
-          return typeof type==='string' ? {type:text[a]+' '+type} : null;
+          return typeof type==='string' ? {type:dirA+' '+type} : null;
         }
         return valueExpression(tokens,a,b,(first,last)=>{
           if (last===first+1) {
@@ -626,7 +684,7 @@
         if (!body.includes('=>')) {
           const returns=[];
           if (block) {
-            for (let j=first+1;j<b-1;j++) if (text[j]==='return') {
+            for (let j=first+1;j<b-1;j++) if (canonKeyword(text[j])==='return') {
               returns.push(text[j+1]===';' ? 'void' : text[j+2]===';' ? literalType(text[j+1]) : null);
             }
             if (!returns.length) returns.push('void');
@@ -652,7 +710,7 @@
         } else if (op) {
           const a = i+1+op.length;
           use.kind = op === '+=' ? '订阅' : op === '-=' ? '退订' : '赋值';
-          if (text[a] === 'null' && text[a+1]===';' && op === '=') use.kind = '清空';
+          if (canonKeyword(text[a]) === 'null' && text[a+1]===';' && op === '=') use.kind = '清空';
           else if (text[(text[a] === '(' ? pair[a] : a)+1] === '=>') {
             use.kind += ' Lambda';
             lambdaFields.set(a,use);
@@ -690,7 +748,8 @@
           continue;
         }
         // Variables declared in control headers end with the controlled statement.
-        if (['for','foreach','catch','using'].includes(word) && text[i+1] === '(' && pair[i+1]) {
+        const kwWord = canonKeyword(word);
+        if (['for','foreach','catch','using'].includes(kwWord) && text[i+1] === '(' && pair[i+1]) {
           enter(statementEnd(pair[i+1]+1));
           continue;
         }
@@ -710,15 +769,15 @@
           i=lambdaEnd+1;
           continue;
         }
-        if (!identifier(word) || keywords.has(word)) continue;
+        if (!identifier(word) || keywords.has(kwWord)) continue;
         // Type positions cannot read a same-named field or local.
-        if (['as','is'].includes(text[i-1]) || (text[i-1]==='(' && ['typeof','sizeof'].includes(text[i-2]))) {
+        if (['as','is'].includes(canonKeyword(text[i-1])) || (text[i-1]==='(' && ['typeof','sizeof'].includes(canonKeyword(text[i-2])))) {
           const last=Math.max(i,typeLast(i));
           useType(i,last+1);
           i=last;
           continue;
         }
-        if (text[i+1]==='<' && text[i-1]!=='new') {
+        if (text[i+1]==='<' && canonKeyword(text[i-1])!=='new') {
           const last=anglePair(text,i+1);
           if (last>i && dot(last+1)) {
             useType(i+2,last);
@@ -728,22 +787,23 @@
         }
         const variable = variableIndex(i);
         if (variable >= 0) {
-          let type = text.slice(i, variable).join('');
+          let type = canonType(text.slice(i, variable).join(''));
+          const isInferred = kwWord === 'var' || kwWord === 'let';
           const stop=text[variable+1]!=='=' ? undefined :
-            text[i-2]==='using' && text[i-1]==='(' && pair[i-1] ? pair[i-1] : statementEnd(variable+2);
-          if (word === 'var' && text[variable+1] === 'in') {
+            canonKeyword(text[i-2])==='using' && text[i-1]==='(' && pair[i-1] ? pair[i-1] : statementEnd(variable+2);
+          if (isInferred && canonKeyword(text[variable+1]) === 'in') {
             const collection = text[variable+2];
             type = text[variable+3] === ')' ? elementType(locals.get(collection)?.type || enclosing.fields.get(collection)) : null;
-          } else if (word === 'var') {
+          } else if (isInferred) {
             const first = variable + 2, rhs = text[first] || '';
             type = stop===first+1 ? literalType(rhs) : null;
-            if (!type && rhs==='new') {
+            if (!type && canonKeyword(rhs)==='new') {
               const nameEnd=typeLast(first+1);
               const next=nameEnd+1;
               if (nameEnd>first && text[next]==='[' && pair[next] && (pair[next]===stop-1 || text[pair[next]+1]==='{')) {
-                type=text.slice(first+1,next).join('')+'[]';
+                type=canonType(text.slice(first+1,next).join(''))+'[]';
               } else if (nameEnd>first && text[next]==='(' && text[pair[next]+1]==='{') {
-                type=text.slice(first+1,next).join('');
+                type=canonType(text.slice(first+1,next).join(''));
               }
             }
             if (!type && text[stop]===';') {
@@ -753,7 +813,7 @@
             }
           }
           declare(variable,type,'local',variable,stop);
-          if (word==='var' && variables.at(-1)?.declaration.offset===positions[variable].offset) variables.at(-1).inferred=true;
+          if (isInferred && variables.at(-1)?.declaration.offset===positions[variable].offset) variables.at(-1).inferred=true;
           useType(i, variable);
           i = variable;
           continue;
@@ -763,15 +823,15 @@
           fieldUse(i,method,initializer);
           continue;
         }
-        if (locals.has(word) && !dot(i-1) && text[i-1] !== 'new') {
+        if (locals.has(word) && !dot(i-1) && canonKeyword(text[i-1]) !== 'new') {
           use(i,locals.get(word));
           // An invoked delegate/local hides a method with the same name.
           continue;
         }
-        const isNew = text[i - 1] === 'new';
+        const isNew = canonKeyword(text[i - 1]) === 'new';
         const first = i;
         if (isNew) i = qualifiedLast(text,i);
-        if (!isNew && !['this','base','true','false','null'].includes(word)) fieldUse(i,method);
+        if (!isNew && !['this','base','true','false','null'].includes(kwWord)) fieldUse(i,method);
         const open = text[i+1] === '<' ? anglePair(text,i+1) + 1 : i + 1;
         if (open <= i || text[open] !== '(' || !pair[open] || pair[open] > end) {
           if (isNew) {
@@ -792,7 +852,7 @@
         calls.push({ ...place(i), endOffset:positions[pair[open]].offset+1, index: i, argumentSites, caller: method, lambdaField:enclosingLambda?.lambdaField,
           typeArgs:!isNew && open>i+1 ? typeRef(text.slice(i,open).join(''))?.args || [] : null,
           lambdaArgument:enclosingLambda?.lambdaArgument, target, args, isNew, qualified,
-          constructed:isNew && (first!==i || !typeParameter(word)) ? text.slice(first,open).join('') : null });
+          constructed:isNew && (first!==i || !typeParameter(word)) ? canonType(text.slice(first,open).join('')) : null });
         i=open-1;
       }
     }
@@ -821,10 +881,12 @@
       if (name<=i+1 || !identifier(text[name])) return i;
       const parameters=generic===open ? [] : parts(generic+1,open-1,true).map(([a,b])=>text[b-1]);
       const params=parts(open+1,close,true).map(([a,b])=>{
-        const dir=['ref','out','in','params'].includes(text[a]) ? text[a++]+' ' : '';
-        return {type:dir+text.slice(a,b-1).join(''),name:text[b-1],label:dir+text.slice(a,b-1).join('')+' '+text[b-1]};
+        const dkw = canonKeyword(text[a]);
+        const dir=['ref','out','in','params'].includes(dkw) ? (a++, dkw+' ') : '';
+        const ptype = canonType(text.slice(a,b-1).join(''));
+        return {type:dir+ptype,name:text[b-1],label:dir+ptype+' '+text[b-1]};
       });
-      delegates.push({...place(name),owner,namespace:meta.namespace,public:text[i-1]==='public' || (text[i-1]==='async' && text[i-2]==='public'),async:text[i-1]==='async',parameters,params,ret:text.slice(i+1,name).join('')});
+      delegates.push({...place(name),owner,namespace:meta.namespace,public:canonKeyword(text[i-1])==='public' || (canonKeyword(text[i-1])==='async' && canonKeyword(text[i-2])==='public'),async:canonKeyword(text[i-1])==='async',parameters,params,ret:canonType(text.slice(i+1,name).join(''))});
       return close+1;
     }
     function readMembers(type, first, end) {
@@ -834,7 +896,7 @@
         if (text[i] === ';') { start = i + 1; continue; }
         if (text[i] === '{') { i = pair[i] ?? end; start = i + 1; continue; }
         if (!identifier(text[i])) continue;
-        if (text[i]==='delegate') { i=readDelegate(i,type.name); start=i+1; continue; }
+        if (canonKeyword(text[i])==='delegate') { i=readDelegate(i,type.name); start=i+1; continue; }
         const next = text[i + 1];
         let open=i+1, parameters;
         if (next==='<') {
@@ -850,11 +912,11 @@
         }
         if (['=', ';', '{'].includes(next)) {
           const at = typeStart(i, start);
-          if (at < start || !identifier(text[at]) || ['class', 'struct', 'interface', 'enum'].includes(text[at])) continue;
-          const fieldType = text.slice(at, i).join('');
+          if (at < start || !identifier(text[at]) || ['class', 'struct', 'interface', 'enum'].includes(canonKeyword(text[at]))) continue;
+          const fieldType = canonType(text.slice(at, i).join(''));
           type.fields.set(text[i], fieldType);
           type.fieldDefs.push({ ...place(i), kind: next === '{' ? 'property' : 'field', owner: type.name,
-            type: fieldType, modifiers: text.slice(start, at), initialized: next === '=' });
+            type: fieldType, modifiers: text.slice(start, at).map(canonKeyword), initialized: next === '=' });
           useType(at, i);
           const first = start;
           if (next === '=') {
@@ -863,7 +925,7 @@
           describe(type.fieldDefs.at(-1), first, next === '{' ? pair[i+1] : i+1);
           continue;
         }
-        if (text[open] !== '(' || !pair[open] || text[i - 1] === '.' || text[i - 1] === 'new') continue;
+        if (text[open] !== '(' || !pair[open] || text[i - 1] === '.' || canonKeyword(text[i - 1]) === 'new') continue;
         const close = pair[open];
         let body = close + 1;
         if (text[body] === ':' && pair[body + 2]) body = pair[body + 2] + 1;
@@ -876,15 +938,16 @@
 
           paramNames.push(b-1);
           const label = source.slice(positions[a].offset, positions[b].offset).trim().replace(/\s+/g, ' ');
-          const direction = ['ref', 'in', 'out', 'params'].includes(text[a]) ? text[a] : '';
+          const dkw = canonKeyword(text[a]);
+          const direction = ['ref', 'in', 'out', 'params'].includes(dkw) ? dkw : '';
           useType(a + (direction ? 1 : 0), b - 1);
-          const paramType = text.slice(a + (direction ? 1 : 0), b - 1).join('');
+          const paramType = canonType(text.slice(a + (direction ? 1 : 0), b - 1).join(''));
           const param={ type: direction ? direction + ' ' + paramType : paramType, name: text[b - 1], label };
           if (!direction && b>a+1 && identifier(param.name) && b+1<end) {
             const value=tokens.render(b+1,end);
             // Do not turn an unfinished default (e.g. `= -` or a broken string)
             // into a new call edge while the developer is editing a declaration.
-            if (/^(?:-?\d+(?:\.\d+)?|0[xX][\da-fA-F]+|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])')$/.test(value)) {
+            if (/^(?:-?\d+(?:\.\d+)?|0[xX][\da-fA-F]+|[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*(?:\.[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])')$/.test(value)) {
               param.optional=true;
               param.defaultValue=value;
               param.label+=' = '+value;
@@ -896,7 +959,7 @@
         const ctor = text[i] === type.name && text[i - 1] !== '~';
         const ret = ctor ? i : typeStart(i, start);
         const method = { ...place(i), parameters, params, kind: 'method', owner: type.name, signature, arity: params.length,
-          ctor, ret: ctor ? type.name : text.slice(ret, i).join(''), concrete: text[body] !== ';', modifiers: text.slice(start, ret) };
+          ctor, ret: ctor ? type.name : canonType(text.slice(ret, i).join('')), concrete: text[body] !== ';', modifiers: text.slice(start, ret).map(canonKeyword) };
         if (!ctor && identifier(text[ret])) useType(ret, i);
         symbols.push(method);
         type.methods.push(method);
@@ -911,18 +974,19 @@
       }
     }
     for (let i = 0; i < text.length; i++) {
-      if (text[i] === 'delegate') { i=readDelegate(i); continue; }
-      if (path && !declarationsOnly && text[i]==='enum' && identifier(text[i+1]) && ['{',':'].includes(text[i+2])) {
+      const topKw = canonKeyword(text[i]);
+      if (topKw === 'delegate') { i=readDelegate(i); continue; }
+      if (path && !declarationsOnly && topKw==='enum' && identifier(text[i+1]) && ['{',':'].includes(text[i+2])) {
         searchOnly.push({...place(i+1),kind:'enum'});
       }
-      if (!['class', 'interface', 'struct'].includes(text[i]) || !identifier(text[i + 1])) continue;
-      const type = { ...place(i + 1), kind: text[i], fields: new Map(), fieldDefs: [], methods: [], genericMethods: new Set(), parents: [] };
+      if (!['class', 'interface', 'struct'].includes(topKw) || !identifier(text[i + 1])) continue;
+      const type = { ...place(i + 1), kind: topKw, fields: new Map(), fieldDefs: [], methods: [], genericMethods: new Set(), parents: [] };
       let body = i + 2;
       while (body < text.length && text[body] !== '{' && text[body] !== ';') body++;
       if (text[body] !== '{') continue;
       let first = i;
-      while (['public', 'internal', 'protected', 'private', 'abstract', 'sealed', 'partial', 'static'].includes(text[first - 1])) first--;
-      type.modifiers = text.slice(first, i);
+      while (['public', 'internal', 'protected', 'private', 'abstract', 'sealed', 'partial', 'static'].includes(canonKeyword(text[first - 1]))) first--;
+      type.modifiers = text.slice(first, i).map(canonKeyword);
       type.abstract = type.kind === 'interface' || type.modifiers.includes('abstract');
       type.start = positions[first];
       type.namespace = meta.namespace;
@@ -1175,7 +1239,7 @@
   // Share instantiated ancestors between implementation navigation and quick fixes.
   // An incomplete hierarchy can still supply links, but must never drive an insertion.
   function substitute(text, bindings) {
-    return bindings.size ? text.replace(/\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\b/g, word => bindings.get(word) || word) : text;
+    return bindings.size ? text.replace(typeNames, word => bindings.get(word) || word) : text;
   }
   function genericSuffix(types) {
     return types?.length ? '<'+types.join(', ')+'>' : '';
@@ -1637,7 +1701,7 @@
         const isStatic=mods.includes('static') || mods.includes('const');
         const staticContext=method.modifiers.includes('static');
         if (target ? !!typeReceiver(target,owner)!==isStatic : staticContext && !isStatic) return false;
-        if (staticContext && ['this','base'].includes(target?.name)) return false;
+        if (staticContext && ['this','base'].includes(canonKeyword(target?.name))) return false;
         if (mods.includes('private') && owner!==slot.owner) return false;
         return !mods.includes('protected') || viewOf(owner?.name,file)?.ancestors.has(slot.owner);
       }
@@ -1672,8 +1736,8 @@
           const slot=viewOf(raw,file)?.slots.get(target.member);
           return accessible(slot,owner,method,target.object) ? slot.member.type : null;
         }
-        if (target.name === 'this') return owner?.name;
-        if (target.name === 'base') {
+        if (canonKeyword(target.name) === 'this') return owner?.name;
+        if (canonKeyword(target.name) === 'base') {
           const base = owner?.bases.find(b => resolve(b.name,file)?.kind === 'class');
           return base?.args.length ? base.name + '<' + base.args.join(',') + '>' : base?.name;
         }
@@ -1693,7 +1757,7 @@
           const v=viewOf(raw,file);
           if (!v || v.slots.has(site.name)) continue;
           const stat=call.caller.modifiers.includes('static');
-          if (stat && ['this','base'].includes(target?.name)) continue;
+          if (stat && ['this','base'].includes(canonKeyword(target?.name))) continue;
           const methods=v.methods.get(site.name)?.filter(({member:m,ownerType})=>
             (ownerType===owner || !m.modifiers.some(x=>x==='private' || x==='protected')) &&
             (target ? m.modifiers.includes('static')===!!typeReceiver(target,owner) : !stat || m.modifiers.includes('static')));
@@ -1997,10 +2061,12 @@
           const id = `${path}:${type.name}:${n}`;
           const label = type.name + (type.parameters.length ? `<${type.parameters.join(', ')}>` : '');
           const qualified = file.namespace ? file.namespace + '.' + type.name : type.name;
-          const search = `${qualified} ${label} ${type.path}`.toLowerCase();
+          const typePy = global.ZanPinyin?.initialsList(type.name).join(' ') || '';
+          const search = `${qualified} ${label} ${type.path} ${typePy}`.toLowerCase();
           browserIndex.push({id, type, label, search, members:members.map(symbol => {
             const label = symbol.kind === 'method' ? memberLabel(symbol) : `${symbol.name} · ${symbol.type}`;
-            return {symbol, label, search:`${qualified}.${label}`.toLowerCase()};
+            const memberPy = global.ZanPinyin?.initialsList(symbol.name).join(' ') || '';
+            return {symbol, label, search:`${qualified}.${label} ${memberPy}`.toLowerCase()};
           })});
         }
       }
@@ -2035,17 +2101,18 @@
       if (positions[mid].offset < offset) i = mid + 1;
       else hi = mid;
     }
-    if (positions[i]?.offset !== offset || text[i] !== name || ['.','?.','namespace','using'].includes(text[i-1])) return null;
+    if (positions[i]?.offset !== offset || text[i] !== name || ['.','?.','namespace','using'].includes(canonKeyword(text[i-1]))) return null;
     const owner = parsed.types.find(t => t.begin <= offset && t.end >= offset);
     if (owner?.parameters.includes(name) || owner?.fields.has(name) || owner?.methods.some(m=>m.name === name)) return null;
     const scope = scopeAt(parsed,{lineNumber:positions[i].line,column:positions[i].column});
     if (scope?.variables.has(name)) return null;
-    if (!parsed.typeUses.some(u => u.offset === offset) && text[i-1] !== 'new' && text[i+1] !== '.' &&
+    if (!parsed.typeUses.some(u => u.offset === offset) && canonKeyword(text[i-1]) !== 'new' && text[i+1] !== '.' &&
         text[i-1] !== '[' && text[i+1] !== '<' && !identifier(text[i+1])) return null;
     return {line:meta.insert+1, namespaces:[...candidates].sort()};
   }
 
   global.ZanRelations = {
+    CN_PRIMITIVE_TO_EN, CN_TO_EN_KW, canonKeyword, canonType, detectChineseStyle,
     outline, browseTypes, memberLabel, importPlan, delegateFor, matchesDelegate, simpleDelegate, typeRef, elementType, anglePair, specialize, scopedType, scopedMember,
     // Completion must also work for edits that have not reached the workspace index yet.
     parseDeclarations: (path, source, tokens) => parse(path, source, true, tokens),

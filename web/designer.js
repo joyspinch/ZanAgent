@@ -516,9 +516,15 @@
   async function runNativePreview() {
     if (state.nativePreview) return;
     const root = workspaceRoot();
-    if (state.doc.htmlDraft != null || state.source?.root !== root) {
-      state.previewStatus = {phase:"error", message:"无法预览", output:state.doc.htmlDraft != null
-        ? "HTML 修改尚未同步，请先点击“同步回画布”" : "工程已切换，请重新导入"};
+    if (state.doc.htmlDraft != null) {
+      state.previewStatus = {phase:"error", message:"无法预览", output:"HTML 修改尚未同步，请先点击“同步回画布”"};
+      renderPreviewStatusBar();
+      return;
+    }
+    if (!state.source || (!state.source.paths && state.source.root !== root)) {
+      state.source = { ...(state.source || newSource()), root };
+    } else if (state.source.root !== root) {
+      state.previewStatus = {phase:"error", message:"无法预览", output:"工程已切换，请重新导入"};
       renderPreviewStatusBar();
       return;
     }

@@ -78,7 +78,7 @@ public partial class RunPublishService {
             args.Add("--auto-stdlib");
             args.Add("--package-project");
             args.Add(normRoot);
-            ZanSdkLocator.AppendPackageArgs(args);
+            ZanSdkLocator.AppendPackageArgs(args, normRoot);
             if (PublishConfigService.ProjDenyWarnings(normRoot)) {
                 args.Add("--warn-level");
                 args.Add("error");
@@ -100,7 +100,7 @@ public partial class RunPublishService {
         args.Add("--auto-stdlib");
         args.Add("--package-project");
         args.Add(normRoot);
-        ZanSdkLocator.AppendPackageArgs(args);
+        ZanSdkLocator.AppendPackageArgs(args, normRoot);
         if (PublishConfigService.ProjDenyWarnings(normRoot)) {
             args.Add("--warn-level");
             args.Add("error");
@@ -407,7 +407,7 @@ public partial class RunPublishService {
             }
             string compileCmd = SafeExec.EscapeArgument(zanc) + " " + SafeExec.EscapeArgument(input) + sources +
                 " --auto-stdlib --package-project " + SafeExec.EscapeArgument(normRoot) +
-                ZanSdkLocator.PkgDirArg() + " -o " + SafeExec.EscapeArgument(tExe);
+                ZanSdkLocator.PkgDirArg(normRoot) + " -o " + SafeExec.EscapeArgument(tExe);
             ExecResult cRes = SafeExec.TestCommand(compileCmd, normRoot, token);
             if (checks != null) cRes.stdout = cRes.stdout.Replace(input, tf).Replace(input.Replace('/', '\\'), tf);
             if (!cRes.IsSuccess() || !File.Exists(tExe)) {
@@ -541,7 +541,7 @@ public partial class RunPublishService {
             args.Add("--auto-stdlib");
             args.Add("--package-project");
             args.Add(normRoot);
-            ZanSdkLocator.AppendPackageArgs(args);
+            ZanSdkLocator.AppendPackageArgs(args, normRoot);
             if (windowed && plat.StartsWith("win")) {
                 args.Add("--subsystem");
                 args.Add("windows");

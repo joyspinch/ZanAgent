@@ -102,7 +102,7 @@
 /* Keep navigation and filters visible while stepping through diagnostics. */
 #editorStatusDiags { border: 0; background: transparent; color: inherit; cursor: pointer; font-size: inherit; }
 #editorStatusDiags:hover, .problem-fix:hover { text-decoration: underline; }
-#editorProblemsList { padding-top: 0; }
+#editorProblemsList { padding-top: 0; user-select: text; -webkit-user-select: text; }
 .problem-tools {
   position: sticky; top: 0; z-index: 1; background: var(--bg-surface);
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
@@ -111,24 +111,34 @@
 .problem-tools label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .problem-tools button:disabled { opacity: .5; cursor: default; }
 #problemSummary { margin-left: auto; }
-#problemExtra { color: var(--text-secondary); font-size: 12px; border-top: 1px solid var(--border); }
+#problemExtra { color: var(--text-secondary); font-size: 12px; border-top: 1px solid var(--border); user-select: text; -webkit-user-select: text; }
 #problemExtra summary { cursor: pointer; padding: 7px 8px; }
 #problemExtra summary.has-errors { color: var(--red); }
-.problem-extra-list > div { padding: 5px 18px; overflow-wrap: anywhere; color: var(--text-primary); }
-#problemExtra .problem-loc { white-space: normal; color: var(--text-secondary); }
+.problem-extra-list > div {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 5px 18px; overflow-wrap: anywhere; color: var(--text-primary);
+  user-select: text; -webkit-user-select: text;
+}
+.problem-extra-body { flex: 1; min-width: 0; user-select: text; -webkit-user-select: text; }
+#problemExtra .problem-loc { white-space: normal; color: var(--text-secondary); user-select: text; -webkit-user-select: text; }
 #problemProjectState.problem-incomplete { color: var(--amber); cursor: help; }
-#problemRows .drawer-empty { overflow-wrap: anywhere; }
-.problem-item { scroll-margin-top: 38px; min-height: 30px; }
+#problemRows .drawer-empty { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.problem-item { scroll-margin-top: 38px; min-height: 30px; user-select: text; -webkit-user-select: text; }
 .problem-item.selected, .problem-item:hover { background: var(--bg-card-hover); }
-.problem-jump, .problem-fix {
+.problem-jump, .problem-fix, .problem-copy {
   font: inherit; color: inherit; cursor: pointer; border: none; background: transparent; text-align: left;
 }
-.problem-jump { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; }
+.problem-jump { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; user-select: text; -webkit-user-select: text; }
 .problem-sev { flex: none; color: var(--text-secondary); font-weight: 600; }
 .problem-sev.sev-1 { color: var(--red); }
 .problem-sev.sev-2 { color: var(--amber); }
 .problem-fix { color: var(--accent); max-width: 36%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.problem-loc { max-width: 32%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.problem-copy {
+  flex: none; padding: 2px 7px; border-radius: 4px; font-size: 11px;
+  color: var(--text-secondary); border: 1px solid var(--border); background: var(--bg-surface);
+}
+.problem-copy:hover { color: var(--text-primary); border-color: var(--border-focus); background: var(--bg-card-hover); }
+.problem-loc { max-width: 32%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; user-select: text; -webkit-user-select: text; }
 #editorProblemsList :focus-visible { outline: 2px solid var(--border-focus); outline-offset: 1px; }
 
 .monaco-editor .zan-inline-diagnostic { color: var(--red); }

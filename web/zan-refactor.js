@@ -2,8 +2,9 @@
 (function (global) {
   'use strict';
   const rel = global.ZanRelations;
-  const identifier = /^[A-Za-z_]\w*$/;
-  const typeName = t => typeof t === 'string' && /^[A-Za-z_][\w.<>?,\[\]]*$/.test(t) && !['var', 'void'].includes(t);
+  const kw = w => (rel.canonKeyword ? rel.canonKeyword(w) : w);
+  const identifier = /^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/;
+  const typeName = t => typeof t === 'string' && /^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf.<>?,\[\]]*$/.test(t) && !['var', 'void'].includes(rel.canonType ? rel.canonType(t) : t);
   const memberDot = w => w === '.' || w === '?.';
   const lineStart = (s, at) => s.lastIndexOf('\n', at - 1) + 1;
   function lineEnd(s, at) {
@@ -39,8 +40,10 @@
     const first = lineStart(source, start), last = lineEnd(source, end);
     const prefix = source.slice(first, start), indent = prefix.match(/^[ \t]*/)[0];
     const eol = source.includes('\r\n') ? '\r\n' : '\n';
+    const isCn = !!rel.detectChineseStyle?.(source);
+    const fmtType = t => global.ZanActions?.formatType ? global.ZanActions.formatType(t, isCn) : t;
     const words = text.slice(a, b);
-    if (words.some((w, j) => ['{', '}', '=>', '#', 'await', 'yield', 'ref', 'out', 'stackalloc', '$', 'delegate'].includes(w) ||
+    if (words.some((w, j) => ['{', '}', '=>', '#', 'await', 'yield', 'ref', 'out', 'stackalloc', '$', 'delegate'].includes(kw(w)) ||
         ('()[]'.includes(w) && !(pair[a + j] >= a && pair[a + j] < b)) || /[\r\n]/.test(w))) return choices;
     const used = new Set(text.filter((w, i) => pos[i].offset >= owner.start.offset && pos[i].offset <= owner.close.offset && identifier.test(w)));
     const hierarchy = rel.hierarchy(owner);
@@ -59,43 +62,44 @@
     // introduce names and a return type that belong to a different scope.
     for (let i = head - 1; i >= 0 && pos[i].offset > body.start.offset; i--) {
       if (pair[i] < i) { i = pair[i]; continue; }
-      if (['(', '[', '=>', 'delegate'].includes(text[i])) return choices;
+      if (['(', '[', '=>', 'delegate'].includes(kw(text[i]))) return choices;
       if (text[i] === '{' && ['=', '=>'].includes(text[i - 1])) return choices;
     }
     let ret = 'void', result = '', callPrefix = '';
     if (!statement) {
       // Only lift a whole, eagerly evaluated RHS, return value or if condition.
       // Moving a short-circuited operand, loop condition or later argument changes behavior.
-      if (words.includes(';') || (words.length === 1 && words[0] === 'null')) return choices;
+      if (words.includes(';') || (words.length === 1 && kw(words[0]) === 'null')) return choices;
       const lead = text.slice(head, a);
-      const condition = lead.length === 2 && lead[0] === 'if' && lead[1] === '(' && pair[a - 1] === b;
+      const condition = lead.length === 2 && kw(lead[0]) === 'if' && lead[1] === '(' && pair[a - 1] === b;
       if (condition) ret = 'bool';
       else {
         if (text[b] !== ';') return choices;
-        if (lead.length === 1 && lead[0] === 'return' && !method.ctor) ret = method.ret;
+        if (lead.length === 1 && kw(lead[0]) === 'return' && !method.ctor) ret = method.ret;
         else if (lead.at(-1) === '=' && identifier.test(lead.at(-2))) {
           const variable = lead.at(-2);
           const declared = body.variables.find(v => v.start.offset === pos[a - 2].offset);
-          if (declared && lead.length >= 3 && /^[\w.<>?,\[\]]+$/.test(lead.slice(0, -2).join(''))) {
-            ret = lead[0] === 'var' ? null : declared.type;
+          if (declared && lead.length >= 3 && /^[A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf.<>?,\[\]]+$/.test(lead.slice(0, -2).join(''))) {
+            ret = ['var', 'let'].includes(kw(lead[0])) ? null : declared.type;
           } else if (lead.length === 2) ret = scope.variables.get(variable) || owner.fields.get(variable);
-          else if (lead.length === 4 && lead[0] === 'this' && lead[1] === '.') ret = owner.fields.get(variable);
+          else if (lead.length === 4 && kw(lead[0]) === 'this' && lead[1] === '.') ret = owner.fields.get(variable);
           else return choices;
         } else return choices;
       }
-      choices.push(plan('local', 'result', used, name => [{ start: first, end: last, nameOffset: indent.length + 4,
-        text: `${indent}var ${name} = ${selected};${eol}${prefix}${name}` + source.slice(end, last) }]));
+      const localKw = isCn ? '自动' : 'var';
+      choices.push(plan('local', isCn ? '结果' : 'result', used, name => [{ start: first, end: last, nameOffset: indent.length + localKw.length + 1,
+        text: `${indent}${localKw} ${name} = ${selected};${eol}${prefix}${name}` + source.slice(end, last) }]));
       if (!typeName(ret)) return choices;
     } else {
       // Complete straight-line statements only. Never detach an unbraced control-flow body.
       if (words.some(w => ['if', 'else', 'for', 'foreach', 'while', 'do', 'switch',
-        'case', 'try', 'catch', 'finally', 'using', 'lock', 'throw', 'goto', 'break', 'continue', 'defer', ':'].includes(w))) return choices;
-      const returns = words.indexOf('return');
+        'case', 'try', 'catch', 'finally', 'using', 'lock', 'throw', 'goto', 'break', 'continue', 'defer', ':'].includes(kw(w)))) return choices;
+      const returns = words.findIndex(w => kw(w) === 'return');
       if (returns >= 0) {
         if (method.ctor || !typeName(method.ret) || words.indexOf(';', returns) !== words.length - 1 ||
             (returns && words[returns - 1] !== ';')) return choices;
         ret = method.ret;
-        callPrefix = 'return ';
+        callPrefix = isCn ? '返回 ' : 'return ';
       }
     }
     if (!hierarchy.complete || method.ctor || method.modifiers.some(m => ['async', 'readonly'].includes(m))) return choices;
@@ -105,7 +109,7 @@
     // use that guess in a signature if the initializer is a single literal.
     const uncertain = new Set();
     for (let i = b - 1; i >= 0 && pos[i].offset > body.start.offset; i--) {
-      if (text[i] === 'var' && text[i + 2] === '=' && text[i + 4] !== ';') uncertain.add(text[i + 1]);
+      if (['var', 'let'].includes(kw(text[i])) && text[i + 2] === '=' && text[i + 4] !== ';') uncertain.add(text[i + 1]);
     }
     const inputs = new Map();
     for (let i = a; i < b; i++) {
@@ -137,7 +141,7 @@
       if (result || callPrefix || uncertain.has(local.name) || !typeName(local.type)) return choices;
       ret = local.type;
       result = local.name;
-      callPrefix = `${ret} ${result} = `;
+      callPrefix = `${fmtType(ret)} ${result} = `;
     }
     const closing = body.end.offset, insert = lineEnd(source, closing);
     const tail = source.slice(closing + 1, insert).trim();
@@ -146,19 +150,20 @@
     if (outer.trim()) return choices;
     const unit = indent.startsWith(outer) && indent.length > outer.length ? indent.slice(outer.length) : indentUnit;
     const inner = outer + (unit.length > indentUnit.length ? indentUnit : unit);
-    const params = [...inputs].map(([name, type]) => `${type} ${name}`).join(', ');
+    const params = [...inputs].map(([name, type]) => `${fmtType(type)} ${name}`).join(', ');
     const args = [...inputs.keys()].join(', ');
-    const mods = method.modifiers.includes('static') ? 'private static' : 'private';
-    const lines = (statement ? selected : `return ${selected};`).split(/\r?\n/).map((line, i) =>
+    const mods = isCn ? (method.modifiers.includes('static') ? '私有 静态' : '私有') : (method.modifiers.includes('static') ? 'private static' : 'private');
+    const retKw = isCn ? '返回' : 'return';
+    const lines = (statement ? selected : `${retKw} ${selected};`).split(/\r?\n/).map((line, i) =>
       line ? inner + (i && line.startsWith(indent) ? line.slice(indent.length) : line) : '');
-    if (result) lines.push(`${inner}return ${result};`);
-    choices.push(plan('method', 'ExtractedMethod', used, name => {
+    if (result) lines.push(`${inner}${retKw} ${result};`);
+    choices.push(plan('method', isCn ? '提取方法' : 'ExtractedMethod', used, name => {
       const call = `${name}(${args})`;
       const leading = statement ? indent + callPrefix : prefix;
       const replacement = leading + call + (statement ? ';' : '');
       return [
         { start: first, end: last, nameOffset: leading.length, text: replacement + source.slice(end, last) },
-        { start: insert, end: insert, text: ['', '', `${outer}${mods} ${ret} ${name}(${params}) {`, ...lines, `${outer}}`].join(eol) }
+        { start: insert, end: insert, text: ['', '', `${outer}${mods} ${fmtType(ret)} ${name}(${params}) {`, ...lines, `${outer}}`].join(eol) }
       ];
     }));
     return choices;

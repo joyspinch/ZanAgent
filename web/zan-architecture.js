@@ -10,7 +10,7 @@
   // Prefer explicit signatures. Never silently select the hottest of several overloads.
   function focus(model,query,point) {
     const q=query.replace(/\\/g,'/');
-    const tokens=new Set(q.match(/[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)*/g) || []);
+    const tokens=new Set(q.match(/[A-Za-z_$\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_$\u4e00-\u9fff\u3400-\u4dbf]*(?:\.[A-Za-z_$\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_$\u4e00-\u9fff\u3400-\u4dbf]*)*/g) || []);
     const files=model.nodes.filter(n=>{
       const at=q.indexOf(n.path);
       return at>=0 && (!at || !/[\w./-]/.test(q[at-1])) && !/[\w.-]/.test(q[at+n.path.length] || '');
@@ -20,7 +20,7 @@
     const exact=[],qualified=[],shortExact=[],simple=[];
     const explicit=new Set(),signatures=new Set();
     const normalize=s=>s.replace(/\s*([(),])\s*/g,'$1');
-    for (const [,id,args] of q.matchAll(/([a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)*)\s*(\([^()]*\))/g)) {
+    for (const [,id,args] of q.matchAll(/([A-Za-z_$\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_$\u4e00-\u9fff\u3400-\u4dbf]*(?:\.[A-Za-z_$\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_$\u4e00-\u9fff\u3400-\u4dbf]*)*)\s*(\([^()]*\))/g)) {
       explicit.add(id);signatures.add(id+normalize(args));
     }
     for (const s of members) {
@@ -51,7 +51,7 @@
     const files=global.ZanProjectMap.build(snapshot,'file');
     const methods=global.ZanProjectMap.build(snapshot,'method');
     const target=focus(files,query,point);
-    const terms=new Set(query.match(/[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*/g) || []);
+    const terms=new Set(query.match(/[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*(?:\.[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)*/g) || []);
     const hit=!query && global.ZanRelations.at(point)?.symbol;
     const named=({symbol:s})=>terms.has(name(s)) || hit===s;
     const fields=snapshot.slots.filter(named), members=snapshot.members.filter(named);

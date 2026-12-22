@@ -60,8 +60,12 @@
       if (!validPoint(start) || !validPoint(end) || compare(start, end) > 0) continue;
       const d = { ...raw, severity:raw.severity || 1, fix:null };
       const msg = String(d.message || '');
-      const name = ({S0114:/no matching overload for '(\w+)'/, S0101:/undeclared identifier '(\w+)'/,
-        S0108:/has no member '(\w+)'/, S0010:/undefined type '(\w+)'/})[d.code]?.exec?.(msg)?.[1];
+      const name = ({
+        S0114:/no matching overload for '([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)'/,
+        S0101:/undeclared identifier '([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)'/,
+        S0108:/has no member '([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)'/,
+        S0010:/undefined type '([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)'/
+      })[d.code]?.exec?.(msg)?.[1];
       if (name) {
         const args = msg.match(/with (\d+) argument/)?.[1];
         d.summary = ({S0114: args ? `找不到接受 ${args} 个参数的 ${name} 重载` : `找不到匹配的 ${name} 重载`,
@@ -75,7 +79,7 @@
         if (text[i] === name && (d.code !== 'S0114' || text[i+1] === '(')) {
           d.range = span(i);
           d.identifier = name;
-          const candidate = msg.match(/did you mean '([A-Za-z_]\w*)'\?/i)?.[1] ||
+          const candidate = msg.match(/did you mean '([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)'\?/i)?.[1] ||
             (d.code === 'S0114' && methodCandidate(path, source, d.range.start, name));
           if (candidate && candidate !== name) {
             d.summary += `，是否为 ${candidate}？`;
@@ -86,19 +90,22 @@
       if (d.code === 'S0110') {
         // Only suggest a type change for a simple local initialized by one
         // literal. Do not change fields, assignments, or a method signature.
-        const match = msg.match(/cannot assign value of type '(\w+)' to variable '(\w+)' of type '(\w+)'/);
+        const match = msg.match(/cannot assign value of type '([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)' to variable '([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)' of type '([A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)'/);
         if (match) {
           index();
+          const rel = global.ZanRelations;
+          const ct = rel.canonType || (t => t);
           const {text, positions} = tokens;
           const i = ends.get(key(end.line, end.character));
           const [,actual, variable, declared] = match;
           d.summary = `不能将 ${actual} 赋给 ${declared} 类型的 ${variable}`;
-          if (i >= 4 && ['{',';','}'].includes(text[i-4]) && text[i-3] === declared && text[i-2] === variable &&
-              text[i-1] === '=' && text[i+1] === ';' && global.ZanRelations.literalType(text[i]) === actual &&
-              compare(span(i).start, start) === 0 && actual !== declared) {
-            localOffsets ??= new Set(global.ZanRelations.analyze(source).bodies.flatMap(body => body.variables.map(v => v.start.offset)));
+          if (i >= 4 && ['{',';','}'].includes(text[i-4]) && ct(text[i-3]) === ct(declared) && text[i-2] === variable &&
+              text[i-1] === '=' && text[i+1] === ';' && ct(rel.literalType(text[i])) === ct(actual) &&
+              compare(span(i).start, start) === 0 && ct(actual) !== ct(declared)) {
+            localOffsets ??= new Set(rel.analyze(source).bodies.flatMap(body => body.variables.map(v => v.start.offset)));
             if (localOffsets.has(positions[i-2].offset)) {
-              d.fix = {title:`将局部变量 ${variable} 的类型改为 ${actual}`, range:span(i-3), text:actual};
+              const fixType = global.ZanActions?.formatType?.(ct(actual), !!rel.detectChineseStyle?.(source)) || actual;
+              d.fix = {title:`将局部变量 ${variable} 的类型改为 ${fixType}`, range:span(i-3), text:fixType};
             }
           }
         }
@@ -165,7 +172,7 @@
       const id = JSON.stringify([key,line,character,severity,d.code,d.message]);
       if (seen.has(id)) continue;
       seen.add(id);
-      const width = text.slice(character).match(/^[a-zA-Z_]\w*|^./u)?.[0].length || 0;
+      const width = text.slice(character).match(/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*|^./u)?.[0].length || 0;
       group.diagnostics.push({code:d.code, severity, message:d.message, source:'zanc',
         range:{start:{line,character},end:{line,character:character+width}}});
     }

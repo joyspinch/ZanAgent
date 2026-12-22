@@ -116,8 +116,11 @@
         const reserved = new Set(busy);
         for (let i = 0; i < waiting.length && active < 4;) {
             const job = waiting[i];
-            // A project switch is an ordering barrier for both old and new work.
-            if (job.key === 'project' && (active || i)) break;
+            // A project switch must wait for in-flight file/source writes, never
+            // starve behind slow read-only scans (wb_list_files, lsp, dashboard polls).
+            if (job.key === 'project') {
+                if (busy.has('source-write') || busy.has('project')) break;
+            }
             // A read must observe earlier document operations, but its response
             // body must never hold up a subsequent change, save or close.
             const blocked = (job.key === 'lsp-read' && reserved.has('lsp')) ||
@@ -223,7 +226,13 @@
                 };
                 signal.addEventListener('abort', job.cancel, {once:true});
             }
-            waiting.push(job);
+            if (job.key === 'project') {
+                let insertAt = 0;
+                while (insertAt < waiting.length && (waiting[insertAt].key === 'project' || waiting[insertAt].lanes.includes('source-write'))) insertAt++;
+                waiting.splice(insertAt, 0, job);
+            } else {
+                waiting.push(job);
+            }
             pump();
         });
         return job.promise;

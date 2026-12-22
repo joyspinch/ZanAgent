@@ -6,12 +6,22 @@
   function fileMatches(files,query) {
     const match=/^(.*?):(\d+)(?::(\d+))?$/.exec(query);
     const q=(match?match[1]:query).replace(/\\/g,'/').toLowerCase();
+    const pyQuery=!!q && /^[a-z0-9]+$/.test(q) && !!global.ZanPinyin?.initialsList;
     const results=[];
     for (const file of files) {
       const path=typeof file==='string'?file:file.path;
-      if (!path || !path.toLowerCase().includes(q)) continue;
-      const name=path.split('/').pop(), lower=name.toLowerCase();
-      const rank=path.toLowerCase()===q?-1:lower===q?0:lower.startsWith(q)?1:lower.includes(q)?2:3;
+      if (!path) continue;
+      const pathLower=path.toLowerCase(), name=path.split('/').pop(), lower=name.toLowerCase();
+      let rank;
+      if (pathLower.includes(q)) {
+        rank=pathLower===q?-1:lower===q?0:lower.startsWith(q)?1:lower.includes(q)?2:3;
+      } else if (pyQuery) {
+        const namePy=global.ZanPinyin.initialsList(name);
+        if (namePy.some(p=>p.startsWith(q))) rank=2.5;
+        else if (namePy.some(p=>p.includes(q))) rank=3.5;
+        else if (global.ZanPinyin.initialsList(path).some(p=>p.includes(q))) rank=4;
+        else continue;
+      } else continue;
       results.push({path,name,rank,line:match?Number(match[2]):undefined,column:match?Number(match[3]||1):undefined});
     }
     return results.sort((a,b)=>a.rank-b.rank || a.path.localeCompare(b.path));
@@ -92,7 +102,7 @@
       const ticket=++session;
       editor()?.trigger('zan','hideSuggestWidget',{});
       visible=true;symbols=asSymbols===true;modal.style.display='flex';filters.hidden=!symbols;
-      input.value='';input.placeholder=symbols?'搜索名称或签名，如 Shop.Invoice.Price(int)':'输入文件名或路径，可追加 :行:列';
+      input.value='';input.placeholder=symbols?'搜索名称或签名，如 Shop.Invoice.Price(int) 或拼音首字母':'输入文件名、路径或拼音首字母，可追加 :行:列';
       input.setAttribute('aria-label',input.placeholder);
       if (symbols) flush();
       filter('');

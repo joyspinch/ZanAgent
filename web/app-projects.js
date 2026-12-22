@@ -790,6 +790,8 @@
       ctx.decSwitchingScope();
     }
   }
+  const normRootKey=p=>(p || '').replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase();
+  const sameRootPath=(a,b)=>!!a && !!b && normRootKey(a)===normRootKey(b);
   async function performProjectChange(method,payload) {
     if (!await canSwitchProject()) return false;
     const editor=window.ZanEditor;
@@ -803,9 +805,7 @@
       if (editor) {
         // The native event or dashboard may already have started the restore.
         let root=result.rootPath || editor.workspaceRoot();
-        if (!result.rootPath && root===previous) {
-          // add_project/switch_project do not return the root. A missed dashboard
-          // update and a delayed workspace_changed must not confirm the old root.
+        if (!result.rootPath && sameRootPath(root,previous)) {
           const info=await callNative('wb_workspace_info',{});
           if (!info?.ok || !info.rootPath) {
             changingTreeRoot();
@@ -814,10 +814,14 @@
           }
           root=info.rootPath;
         }
-        await editor.onWorkspaceChanged(root);
-        if (editor.workspaceRoot()!==root) return false;
+        // Kick off workspace restoration synchronously (updates workspaceRoot & clears old tabs),
+        // without holding the read-only switch lock across slow LSP/file-tree scans.
+        editor.onWorkspaceChanged(root);
+        if (root && !sameRootPath(editor.workspaceRoot(),root)) return false;
       }
-      if (!editor || previous===editor.workspaceRoot()) fetchProjectFiles({fresh:true});
+      if (!editor || sameRootPath(previous,editor.workspaceRoot()) || !sameRootPath(treeRootPath,editor.workspaceRoot())) {
+        fetchProjectFiles({fresh:true});
+      }
       return result;
     };
     return editor ? editor.duringWorkspaceSwitch(switchRoot) : switchRoot();
@@ -826,7 +830,7 @@
     const result=await requestProjectChange(method,payload);
     if (result===false) return false;
     if (!result?.ok) { window.showToast?.(result?.error || '未能切换项目','warning'); return false; }
-    await Promise.all([fetchDiff(),treeFlight?.promise]);
+    fetchDiff();
     if (viewTopology && viewTopology.style.display!=='none') fetchTopology();
     return true;
   }
@@ -838,7 +842,7 @@
   });
 
   const activeTreeRoot=()=>window.ZanEditor?.workspaceRoot() || ctx.getLastActiveProjectRoot();
-  const currentTreeRoot=()=>!projectFilesList.inert && treeRootPath===activeTreeRoot() ? treeRootPath : '';
+  const currentTreeRoot=()=>!projectFilesList.inert && sameRootPath(treeRootPath,activeTreeRoot()) ? treeRootPath : '';
   function changingTreeRoot() {
     cancelDocumentRead();
     setOpenFilesOnly(false);
@@ -867,16 +871,21 @@
     return job.promise;
   }
   async function refreshTree(job,listing) {
-    const current=()=>treeFlight===job && (!job.root || job.root===activeTreeRoot());
+    const current=()=>treeFlight===job && (!job.root || !activeTreeRoot() || sameRootPath(job.root,activeTreeRoot()));
     const previousRoot=treeRootPath;
     projectFilesList.setAttribute('aria-busy','true');
     if (!previousRoot) projectFilesList.innerHTML='<div class="drawer-empty">正在扫描工作区文件树…</div>';
     // Never let a row left over from another project open a same-named file.
-    if (previousRoot && previousRoot!==job.root) projectFilesList.inert=true;
+    if (previousRoot && job.root && !sameRootPath(previousRoot,job.root)) projectFilesList.inert=true;
     try {
       do {
         job.again=false;
-        const res=await (listing || callNative('wb_list_files',{})).catch(()=>null);
+        let res=await (listing || callNative('wb_list_files',{})).catch(()=>null);
+        if (res?.retry===true && current()) {
+          await new Promise(r=>setTimeout(r,250));
+          if (!current()) return;
+          res=await callNative('wb_list_files',{}).catch(()=>null);
+        }
         // The editor consumes its own opening promise. A later tree load can
         // be the first usable listing, even when opened via the Files tab.
         const updateEditor=!listing && (job.index || !currentTreeRoot());
@@ -886,9 +895,9 @@
         // get_project_files truncates at 200 and has no root. It cannot replace
         // a real workspace tree or supply the editor's symbol index.
         const {files,directories:dirs=[],rootPath:root,projects=[]}=res || {};
-        if (!res?.ok || !root || (activeTreeRoot() && root!==activeTreeRoot()) ||
+        if (!res?.ok || !root || (activeTreeRoot() && !sameRootPath(root,activeTreeRoot())) ||
             !Array.isArray(files) || !Array.isArray(dirs) || !Array.isArray(projects)) throw Error('无法读取工程');
-        const sameRoot=previousRoot===root && !projectFilesList.inert;
+        const sameRoot=sameRootPath(previousRoot,root) && !projectFilesList.inert;
         const same=sameRoot && files.length===cachedProjectFilesList.length &&
           dirs.length===cachedDirectories.length && dirs.every((path,i)=>path===cachedDirectories[i]) &&
           files.every((f,i)=>f.path===cachedProjectFilesList[i].path && f.size===cachedProjectFilesList[i].size);
@@ -899,7 +908,7 @@
           if (!built) throw Error('无法构建工程文件树');
           treeRootPath=root;
           renderSolution(root,projects);
-          if(previousRoot!==root)treeProblems=new Map();
+          if(!sameRootPath(previousRoot,root))treeProblems=new Map();
           const search=openFilesView ? treeQuery : fileTreeSearch.value;
           treeView.reset(built,sameRoot,search.trim().toLowerCase(),
             solutionTarget?.options.length>1?'从上方选择子项目，查看代码或启动调试':'工作区暂无文件');
@@ -908,14 +917,19 @@
         projectFilesList.inert=false;
         cachedProjectFilesList=files;cachedDirectories=dirs;
         const follow=job.follow && !projectFilesList.contains(document.activeElement);
-        trackTreeFile(window.ZanEditor?.getActivePath(),follow || pendingTreeReveal || previousRoot!==root);
-        if (updateEditor && root===window.ZanEditor?.workspaceRoot()) window.ZanEditor.applyWorkspaceListing(res);
+        trackTreeFile(window.ZanEditor?.getActivePath(),follow || pendingTreeReveal || !sameRootPath(previousRoot,root));
+        if (updateEditor && sameRootPath(root,window.ZanEditor?.workspaceRoot())) window.ZanEditor.applyWorkspaceListing(res);
         return files;
       } while (job.again);
     } catch (err) {
       if(current()) {
-        if(!previousRoot)projectFilesList.textContent='获取工作区文件失败，请重试';
-        else fileMenu.notice(currentTreeRoot()?'刷新失败，请重试':'工程已切换，旧文件树不可用，请刷新重试');
+        if(!previousRoot) {
+          projectFilesList.inert=false;
+          projectFilesList.textContent='获取工作区文件失败，请重试';
+        } else {
+          if (sameRootPath(treeRootPath,activeTreeRoot())) projectFilesList.inert=false;
+          fileMenu.notice(currentTreeRoot()?'刷新失败，请重试':'工程已切换，旧文件树不可用，请刷新重试');
+        }
       }
     } finally {
       if (treeFlight===job) {
@@ -1105,7 +1119,11 @@
       }
 
       row.addEventListener("click", () => {
-        if (currentTreeRoot()) openCodePreview(item.path);
+        if (currentTreeRoot() || (!projectFilesList.inert && treeRootPath)) openCodePreview(item.path);
+      });
+      row.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        if (currentTreeRoot() || (!projectFilesList.inert && treeRootPath)) openCodePreview(item.path);
       });
     }
     fileMenu.bind(row,item);
@@ -1131,6 +1149,10 @@
     const htmlFile = cls + ".html";
     const htmlPath = dir + htmlFile;
     const zanPath = dir + cls + ".zan";
+    const useCn = /[\u4e00-\u9fff\u3400-\u4dbf]/.test(cls);
+    const clickHandler = useCn ? "处理点击" : "OnActionClick";
+    const changeHandler = useCn ? "处理输入变更" : "OnInputChanged";
+    const statusProp = useCn ? "状态文本" : "StatusText";
     const htmlContent = [
       "<!DOCTYPE html>",
       "<html>",
@@ -1145,17 +1167,42 @@
       "<body data-win-title=\"" + cls + "\" data-win-w=\"760\" data-win-h=\"520\">",
       "  <div id=\"headerRow\" class=\"header\">",
       "    <label id=\"lblTitle\" style=\"font-size: 18px; font-weight: 700;\">" + cls + "</label>",
-      "    <button id=\"btnAction\" variant=\"primary\" @click=\"OnActionClick\">执行操作</button>",
+      "    <button id=\"btnAction\" variant=\"primary\" @click=\"" + clickHandler + "\">执行操作</button>",
       "  </div>",
       "  <div id=\"mainCard\" class=\"card\">",
-      "    <label id=\"lblStatus\">{{StatusText}}</label>",
-      "    <input id=\"txtInput\" placeholder=\"输入内容...\" @change=\"OnInputChanged\" />",
+      "    <label id=\"lblStatus\">{{" + statusProp + "}}</label>",
+      "    <input id=\"txtInput\" placeholder=\"输入内容...\" @change=\"" + changeHandler + "\" />",
       "  </div>",
       "</body>",
       "</html>",
       ""
     ].join("\n");
-    const zanContent = [
+    const zanContent = (useCn ? [
+      "引入 System;",
+      "引入 Zan.Gui;",
+      "引入 Zan.Gui.Core.Binding;",
+      "引入 Zan.Gui.Markup;",
+      "引入 Zan.Gui.Markup.Forms;",
+      "",
+      "命名空间 Views;",
+      "",
+      "[HtmlView(\"" + htmlFile + "\")]",
+      "公开 partial 类 " + cls + " : Form",
+      "{",
+      "    公开 Signal<文本> " + statusProp + " = 新建 Signal<文本>(\"就绪\");",
+      "",
+      "    公开 空 " + clickHandler + "()",
+      "    {",
+      "        当前." + statusProp + ".Set(\"已执行操作\");",
+      "    }",
+      "",
+      "    公开 空 " + changeHandler + "()",
+      "    {",
+      "        // TODO: 处理 txtInput @change",
+      "    }",
+      "}",
+      ""
+    ] : [
       "using System;",
       "using Zan.Gui;",
       "using Zan.Gui.Core.Binding;",
@@ -1180,7 +1227,7 @@
       "    }",
       "}",
       ""
-    ].join("\n");
+    ]).join("\n");
     return { className: cls, htmlPath: htmlPath, zanPath: zanPath, htmlContent: htmlContent, zanContent: zanContent };
   }
 
@@ -1194,14 +1241,21 @@
         /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(x))) throw new Error('请使用有效的工程相对路径');
     if (itemKind==='file' || itemKind==='folder') return {kind:itemKind,path,content:''};
     const type = name.replace(itemKind==='window' ? /\.(zan|html)$/i : /\.zan$/i,'');
-    if (!/^[A-Za-z_]\w*$/.test(type) || /^(namespace|class|interface|struct|enum|void|public|private|static|int|string|bool|return|new|this|using|if|for|while|true|false|null)$/.test(type)) {
-      throw new Error('类型名须以英文字母或下划线开头，不能使用关键字');
+    const isReserved = window.ZanActions?.isReserved ? window.ZanActions.isReserved(type) :
+      (/^(namespace|class|interface|struct|enum|void|public|private|static|int|string|bool|return|new|this|using|if|for|while|true|false|null)$/.test(type) || !!window.ZanRelations?.CN_TO_EN_KW?.[type]);
+    if (!/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(type) || isReserved) {
+      throw new Error('类型名须以字母、汉字或下划线开头，不能使用关键字');
     }
     if (itemKind==='window') {
       const form = buildGuiFormScaffold(dir,type);
       return {kind:'window',path:form.zanPath,content:form.zanContent,html:form.htmlContent,view:form.htmlPath,line:16,column:9};
     }
-    return {kind:'file',path:dir+type+'.zan',content:`using System;\n\npublic ${itemKind} ${type} {\n    \n}\n`,line:4,column:5};
+    const cnKindMap = { class: '类', struct: '结构体', interface: '接口', enum: '枚举' };
+    const useCn = /[\u4e00-\u9fff\u3400-\u4dbf]/.test(type) && cnKindMap[itemKind];
+    const content = useCn
+      ? `引入 System;\n\n公开 ${cnKindMap[itemKind]} ${type} {\n    \n}\n`
+      : `using System;\n\npublic ${itemKind} ${type} {\n    \n}\n`;
+    return {kind:'file',path:dir+type+'.zan',content,line:4,column:5};
   }
   function previewNewItem() {
     try {

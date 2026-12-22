@@ -221,7 +221,8 @@ public partial class AgentEngine {
                     AddLog("[WORKSPACE] Switched to project: " + newProj.name + " (" + newProj.rootPath + ")");
                 }
                 WorkbenchRouter.OnWorkspaceChanged();
-                return "{\"ok\":true}";
+                string activeRoot = newProj != null ? newProj.rootPath : "";
+                return "{\"ok\":true,\"rootPath\":\"" + Encoding.JsonEscape(activeRoot) + "\"}";
             }
             return "{\"ok\":false,\"error\":\"Project not found\"}";
         }
@@ -230,7 +231,10 @@ public partial class AgentEngine {
             string pid = payload != null ? payload.Trim() : "";
             ProjectInstance previous = projectMgr.GetActiveProject();
             bool ok = projectMgr.RemoveProject(pid);
-            if (ok && projectMgr.GetActiveProject() == previous) return "{\"ok\":true}";
+            if (ok && projectMgr.GetActiveProject() == previous) {
+                string curRoot = previous != null ? previous.rootPath : "";
+                return "{\"ok\":true,\"rootPath\":\"" + Encoding.JsonEscape(curRoot) + "\"}";
+            }
             if (ok) {
                 ProjectInstance act = projectMgr.GetActiveProject();
                 if (act != null) {
@@ -244,7 +248,8 @@ public partial class AgentEngine {
                 }
                 AddLog("[WORKSPACE] Removed project: " + pid);
                 WorkbenchRouter.OnWorkspaceChanged();
-                return "{\"ok\":true}";
+                string actRoot = act != null ? act.rootPath : "";
+                return "{\"ok\":true,\"rootPath\":\"" + Encoding.JsonEscape(actRoot) + "\"}";
             }
             return "{\"ok\":false,\"error\":\"Cannot remove default workspace\"}";
         }
@@ -274,7 +279,7 @@ public partial class AgentEngine {
             ProjectInstance newP = projectMgr.RegisterProject(name, path);
             string result = DispatchAction("switch_project", newP.id);
             if (projectMgr.GetActiveProject() != newP) return result;
-            return "{\"ok\":true,\"projectId\":\"" + newP.id + "\"}";
+            return "{\"ok\":true,\"projectId\":\"" + newP.id + "\",\"rootPath\":\"" + Encoding.JsonEscape(newP.rootPath) + "\"}";
         }
 
         if (action == "temporary_session" || action == "forget_history" || action == "clear_history" || action == "delete_session" || action == "reset_context") {

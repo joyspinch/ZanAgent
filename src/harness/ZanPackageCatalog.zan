@@ -17,6 +17,71 @@ public class ZanPackageCatalog {
         return "";
     }
 
+    public static string NormalizeKey(string s) {
+        if (s == null || s.Length == 0) return "";
+        return s.Trim().ToLower().Replace(".", "-").Replace("_", "-");
+    }
+
+    static string StripTomlQuotes(string v) {
+        if (v == null) return "";
+        string s = v.Trim();
+        if (s.Length >= 2 && ((s.StartsWith("\"") && s.EndsWith("\"")) || (s.StartsWith("'") && s.EndsWith("'")))) {
+            return s.Substring(1, s.Length - 2).Trim();
+        }
+        return s;
+    }
+
+    public static string ReadPackageName(string pkgDir) {
+        string fallback = Path.GetFileName(pkgDir);
+        string manifest = pkgDir + "/zan.pkg";
+        if (!File.Exists(manifest)) return fallback;
+        try {
+            string text = File.ReadAllText(manifest);
+            if (text == null || text.Length == 0) return fallback;
+            List<string> lines = text.Split('\n');
+            string nsRoot = "";
+            for (int i = 0; i < lines.Count; i++) {
+                string ln = lines[i].Trim();
+                if (ln.Length == 0 || ln.StartsWith("#") || ln.StartsWith("//")) continue;
+                if (ln.StartsWith("[")) break;
+                int eq = ln.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = ln.Substring(0, eq).Trim().ToLower();
+                string v = StripTomlQuotes(ln.Substring(eq + 1));
+                if (k == "name" && v.Length > 0) return v;
+                if (k == "namespace_root" && v.Length > 0 && nsRoot.Length == 0) nsRoot = v;
+            }
+            if (nsRoot.Length > 0) return nsRoot;
+        } catch (Exception ex) { /* fallback to directory name */ }
+        return fallback;
+    }
+
+    public static List<string> ReadDependencies(string pkgDir) {
+        List<string> deps = new List<string>();
+        string manifest = pkgDir + "/zan.pkg";
+        if (!File.Exists(manifest)) return deps;
+        try {
+            string text = File.ReadAllText(manifest);
+            if (text == null || text.Length == 0) return deps;
+            List<string> lines = text.Split('\n');
+            bool inDeps = false;
+            for (int i = 0; i < lines.Count; i++) {
+                string ln = lines[i].Trim();
+                if (ln.Length == 0 || ln.StartsWith("#") || ln.StartsWith("//")) continue;
+                if (ln.StartsWith("[")) {
+                    inDeps = ln.ToLower() == "[dependencies]";
+                    continue;
+                }
+                if (!inDeps) continue;
+                int eq = ln.IndexOf('=');
+                if (eq <= 0) continue;
+                string depName = StripTomlQuotes(ln.Substring(0, eq));
+                if (depName.Length > 0 && !deps.Contains(depName)) deps.Add(depName);
+            }
+        } catch (Exception ex) { /* best-effort */ }
+        return deps;
+    }
+
     public static string Find(string store, string requested, List<string> names) {
         if (store == null || store.Length == 0 || !Directory.ExistsOnDisk(store)) return "";
         string dir = Path.GetFullPath(store).Replace("\\", "/");
@@ -26,19 +91,111 @@ public class ZanPackageCatalog {
         if (single) children.Add(Path.GetFileName(dir));
         else children = Directory.GetDirectories(dir);
         if (children == null) return "";
+        string reqKey = requested.Length > 0 ? NormalizeKey(requested) : "";
+        // Fast pass: match directory name directly or via kebab/dot normalization
         for (int i = 0; i < children.Count; i++) {
-            string name = children[i];
-            if (name.StartsWith(".") || (requested.Length > 0 && name != requested)) continue;
-            string source = PackageSourceDir(single ? dir : dir + "/" + name);
-            if (source.Length == 0) continue;
-            if (requested.Length > 0) return source;
-            if (!names.Contains(name)) names.Add(name);
+            string child = children[i];
+            if (child.StartsWith(".")) continue;
+            string pkgDir = single ? dir : dir + "/" + child;
+            if (requested.Length > 0) {
+                if (child != requested && NormalizeKey(child) != reqKey) continue;
+                string source = PackageSourceDir(pkgDir);
+                if (source.Length > 0) return source;
+                continue;
+            }
+            string source2 = PackageSourceDir(pkgDir);
+            if (source2.Length == 0) continue;
+            string canonical = ReadPackageName(pkgDir);
+            if (names != null && canonical.Length > 0 && !names.Contains(canonical)) names.Add(canonical);
+        }
+        // Fallback pass when requested name differs from directory name (custom zan.pkg name)
+        if (requested.Length > 0) {
+            for (int i = 0; i < children.Count; i++) {
+                string child = children[i];
+                if (child.StartsWith(".")) continue;
+                string pkgDir = single ? dir : dir + "/" + child;
+                string source = PackageSourceDir(pkgDir);
+                if (source.Length == 0) continue;
+                string canonical = ReadPackageName(pkgDir);
+                if (canonical == requested || NormalizeKey(canonical) == reqKey) return source;
+            }
         }
         return "";
     }
 
-    public static string FindAvailable(string requested, List<string> names) {
-        List<string> stores = ZanSdkLocator.PackageRoots();
+    static void CollectZanImportsFromDir(string dir, int depth, List<string> imports, List<int> budget) {
+        if (depth > 8 || budget[0] <= 0 || !Directory.ExistsOnDisk(dir) || Pal.FileSystem.IsReparsePoint(dir)) return;
+        List<string> files = Directory.GetFileNames(dir);
+        if (files != null) {
+            for (int i = 0; i < files.Count && budget[0] > 0; i++) {
+                string f = files[i];
+                if (!f.ToLower().EndsWith(".zan")) continue;
+                budget[0] = budget[0] - 1;
+                try {
+                    string text = File.ReadAllText(dir + "/" + f);
+                    if (text == null || text.Length == 0) continue;
+                    List<string> lines = text.Split('\n');
+                    int maxLines = lines.Count < 60 ? lines.Count : 60;
+                    for (int j = 0; j < maxLines; j++) {
+                        string ln = lines[j].Trim();
+                        if (!ln.StartsWith("using ")) continue;
+                        int semi = ln.IndexOf(';');
+                        if (semi <= 6) continue;
+                        string ns = ln.Substring(6, semi - 6).Trim();
+                        if (ns.Length == 0 || ns.StartsWith("System") || ns.Contains(" ") || ns.Contains("=")) continue;
+                        if (!imports.Contains(ns)) imports.Add(ns);
+                    }
+                } catch (Exception ex) { /* ignore unreadable file */ }
+            }
+        }
+        List<string> subdirs = Directory.GetDirectories(dir);
+        if (subdirs != null) {
+            for (int i = 0; i < subdirs.Count && budget[0] > 0; i++) {
+                string sub = subdirs[i];
+                if (sub.StartsWith(".") || sub == "bin" || sub == "build" || sub == "dist" || sub == "packages") continue;
+                CollectZanImportsFromDir(dir + "/" + sub, depth + 1, imports, budget);
+            }
+        }
+    }
+
+    public static List<string> ScanWorkspacePackages(string root) {
+        List<string> result = new List<string>();
+        if (root == null || root.Length == 0) return result;
+        string srcDir = root.EndsWith("/") ? root + "src" : root + "/src";
+        if (!Directory.ExistsOnDisk(srcDir)) return result;
+        List<string> imports = new List<string>();
+        List<int> budget = new List<int> { 256 };
+        CollectZanImportsFromDir(srcDir, 0, imports, budget);
+        if (imports.Count == 0) return result;
+        List<string> available = new List<string>();
+        FindSource(root, "", available);
+        HashSet<string> availKeys = new HashSet<string>();
+        Dictionary<string, string> keyToName = new Dictionary<string, string>();
+        for (int i = 0; i < available.Count; i++) {
+            string k = NormalizeKey(available[i]);
+            if (k.Length > 0 && !availKeys.Contains(k)) {
+                availKeys.Add(k);
+                keyToName[k] = available[i];
+            }
+        }
+        for (int i = 0; i < imports.Count; i++) {
+            string cur = imports[i];
+            while (cur.Length > 0) {
+                string k = NormalizeKey(cur);
+                if (availKeys.Contains(k)) {
+                    string canonical = keyToName[k];
+                    if (!result.Contains(canonical)) result.Add(canonical);
+                }
+                int dot = cur.LastIndexOf('.');
+                if (dot <= 0) break;
+                cur = cur.Substring(0, dot);
+            }
+        }
+        return result;
+    }
+
+    public static string FindAvailable(string requested, List<string> names, string projectRoot = "") {
+        List<string> stores = ZanSdkLocator.PackageRootsFor(projectRoot);
         for (int i = 0; i < stores.Count; i++) {
             string source = Find(stores[i], requested, names);
             if (source.Length > 0) return source;
@@ -47,7 +204,7 @@ public class ZanPackageCatalog {
     }
 
     public static string FindSource(string root, string requested, List<string> names) {
-        string source = FindAvailable(requested, names);
+        string source = FindAvailable(requested, names, root);
         if (source.Length == 0) source = Find(root + "/packages", requested, names);
         if (source.Length == 0) source = Find(root + "/.zan-packages", requested, names);
         return source;
@@ -64,9 +221,12 @@ public class ZanPackageCatalog {
         Find(root + "/packages", "", installed);
         Find(root + "/.zan-packages", "", installed);
         List<string> available = new List<string>();
-        Find(ZanSdkLocator.ResolvePackagesDir(), "", available);
-        int official = available.Count;
-        Find(ZanSdkLocator.SharedPackagesDir(), "", available);
+        List<string> stores = ZanSdkLocator.PackageRootsFor(root);
+        int official = 0;
+        for (int i = 0; i < stores.Count; i++) {
+            Find(stores[i], "", available);
+            if (i == 0) official = available.Count;
+        }
         JsonValue shared = JsonValue.NewArray();
         for (int i = official; i < available.Count; i++) shared.Append(JsonValue.NewStr(available[i]));
         JsonValue result = JsonValue.NewObject();
@@ -84,7 +244,7 @@ public class ZanPackageCatalog {
     public static string InstallJson(string root, string name) {
         JsonValue result = JsonValue.NewObject();
         result.PutBool("ok", false);
-        string source = name.Length > 0 ? FindAvailable(name, new List<string>()) : "";
+        string source = name.Length > 0 ? FindAvailable(name, new List<string>(), root) : "";
         if (source.Length == 0 || Path.GetFileName(source) != "src" || !File.Exists(Path.GetDirectoryName(source) + "/zan.pkg")) {
             result.PutStr("error", "未找到可安装的包，请检查包目录和 zan.pkg");
             return result.ToJson();

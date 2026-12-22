@@ -114,6 +114,7 @@ internal sealed class DesignerPreview {
             args.Add(exe);
             for (int step = 0; step < 2; step = step + 1) {
                 bool build = step == 0;
+                rc = -1;
                 if (Cancelled()) return;
                 ProcessSpawn? proc = ProcessSpawn.SpawnManaged(build ? zanc : exe, args, dir);
                 if (proc == null) throw new IOException(build ? "无法启动 zanc 编译器" : "无法启动原生窗口");
@@ -138,7 +139,10 @@ internal sealed class DesignerPreview {
                             }
                             continue;
                         }
-                        if (proc.HasExitCode()) break;
+                        if (proc.HasExitCode()) {
+                            rc = proc.WaitExitCode(0);
+                            break;
+                        }
                         rc = proc.WaitExitCode(50);
                         if (!proc.HasExitCode() && rc != (0 - 258)) throw new IOException("无法确认预览进程状态");
                     }

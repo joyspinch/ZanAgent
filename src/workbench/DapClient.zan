@@ -466,6 +466,14 @@ public partial class DapClient {
         }
 
         List<string> dapArgs = new List<string>();
+        string lldbDap = "";
+        #if !WINDOWS
+        lldbDap = ZanSdkLocator.ResolveLldbDapPath();
+        if (lldbDap.Length > 0) {
+            dapArgs.Add("--lldb-dap");
+            dapArgs.Add(lldbDap);
+        }
+        #endif
         RpcStdioTransport adapter = new RpcStdioTransport();
         adapter.OnMessage = DispatchActiveEvent;
         adapter.OnLog = DispatchActiveLog;
@@ -510,13 +518,13 @@ public partial class DapClient {
         launchArgs.PutBool("stopOnEntry", stopEntry);
         string gdb = ZanSdkLocator.ResolveGdbPath();
         #if !WINDOWS
-        if (gdb == "gdb" || !File.Exists(gdb)) {
-            FinishLaunchError("未检测到 MI 调试后端（lldb-mi / gdb）。在 macOS 上请安装 lldb-mi（如 brew install lldb-mi）或设置环境变量 LLDB_MI_PATH / GDB_PATH 后重试。");
+        if (lldbDap.Length == 0 && (gdb == "gdb" || !File.Exists(gdb))) {
+            FinishLaunchError("未检测到调试后端（lldb-dap / lldb-mi / gdb）。请安装 Xcode Command Line Tools 或设置环境变量 LLDB_DAP_PATH / LLDB_MI_PATH / GDB_PATH 后重试。");
             this.rpc.Stop();
             return;
         }
         #endif
-        if (gdb.Length > 0) launchArgs.PutStr("gdbPath", gdb);
+        if (lldbDap.Length == 0 && gdb.Length > 0) launchArgs.PutStr("gdbPath", gdb);
         JsonValue launchReq = MakeRequest(launchSeq, "launch", launchArgs);
         JsonValue launchResp = this.rpc.Request("dap:" + launchSeq, launchReq, 5000);
         if (launchResp == null || !launchResp.Bool("success", false)) {

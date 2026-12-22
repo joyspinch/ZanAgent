@@ -5,7 +5,8 @@
     ['int',['int',4]], ['uint',['unsigned int',4]], ['long',['long long',8]], ['ulong',['unsigned long long',8]],
     ['float',['float',4]], ['double',['double',8]], ['short',['short',2]], ['ushort',['unsigned short',2]]
   ]);
-  const ident = /^[A-Za-z_]\w*$/;
+  const ident = /^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/;
+  const idCh = /[A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]/;
   const key = path=>path?.replace(/\\/g,'/').toLowerCase();
   const opaque = type=>/^byte\s*\*$/.test(type);
   const fail = error=>({ok:false,error});
@@ -33,7 +34,8 @@
     const rel=global.ZanRelations, file=rel.analyze(source,origin.path);
     const {positions,text}=file.tokens;
     const index=positions.findIndex(p=>p.line===line);
-    if (index<0 || !/^[A-Za-z_]\w*$/.test(text[index]) || ['else','catch','finally','case','default'].includes(text[index])) return null;
+    const kw = rel.canonKeyword ? rel.canonKeyword(text[index]) : text[index];
+    if (index<0 || !ident.test(text[index]) || ['else','catch','finally','case','default'].includes(kw)) return null;
     const column=positions[index].column;
     const from=rel.scopeAt(file,{lineNumber:origin.line,column:1});
     const to=rel.scopeAt(file,{lineNumber:line,column});
@@ -50,9 +52,12 @@
   // Select the path up to the hovered segment, never a suffix of a call or another receiver.
   function pathAt(line,column) {
     const offset=column-1;
-    for (const match of line.matchAll(/\b[A-Za-z_]\w*(?:\s*(?:\.\s*[A-Za-z_]\w*|\[\s*(?:\d+|[A-Za-z_]\w*)\s*\]))*/g)) {
+    const pathRe=/[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*(?:\s*(?:\.\s*[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*|\[\s*(?:\d+|[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\s*\]))*/g;
+    const partRe=/[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*|\[[^\]]+\]/g;
+    for (const match of line.matchAll(pathRe)) {
+      if (match.index>0 && idCh.test(line[match.index-1])) continue;
       if (offset<match.index || offset>match.index+match[0].length || /\.\s*$/.test(line.slice(0,match.index))) continue;
-      for (const part of match[0].matchAll(/[A-Za-z_]\w*|\[[^\]]+\]/g)) {
+      for (const part of match[0].matchAll(partRe)) {
         const end=part.index+part[0].length;
         const inside=offset>=match.index+part.index && offset<match.index+end;
         const atEnd=offset===match.index+end && end===match[0].length;
@@ -177,7 +182,7 @@
         const size=await length(node);
         if (!size.ok) return size;
         if (name==='Length') return {ok:true,name,path:node.path+'.Length',type:'int',value:String(size.count),expr:String(size.count)};
-        const subscript=/^\[(\d+|[A-Za-z_]\w*)\]$/.exec(name)?.[1];
+        const subscript=/^\[(\d+|[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)\]$/.exec(name)?.[1];
         const local=roots.get(subscript);
         const index=/^\d+$/.test(subscript) ? Number(subscript) : local?.editable ? Number(local.value) : NaN;
         if (!Number.isInteger(index) || index<0) return fail('数组下标需为非负整数或当前作用域内的 int 变量');
@@ -225,8 +230,10 @@
       if (/(?:\+\+|--|<<=|>>=|(?<![=!<>])=(?!=))/.test(expression)) return fail('请在局部变量中修改值');
       let translated='',last=0;
       const covered=new Set();
-      for (const match of expression.matchAll(/\b[A-Za-z_]\w*(?:\s*(?:\.\s*[A-Za-z_]\w*|\[[^\]]*\]))*/g)) {
-        const parts=match[0].match(/[A-Za-z_]\w*|\[[^\]]*\]/g).map(p=>p.replace(/^\[\s*/, '[').replace(/\s*\]$/, ']'));
+      const evalPathRe=/[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*(?:\s*(?:\.\s*[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*|\[[^\]]*\]))*/g;
+      for (const match of expression.matchAll(evalPathRe)) {
+        if (match.index>0 && idCh.test(expression[match.index-1])) continue;
+        const parts=match[0].match(/[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*|\[[^\]]*\]/g).map(p=>p.replace(/^\[\s*/, '[').replace(/\s*\]$/, ']'));
         const root=parts.shift();
         if (!roots.has(root)) continue;
         let node=roots.get(root);
@@ -274,7 +281,8 @@
       const lines=new Map();
       for(const b of scope.bindings.values()){
         const node=roots.get(b.name);
-        if(!node || node.error || node.expandable || !/^(int|uint|byte|short|long|float|double|char|bool|string)$/.test(node.type)) continue;
+        const canonNodeType = rel.canonType ? rel.canonType(node?.type) : node?.type;
+        if(!node || node.error || node.expandable || !/^(int|uint|byte|short|long|float|double|char|bool|string)$/.test(canonNodeType)) continue;
         if(declarations.get(b.name)?.length!==1 || (b.kind!=='parameter' && b.declaration.line>=frame.line)) continue;
         const point=b.uses.findLast(p=>p.line<=frame.line) || b.declaration;
         if(point.line<range.startLineNumber || point.line>range.endLineNumber) continue;

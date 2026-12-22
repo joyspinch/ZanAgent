@@ -19,7 +19,7 @@ public class PackageGrantPicker {
         string version = request.Str("version", "");
         string id = request.Str("id", "");
         if (name == "" || version == "" || id == "" || request.Str("root", "") != WorkbenchRouter.GetActiveProjectRoot() ||
-            (bridge.filePicker != null && bridge.filePicker.IsOpen())) {
+            bridge.IsFilePickerOpen()) {
             Notify(id, "");
             return;
         }

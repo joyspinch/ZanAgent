@@ -6,7 +6,7 @@
   "use strict";
 
   function init(ctx) {
-    const { state, tools, navigation, watchPresentation, completionEdits, ambiguityAtPosition, ensureModelsForPaths, findTabByModel, flushPendingIndexEdits, fullPathForRel, getActiveTab, getDiagsForPath, getOrCreateModel, holdModels, indexTab, libraryAtPosition, lspPosFromMonaco, matchesSymbolSource, modelUriForTab, openFile, outsideModel, outsideProject, pathKey, previewExtraction, queryDocument, querySymbol, queryWithDependencies, readableLocation, referenceHits, refreshCompletion, registerRelations, relPathFromAny, relationAtPosition, relationLabel, sameTarget, selectionPlans, siteRange, slowGate, slowRelease, toMonacoRange, withModelHolds, getCompletionRevision, getDebugInspector, getSwitchingWorkspace, getWorkspaceRevision } = ctx;
+    const { state, tools, navigation, watchPresentation, completionEdits, ZAN_KNOWN_STD_TYPES, ambiguityAtPosition, ensureModelsForPaths, findTabByModel, flushPendingIndexEdits, fullPathForRel, getActiveTab, getDiagsForPath, getOrCreateModel, holdModels, indexTab, libraryAtPosition, lspPosFromMonaco, matchesSymbolSource, modelUriForTab, openFile, outsideModel, outsideProject, pathKey, previewExtraction, queryDocument, querySymbol, queryWithDependencies, readableLocation, referenceHits, refreshCompletion, registerRelations, relPathFromAny, relationAtPosition, relationLabel, sameTarget, selectionPlans, siteRange, slowGate, slowRelease, toMonacoRange, withModelHolds, getCompletionRevision, getDebugInspector, getSwitchingWorkspace, getWorkspaceRevision } = ctx;
 
     const LSP_TO_MONACO_KIND = {
       1: 18, // Text
@@ -57,7 +57,17 @@
         "break", "continue", "return", "try", "catch", "finally", "throw", "lock",
         "async", "await", "ref", "out", "params", "is", "as", "typeof", "sizeof",
         "partial", "abstract", "virtual", "override", "sealed", "extern", "operator",
-        "implicit", "explicit", "yield", "checked", "unchecked", "DllImport"
+        "implicit", "explicit", "yield", "checked", "unchecked", "DllImport",
+        "命名空间", "引入", "类", "结构体", "接口", "枚举", "委托",
+        "公开", "私有", "保护", "内部", "静态", "虚拟", "重写", "抽象", "密封",
+        "只读", "常量", "异步", "等待", "外部", "不安全", "弱引用",
+        "如果", "否则", "循环", "遍历", "当", "执行", "匹配", "分支", "默认",
+        "返回", "跳出", "继续", "尝试", "捕获", "最终", "抛出", "延迟", "锁定", "跳转",
+        "无返回", "空", "布尔", "字节", "有符号字节", "窄整", "短整数", "短整", "无符号短整数", "无短",
+        "整数", "无符号整数", "无整", "长整数", "长整", "无符号长整数", "无长", "原生整数", "指整",
+        "单精度", "浮点", "双精度", "小数", "高精度", "高精", "字符", "字符串", "文本", "对象", "自动", "绑定",
+        "新建", "当前", "基类", "真", "假", "空值", "属于", "转为", "在", "引用", "输出",
+        "类型信息", "字节大小", "运算符", "约束", "条件", "非", "栈分配", "固定", "读取", "写入"
       ],
       tokenizer: {
         root: [
@@ -68,10 +78,22 @@
           [/@"/, { token: "string.quote", bracket: "@open", next: "@vstring" }],
           [/"/, { token: "string.quote", bracket: "@open", next: "@dstring" }],
           [/'/, { token: "string.quote", bracket: "@open", next: "@sstring" }],
-          [/([.])([a-zA-Z_]\w*)(?=\s*\()/, ["delimiter", "method"]],
-          [/([.])([a-zA-Z_]\w*)/, ["delimiter", "identifier"]],
-          [/[A-Z][a-zA-Z0-9_]*/, "type.identifier"],
-          [/[a-z_][a-zA-Z0-9_]*/, {
+          [/([.])([a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)(?=\s*\()/, ["delimiter", "method"]],
+          [/([.])([a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*)/, ["delimiter", "identifier"]],
+          [/[\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*(?=\s*\()/, {
+            cases: {
+              "@keywords": "keyword",
+              "@default": "method"
+            }
+          }],
+          [/[\u4e00-\u9fff\u3400-\u4dbf][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*/, {
+            cases: {
+              "@keywords": "keyword",
+              "@default": "identifier"
+            }
+          }],
+          [/[A-Z][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*/, "type.identifier"],
+          [/[a-z_][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf]*/, {
             cases: {
               "@keywords": "keyword",
               "@default": "identifier"
@@ -126,6 +148,7 @@
         if(model.getLanguageId()==='zan') model.updateOptions({bracketColorizationOptions:{enabled:false,independentColorPoolPerBracketType:false}});
       });
       monaco.languages.setLanguageConfiguration("zan", {
+        wordPattern: /[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*|\d+(?:\.\d+)?/,
         comments: { lineComment: "//", blockComment: ["/*", "*/"] },
         brackets: [["{", "}"], ["(", ")"], ["[", "]"], ["<", ">"]],
         autoClosingPairs: [
@@ -258,7 +281,7 @@
             insertText: insertText,
             insertTextRules: isSnippet ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet : undefined,
             sortText: it.sortText || ("0_" + String(idx).padStart(5, "0")),
-            filterText: it.filterText || it.label,
+            filterText: global.ZanPinyin ? global.ZanPinyin.filterText(it.label || "", it.filterText || it.label) : (it.filterText || it.label),
             range: range
           };
         });
@@ -750,8 +773,9 @@
         const actions = [];
         const text = model.getValue();
         const lines = text.split(/\r?\n/);
+        const isCn = !!global.ZanRelations?.detectChineseStyle?.(text);
         // Automatic lightbulb requests inside method bodies should not defeat the edit debounce.
-        if (tab && !state.indexing && (manual || /\b(?:class|struct)\b/.test(lines[range.startLineNumber - 1]) ||
+        if (tab && !state.indexing && (manual || /(?:\b(?:class|struct)\b|(?:^|[^A-Za-z0-9_\u4e00-\u9fff])(?:类|结构体)(?![A-Za-z0-9_\u4e00-\u9fff]))/.test(lines[range.startLineNumber - 1]) ||
             global.ZanRelations.declarationAt(tab.path, range.startLineNumber, range.startColumn) ||
             global.ZanRelations.fieldOwnerAt(tab.path, range.startLineNumber, range.startColumn) ||
             global.ZanRelations.callAt(tab.path, range.startLineNumber, range.startColumn, text))) {
@@ -772,13 +796,15 @@
             const cursor=model.getOffsetAt(range.getStartPosition());
             for(const body of syntax.bodies) for(const b of body.variables){
               if(!b.inferred || b.declaration.line!==range.startLineNumber) continue;
-              const before=text.slice(0,b.declaration.offset), match=/\bvar\s+$/.exec(before);
+              const before=text.slice(0,b.declaration.offset), match=/(?:\bvar|自动)\s+$/.exec(before);
               if(!match || cursor<match.index || cursor>b.declaration.offset+b.name.length) continue;
               const actual=global.ZanIntelliSense.inferredType(model,b);
-              if(!actual || !/^[a-zA-Z_]\w*(?:<[a-zA-Z0-9_, <>\[\]]+>)?(?:\[\])*$/.test(actual) || ['var','void'].includes(actual)) continue;
+              if(!actual || !/^[a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf][\w\u4e00-\u9fff\u3400-\u4dbf]*(?:<[a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf, <>\[\]]+>)?(?:\[\])*$/.test(actual) || ['var','void'].includes(actual)) continue;
+              const kwLen=match[0].trim().length;
+              const displayType=(isCn && global.ZanIntelliSenseCatalog?.EN_TO_CN_ALIASES?.[actual]?.[0]) || actual;
               const at=model.getPositionAt(match.index);
-              actions.push({title:'使用显式类型 '+actual,kind:'refactor.rewrite',edit:{edits:[{resource:model.uri,
-                versionId:model.getVersionId(),textEdit:{range:new monaco.Range(at.lineNumber,at.column,at.lineNumber,at.column+3),text:actual}}]}});
+              actions.push({title:'使用显式类型 '+displayType,kind:'refactor.rewrite',edit:{edits:[{resource:model.uri,
+                versionId:model.getVersionId(),textEdit:{range:new monaco.Range(at.lineNumber,at.column,at.lineNumber,at.column+kwLen),text:displayType}}]}});
             }
           }
           const method = global.ZanActions.generateMethod(...args);
@@ -808,18 +834,20 @@
         if (word) {
           const offset = model.getOffsetAt({lineNumber:range.startLineNumber,column:word.startColumn});
           const plan = global.ZanRelations.importPlan(syntax, offset, word.word, ZAN_TYPE_TO_NS);
+          const importKw = isCn ? '引入' : 'using';
           for (const ns of plan?.namespaces || []) {
             actions.push({
-              title: `添加 using ${ns};`, kind: 'quickfix', isPreferred: plan.namespaces.length === 1,
+              title: `添加 ${importKw} ${ns};`, kind: 'quickfix', isPreferred: plan.namespaces.length === 1,
               edit: { edits: [{ resource: model.uri, versionId: model.getVersionId(),
-                textEdit: { range: new monaco.Range(plan.line, 1, plan.line, 1), text: `using ${ns};${model.getEOL()}` }
+                textEdit: { range: new monaco.Range(plan.line, 1, plan.line, 1), text: `${importKw} ${ns};${model.getEOL()}` }
               }] }
             });
           }
         }
         // Never replace comments, declarations or separate scopes between imports.
         if (usingLines.length >= 2 && usingLines.every((u, i) => u.line === usingLines[0].line + i &&
-            /^using\s+[A-Za-z0-9_.]+\s*;$/.test(u.raw) && lines[u.line - 1].startsWith('using'))) {
+            /^(?:using|引入)\s+[A-Za-z0-9_.\u4e00-\u9fff\u3400-\u4dbf]+\s*;$/.test(u.raw) &&
+            (lines[u.line - 1].startsWith('using') || lines[u.line - 1].startsWith('引入')))) {
           const firstLn = usingLines[0].line;
           const lastLn = usingLines[usingLines.length - 1].line;
           const uniqueSorted = Array.from(new Set(usingLines.map(u => u.raw))).sort();
@@ -827,7 +855,7 @@
           const newBlock = uniqueSorted.join("\n");
           if (curBlock !== newBlock) {
             actions.push({
-              title: "整理 using 指令（去重并排序）",
+              title: isCn ? "整理 引入 / using 指令（去重并排序）" : "整理 using 指令（去重并排序）",
               kind: "source.organizeImports",
               edit: {
                 edits: [{
@@ -890,7 +918,7 @@
               if (addImport) {
                 const meta = global.ZanIntelliSense.syntaxForModel(model, tab.path).meta;
                 if (!meta.safe || meta.namespace === addImport[1] || meta.imports.some(u => u.name === addImport[1]) ||
-                    localActions.some(f => f.title === `添加 using ${addImport[1]};`)) return false;
+                    localActions.some(f => f.title === `添加 using ${addImport[1]};` || f.title === `添加 引入 ${addImport[1]};`)) return false;
               }
               // Reject an unverified typo edit targeting an argument, punctuation,
               // or another word. Prefer the checked, version-bound local action.
@@ -899,7 +927,7 @@
               if (!edit || a.files.length !== 1 || file.edits.length !== 1 ||
                   pathKey(relPathFromAny(file.path || file.fullPath)) !== pathKey(tab.path)) return false;
               const target = toMonacoRange(edit.range);
-              if (!/^[A-Za-z_]\w*$/.test(model.getValueInRange(target))) return false;
+              if (!/^[A-Za-z_\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9_\u4e00-\u9fff\u3400-\u4dbf]*$/.test(model.getValueInRange(target))) return false;
               return rawDiags.some(d => d.identifier === model.getValueInRange(target) &&
                 target.equalsRange(toMonacoRange(d.range)) && d.fix?.text !== edit.newText);
             }).map(a => {
@@ -1022,10 +1050,187 @@
           return true;
         }
       });
+
+      global.ZanEditorHtmlCss?.registerProviders?.(monaco, ctx);
     }
 
     return { registerProviders };
   }
 
-  global.ZanEditorLanguage = { init };
+  const CN_PUNCT_MAP = {
+    '（': '(', '）': ')',
+    '「': '{', '」': '}', '『': '{', '』': '}', '｛': '{', '｝': '}',
+    '【': '[', '】': ']', '［': '[', '］': ']',
+    '《': '<', '》': '>', '＜': '<', '＞': '>',
+    '；': ';', '，': ',', '：': ':', '。': '.',
+    '“': '"', '”': '"', '‘': "'", '’': "'",
+    '！': '!', '？': '?',
+    '＝': '=', '＋': '+', '－': '-', '＊': '*', '／': '/', '％': '%',
+    '＆': '&', '｜': '|', '～': '~', '＠': '@', '＃': '#', '＄': '$', '＾': '^', '＿': '_'
+  };
+
+  function hasConvertiblePunctuation(text) {
+    for (let i = 0; i < text.length; i++) {
+      if (CN_PUNCT_MAP[text[i]]) return true;
+    }
+    return false;
+  }
+
+  function computePunctuationEdits(source, spans) {
+    if (!source || !Array.isArray(spans) || !spans.length) return [];
+    let anyCandidate = false;
+    for (const sp of spans) {
+      const start = Math.max(0, sp.start | 0);
+      const end = Math.min(source.length, sp.end | 0);
+      if (end > start && hasConvertiblePunctuation(source.slice(start, end))) {
+        anyCandidate = true;
+        break;
+      }
+    }
+    if (!anyCandidate) return [];
+    const tok = global.ZanRelations?.tokenize?.('', source);
+    if (!tok) return [];
+    const edits = [];
+    for (const sp of spans) {
+      const start = Math.max(0, sp.start | 0);
+      const end = Math.min(source.length, sp.end | 0);
+      let openQuote = null;
+      let inLineComment = false;
+      let prevOut = start > 0 ? source[start - 1] : '';
+      for (let i = start; i < end; i++) {
+        const ch = source[i];
+        if (ch === '\n' || ch === '\r') {
+          openQuote = null;
+          inLineComment = false;
+          prevOut = ch;
+          continue;
+        }
+        if (inLineComment) {
+          prevOut = ch;
+          continue;
+        }
+        if (openQuote) {
+          const mapped = CN_PUNCT_MAP[ch];
+          if ((ch === openQuote || mapped === openQuote) && prevOut !== '\\') {
+            const closing = openQuote;
+            if (mapped === closing) edits.push({ offset: i, text: closing });
+            openQuote = null;
+            prevOut = closing;
+          } else {
+            prevOut = ch;
+          }
+          continue;
+        }
+        if (tok.inText(i)) {
+          prevOut = ch;
+          continue;
+        }
+        const mapped = CN_PUNCT_MAP[ch];
+        if (mapped) {
+          edits.push({ offset: i, text: mapped });
+          if (mapped === '"' || mapped === "'") {
+            openQuote = mapped;
+          } else if (mapped === '/' && prevOut === '/') {
+            inLineComment = true;
+          }
+          prevOut = mapped;
+        } else {
+          if (ch === '/' && prevOut === '/') inLineComment = true;
+          prevOut = ch;
+        }
+      }
+    }
+    return edits;
+  }
+
+  function attachPunctuationConverter(monaco, ed, state) {
+    if (!monaco || !ed) return;
+    let converting = false;
+    let composing = false;
+    let compModel = null;
+    let compStart = Infinity;
+    let compEnd = -1;
+
+    function applySpans(model, spans) {
+      if (converting || !model || model.isDisposed() || model.getLanguageId() !== 'zan') return;
+      if (ed.getModel() !== model) return;
+      if (ed.getOption?.(monaco.editor.EditorOption.readOnly)) return;
+      const source = model.getValue();
+      const rawEdits = computePunctuationEdits(source, spans);
+      if (!rawEdits.length) return;
+      const monacoEdits = rawEdits.map(e => {
+        const startPos = model.getPositionAt(e.offset);
+        const endPos = model.getPositionAt(e.offset + 1);
+        return {
+          range: new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column),
+          text: e.text,
+          forceMoveMarkers: false
+        };
+      });
+      const selections = ed.getSelections();
+      converting = true;
+      try {
+        ed.executeEdits('zan.imePunctuation', monacoEdits, selections);
+      } finally {
+        converting = false;
+      }
+    }
+
+    ed.onDidCompositionStart(() => {
+      composing = true;
+      compModel = ed.getModel();
+      compStart = Infinity;
+      compEnd = -1;
+    });
+
+    ed.onDidCompositionEnd(() => {
+      composing = false;
+      const model = compModel;
+      const start = compStart;
+      const end = compEnd;
+      compModel = null;
+      compStart = Infinity;
+      compEnd = -1;
+      if (!model || model.isDisposed() || start === Infinity || end <= start || (end - start) > 64) return;
+      setTimeout(() => {
+        if (composing || ed.getModel() !== model || model.isDisposed()) return;
+        const clampedEnd = Math.min(end, model.getValueLength());
+        if (clampedEnd > start) applySpans(model, [{ start, end: clampedEnd }]);
+      }, 0);
+    });
+
+    ed.onDidChangeModelContent(ev => {
+      if (converting || ev.isUndoing || ev.isRedoing || ev.isFlush || state?.suppressModelSync) return;
+      const model = ed.getModel();
+      if (!model || model.isDisposed() || model.getLanguageId() !== 'zan') return;
+      const sorted = ev.changes.slice().sort((a, b) => a.rangeOffset - b.rangeOffset);
+      let delta = 0;
+      const spans = [];
+      for (const ch of sorted) {
+        const start = ch.rangeOffset + delta;
+        const end = start + ch.text.length;
+        delta += ch.text.length - ch.rangeLength;
+        if (ch.text.length > 0 && ch.text.length <= 32) {
+          spans.push({ start, end });
+        }
+      }
+      if (!spans.length) return;
+      if (composing) {
+        if (compModel !== model) {
+          compModel = model;
+          compStart = Infinity;
+          compEnd = -1;
+        }
+        if (compEnd >= 0) compEnd = Math.max(0, compEnd + delta);
+        for (const sp of spans) {
+          if (sp.start < compStart) compStart = sp.start;
+          if (sp.end > compEnd) compEnd = sp.end;
+        }
+        return;
+      }
+      applySpans(model, spans);
+    });
+  }
+
+  global.ZanEditorLanguage = { init, computePunctuationEdits, attachPunctuationConverter };
 })(window);

@@ -48,7 +48,9 @@ public partial class WorkbenchRouter {
             doc.WriteStartArray();
             projects.WriteStartArray();
             HashSet<string> boundaries = new HashSet<string>();
-            CollectFiles(root, "", doc, directories, projects, boundaries, 0);
+            int[] budget = new int[1];
+            budget[0] = 10000;
+            CollectFiles(root, "", doc, directories, projects, boundaries, 0, budget);
             doc.WriteEndArray();
             projects.WriteEndArray();
             doc.WritePropertyName("directories");
@@ -86,8 +88,19 @@ public partial class WorkbenchRouter {
         }
     }
 
-    static void CollectFiles(string root, string relDir, JsonWriter doc, List<string> directories, JsonWriter projects, HashSet<string> boundaries, int depth) {
-        if (depth > 32) return;
+    static bool ShouldIgnoreHomeDir(string root, string dn) {
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home == null || home.Length == 0) return false;
+        string normHome = home.Replace("\\", "/");
+        if (normHome.EndsWith("/") && normHome.Length > 1) normHome = normHome.Substring(0, normHome.Length - 1);
+        string normRoot = root.Replace("\\", "/");
+        if (normRoot.EndsWith("/") && normRoot.Length > 1) normRoot = normRoot.Substring(0, normRoot.Length - 1);
+        if (normRoot != normHome) return false;
+        return dn == "Library" || dn == "Applications" || dn == "Movies" || dn == "Music" || dn == "Pictures" || dn == "Public";
+    }
+
+    static void CollectFiles(string root, string relDir, JsonWriter doc, List<string> directories, JsonWriter projects, HashSet<string> boundaries, int depth, int[] budget) {
+        if (depth > 32 || budget[0] <= 0) return;
         string fullDir = relDir.Length > 0 ? (root + "/" + relDir) : root;
         if (!Directory.ExistsOnDisk(fullDir)) {
             if (depth == 0) throw new IOException("工程目录不可用");
@@ -109,12 +122,13 @@ public partial class WorkbenchRouter {
             projects.WriteEndObject();
             return;
         }
-        if (depth > 0) directories.Add(relDir);
+        if (depth > 0) { directories.Add(relDir); budget[0]--; }
         Directory.MergeEmbed(dirs, fullDir, true);
         dirs.Sort();
-        for (int i = 0; i < dirs.Count; i++) {
+        for (int i = 0; i < dirs.Count && budget[0] > 0; i++) {
             string dn = dirs[i];
             if (ShouldIgnoreDir(dn)) continue;
+            if (depth == 0 && ShouldIgnoreHomeDir(root, dn)) continue;
             string subRel = relDir.Length > 0 ? (relDir + "/" + dn) : dn;
             if (Pal.FileSystem.IsReparsePoint(root + "/" + subRel)) continue;
             // Installed packages have a separate read-only source index.
@@ -122,13 +136,14 @@ public partial class WorkbenchRouter {
                 boundaries.Add(LspClient.Key(root + "/" + subRel));
                 continue;
             }
-            CollectFiles(root, subRel, doc, directories, projects, boundaries, depth + 1);
+            CollectFiles(root, subRel, doc, directories, projects, boundaries, depth + 1, budget);
         }
 
         files.Sort();
-        for (int i = 0; i < files.Count; i++) {
+        for (int i = 0; i < files.Count && budget[0] > 0; i++) {
             string fn = files[i];
             if (!IsEditableFile(fn)) continue;
+            budget[0]--;
             string fRel = relDir.Length > 0 ? (relDir + "/" + fn) : fn;
             doc.WriteStartObject();
             doc.WriteProperty("path", fRel);
