@@ -678,7 +678,16 @@ document.addEventListener("DOMContentLoaded", function () {
 
     // 5. Render Fluid Conversational Session Stream
     updateHistoryPanel(data);
-    tokenUsageBadge.textContent='Tokens: '+(data.context?.tokensUsed || 0);
+    const ctxTok = data.context || {};
+    const totalTok = Number(ctxTok.tokensUsed) || 0;
+    const promptTok = Number(ctxTok.promptTokensUsed) || 0;
+    const compTok = Number(ctxTok.completionTokensUsed) || 0;
+    const cachedTok = Number(ctxTok.cachedTokensUsed) || 0;
+    const cachePct = promptTok > 0 ? Math.min(100, Math.round((cachedTok * 100) / promptTok)) : 0;
+    tokenUsageBadge.textContent = cachedTok > 0
+      ? `Tokens: ${totalTok.toLocaleString()} · 缓存 ${cachePct}%`
+      : `Tokens: ${totalTok.toLocaleString()}`;
+    tokenUsageBadge.title = `总计: ${totalTok.toLocaleString()} | 输入: ${promptTok.toLocaleString()} | 输出: ${compTok.toLocaleString()} | 缓存命中: ${cachedTok.toLocaleString()} (${cachePct}%)`;
     // A page can be ignored by the transcript if its cursor no longer matches.
     // Never use such a page to authorize clearing the conversation.
     const {historyVersion, total, mode, offset, entries} = data.context;

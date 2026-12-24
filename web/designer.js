@@ -1292,8 +1292,11 @@
       pushHistory();
       const clsName = sanitizeIdent(source?.className || baseName, "MainForm");
       const fromDisk = source?.paths && source !== state.source;
+      const hasCustomMarkup = /@keyframes|\bdata-for\s*=|\bdata-bind\s*=|<script\b|<link\b/i.test(raw);
       state.source = source || newSource();
-      state.previewStatus = {phase:"idle"};
+      state.previewStatus = (fromDisk && hasCustomMarkup)
+        ? { phase: "saved", message: "含自定义样式/指令：未改动控件时不重写原 HTML", output: "" }
+        : { phase: "idle" };
       state.doc = {
         window: { className: clsName, title: title, width: w, height: h, theme: "dark" },
         root: createNode("Column", { id: "root", direction: "column", gap: rootGap != null ? rootGap : 12, padding: rootPad != null ? rootPad : 16, alignItems: "stretch" }, rootChildren)
