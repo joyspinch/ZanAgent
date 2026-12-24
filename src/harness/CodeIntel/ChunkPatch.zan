@@ -137,7 +137,13 @@ public class ChunkPatch {
         if (exactIdx >= 0) {
             int secondIdx = source.IndexOf(searchBlock, exactIdx + 1);
             if (secondIdx >= 0) {
-                return new PatchResult(false, source, "Ambiguous match: searchBlock appears multiple times in source", -1, false);
+                List<string> hitLines = new List<string>();
+                int scan = exactIdx;
+                while (scan >= 0 && hitLines.Count < 6) {
+                    hitLines.Add((CountLines(source, scan) + 1).ToString());
+                    scan = source.IndexOf(searchBlock, scan + 1);
+                }
+                return new PatchResult(false, source, "Ambiguous match: searchBlock appears multiple times (lines: " + string.Join(", ", hitLines) + "). Include 1-2 surrounding lines to disambiguate.", -1, false);
             }
 
             int end = exactIdx + searchBlock.Length;
@@ -261,6 +267,7 @@ public class ChunkPatch {
         }
 
         int matchStart = -1;
+        List<string> fuzzyHits = new List<string>();
 
         for (int i = 0; i <= srcLines.Count - searchCount; i++) {
             bool allMatch = true;
@@ -274,15 +281,18 @@ public class ChunkPatch {
             }
 
             if (allMatch) {
-                if (matchStart >= 0) {
-                    return new PatchResult(false, source, "Fuzzy match is ambiguous: pattern matches at multiple locations", -1, false);
-                }
-                matchStart = i;
+                if (fuzzyHits.Count < 6) fuzzyHits.Add((i + 1).ToString());
+                if (matchStart < 0) matchStart = i;
             }
         }
 
+        if (fuzzyHits.Count > 1) {
+            return new PatchResult(false, source, "Fuzzy match is ambiguous: pattern matches at multiple lines (" + string.Join(", ", fuzzyHits) + "). Include more context.", -1, false);
+        }
+
         if (matchStart < 0) {
-            return new PatchResult(false, source, "Chunk not found: neither exact nor fuzzy whitespace-normalized match succeeded", -1, false);
+            string hint = BuildClosestCandidateHint(srcLines, searchLines);
+            return new PatchResult(false, source, "Chunk not found: neither exact nor fuzzy whitespace-normalized match succeeded." + hint, -1, false);
         }
 
         string baseIndent = GetLeadingWhitespace(srcLines[matchStart]);
@@ -319,6 +329,45 @@ public class ChunkPatch {
         }
         string finalResult = Splice(source, starts[matchStart], end, adjustedReplaceLines);
         return new PatchResult(true, finalResult, null, matchStart + 1, true);
+    }
+
+    private static string BuildClosestCandidateHint(List<string> srcLines, List<string> searchLines) {
+        if (srcLines == null || srcLines.Count == 0 || searchLines == null || searchLines.Count == 0) return "";
+        string anchor = "";
+        for (int i = 0; i < searchLines.Count; i++) {
+            string t = searchLines[i].Trim();
+            if (t.Length >= 6) { anchor = t; break; }
+        }
+        if (anchor.Length == 0) anchor = searchLines[0].Trim();
+        if (anchor.Length < 4) return "";
+        string anchorLow = anchor.ToLower();
+        string probe = anchorLow.Length > 28 ? anchorLow.Substring(0, 28) : anchorLow;
+        int bestIdx = -1;
+        int bestScore = 0;
+        for (int i = 0; i < srcLines.Count; i++) {
+            string cur = srcLines[i].Trim().ToLower();
+            if (cur.Length == 0) continue;
+            int score = 0;
+            if (cur == anchorLow) score = 100;
+            else if (cur.Contains(anchorLow) || anchorLow.Contains(cur)) score = 70;
+            else if (cur.Contains(probe)) score = 50;
+            if (score > bestScore) {
+                bestScore = score;
+                bestIdx = i;
+                if (score == 100) break;
+            }
+        }
+        if (bestIdx < 0) return "";
+        int from = bestIdx > 2 ? bestIdx - 2 : 0;
+        int to = bestIdx + 2 < srcLines.Count ? bestIdx + 2 : srcLines.Count - 1;
+        StringBuilder sb = new StringBuilder();
+        sb.Append(" Closest candidate near line ").Append(bestIdx + 1).Append(":\n");
+        for (int i = from; i <= to; i++) {
+            string ln = srcLines[i];
+            if (ln.Length > 140) ln = ln.Substring(0, 140) + "...";
+            sb.Append(i + 1).Append(": ").Append(ln).Append("\n");
+        }
+        return sb.ToString();
     }
 
     private static string TrimStartWs(string s) {

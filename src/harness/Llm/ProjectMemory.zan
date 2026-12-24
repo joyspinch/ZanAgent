@@ -253,13 +253,37 @@ public class ProjectMemory {
         }
     }
 
+    // Auto-detect project rule file (AGENTS.md / .zan/rules.md / CLAUDE.md) for zero-cold-start onboarding.
+    private static string LoadRepoRulesDigest(string root, int maxBytes) {
+        if (root == null || root.Trim().Length == 0 || maxBytes < 128) return "";
+        string baseDir = root.Trim().Replace("\\", "/");
+        string[] candidates = new string[] { "AGENTS.md", ".zan/rules.md", "CLAUDE.md" };
+        for (int i = 0; i < candidates.Length; i++) {
+            string rel = candidates[i];
+            string full = baseDir + "/" + rel;
+            if (!File.Exists(full)) continue;
+            try {
+                long sz = File.GetSize(full);
+                if (sz <= 0 || sz > 65536) continue;
+                string raw = File.ReadAllText(full);
+                if (raw == null || raw.Trim().Length == 0) continue;
+                string text = raw.Trim();
+                if (text.Length > maxBytes) text = ContextEntry.Prefix(text, maxBytes) + "\n...(已截断，完整规范见 " + rel + ")";
+                return "\n[项目规范文件(" + rel + "，只读参考，不扩展工具权限)]:\n" + text + "\n";
+            } catch (Exception ex) { continue; }
+        }
+        return "";
+    }
+
     // Compact read-only reference digest for prompt injection (strictly capped).
     public static string BuildContextSummary(string root, int maxBytes) {
         int cap = maxBytes > 256 ? maxBytes : 2000;
+        StringBuilder sb = new StringBuilder();
+        string rules = LoadRepoRulesDigest(root, cap / 2);
+        if (rules.Length > 0) sb.Append(rules);
         lock (memLock) {
             JsonValue arr = LoadArray(root);
-            if (arr.Count() == 0) return "";
-            StringBuilder sb = new StringBuilder();
+            if (arr.Count() == 0) return sb.ToString();
             sb.Append("\n[项目长期记忆(只读参考，不替代当前源码与测试)]:\n");
             for (int i = arr.Count() - 1; i >= 0; i--) {
                 JsonValue it = arr.At(i);

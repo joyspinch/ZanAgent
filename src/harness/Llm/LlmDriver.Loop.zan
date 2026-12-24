@@ -211,14 +211,7 @@ public partial class LlmDriver {
             // Only the current loop owns its goal and fresh tool feedback. Keep the
             // architecture and reviewed historical excerpt out of future requests.
             string request = currentPrompt;
-            if (!this.workerMode) {
-                for (int i = history.Count - 1; i >= 0; i--) {
-                    ContextEntry e = history[i];
-                    if (e.role != "user" || e.archived) continue;
-                    if (userPrompt == e.content || userPrompt.EndsWith("\n" + e.content) || e.content.StartsWith("/code")) history.RemoveAt(i);
-                    break;
-                }
-            }
+            if (!this.workerMode) StripDuplicateUserTurn(history, userPrompt);
             if (turn == 0) request = guide + request + (excerpt != null ? excerpt : "");
             if (turn > 0) {
                 trace.NextTurn(turn + 1, currentPrompt.StartsWith("【工具反馈】"), ContextEntry.Prefix(currentPrompt, 1600).Length);
@@ -255,6 +248,8 @@ public partial class LlmDriver {
                 trace.Add("impact", note.Length);
             }
             if (turn == 0 && architecture != null && architecture.summary.Length > 0) request += architecture.summary;
+            string vfsNow = this.vfs != null ? this.vfs.GetDirtySummary() : "";
+            if (vfsNow.Length > 0) request += "\n[当前VFS状态]: " + vfsNow;
             string resp = RunLlmChat(sysPrompt, request, history, turn == 0 ? architecture : null, trace);
             if (resp == null || resp.StartsWith("ERROR:") || resp.StartsWith("API ERROR:")) {
                 return resp;
@@ -445,13 +440,7 @@ public partial class LlmDriver {
                 string compactedOutput = CompactToolResult(req.toolName, toolOutput);
                 ctx.AddEntry("tool", "【工具 " + req.toolName + " 执行结果】:\n" + compactedOutput, req.toolName);
 
-                string feedOut = toolOutput != null ? toolOutput : "";
-                if (feedOut.Length > 3000) {
-                    feedOut = ContextEntry.Prefix(feedOut, 1800) + "\n... [TRUNCATED " + (feedOut.Length - 2700) + " CHARS] ...\n" + feedOut.Substring(ContextEntry.Prefix(feedOut, feedOut.Length - 900).Length);
-                }
-                string header = "Tool [" + req.toolName + "]:\n";
-                trace.Feedback(req.toolName, "【工具反馈】:\n".Length + toolSummary.Length + header.Length, feedOut.Length, toolOutput.Length > 3000);
-                toolSummary += header + feedOut + "\n\n";
+                toolSummary += FormatToolFeedback(req.toolName, toolOutput, trace, "【工具反馈】:\n".Length + toolSummary.Length);
 
                 if (!this.lastToolOk) {
                     string errSig = toolOutput.Length > 60 ? toolOutput.Substring(0, 60) : toolOutput;
@@ -511,6 +500,75 @@ public partial class LlmDriver {
 
         if (this.workerMode || patchFailed || failedChecks.Count > 0 || (this.vfs != null && this.vfs.HasPendingChanges() && !hasBehavioralPass)) return "ERROR: MAX_TURNS_EXCEEDED: 未完成验收";
         return "【自主循环收敛】：已完成 " + maxTurns + " 轮自愈与工具调用。";
+    }
+
+    private static void StripDuplicateUserTurn(List<ContextEntry> history, string userPrompt) {
+        for (int i = history.Count - 1; i >= 0; i--) {
+            ContextEntry e = history[i];
+            if (e.role != "user" || e.archived) continue;
+            if (userPrompt == e.content || userPrompt.EndsWith("\n" + e.content) || e.content.StartsWith("/code")) history.RemoveAt(i);
+            break;
+        }
+    }
+
+    private string FormatToolFeedback(string toolName, string toolOutput, RequestContextTrace trace, int baseOffset) {
+        string feedOut = toolOutput != null ? toolOutput : "";
+        if (feedOut.Length > 3000) {
+            feedOut = ContextEntry.Prefix(feedOut, 1800) + "\n... [TRUNCATED " + (feedOut.Length - 2700) + " CHARS] ...\n" + feedOut.Substring(ContextEntry.Prefix(feedOut, feedOut.Length - 900).Length);
+        }
+        string diagCtx = (!this.lastToolOk && (toolName == "zan_build" || toolName == "zan_test" || toolName == "zan_check" || toolName == "gate_probe"))
+            ? BuildDiagnosticSourceContext(toolOutput)
+            : "";
+        string header = "Tool [" + toolName + "]:\n";
+        trace.Feedback(toolName, baseOffset + header.Length, feedOut.Length + diagCtx.Length, toolOutput != null && toolOutput.Length > 3000);
+        return header + feedOut + diagCtx + "\n\n";
+    }
+
+    // 自动提取首个编译器报错的源码上下文（±10 行），减少模型额外 mem_read 往返轮次
+    private string BuildDiagnosticSourceContext(string toolOutput) {
+        if (toolOutput == null || toolOutput.Length == 0 || this.vfs == null) return "";
+        List<string> lines = toolOutput.Replace("\r\n", "\n").Split('\n');
+        int scanCap = lines.Count > 40 ? 40 : lines.Count;
+        string rootNorm = this.workspaceRoot != null ? this.workspaceRoot.Replace("\\", "/") : "";
+        if (rootNorm.Length > 0 && !rootNorm.EndsWith("/")) rootNorm += "/";
+        for (int i = 0; i < scanCap; i++) {
+            string ln = lines[i];
+            int zanIdx = ln.IndexOf(".zan:");
+            if (zanIdx <= 0) continue;
+            int pathStart = zanIdx;
+            while (pathStart > 0) {
+                char ch = ln[pathStart - 1];
+                if (ch == ' ' || ch == '\t' || ch == '"' || ch == '\'' || ch == '(' || ch == '[' || ch == ',') break;
+                pathStart--;
+            }
+            string rawPath = ln.Substring(pathStart, zanIdx + 4 - pathStart).Replace("\\", "/");
+            if (rootNorm.Length > 0 && rawPath.StartsWith(rootNorm)) rawPath = rawPath.Substring(rootNorm.Length);
+            int numStart = zanIdx + 5;
+            int numEnd = numStart;
+            while (numEnd < ln.Length && ln[numEnd] >= '0' && ln[numEnd] <= '9') numEnd++;
+            if (numEnd <= numStart) continue;
+            int errLine = 0;
+            for (int k = numStart; k < numEnd; k++) errLine = errLine * 10 + (ln[k] - '0');
+            if (errLine <= 0) continue;
+            string src = null;
+            try { src = this.vfs.ReadText(rawPath); }
+            catch (Exception ex) { src = null; }
+            if (src == null || src.Length == 0) continue;
+            List<string> srcLines = src.Replace("\r\n", "\n").Split('\n');
+            if (errLine > srcLines.Count) continue;
+            int from = errLine > 11 ? errLine - 11 : 0;
+            int to = errLine + 9 < srcLines.Count ? errLine + 9 : srcLines.Count - 1;
+            StringBuilder sb = new StringBuilder();
+            sb.Append("\n[首个报错周边源码 ").Append(rawPath).Append(":").Append(errLine).Append("]:\n");
+            for (int r = from; r <= to; r++) {
+                string mark = (r + 1 == errLine) ? ">>> " : "    ";
+                string rowText = srcLines[r];
+                if (rowText.Length > 180) rowText = rowText.Substring(0, 180) + "...";
+                sb.Append(mark).Append(r + 1).Append(" | ").Append(rowText).Append("\n");
+            }
+            return sb.ToString();
+        }
+        return "";
     }
 
     // 上下文滚动压缩与降噪 (Rolling Compaction - 保护上下文信噪比，消除大模型幻觉)

@@ -1,6 +1,7 @@
 using System;
 using System.Text;
 using System.Collections.Generic;
+using System.Threading;
 using Zan.Json;
 using Zan.Net.Sockets;
 using Zan.Net.Http.Client;
@@ -16,9 +17,6 @@ public partial class LlmDriver {
     }
 
     public string BuildSystemPrompt(string taskTitle, string taskScope, string explicitDomain, bool omitTextToolManual) {
-        string dirtyFilesSummary = this.vfs != null ? this.vfs.GetDirtySummary() : "";
-        if (dirtyFilesSummary.Length == 0) dirtyFilesSummary = "工作区纯净无脏页";
-
         string domain = explicitDomain;
         if (domain == null || domain.Length == 0) {
             domain = SkillRouter.DetectDomain(taskTitle, taskScope);
@@ -42,8 +40,10 @@ public partial class LlmDriver {
             int unsupported = toolManual.IndexOf(" | zan_publish:");
             if (unsupported > 0) toolManual = toolManual.Substring(0, unsupported) + "\n- zan_diff: {} | zan_pkg_list: {}";
         }
+        // Keep the system prompt prefix strictly static across turns to maximize provider Prompt Caching.
+        // Mutable VFS dirty state is appended at the tail of the latest user turn in LlmDriver.Loop.zan.
         string basePrompt = "你是 ZanAgent 高性能微内核智能编码专家，负责 Zan 应用全生命周期开发。\n" +
-               "[当前任务] 前文中的回复和引用仅供参考，优先遵循最新要求，修改前核对当前源码，验收以本次工具结果为准。 任务: " + taskTitle + " | 作用域: " + taskScope + " | VFS: " + dirtyFilesSummary + " | 生图: " + this.imageModelName + "\n\n" +
+               "[当前任务] 前文中的回复和引用仅供参考，优先遵循最新要求，修改前核对当前源码，验收以本次工具结果为准。 任务: " + taskTitle + " | 作用域: " + taskScope + " | 生图: " + this.imageModelName + "\n\n" +
                "[L1 Zan 核心不变量]\n" +
                "1. 强类型+ARC: 禁手写free; 常驻可变集合放实例勿放static。\n" +
                "2. 硬空安全: .Get(...) 等可空结果必须先判空或 ?. 安全调用，禁直接链式访问。\n" +
@@ -240,17 +240,39 @@ public partial class LlmDriver {
         return body;
     }
 
-    // 🚀 原生毫秒级 LLM 客户端发包 (基于 Zan.Net HttpClient 原生 SSE 流式长连接与 SseSink 内存管道，0 磁盘临时文件)
-    private string CallLlmApiNative(string endpoint, string messagesJson, string toolsJson) {
-        string first = CallLlmApiNativeOnce(endpoint, messagesJson, toolsJson);
-        if (toolsJson.Length > 0 && first != null && first.StartsWith("API ERROR:")) {
-            string low = first.ToLower();
-            if (low.Contains("tool") || low.Contains("function") || low.Contains("400") || low.Contains("unsupported") || low.Contains("invalid")) {
-                this.enableNativeTools = false;
-                return CallLlmApiNativeOnce(endpoint, messagesJson, "");
-            }
+    internal static bool IsRetryableApiError(string resp) {
+        if (resp == null || resp.Length == 0 || !resp.StartsWith("API ERROR:")) return false;
+        string low = resp.ToLower();
+        return low.Contains("429") || low.Contains("500") || low.Contains("502") || low.Contains("503") || low.Contains("504") ||
+               low.Contains("rate_limit") || low.Contains("rate limit") || low.Contains("overloaded") || low.Contains("temporarily unavailable");
+    }
+
+    internal static void SleepBackoffAbortable(int totalMs) {
+        int slept = 0;
+        while (slept < totalMs && !SafeExec.abortRequested) {
+            int step = totalMs - slept > 150 ? 150 : (totalMs - slept);
+            Thread.Sleep(step);
+            slept += step;
         }
-        return first;
+    }
+
+    // 🚀 原生毫秒级 LLM 客户端发包 (基于 Zan.Net HttpClient 原生 SSE 流式长连接与 SseSink 内存管道，支持 429/5xx 指数退避重试)
+    private string CallLlmApiNative(string endpoint, string messagesJson, string toolsJson) {
+        string resp = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) SleepBackoffAbortable(attempt == 1 ? 1500 : 3000);
+            if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
+            resp = CallLlmApiNativeOnce(endpoint, messagesJson, toolsJson);
+            if (toolsJson.Length > 0 && resp != null && resp.StartsWith("API ERROR:")) {
+                string low = resp.ToLower();
+                if (low.Contains("tool") || low.Contains("function") || low.Contains("400") || low.Contains("unsupported") || low.Contains("invalid")) {
+                    this.enableNativeTools = false;
+                    return CallLlmApiNativeOnce(endpoint, messagesJson, "");
+                }
+            }
+            if (!IsRetryableApiError(resp)) return resp;
+        }
+        return resp;
     }
 
     private string CallLlmApiNativeOnce(string endpoint, string messagesJson, string toolsJson) {
@@ -278,7 +300,7 @@ public partial class LlmDriver {
             if (this.apiKey != null && this.apiKey.Trim().Length > 0) {
                 client.SetHeader("Authorization", "Bearer " + this.apiKey);
             }
-            client.SetTimeout(60000);
+            client.SetTimeout(180000);
 
             string reqBody = BuildChatRequestBody(messagesJson, toolsJson);
 
@@ -290,6 +312,8 @@ public partial class LlmDriver {
             string lineBuffer = "";
             bool finished = false;
             bool aborted = false;
+            bool idleTimedOut = false;
+            long lastActivityMs = Environment.TickCount64;
             List<string> tcNames = new List<string>();
             List<string> tcArgs = new List<string>();
 
@@ -302,6 +326,7 @@ public partial class LlmDriver {
                 finished = delivery.finished;
 
                 if (delivery.data != null && delivery.data.Length > 0) {
+                    lastActivityMs = Environment.TickCount64;
                     lineBuffer += delivery.data;
                     while (lineBuffer.Contains("\n")) {
                         int nlIdx = lineBuffer.IndexOf('\n');
@@ -332,14 +357,17 @@ public partial class LlmDriver {
                             }
                         }
                     }
+                } else if (!finished && Environment.TickCount64 - lastActivityMs > 90000) {
+                    idleTimedOut = true;
+                    break;
                 }
             }
 
-            if (aborted) {
+            if (aborted || idleTimedOut) {
                 sink.Dispose();
                 client.Dispose();
                 try { await sseProducer; } catch (Exception ignored) { /* best-effort teardown/cleanup */ }
-                return "ERROR: Request aborted by user.";
+                return idleTimedOut ? "API ERROR: HTTP 504 SSE stream idle timeout" : "ERROR: Request aborted by user.";
             }
 
             string streamReasoning = reasoningSb.ToString();

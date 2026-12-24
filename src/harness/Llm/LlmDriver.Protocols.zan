@@ -351,6 +351,17 @@ public partial class LlmDriver {
     }
 
     private string CallProtocolNative(string proto, string endpoint, string messagesJson, string toolsJson) {
+        string resp = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) SleepBackoffAbortable(attempt == 1 ? 1500 : 3000);
+            if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
+            resp = CallProtocolNativeOnce(proto, endpoint, messagesJson, toolsJson);
+            if (!IsRetryableApiError(resp)) return resp;
+        }
+        return resp;
+    }
+
+    private string CallProtocolNativeOnce(string proto, string endpoint, string messagesJson, string toolsJson) {
         try {
             if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
             ResetLastTokenUsage();
@@ -366,7 +377,7 @@ public partial class LlmDriver {
             if (proto == "gemini") {
                 if (this.apiKey != null && this.apiKey.Trim().Length > 0) client.SetHeader("x-goog-api-key", this.apiKey);
             }
-            client.SetTimeout(60000);
+            client.SetTimeout(180000);
 
             string reqBody = BuildGeminiRequestBody(messagesJson, toolsJson);
 
@@ -378,6 +389,8 @@ public partial class LlmDriver {
             string lineBuffer = "";
             bool finished = false;
             bool aborted = false;
+            bool idleTimedOut = false;
+            long lastActivityMs = Environment.TickCount64;
             List<string> tcNames = new List<string>();
             List<string> tcArgs = new List<string>();
 
@@ -386,6 +399,7 @@ public partial class LlmDriver {
                 SseDelivery delivery = await sink.TakeCo(100);
                 finished = delivery.finished;
                 if (delivery.data != null && delivery.data.Length > 0) {
+                    lastActivityMs = Environment.TickCount64;
                     lineBuffer += delivery.data;
                     while (lineBuffer.Contains("\n")) {
                         int nlIdx = lineBuffer.IndexOf('\n');
@@ -397,14 +411,17 @@ public partial class LlmDriver {
                             ProcessGeminiSseData(data, ref streamReasoning, ref streamContent, tcNames, tcArgs);
                         }
                     }
+                } else if (!finished && Environment.TickCount64 - lastActivityMs > 90000) {
+                    idleTimedOut = true;
+                    break;
                 }
             }
 
-            if (aborted) {
+            if (aborted || idleTimedOut) {
                 sink.Dispose();
                 client.Dispose();
                 try { await sseProducer; } catch (Exception ignored) { /* best-effort teardown/cleanup */ }
-                return "ERROR: Request aborted by user.";
+                return idleTimedOut ? "API ERROR: HTTP 504 SSE stream idle timeout" : "ERROR: Request aborted by user.";
             }
 
             string nativeToolsText = FormatAccumulatedToolCalls(tcNames, tcArgs);
