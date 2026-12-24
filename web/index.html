@@ -1907,6 +1907,9 @@
       <label for="taskPlanAnswers" style="margin: 6px 0 4px; font-size: 12px;">补充回答（回答后可再次澄清或直接生成预览）</label>
       <textarea id="taskPlanAnswers" rows="2" style="width: 100%;" placeholder="逐条补充你的选择、数据/交互偏好或边界要求..."></textarea>
       <div id="taskPlanClarifyDetails" style="margin-top: 8px; font-size: 12px; white-space: pre-wrap;"></div>
+      <div style="display: flex; justify-content: flex-end; margin-top: 8px;">
+        <button id="taskPlanSaveSpec" class="btn btn-xs btn-outline" type="button" hidden>保存规格到 .zan/spec.md</button>
+      </div>
     </div>
     <p id="taskPlanNotice" role="status"></p>
     <ol id="taskPlanRows"></ol>

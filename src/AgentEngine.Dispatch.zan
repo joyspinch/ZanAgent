@@ -124,6 +124,7 @@ public partial class AgentEngine {
             action == "inspect_task_acceptance" || action == "check_task_evidence" || action == "sync_tasks_md" ||
             action == "retry_task" || action == "create_task" || action == "plan_task_steps" ||
             action == "clarify_project_requirement" || action == "save_dev_standards" || action == "reset_dev_standards" ||
+            action == "save_project_spec" || action == "clear_project_spec" ||
             action == "plan_project_dag" || action == "preview_project_dag" || action == "apply_project_dag" ||
             (action != null && action.StartsWith("zan_") && action != "zan_api")) {
             string blocked = SafeExec.WorkspaceBlock(proj.rootPath);
@@ -551,6 +552,26 @@ public partial class AgentEngine {
             string reset = DevStandards.ResetJson(proj.rootPath);
             AddLog("[STANDARDS] Reset project development standards to built-in default");
             return reset;
+        }
+        if (action == "get_project_spec") {
+            return ProjectSpec.GetJson(proj.rootPath);
+        }
+        if (action == "save_project_spec") {
+            string content = payload != null ? payload : "";
+            if (content.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(content);
+                    if (req != null && req.IsObject()) content = req.Str("content", "");
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
+            }
+            string saved = ProjectSpec.SaveJson(proj.rootPath, content);
+            AddLog("[SPEC] Saved project requirement & acceptance specification (.zan/spec.md)");
+            return saved;
+        }
+        if (action == "clear_project_spec") {
+            string cleared = ProjectSpec.ClearJson(proj.rootPath);
+            AddLog("[SPEC] Cleared project requirement specification (.zan/spec.md)");
+            return cleared;
         }
         if (action == "clarify_project_requirement") {
             string requirement = payload != null ? payload.Trim() : "";

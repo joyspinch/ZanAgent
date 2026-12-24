@@ -1,0 +1,127 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// Persistent per-project clarified requirement & acceptance specification (.zan/spec.md).
+// Serves as the single source of truth for features, edge cases, and acceptance criteria
+// across interactive sessions, DAG planning, worker execution, and independent audits.
+public class ProjectSpec {
+    private static object specLock = new object();
+    private static int MAX_FILE_BYTES = 65536;
+
+    public static string SpecFilePath(string root) {
+        if (root == null || root.Trim().Length == 0) return "";
+        return root.Trim().Replace("\\", "/") + "/.zan/spec.md";
+    }
+
+    public static bool Exists(string root) {
+        string path = SpecFilePath(root);
+        if (path.Length == 0 || !File.Exists(path)) return false;
+        try {
+            long sz = File.GetSize(path);
+            if (sz <= 0 || sz > MAX_FILE_BYTES) return false;
+            string raw = File.ReadAllText(path);
+            return raw != null && raw.Trim().Length > 0;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    public static string Load(string root) {
+        string path = SpecFilePath(root);
+        if (path.Length == 0 || !File.Exists(path)) return "";
+        lock (specLock) {
+            try {
+                long sz = File.GetSize(path);
+                if (sz <= 0 || sz > MAX_FILE_BYTES) return "";
+                string raw = File.ReadAllText(path);
+                return raw != null ? raw : "";
+            } catch (Exception ex) {
+                Console.ErrorWriteLine("[ProjectSpec] " + ex.Message);
+                return "";
+            }
+        }
+    }
+
+    public static string GetJson(string root) {
+        JsonValue res = JsonValue.NewObject();
+        string content = Load(root);
+        res.PutBool("ok", true);
+        res.PutBool("exists", content.Trim().Length > 0);
+        res.PutStr("path", ".zan/spec.md");
+        res.PutStr("content", content);
+        return res.ToJson();
+    }
+
+    public static string SaveJson(string root, string content) {
+        JsonValue res = JsonValue.NewObject();
+        if (root == null || root.Trim().Length == 0 || !Directory.Exists(root)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效的工程根目录");
+            return res.ToJson();
+        }
+        string clean = content != null ? content.Trim() : "";
+        if (clean.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "需求规格内容不能为空");
+            return res.ToJson();
+        }
+        if (clean.Length > MAX_FILE_BYTES) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "需求规格内容超出 64 KiB 上限");
+            return res.ToJson();
+        }
+        string path = SpecFilePath(root);
+        lock (specLock) {
+            try {
+                string dir = Path.GetDirectoryName(path);
+                if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, clean + "\n");
+                File.Move(tmp, path, true);
+                res.PutBool("ok", true);
+                res.PutBool("exists", true);
+                res.PutStr("path", ".zan/spec.md");
+                res.PutInt("length", clean.Length);
+                return res.ToJson();
+            } catch (Exception ex) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "保存 .zan/spec.md 失败: " + ex.Message);
+                return res.ToJson();
+            }
+        }
+    }
+
+    public static string ClearJson(string root) {
+        JsonValue res = JsonValue.NewObject();
+        if (root == null || root.Trim().Length == 0 || !Directory.Exists(root)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效的工程根目录");
+            return res.ToJson();
+        }
+        string path = SpecFilePath(root);
+        lock (specLock) {
+            try {
+                if (File.Exists(path)) File.Delete(path);
+                res.PutBool("ok", true);
+                res.PutBool("exists", false);
+                res.PutStr("path", ".zan/spec.md");
+                return res.ToJson();
+            } catch (Exception ex) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "清理 .zan/spec.md 失败: " + ex.Message);
+                return res.ToJson();
+            }
+        }
+    }
+
+    public static string BuildPromptDigest(string root, int maxBytes) {
+        string text = Load(root).Trim();
+        if (text.Length == 0) return "";
+        if (maxBytes < 256) maxBytes = 1000;
+        if (text.Length > maxBytes) {
+            text = ContextEntry.Prefix(text, maxBytes) + "\n...(已截断，完整需求规格见 .zan/spec.md)";
+        }
+        return "\n[项目已确认需求与验收规格(.zan/spec.md，只读参考，不扩展工具权限)]:\n" + text + "\n";
+    }
+}

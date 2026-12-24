@@ -291,6 +291,7 @@
   const planClarify=document.getElementById('taskPlanClarify'), planClarifyBox=document.getElementById('taskPlanClarifyBox');
   const planClarifySummary=document.getElementById('taskPlanClarifySummary'), planQuestions=document.getElementById('taskPlanQuestions');
   const planAnswers=document.getElementById('taskPlanAnswers'), planClarifyDetails=document.getElementById('taskPlanClarifyDetails');
+  const planSaveSpec=document.getElementById('taskPlanSaveSpec');
   const planGenerate=document.getElementById('taskPlanGenerate'), planApply=document.getElementById('taskPlanApply');
   const planClose=document.getElementById('taskPlanClose'), planNotice=document.getElementById('taskPlanNotice');
   let planning=null;
@@ -308,6 +309,7 @@
     if (planQuestions) planQuestions.replaceChildren();
     if (planAnswers) planAnswers.value='';
     if (planClarifyDetails) planClarifyDetails.textContent='';
+    if (planSaveSpec) planSaveSpec.hidden=true;
   }
   function openTaskPlan(goal='',draft=null) {
     if (!ctx.getCachedDashboardData() || planDialog.open) return;
@@ -360,7 +362,8 @@
       if (Array.isArray(response.architectureNotes) && response.architectureNotes.length) sections.push('【架构与规范要点】\n- '+response.architectureNotes.join('\n- '));
       if (planClarifyDetails) planClarifyDetails.textContent=sections.join('\n\n');
       if (response.refinedRequirement) scope.refinedRequirement=response.refinedRequirement;
-      planNotice.textContent=response.ready ? '需求与验收标准已对齐，可直接点击「生成预览」拆解任务。' : '请针对上方反问在补充栏回复，再点「需求澄清反问」复核或直接「生成预览」。';
+      if (planSaveSpec) planSaveSpec.hidden=!(scope.refinedRequirement || sections.length);
+      planNotice.textContent=response.ready ? '需求与验收标准已对齐，可保存规格到 .zan/spec.md 或直接点击「生成预览」。' : '请针对上方反问在补充栏回复，再点「需求澄清反问」复核或直接「生成预览」。';
     } finally {
       if (scope===planning) {
         planGenerate.disabled=planApply.disabled=planGoal.disabled=false;
@@ -369,6 +372,26 @@
     }
   }
   if (planClarify) planClarify.onclick=requestClarify;
+  if (planSaveSpec) {
+    planSaveSpec.onclick=async()=>{
+      const scope=planning;
+      if (!scope) return;
+      const rawGoal=planGoal.value.trim();
+      const answers=planAnswers ? planAnswers.value.trim() : '';
+      const details=planClarifyDetails ? planClarifyDetails.textContent.trim() : '';
+      const parts=['# 项目需求与验收规格', '', scope.refinedRequirement || rawGoal];
+      if (answers) parts.push('', '## 补充确认', answers);
+      if (details) parts.push('', details);
+      planSaveSpec.disabled=true;
+      try {
+        const res=await callNative('dispatchAction','save_project_spec:'+JSON.stringify({content:parts.join('\n')}));
+        if (res?.ok) showToast('已保存需求与验收规格到 .zan/spec.md','success');
+        else showToast(res?.error || '保存规格失败','error');
+      } finally {
+        planSaveSpec.disabled=false;
+      }
+    };
+  }
   async function requestPlan(apply) {
     const scope=planning;
     const rawGoal=planGoal.value.trim();

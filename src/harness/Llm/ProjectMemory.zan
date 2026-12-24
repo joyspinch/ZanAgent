@@ -279,10 +279,15 @@ public class ProjectMemory {
     public static string BuildContextSummary(string root, int maxBytes) {
         int cap = maxBytes > 256 ? maxBytes : 3200;
         StringBuilder sb = new StringBuilder();
-        int stdBudget = cap * 45 / 100;
+        int stdBudget = cap * 40 / 100;
         if (stdBudget < 800) stdBudget = 800;
         string standards = DevStandards.BuildPromptDigest(root, stdBudget);
         if (standards.Length > 0 && sb.Length + standards.Length <= cap) sb.Append(standards);
+        int specBudget = (cap - sb.Length) * 45 / 100;
+        if (specBudget >= 256) {
+            string spec = ProjectSpec.BuildPromptDigest(root, specBudget);
+            if (spec.Length > 0 && sb.Length + spec.Length <= cap) sb.Append(spec);
+        }
         int rulesBudget = (cap - sb.Length) / 2;
         if (rulesBudget >= 128) {
             string rules = LoadRepoRulesDigest(root, rulesBudget);

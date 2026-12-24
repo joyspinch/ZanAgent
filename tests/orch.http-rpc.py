@@ -399,7 +399,32 @@ def main():
         hist_after = rpc_call(rpc_url, "orch_plan_history", {"limit": 10})
         assert hist_after.get("ok") is True and hist_after.get("returnedCount") == 0, hist_after
 
-        # 7. Clear plan
+        # 7. DevStandards & ProjectSpec CRUD + clarify validation via HTTP RPC
+        std_def = rpc_call(rpc_url, "get_dev_standards")
+        assert std_def.get("ok") is True and std_def.get("customized") is False, std_def
+        assert "Zan 总纲" in std_def.get("content", "") and "数据库" in std_def.get("content", ""), std_def
+
+        std_save = rpc_call(rpc_url, "save_dev_standards", {"content": "# Custom Standards\n- Always use 4-byte IDs."})
+        assert std_save.get("ok") is True and std_save.get("customized") is True, std_save
+        std_custom = rpc_call(rpc_url, "get_dev_standards")
+        assert std_custom.get("ok") is True and std_custom.get("customized") is True and "4-byte IDs" in std_custom.get("content", ""), std_custom
+
+        std_reset = rpc_call(rpc_url, "reset_dev_standards")
+        assert std_reset.get("ok") is True and std_reset.get("customized") is False and "Zan 总纲" in std_reset.get("content", ""), std_reset
+
+        spec_empty = rpc_call(rpc_url, "get_project_spec")
+        assert spec_empty.get("ok") is True and spec_empty.get("exists") is False, spec_empty
+        spec_save = rpc_call(rpc_url, "save_project_spec", {"content": "# Spec\n## Acceptance\n- Must pass zan_test"})
+        assert spec_save.get("ok") is True and spec_save.get("exists") is True, spec_save
+        spec_read = rpc_call(rpc_url, "get_project_spec")
+        assert spec_read.get("ok") is True and spec_read.get("exists") is True and "zan_test" in spec_read.get("content", ""), spec_read
+        spec_clr = rpc_call(rpc_url, "clear_project_spec")
+        assert spec_clr.get("ok") is True and spec_clr.get("exists") is False, spec_clr
+
+        clar_bad = rpc_call(rpc_url, "clarify_project_requirement", {"requirement": ""})
+        assert clar_bad.get("ok") is False, clar_bad
+
+        # 8. Clear plan
         clr = rpc_call(rpc_url, "orch_plan_clear")
         assert clr.get("ok") is True and clr.get("cleared") is True, clr
 
