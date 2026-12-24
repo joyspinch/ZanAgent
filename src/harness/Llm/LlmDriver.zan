@@ -103,6 +103,8 @@ public partial class LlmDriver {
     public bool enableNativeTools = true;
     public string activeDomain = "general";
     private string routingHint = "";
+    private bool includeOrchTools = false;
+    private bool includeMcpTools = false;
 
     public void SetPendingImage(string dataUrl) {
         this.pendingImageDataUrl = dataUrl != null ? dataUrl.Trim() : "";

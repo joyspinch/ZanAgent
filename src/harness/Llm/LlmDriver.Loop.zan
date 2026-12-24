@@ -177,12 +177,64 @@ public partial class LlmDriver {
         }
     }
 
+    private static string StripThinkForLoop(string resp) {
+        if (resp == null || resp.Length == 0) return "";
+        string s = resp;
+        int thinkStart = s.IndexOf("<think>");
+        if (thinkStart >= 0) {
+            int thinkEnd = s.IndexOf("</think>", thinkStart);
+            if (thinkEnd > thinkStart) {
+                s = (s.Substring(0, thinkStart) + s.Substring(thinkEnd + 8)).Trim();
+            }
+        }
+        if (s.Length == 0) return "(已发起工具调用)";
+        if (s.Length > 1200) s = ContextEntry.Prefix(s, 1200) + "…";
+        return s;
+    }
+
+    private static bool HintMentionsOrch(string lowerHint) {
+        return lowerHint.Contains("orch") || lowerHint.Contains("跨仓") || lowerHint.Contains("多仓") ||
+               lowerHint.Contains("编排") || lowerHint.Contains("dag") || lowerHint.Contains("多仓库");
+    }
+
+    private static bool HintMentionsMcp(string lowerHint, string root) {
+        if (lowerHint.Contains("mcp")) return true;
+        if (root != null && root.Length > 0 && System.IO.File.Exists(root.Replace("\\", "/") + "/.mcp.json")) return true;
+        return false;
+    }
+
+    private static void AppendLoopTurnMessage(List<string> loopRoles, List<string> loopContents, int turn, string lastAssistantCompact, string turnMsg) {
+        if (turn == 0) {
+            loopRoles.Add("user");
+            loopContents.Add(turnMsg);
+            return;
+        }
+        loopRoles.Add("assistant");
+        loopContents.Add(lastAssistantCompact.Length > 0 ? lastAssistantCompact : "(已执行工具调用)");
+        loopRoles.Add("user");
+        loopContents.Add(turnMsg);
+        // Keep monotonic prefix intact unless total loop payload exceeds 24 KiB.
+        int loopBytes = 0;
+        for (int lb = 0; lb < loopContents.Count; lb++) loopBytes += loopContents[lb].Length;
+        while (loopBytes > 24576 && loopRoles.Count > 7) {
+            loopBytes -= loopContents[1].Length + loopContents[2].Length;
+            loopRoles.RemoveAt(1);
+            loopContents.RemoveAt(1);
+            loopRoles.RemoveAt(1);
+            loopContents.RemoveAt(1);
+        }
+    }
+
     private string RunAutonomousLoopCore(TaskContext ctx, string sysPrompt, string userPrompt, int maxTurns, string probeCommand, ArchitectureIndex architecture, string excerpt, SkillSelection selected) {
         if (maxTurns <= 0) maxTurns = 8;
         ResetReadState();
         // The current request matters even in free chat, whose title has no domain.
         string hint = this.routingHint + QualityGuide.ProjectHint(this.workspaceRoot);
         if (!this.workerMode) hint += " " + userPrompt;
+        string lowerHint = hint.ToLower();
+        // Freeze on-demand toolset once per loop so [tools] prefix stays 100% cache-stable across turns.
+        this.includeOrchTools = !this.workerMode && HintMentionsOrch(lowerHint);
+        this.includeMcpTools = !this.workerMode && HintMentionsMcp(lowerHint, this.workspaceRoot);
         List<string> domains = SkillRouter.Domains(hint, "", "");
         this.activeDomain = string.Join(",", domains);
         sysPrompt += "\n" + SkillRouter.Checks(domains);
@@ -192,10 +244,13 @@ public partial class LlmDriver {
         if (excerpt != null) trace.Add("excerpt", excerpt.Length);
         if (architecture != null) trace.Add("architecture", architecture.summary.Length);
         string currentPrompt = userPrompt;
-        // Keep two previous tool observations only within this run, separate from
-        // chat history. A follow-up can compare definitions with callers.
-        string priorObservation = "";
-        string olderObservation = "";
+        // Freeze prior history & build strictly monotonic append-only loop messages to maximize Prompt Cache hits.
+        MaybeCompactContext(ctx, userPrompt);
+        List<ContextEntry> frozenHistory = this.workerMode ? new List<ContextEntry>() : ctx.SnapshotEntries();
+        if (!this.workerMode) StripDuplicateUserTurn(frozenHistory, userPrompt);
+        List<string> loopRoles = new List<string>();
+        List<string> loopContents = new List<string>();
+        string lastAssistantCompact = "";
         string lastErrorSignature = "";
         int repeatedErrorCount = 0;
         bool hasEditedSinceVerify = false;
@@ -215,32 +270,24 @@ public partial class LlmDriver {
         for (int turn = 0; turn < maxTurns; turn++) {
             if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
 
-            MaybeCompactContext(ctx, userPrompt);
-            List<ContextEntry> history = this.workerMode ? new List<ContextEntry>() : ctx.SnapshotEntries();
-            // Only the current loop owns its goal and fresh tool feedback. Keep the
-            // architecture and reviewed historical excerpt out of future requests.
-            string request = currentPrompt;
-            if (!this.workerMode) StripDuplicateUserTurn(history, userPrompt);
-            if (turn == 0) request = guide + request + (excerpt != null ? excerpt : "");
-            if (turn > 0) {
+            string turnMsg = currentPrompt;
+            if (turn == 0) {
+                string archGuide = architecture != null ? architecture.Guidance() : "";
+                turnMsg = guide + archGuide + currentPrompt + (excerpt != null ? excerpt : "");
+                if (architecture != null && architecture.summary.Length > 0) turnMsg += architecture.summary;
+            } else {
                 trace.NextTurn(turn + 1, currentPrompt.StartsWith("【工具反馈】"), ContextEntry.Prefix(currentPrompt, 1600).Length);
-                request = userPrompt + olderObservation + priorObservation + "\n\n" + currentPrompt;
-                if (currentPrompt.StartsWith("【工具反馈】")) {
-                    olderObservation = priorObservation;
-                    string shown = currentPrompt.Length <= 1600 ? currentPrompt : ContextEntry.Prefix(currentPrompt, 1600) + "…[已截断]";
-                    priorObservation = "\n\n[本次执行中稍早的工具输出，可能已过时，仅供比对]\n" + shown;
-                }
             }
             if (this.workerMode && turn > 0 && !impactShown && architecture != null && this.vfs.interceptedWriteCount > initialWrites) {
                 string impact = architecture.WorkerChecklist(this.vfs);
                 trace.Add("impact", impact.Length);
-                request += impact;
+                turnMsg += impact;
                 impactShown = true;
             }
             if (turn > 0 && this.readRanges.Count > 0) {
                 List<string> labels = new List<string>();
                 foreach (ReadWindow window in this.readRanges) labels.Add(window.Label());
-                request += "\n[本轮已读范围，未改勿重读] " + ContextEntry.Prefix(string.Join("、", labels), 360);
+                turnMsg += "\n[本轮已读范围，未改勿重读] " + ContextEntry.Prefix(string.Join("、", labels), 360);
             }
             if (this.workerMode && this.checklist != null) {
                 this.checklist.Refresh(this.vfs, suiteVerified ? this.verificationEvidence : "");
@@ -251,16 +298,19 @@ public partial class LlmDriver {
                     note += this.checklist.References(this.vfs);
                 }
                 lastProgress = this.checklist.progress;
-                request += note;
+                turnMsg += note;
                 trace.Add("impact", note.Length);
             }
-            if (turn == 0 && architecture != null && architecture.summary.Length > 0) request += architecture.summary;
             string vfsNow = this.vfs != null ? this.vfs.GetDirtySummary() : "";
-            if (vfsNow.Length > 0) request += "\n[当前VFS状态]: " + vfsNow;
-            string resp = RunLlmChat(sysPrompt, request, history, turn == 0 ? architecture : null, trace);
+            if (vfsNow.Length > 0) turnMsg += "\n[当前VFS状态]: " + vfsNow;
+
+            AppendLoopTurnMessage(loopRoles, loopContents, turn, lastAssistantCompact, turnMsg);
+
+            string resp = RunLlmChat(sysPrompt, userPrompt, frozenHistory, turn == 0 ? architecture : null, trace, loopRoles, loopContents);
             if (resp == null || resp.StartsWith("ERROR:") || resp.StartsWith("API ERROR:")) {
                 return resp;
             }
+            lastAssistantCompact = StripThinkForLoop(resp);
             ctx.AddTokenUsage(this.lastPromptTokens, this.lastCompletionTokens, this.lastTotalTokens, this.lastCachedTokens);
             if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
 
@@ -523,14 +573,19 @@ public partial class LlmDriver {
 
     private string FormatToolFeedback(string toolName, string toolOutput, RequestContextTrace trace, int baseOffset) {
         string feedOut = toolOutput != null ? toolOutput : "";
-        if (feedOut.Length > 3000) {
-            feedOut = ContextEntry.Prefix(feedOut, 1800) + "\n... [TRUNCATED " + (feedOut.Length - 2700) + " CHARS] ...\n" + feedOut.Substring(ContextEntry.Prefix(feedOut, feedOut.Length - 900).Length);
+        int maxLen = toolName == "mem_read" ? 3000 : 2200;
+        int headLen = toolName == "mem_read" ? 1800 : 1300;
+        int tailLen = toolName == "mem_read" ? 900 : 650;
+        if (feedOut.Length > maxLen) {
+            feedOut = ContextEntry.Prefix(feedOut, headLen) + "\n... [TRUNCATED " + (feedOut.Length - headLen - tailLen) + " CHARS] ...\n" + feedOut.Substring(ContextEntry.Prefix(feedOut, feedOut.Length - tailLen).Length);
         }
-        string diagCtx = (!this.lastToolOk && (toolName == "zan_build" || toolName == "zan_test" || toolName == "zan_check" || toolName == "gate_probe"))
+        bool hasPatchCompileErr = (toolName == "chunk_patch" || toolName == "batch_patch" || toolName == "multi_chunk_patch") &&
+            toolOutput != null && (toolOutput.Contains("Auto-Check Fail") || toolOutput.Contains("Syntax Check Fail"));
+        string diagCtx = (hasPatchCompileErr || (!this.lastToolOk && (toolName == "zan_build" || toolName == "zan_test" || toolName == "zan_check" || toolName == "gate_probe")))
             ? BuildDiagnosticSourceContext(toolOutput)
             : "";
         string header = "Tool [" + toolName + "]:\n";
-        trace.Feedback(toolName, baseOffset + header.Length, feedOut.Length + diagCtx.Length, toolOutput != null && toolOutput.Length > 3000);
+        trace.Feedback(toolName, baseOffset + header.Length, feedOut.Length + diagCtx.Length, toolOutput != null && toolOutput.Length > maxLen);
         return header + feedOut + diagCtx + "\n\n";
     }
 

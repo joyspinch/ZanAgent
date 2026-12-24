@@ -696,12 +696,44 @@ class VerifyPhaseAll {
             Assert(!builtMsgs.Contains("[会话压缩统计]") && builtMsgs.Contains("实现高性能任务队列"),
                    "保留当前用户要求，压缩统计仅供查看", builtMsgs);
 
-            // (C) Prompt 裁剪优化：Native Tools 模式省略重复 Markdown 工具手册
+            // (C) Prompt 裁剪优化 + Zan 开发基本规范 + 缓存前缀稳定 + 按需工具裁剪 + 单调追加消息前缀
             string fullPrompt = drv.BuildSystemPrompt("构建服务端 API", "src/*", "server", false);
             string compactPrompt = drv.BuildSystemPrompt("构建服务端 API", "src/*", "server", true);
             Assert(compactPrompt.Length < fullPrompt.Length && compactPrompt.Contains("L6-JIT"),
                    "BuildSystemPrompt(omitTextToolManual=true) 显著缩短提示词体积并保留 JIT 领域规范",
                    "full=" + fullPrompt.Length + ",compact=" + compactPrompt.Length);
+
+            string taskA = drv.BuildSystemPrompt("任务A：订单服务", "src/order/*", "server", true);
+            string taskB = drv.BuildSystemPrompt("任务B：用户管理", "src/user/*", "server", true);
+            int idxA = taskA.IndexOf("[当前任务]");
+            int idxB = taskB.IndexOf("[当前任务]");
+            Assert(idxA > 800 && idxA == idxB && taskA.Substring(0, idxA) == taskB.Substring(0, idxB),
+                   "BuildSystemPrompt 静态前缀与项目规范严格前置，跨任务共享字节级一致的 Prompt Cache 前缀",
+                   "idxA=" + idxA + ",idxB=" + idxB);
+
+            string defStd = DevStandards.DefaultMarkdown();
+            Assert(defStd.Contains("一文件一主类型") && defStd.Contains("状态三级放置") && defStd.Contains("4 字节定长") && defStd.Contains("游标/主键范围分页") && defStd.Contains("--strict-ai"),
+                   "DevStandards.DefaultMarkdown 内置完整 Zan 语言、工程门禁、分层状态与数据库建模基本规范", "");
+
+            string allTools = drv.BuildOpenAiToolsJson("general");
+            string leanChatTools = drv.BuildOpenAiToolsJson("general", false, false, false);
+            string leanWorkerTools = drv.BuildOpenAiToolsJson("general", false, false, true);
+            Assert(leanChatTools.Length < allTools.Length * 70 / 100 && leanWorkerTools.Length < leanChatTools.Length &&
+                   leanWorkerTools.Contains("\"mem_read\"") && leanWorkerTools.Contains("\"batch_patch\"") && leanWorkerTools.Contains("\"zan_test\""),
+                   "BuildOpenAiToolsJson 按需裁剪显著降低每轮工具 Schema Token 占比并保留核心编码工具",
+                   "all=" + allTools.Length + ",chat=" + leanChatTools.Length + ",worker=" + leanWorkerTools.Length);
+
+            List<string> r0 = new List<string>();
+            List<string> c0 = new List<string>();
+            r0.Add("user"); c0.Add("实现分页查询");
+            string msgTurn0 = drv.BuildChatMessagesJson(taskA, "实现分页查询", null, null, r0, c0);
+            r0.Add("assistant"); c0.Add("已调用 search_code");
+            r0.Add("user"); c0.Add("【工具反馈】: ok");
+            string msgTurn1 = drv.BuildChatMessagesJson(taskA, "实现分页查询", null, null, r0, c0);
+            string turn0Prefix = msgTurn0.Substring(0, msgTurn0.Length - 1);
+            Assert(msgTurn1.StartsWith(turn0Prefix),
+                   "BuildChatMessagesJson 循环内采用单调追加消息序列，Turn 1 完整命中 Turn 0 前缀缓存",
+                   "len0=" + msgTurn0.Length + ",len1=" + msgTurn1.Length);
 
             // (D) 弱探针判定与严格行为验收门禁 (禁止 git status / echo / 验收任务仅 --gen-meta 假通过)
             Assert(SafeExec.IsWeakProbeCommand("zanc src/App.zan --gen-meta nul"), "IsWeakProbeCommand 识别 --gen-meta nul 为弱语法检查", "");
