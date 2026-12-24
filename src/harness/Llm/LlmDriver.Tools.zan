@@ -202,7 +202,7 @@ public partial class LlmDriver {
                 content = excerpt.ToString();
             }
             this.readSucceeded = true;
-            if (!this.workerMode) {
+            if (!this.workerMode && !this.dedupeReads) {
                 if (trace != null) trace.Read(targetPath, first, lastLine, limit, false, false);
                 return content;
             }
@@ -217,8 +217,9 @@ public partial class LlmDriver {
                 if (prior.path != targetPath) continue;
                 bool same = prior.wholeHash == wholeHash && prior.fingerprint == fingerprint;
                 if (same && prior.Includes(next) && !refresh) {
+                    this.repeatedReadHits++;
                     if (trace != null) trace.Read(targetPath, first, lastLine, limit, true, false);
-                    return "[未变化] " + next.Label() + " 已在 " + prior.Label() + " 返回。需要原文请用 refresh=true。";
+                    return "[未变化] " + next.Label() + " 已在 " + prior.Label() + " 返回，请勿重复读取，直接编辑或改用 search_code/zan_lsp_hover；需要原文请用 refresh=true。";
                 }
                 if (prior.wholeHash != wholeHash || (wholeHash && !same) || fingerprint.Length == 0 ||
                     (prior.first == first && prior.last == lastLine) || (!wholeHash && prior.first <= lastLine && first <= prior.last)) {
@@ -227,7 +228,7 @@ public partial class LlmDriver {
             }
             if (trace != null) trace.Read(targetPath, first, lastLine, limit, false, refresh);
             if (fingerprint.Length > 0) {
-                if (this.readRanges.Count >= 12) this.readRanges.RemoveAt(0);
+                if (this.readRanges.Count >= 24) this.readRanges.RemoveAt(0);
                 this.readRanges.Add(next);
             }
             return content;
@@ -274,6 +275,8 @@ public partial class LlmDriver {
             if (source == null) {
                 // 若文件尚未存在且未指定 search 块，按新建文件语义直接写入
                 if (search.Length == 0 && anchorSignature.Length == 0 && startLine == 0) {
+                    string normNew = this.vfs.NormalizePath(path);
+                    if (normNew.StartsWith("tests/") && normNew.EndsWith(".zan")) this.newTestFilesCreated++;
                     this.vfs.WriteText(path, replace != null ? replace : "");
                     string checkNotice = RunSyntaxCheck(path);
                     string msg = "CREATE SUCCESS: 新建文件并写入内存 VFS (" + path + ")";
@@ -407,7 +410,10 @@ public partial class LlmDriver {
             string govErr = ValidateEditPath(path);
             if (govErr != null) return govErr;
 
-            if (this.workerMode && this.vfs.Exists(path)) return "ERROR: 文件已存在，请先 mem_read 再用 chunk_patch 局部修改。";
+            bool isNewFile = !this.vfs.Exists(path);
+            if (this.workerMode && !isNewFile) return "ERROR: 文件已存在，请先 mem_read 再用 chunk_patch 局部修改。";
+            string normW = this.vfs.NormalizePath(path);
+            if (isNewFile && normW.StartsWith("tests/") && normW.EndsWith(".zan")) this.newTestFilesCreated++;
             this.vfs.WriteText(path, content != null ? content : "");
             string checkNotice = RunSyntaxCheck(path);
             string msg = "WRITE SUCCESS: 已写入内存 VFS (" + path + ", " + (content != null ? content.Length : 0) + " 字节)";

@@ -169,6 +169,15 @@ public partial class LlmDriver {
     }
 
     public string RunAutonomousLoop(TaskContext ctx, string sysPrompt, string userPrompt, int maxTurns, string probeCommand, ArchitectureIndex architecture, string excerpt, SkillSelection selected = null) {
+        this.dedupeReads = true;
+        try {
+            return RunAutonomousLoopCore(ctx, sysPrompt, userPrompt, maxTurns, probeCommand, architecture, excerpt, selected);
+        } finally {
+            this.dedupeReads = false;
+        }
+    }
+
+    private string RunAutonomousLoopCore(TaskContext ctx, string sysPrompt, string userPrompt, int maxTurns, string probeCommand, ArchitectureIndex architecture, string excerpt, SkillSelection selected) {
         if (maxTurns <= 0) maxTurns = 8;
         ResetReadState();
         // The current request matters even in free chat, whose title has no domain.
@@ -222,18 +231,16 @@ public partial class LlmDriver {
                     priorObservation = "\n\n[本次执行中稍早的工具输出，可能已过时，仅供比对]\n" + shown;
                 }
             }
-            if (this.workerMode && turn > 0) {
-                if (!impactShown && architecture != null && this.vfs.interceptedWriteCount > initialWrites) {
-                    string impact = architecture.WorkerChecklist(this.vfs);
-                    trace.Add("impact", impact.Length);
-                    request += impact;
-                    impactShown = true;
-                }
-                if (this.readRanges.Count > 0) {
-                    List<string> labels = new List<string>();
-                    foreach (ReadWindow window in this.readRanges) labels.Add(window.Label());
-                    request += "\n[本轮读过的范围，内容可能已改动] " + ContextEntry.Prefix(string.Join("、", labels), 360);
-                }
+            if (this.workerMode && turn > 0 && !impactShown && architecture != null && this.vfs.interceptedWriteCount > initialWrites) {
+                string impact = architecture.WorkerChecklist(this.vfs);
+                trace.Add("impact", impact.Length);
+                request += impact;
+                impactShown = true;
+            }
+            if (turn > 0 && this.readRanges.Count > 0) {
+                List<string> labels = new List<string>();
+                foreach (ReadWindow window in this.readRanges) labels.Add(window.Label());
+                request += "\n[本轮已读范围，未改勿重读] " + ContextEntry.Prefix(string.Join("、", labels), 360);
             }
             if (this.workerMode && this.checklist != null) {
                 this.checklist.Refresh(this.vfs, suiteVerified ? this.verificationEvidence : "");
@@ -313,7 +320,7 @@ public partial class LlmDriver {
                 if (weakProbe && !hasBehavioralPass && hasVfsChanges && this.vfs.interceptedWriteCount > initialWrites && acceptanceNudgeCount < 1) {
                     acceptanceNudgeCount++;
                     ctx.AddEntry("agent", resp, "");
-                    currentPrompt = "【严格行为验收门禁提醒】: 默认探针 (`" + (probeCommand != null ? probeCommand : "无") + "`) 仅覆盖语法/静态检查。在交付前请调用 `zan_test` / `gate_probe` 运行单元测试或可执行程序，构建或布局检查不能证明行为。没有可运行用例时如实标明未验证。";
+                    currentPrompt = "【严格行为验收门禁提醒】: 默认探针 (`" + (probeCommand != null ? probeCommand : "无") + "`) 仅覆盖语法/静态检查。在交付前请优先复用已有测试运行 `zan_test` / `gate_probe`（严禁为单次改动新建一次性测试垃圾文件），没有可运行用例时如实标明未验证。";
                     continue;
                 }
 
@@ -473,6 +480,9 @@ public partial class LlmDriver {
             }
             if (repeatedErrorCount >= 4) {
                 return "ERROR: CIRCUIT_BREAKER: 连续 4 轮陷入相同编译或逻辑报错无法自愈，已触发保护性熔断回滚，防止算力死循环。";
+            }
+            if (this.repeatedReadHits >= 2) {
+                circuitNotice += "\n[READ_ONCE_WARNING]: 本轮已触发 " + this.repeatedReadHits + " 次重复读取未变化文件！请停止重复 mem_read，直接依据已读上下文修改或用 search_code/zan_lsp_hover 精确查符号。\n";
             }
             if (postPassEditCount >= 2) {
                 circuitNotice += "\n[CONVERGENCE_BRAKE]: 门禁已通过后仍连续改写代码 " + postPassEditCount + " 次。请停止风格性微调，本次验证通过后立即收敛交付。\n";

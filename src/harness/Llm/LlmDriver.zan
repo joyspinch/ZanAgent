@@ -125,12 +125,17 @@ public partial class LlmDriver {
     internal string requiredFiles = "";
     internal bool combinedTask = false;
     private List<ReadWindow> readRanges = new List<ReadWindow>();
+    private bool dedupeReads = false;
+    private int repeatedReadHits = 0;
+    private int newTestFilesCreated = 0;
     private MemVfs vfs;
     private string workspaceRoot;
 
 
     public void ResetReadState() {
         this.readRanges.Clear();
+        this.repeatedReadHits = 0;
+        this.newTestFilesCreated = 0;
     }
 
     public void ResetLastTokenUsage() {
@@ -271,12 +276,13 @@ public partial class LlmDriver {
         if (path.EndsWith(".tmp") || path.EndsWith(".bak") || path.EndsWith(".orig") || path.EndsWith(".raw")) return true;
         foreach (string part in path.Split('/')) {
             string stem = part.Replace('-', '_').Replace('.', '_');
-            if (part.StartsWith("debug_") || part.StartsWith("debug-")) return true;
+            if (part.StartsWith("debug_") || part.StartsWith("debug-") || stem.StartsWith("verify_tmp") || stem.StartsWith("test_tmp")) return true;
             foreach (string token in stem.Split('_')) {
                 int end = token.Length;
                 while (end > 0 && token[end - 1] >= '0' && token[end - 1] <= '9') end--;
                 string word = token.Substring(0, end);
-                if (word == "temp" || word == "tmp" || word == "scratch" || word == "dummy" || word == "probe") return true;
+                if (word == "temp" || word == "tmp" || word == "scratch" || word == "dummy" || word == "probe" ||
+                    word == "repro" || word == "adhoc" || word == "sandbox" || word == "playground" || word == "quicktest" || word == "tmptest") return true;
             }
             if (stem.StartsWith("test_script_")) return true;
         }
@@ -455,12 +461,25 @@ public partial class LlmDriver {
         return false;
     }
 
+    private bool IsExplicitRequiredFile(string normPath) {
+        if (this.requiredFiles == null || this.requiredFiles.Length == 0) return false;
+        foreach (string item in this.requiredFiles.Split(',')) {
+            if (item.Trim().Replace('\\', '/') == normPath) return true;
+        }
+        return false;
+    }
+
     private string ValidateEditPath(string path) {
         if (OutsideProject(path)) return "[GOVERNANCE_BLOCKED] 请使用当前工程内的路径，编辑子项目请先切换活动项目";
-        string err = ValidatePathGovernance(path, this.vfs == null || !this.vfs.Exists(path));
+        bool creating = this.vfs == null || !this.vfs.Exists(path);
+        string err = ValidatePathGovernance(path, creating);
         if (err != null) return err;
-        if (this.workerMode && !WatchdogEngine.AllowsPath(this.workerScope, this.vfs.NormalizePath(path))) {
+        string norm = this.vfs != null ? this.vfs.NormalizePath(path) : path.Trim().Replace('\\', '/');
+        if (this.workerMode && !WatchdogEngine.AllowsPath(this.workerScope, norm)) {
             return "ERROR: 此任务只能修改 " + this.workerScope;
+        }
+        if (this.dedupeReads && creating && norm.StartsWith("tests/") && norm.EndsWith(".zan") && !IsExplicitRequiredFile(norm) && this.newTestFilesCreated >= 1) {
+            return "[GOVERNANCE_BLOCKED] 禁止制造测试垃圾：本轮已新建过测试文件，请将新断言追加到已有测试文件中，不要为单次改动拆分碎片测试文件。";
         }
         return null;
     }
