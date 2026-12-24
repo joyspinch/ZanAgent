@@ -266,7 +266,8 @@ public class AiAssistService {
                    "2. 严格空安全：可能为 null 的返回值先判空再用，不直接链式访问。\n" +
                    "3. 无值类型装箱：int/bool/double/struct 不能放进 object。\n" +
                    "4. 集合与字符串：List<T>.Count 是属性；string.Split 返回 List<string>；JsonValue 使用 Str/Int/Bool/Get/PutStr。\n" +
-                   "5. 只引用下方 symbols.json / gallery.json 或当前文件中真实存在的 API，严禁编造接口。\n";
+                   "5. 只引用下方 symbols.json / gallery.json 或当前文件中真实存在的 API，严禁编造接口。\n" +
+                   "6. 工程收敛原则：优先解决编译、空安全、ARC、安全、逻辑与实测性能等 P0/P1 问题并保持最小改动；若代码已正确清晰，直接说明无需改动，不要制造风格性返工。\n";
 
         string symsText = FormatSymbolsBrief(bundle != null ? bundle.Get("symbols") : null);
         trace.Add("symbols", symsText.Length);

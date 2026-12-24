@@ -106,11 +106,11 @@ public class CodeReviewer {
 
         List<string> lines = sourceCode.Replace("\r\n", "\n").Split('\n');
 
-        // 规则 5: [ARCH005] 单文件行数暴增失控检测 (God File 反模式)
-        if (lines.Count > 600) {
+        // 规则 5: [ARCH005] 单文件行数参考提示（INFO 级，不作为审计阻断，避免无业务触发的过度拆分）
+        if (lines.Count > 800) {
             report.AddFinding(new ReviewFinding(
-                filePath, 1, "WARN", "ARCH005_FILE_OVERSIZED",
-                "单源码文件行数达到 " + lines.Count + " 行 (阈值 600 行)！违背高内聚单一职责原则，必须按业务领域或模块拆分文件。",
+                filePath, 1, "INFO", "ARCH005_FILE_OVERSIZED",
+                "单源码文件行数达到 " + lines.Count + " 行（参考阈值 800 行）。仅在后续扩展困难时按领域拆分，勿为消除提示而做无业务触发的重构。",
                 "file"
             ));
         }
@@ -223,10 +223,10 @@ public class CodeReviewer {
                     if (braceDepth <= 1 && currentMethodStartLine > 0) {
                         if (production) RecordBody(lines, currentMethodStartLine, lineNum, filePath, seen, report);
                         int methodLen = lineNum - currentMethodStartLine + 1;
-                        if (methodLen > 80) {
+                        if (methodLen > 120) {
                             report.AddFinding(new ReviewFinding(
-                                filePath, currentMethodStartLine, "WARN", "ARCH006_METHOD_OVERSIZED",
-                                "检测到超长面条方法 (达到 " + methodLen + " 行，上限 80 行)！方法过于臃肿，严禁通篇顺序硬编码，必须按照单一职责提取私有子方法或独立计算模块。",
+                                filePath, currentMethodStartLine, "INFO", "ARCH006_METHOD_OVERSIZED",
+                                "方法长度为 " + methodLen + " 行（参考阈值 120 行）。仅在逻辑复用或可读性明显受影响时提取子方法，勿做机械拆分。",
                                 currentMethodSig
                             ));
                         }

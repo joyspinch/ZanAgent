@@ -554,6 +554,7 @@ public partial class AgentEngine {
     private static JsonValue TryLlmDecompose(ProjectInstance proj, string requirement) {
         try {
             string sys = "按实际修改拆为 1 到 8 个任务，独立修改可并行，使用其他任务产出的任务必须声明依赖。不要拆出只发布或只运行命令的任务。" +
+                "只为有明确 P0/P1 触发条件的目标创建最小充分任务，不要为凑任务数而拆出无业务触发的风格重构或预防性拆分。" +
                 "只输出 JSON 数组。id 为从 1 连续递增的整数，priority 为 0 到 2，title 为明确目标，acceptance 为可验证的预期行为，" +
                 "deps 为逗号分隔的较小 id 或空串。writeFiles 是逗号分隔的必改文件或空串，仅限 src/、tests/、web/，不能用通配符。" +
                 "先复用现有实现，核对存储、映射、接口、调用、测试等受影响的位置。无法确定文件时留空。既修改业务又修改测试的任务用 [src+tests] 开头。" +
