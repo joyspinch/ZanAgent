@@ -66,6 +66,19 @@ document.addEventListener("DOMContentLoaded", function () {
   const fileTreeSearch = document.getElementById("fileTreeSearch");
   const escapeHtml = window.ZanAppRenderers.escapeHtml;
   let topologyMod = null, renderersMod = null, projectsMod = null, llmHubMod = null;
+  let customSelectMod = null, projectDrawerMod = null, devtoolsMod = null, mentionsMod = null;
+  const enhanceCustomSelect = (...a) => customSelectMod.enhanceCustomSelect(...a);
+  const closeAllCustomSelects = (...a) => customSelectMod.closeAllCustomSelects(...a);
+  const renderProjectDrawerList = (...a) => projectDrawerMod.renderProjectDrawerList(...a);
+  const closeProjectDrawer = (...a) => projectDrawerMod.closeProjectDrawer(...a);
+  const openCodePreview = (...a) => devtoolsMod.openCodePreview(...a);
+  const renderLiveFlowBar = (...a) => devtoolsMod.renderLiveFlowBar(...a);
+  const processFiles = (...a) => mentionsMod.processFiles(...a);
+  const readAttachment = (...a) => mentionsMod.readAttachment(...a);
+  const attachmentChip = (...a) => mentionsMod.attachmentChip(...a);
+  const clearAttachments = (...a) => mentionsMod.clearAttachments(...a);
+  const hideMentionPopup = (...a) => mentionsMod.hideMentionPopup(...a);
+  const showMentionPopup = (...a) => mentionsMod.showMentionPopup(...a);
   const fetchTopology = (...a) => topologyMod.fetchTopology(...a);
   const taskDisplay = (...a) => topologyMod.taskDisplay(...a);
   const formatMarkdown = (...a) => renderersMod.formatMarkdown(...a);
@@ -129,7 +142,6 @@ document.addEventListener("DOMContentLoaded", function () {
   const btnQuoteToChat = document.getElementById("btnQuoteToChat");
   const mentionPopup = document.getElementById("mentionPopup");
   const mentionList = document.getElementById("mentionList");
-  let currentViewingFile = "";
   const vfsDirtyCount = document.getElementById("vfsDirtyCount");
   const dirtyFilesList = document.getElementById("dirtyFilesList");
   const unifiedDiffCode = document.getElementById("unifiedDiffCode");
@@ -401,80 +413,7 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   });
 
-  // --- Code Preview Drawer Controller ---
-  async function openCodePreview(filePath) {
-    if (!filePath) return;
-    if (window.ZanEditor && typeof window.ZanEditor.openFile === "function") {
-      await window.ZanEditor.openFile(filePath);
-      return;
-    }
-    currentViewingFile = filePath;
-    if (codeViewerFilePath) codeViewerFilePath.textContent = filePath;
-    if (codeViewerBadge) {
-      const extMatch = filePath.match(/\.([a-zA-Z0-9]+)$/);
-      const ext = extMatch ? extMatch[1].toLowerCase() : "";
-      codeViewerBadge.textContent = ext ? ext.toUpperCase() : "FILE";
-    }
-
-    // 激活源码阅读 Tab
-    inspectorTabs.forEach(t => t.classList.remove("active"));
-    const codeTab = document.querySelector('.inspector-tab[data-pane="code"]');
-    if (codeTab) codeTab.classList.add("active");
-    if (paneDiff) paneDiff.style.display = "none";
-    if (paneConsole) paneConsole.style.display = "none";
-    if (paneCode) paneCode.style.display = "flex";
-
-    if (codeViewerLoading) codeViewerLoading.style.display = "block";
-    if (codeGutter) codeGutter.innerHTML = "";
-    if (codeText) codeText.textContent = "";
-
-    try {
-      const res = await callNative("dispatchAction", "read_file_content:" + filePath);
-      if (codeViewerLoading) codeViewerLoading.style.display = "none";
-      if (res && res.ok && res.content !== undefined) {
-        const lines = res.content.split("\n");
-        if (codeGutter) {
-          codeGutter.innerHTML = lines.map((_, i) => `<span>${i + 1}</span>`).join("");
-        }
-        if (codeText) {
-          codeText.textContent = res.content;
-        }
-      } else {
-        if (codeText) codeText.textContent = `// 无法读取源码: ${res ? (res.error || "文件不存在") : "未知错误"}`;
-      }
-    } catch (err) {
-      if (codeViewerLoading) codeViewerLoading.style.display = "none";
-      if (codeText) codeText.textContent = `// 读取发生异常: ${err.message || err}`;
-    }
-  }
-
-  if (btnCopyCode) {
-    btnCopyCode.addEventListener("click", () => {
-      if (codeText && codeText.textContent) {
-        navigator.clipboard.writeText(codeText.textContent).then(() => {
-          const orig = btnCopyCode.textContent;
-          btnCopyCode.textContent = "✓ 已复制";
-          setTimeout(() => { btnCopyCode.textContent = orig; }, 1500);
-        });
-      }
-    });
-  }
-
-  if (btnQuoteToChat) {
-    btnQuoteToChat.addEventListener("click", () => {
-      if (currentViewingFile && taskMessageInput) {
-        const cur = taskMessageInput.value;
-        taskMessageInput.value = (cur ? (cur + " @" + currentViewingFile) : ("@" + currentViewingFile + " "));
-        taskMessageInput.focus();
-      }
-    });
-  }
-
-  if (btnClearConsole) {
-    btnClearConsole.addEventListener("click", () => {
-      kernelLogsList.innerHTML = "";
-    });
-  }
+  // Code preview & console controls live in web/app-devtools.js
 
   let autoWorkerActive = false;
   const workerCount = document.getElementById("workerCount");
@@ -1634,123 +1573,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (files.length) fetchDiff(target);
   }
 
-  // --- Attachments & Drag-and-Drop ---
-  if (btnAttachFile) {
-    btnAttachFile.addEventListener("click", () => {
-      taskFileInput.click();
-    });
-  }
-
-  function processFiles(files,name) {
-    const chips=document.createDocumentFragment();
-    for (const file of files) {
-      const att={scope:historyScope,name:name||file.name,type:file.type.startsWith('image/')?'image':'file',file};
-      stagedAttachments.push(att);
-      chips.append(attachmentChip(att));
-    }
-    attachmentChipList.append(chips);
-    attachmentPreviewBar.style.display=stagedAttachments.length?'flex':'none';
-  }
-
-  function readAttachment(att) {
-    return new Promise((resolve,reject)=>{
-      const reader=attachmentReader=new FileReader();
-      reader.onerror=()=>reject(reader.error);
-      reader.onabort=()=>resolve(null);
-      reader.onload=()=>resolve(reader.result);
-      if(att.type==='image')reader.readAsDataURL(att.file);
-      else reader.readAsText(att.file);
-    });
-  }
-
-  if (taskFileInput) {
-    taskFileInput.addEventListener("change", function () {
-      processFiles(this.files);
-      this.value = "";
-    });
-  }
-
-  // Drag and drop onto chat viewport
-  if (chatDropZone) {
-    chatDropZone.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = "copy";
-      }
-      chatDropZone.style.background = "rgba(88, 166, 255, 0.04)";
-    });
-
-    chatDropZone.addEventListener("dragleave", () => {
-      chatDropZone.style.background = "";
-    });
-
-    chatDropZone.addEventListener("drop", async (e) => {
-      e.preventDefault();
-      chatDropZone.style.background = "";
-
-      // 跨平台目录检测：利用 FileSystemEntry API 区分文件与目录
-      let isFolder = false;
-      let folderName = "";
-      let folderPath = "";
-
-      if (e.dataTransfer && e.dataTransfer.items && e.dataTransfer.items.length > 0) {
-        const item = e.dataTransfer.items[0];
-        if (typeof item.webkitGetAsEntry === "function") {
-          const entry = item.webkitGetAsEntry();
-          if (entry && entry.isDirectory) {
-            isFolder = true;
-            folderName = entry.name;
-          }
-        }
-      }
-
-      if (!isFolder && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-        const f = e.dataTransfer.files[0];
-        folderPath = f.path || "";
-        folderName = f.name || "";
-        if (!f.type && (f.size === 0 || f.size % 4096 === 0) && !f.name.includes(".")) {
-          isFolder = true;
-        }
-      }
-
-      if (isFolder) {
-        // 释放文件夹时直接全自动挂载，跨平台无缝流转
-        await mountProjectDirectly(folderPath || folderName, folderName);
-        return;
-      }
-
-      // 普通文件/图片附件处理
-      if (e.dataTransfer && e.dataTransfer.files) {
-        processFiles(e.dataTransfer.files);
-      }
-    });
-  }
-
-  function attachmentChip(att) {
-    const chip=document.createElement('div'),label=document.createElement('span'),remove=document.createElement('button');
-    chip.className='composer-chip';
-    label.textContent=(att.type==='image'?'[图片] ':'[文件] ')+att.name;
-    remove.className='chip-close';remove.title='移除';remove.textContent='×';
-    remove.onclick=()=>{
-      const i=stagedAttachments.indexOf(att);
-      if(i===0)attachmentReader?.abort();
-      if(i>=0)stagedAttachments.splice(i,1);
-      chip.remove();
-      if(!stagedAttachments.length)attachmentPreviewBar.style.display='none';
-    };
-    chip.append(label,remove);return chip;
-  }
-  function clearAttachments(){
-    attachmentReader?.abort();stagedAttachments.length=0;
-    attachmentChipList.replaceChildren();attachmentPreviewBar.style.display='none';
-  }
-  btnClearAttachment?.addEventListener('click',clearAttachments);
-
-  // --- Mention Context Controller (@ 智能联想) ---
-  let mentionQuery = "";
-  let mentionActiveIndex = 0;
-  let mentionFilteredItems = [];
-  let mentionCursorStart = -1;
+  // Attachments, drag-and-drop, and @ mention autocomplete live in web/app-mentions.js
 
   const localAgentCall = args => callNative('dispatchAction','local_agent:'+JSON.stringify(args));
   const composerMenu = window.ZanComposerMenu.attach({
@@ -1771,103 +1594,6 @@ document.addEventListener("DOMContentLoaded", function () {
     preview:name=>window.ZanLocalAgent.show(false,name)
   });
 
-  function hideMentionPopup() {
-    if (mentionPopup) mentionPopup.style.display = "none";
-    mentionFilteredItems = [];
-    mentionActiveIndex = 0;
-    mentionCursorStart = -1;
-  }
-
-  function showMentionPopup(query, cursorStart) {
-    if (!mentionPopup || !mentionList) return;
-    mentionQuery = query.toLowerCase();
-    mentionCursorStart = cursorStart;
-
-    const candidates = [];
-    if (projectsMod.getCurrentTreeRoot()) {
-      projectsMod.getCachedProjectFilesList().forEach(f => {
-        const p = f.path || "";
-        candidates.push({
-          type: "file",
-          title: p,
-          label: p.split("/").pop(),
-          sub: p,
-          insertText: "@" + p + " "
-        });
-      });
-    }
-
-    if (Array.isArray(cachedTasks)) {
-      cachedTasks.forEach(t => {
-        candidates.push({
-          type: "task",
-          title: `#T-${t.id} ${t.title}`,
-          label: `#T-${t.id} ${t.title}`,
-          sub: `[${t.priority}] 状态: ${t.state}`,
-          insertText: `[任务 #T-${t.id}: ${t.title}] `
-        });
-      });
-    }
-
-    mentionFilteredItems = candidates.filter(c => {
-      if (!mentionQuery) return true;
-      return c.title.toLowerCase().includes(mentionQuery) || c.sub.toLowerCase().includes(mentionQuery);
-    }).slice(0, 8);
-
-    if (mentionFilteredItems.length === 0) {
-      hideMentionPopup();
-      return;
-    }
-
-    mentionActiveIndex = 0;
-    renderMentionList();
-    mentionPopup.style.display = "flex";
-  }
-
-  function renderMentionList() {
-    if (!mentionList) return;
-    mentionList.innerHTML = "";
-    mentionFilteredItems.forEach((item, idx) => {
-      const li = document.createElement("li");
-      li.className = "mention-item" + (idx === mentionActiveIndex ? " selected" : "");
-      const isFile = item.type === "file";
-      const badgeClass = isFile ? "badge-file" : "badge-task";
-      const badgeText = isFile ? "FILE" : "TASK";
-
-      li.innerHTML = `
-        <span class="mention-item-badge ${badgeClass}">${badgeText}</span>
-        <div style="flex: 1; overflow: hidden; display: flex; flex-direction: column;">
-          <span class="mention-item-title">${escapeHtml(item.label)}</span>
-          <span class="mention-item-sub" style="font-size: 9px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(item.sub)}</span>
-        </div>
-      `;
-
-      li.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        applyMentionSelection(item);
-      });
-
-      mentionList.appendChild(li);
-    });
-  }
-
-  function applyMentionSelection(item) {
-    if (!taskMessageInput || mentionCursorStart < 0) return;
-    const text = taskMessageInput.value;
-    const before = text.substring(0, mentionCursorStart);
-    const after = text.substring(taskMessageInput.selectionStart);
-    taskMessageInput.value = before + item.insertText + after;
-    const nextCursor = before.length + item.insertText.length;
-    taskMessageInput.setSelectionRange(nextCursor, nextCursor);
-    taskMessageInput.focus();
-    hideMentionPopup();
-  }
-
-  document.addEventListener("click", (e) => {
-    if (mentionPopup && !mentionPopup.contains(e.target) && e.target !== taskMessageInput) {
-      hideMentionPopup();
-    }
-  });
 
   // --- Composer Interactions (Auto-resizing, Mentions, Slash Commands, Pasting & Shortcuts) ---
   if (taskMessageInput) {
@@ -1900,27 +1626,7 @@ document.addEventListener("DOMContentLoaded", function () {
       if (composerMenu.keydown(e)) return;
 
       // 2. 处理 Mention 浮层快捷导航
-      if (mentionPopup && mentionPopup.style.display !== "none" && mentionFilteredItems.length > 0) {
-        if (e.key === "ArrowDown") {
-          e.preventDefault();
-          mentionActiveIndex = (mentionActiveIndex + 1) % mentionFilteredItems.length;
-          renderMentionList();
-          return;
-        } else if (e.key === "ArrowUp") {
-          e.preventDefault();
-          mentionActiveIndex = (mentionActiveIndex - 1 + mentionFilteredItems.length) % mentionFilteredItems.length;
-          renderMentionList();
-          return;
-        } else if (e.key === "Enter" || e.key === "Tab") {
-          e.preventDefault();
-          applyMentionSelection(mentionFilteredItems[mentionActiveIndex]);
-          return;
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          hideMentionPopup();
-          return;
-        }
-      }
+      if (mentionsMod?.handleMentionKeydown(e)) return;
 
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
@@ -2126,383 +1832,7 @@ document.addEventListener("DOMContentLoaded", function () {
   btnSendTaskMsg.addEventListener("mousedown", keepComposerFocus);
   btnSendTaskMsg.addEventListener("click", submitTaskMessage);
 
-  // --- Workspace Project Drawer Controller ---
-  let lastProjectDrawerSig = "";
-  function renderProjectDrawerList(force = false) {
-    if (!drawerProjectList) return;
-    const q = (projectSearchInput ? projectSearchInput.value.trim().toLowerCase() : "");
-    const sig = q + "|" + activeProjectId + "|" + cachedProjects.map(p => `${p.id}:${p.name}:${p.rootPath}`).join("|");
-    if (!force && sig === lastProjectDrawerSig && drawerProjectList.childElementCount > 0) return;
-    lastProjectDrawerSig = sig;
-    const filtered = cachedProjects.filter(p => {
-      if (!q) return true;
-      return (p.name && p.name.toLowerCase().includes(q)) || (p.rootPath && p.rootPath.toLowerCase().includes(q));
-    });
-
-    drawerProjectList.innerHTML = "";
-    if (filtered.length === 0) {
-      drawerProjectList.innerHTML = '<div style="color: var(--text-muted); font-size: 11px; text-align: center; padding: 12px;">未匹配到相关工程工作区</div>';
-      return;
-    }
-
-    filtered.forEach(p => {
-      const isActive = (p.id === activeProjectId);
-      const card = document.createElement("div");
-      card.className = "drawer-project-card" + (isActive ? " active" : "");
-      card.innerHTML = `
-        <div class="drawer-proj-info">
-          <div class="drawer-proj-name">
-            <span>${escapeHtml(p.name)}</span>
-            ${isActive ? '<span class="meta-badge badge-green" style="font-size: 9px; padding: 1px 5px;">当前激活</span>' : ''}
-          </div>
-          <div class="drawer-proj-path" title="${escapeHtml(p.rootPath)}">${escapeHtml(p.rootPath)}</div>
-        </div>
-        <div class="drawer-proj-actions" data-no-drag>
-          ${cachedProjects.length > 1 ? `<button class="btn-remove-proj" title="卸载并移除该工作区" data-proj-id="${escapeHtml(p.id)}">卸载</button>` : ''}
-        </div>
-      `;
-
-      card.addEventListener("click", async (e) => {
-        if (e.target.closest(".btn-remove-proj")) return;
-        closeProjectDrawer();
-        if (p.id !== activeProjectId) {
-          await changeProject('dispatchAction', 'switch_project:' + p.id);
-        }
-      });
-
-      const btnRemove = card.querySelector(".btn-remove-proj");
-      if (btnRemove) {
-        btnRemove.addEventListener("click", async (e) => {
-          e.stopPropagation();
-          const targetId = btnRemove.getAttribute("data-proj-id");
-          if (confirm(`确定要从工作区卸载工程 [${p.name}] 吗？\n(这仅从工作区移除引用，不会删除磁盘上的源码文件)`)) {
-            if (targetId === activeProjectId) {
-              if (!await changeProject('dispatchAction', 'remove_project:' + targetId)) return;
-            } else {
-              const res = await callNative("dispatchAction", "remove_project:" + targetId);
-              if (res && res.ok === false) {
-                window.showToast && window.showToast(res.error || "卸载工作区失败", "warning");
-                return;
-              }
-              await fetchState();
-              await fetchDiff();
-              if (viewTopology && viewTopology.style.display !== "none") fetchTopology();
-            }
-            window.showToast && window.showToast(`已卸载工程目录: ${p.name}`);
-          }
-        });
-      }
-
-      drawerProjectList.appendChild(card);
-    });
-  }
-
-  function toggleProjectDrawer() {
-    if (!projectDrawerPanel) return;
-    const isVisible = (projectDrawerPanel.style.display !== "none");
-    if (isVisible) {
-      closeProjectDrawer();
-    } else {
-      openProjectDrawer();
-    }
-  }
-
-  function openProjectDrawer() {
-    if (!projectDrawerPanel) return;
-    if (projectDrawerPanel.parentNode !== document.body) {
-      document.body.appendChild(projectDrawerPanel);
-    }
-    if (projectDrawerTrigger) {
-      const rect = projectDrawerTrigger.getBoundingClientRect();
-      projectDrawerPanel.style.position = "fixed";
-      projectDrawerPanel.style.top = Math.round(rect.bottom + 6) + "px";
-      projectDrawerPanel.style.left = Math.max(8, Math.min(innerWidth - 368, Math.round(rect.left))) + "px";
-      projectDrawerPanel.style.right = "auto";
-    }
-    projectDrawerPanel.style.display = "flex";
-    if (projectDrawerTrigger) projectDrawerTrigger.classList.add("active");
-    projectDrawerTrigger?.setAttribute('aria-expanded','true');
-    if (projectSearchInput) {
-      projectSearchInput.value = "";
-      setTimeout(() => projectSearchInput.focus(), 50);
-    }
-    renderProjectDrawerList();
-  }
-
-  function closeProjectDrawer() {
-    if (!projectDrawerPanel) return;
-    projectDrawerPanel.style.display = "none";
-    if (projectDrawerTrigger) projectDrawerTrigger.classList.remove("active");
-    projectDrawerTrigger?.setAttribute('aria-expanded','false');
-  }
-
-  if (projectDrawerTrigger) {
-    projectDrawerTrigger.addEventListener("click", (e) => {
-      e.stopPropagation();
-      toggleProjectDrawer();
-    });
-  }
-
-  if (projectSearchInput) {
-    projectSearchInput.addEventListener("input", renderProjectDrawerList);
-    projectSearchInput.addEventListener("click", (e) => e.stopPropagation());
-  }
-
-  if (btnDrawerAddProj) {
-    btnDrawerAddProj.addEventListener("click", async () => {
-      closeProjectDrawer();
-      if (modalAddProj) modalAddProj.style.display = "none";
-      await callNative("browse_folder");
-    });
-  }
-
-  projectDrawerPanel?.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !e.isComposing) { e.stopPropagation(); closeProjectDrawer(); projectDrawerTrigger.focus(); }
-  });
-
-  window.addEventListener('resize',()=>{
-      if (projectDrawerTrigger?.getAttribute('aria-expanded')==='true') closeProjectDrawer();
-  });
-
-  // 点击外部区域自动收起抽屉
-  document.addEventListener("click", (e) => {
-    if (projectDrawerPanel && projectDrawerPanel.style.display !== "none") {
-      if (!e.target.closest(".project-drawer-panel") && !e.target.closest(".project-drawer-trigger")) {
-        closeProjectDrawer();
-      }
-    }
-  });
-
-  // Switch Project (保留原有 select 监听兼容性)
-  if (projectSelect) {
-    projectSelect.addEventListener("change", async () => {
-      if (!await changeProject('dispatchAction','switch_project:'+projectSelect.value)) projectSelect.value=activeProjectId;
-    });
-  }
-
-  const headerProjectSelect = document.getElementById("headerProjectSelect");
-  if (headerProjectSelect) {
-    headerProjectSelect.addEventListener("change", async () => {
-      if (!await changeProject('dispatchAction','switch_project:'+headerProjectSelect.value)) headerProjectSelect.value=activeProjectId;
-    });
-  }
-
-  const btnOpenProjectFolder = document.getElementById("btnOpenProjectFolder");
-  if (btnOpenProjectFolder) {
-    btnOpenProjectFolder.addEventListener("click", async () => {
-      if (modalAddProj) modalAddProj.style.display = "none";
-      await callNative("browse_folder");
-    });
-  }
-
-  const btnZanApiSearch = document.getElementById("btnZanApiSearch");
-  if (btnZanApiSearch) {
-    btnZanApiSearch.addEventListener("click", async () => {
-      const q = prompt("请输入要查阅的 Zan 官方标准库或 SDK 符号名称 (例如 File.ReadAllText、HttpRouter、DesignDoc、Form、Worker 等):", "File.ReadAllText");
-      if (!q) return;
-      btnZanApiSearch.textContent = "检索中...";
-      btnZanApiSearch.disabled = true;
-      try {
-        const raw = await callNative("dispatchAction", "zan_api:" + q.trim());
-        const res = typeof raw === "string" ? JSON.parse(raw) : raw;
-        switchInspectorToConsole();
-        if (res.ok) {
-          showToast(`✓ 已在控制台输出符号 [${q}] 官方签名`, "success");
-        } else {
-          showToast(`未检索到符号: ${q}`, "warning");
-        }
-        await fetchState();
-      } catch (err) {
-        showToast("API 查阅失败: " + err.message, "error");
-      } finally {
-        btnZanApiSearch.textContent = "API 查阅";
-        btnZanApiSearch.disabled = false;
-      }
-    });
-  }
-
-  // --- Universal Portal Fixed Custom Select Dropdown Enhancer (彻底杜绝裁切与不显示，亮/暗色自适应) ---
-  const activePortalMenus = new Set();
-
-  function enhanceCustomSelect(selectEl) {
-    if (!selectEl || !selectEl.parentNode || selectEl.dataset.customEnhanced) return;
-    selectEl.dataset.customEnhanced = "true";
-    selectEl.style.display = "none";
-
-    const box = document.createElement("div");
-    box.className = "custom-select-box";
-    if (selectEl.classList.contains("form-control") || selectEl.classList.contains("team-role-select")) {
-      box.classList.add("full-width");
-    }
-    if (selectEl.classList.contains("model-ctx-select") || selectEl.id === "quickModelCtx") {
-      box.classList.add("compact-select");
-    }
-    if (selectEl.id) box.id = "custom_box_" + selectEl.id;
-
-    const trigger = document.createElement("div");
-    trigger.className = "custom-select-trigger";
-    trigger.innerHTML = `
-      <span class="custom-select-label"></span>
-      <span class="custom-select-arrow">▼</span>
-    `;
-
-    const menu = document.createElement("div");
-    menu.className = "custom-select-menu";
-    menu.style.display = "none";
-
-    box.appendChild(trigger);
-    try {
-      selectEl.parentNode.insertBefore(box, selectEl.nextSibling);
-    } catch (err) {
-      console.warn("enhanceCustomSelect insertBefore skipped:", err);
-      return;
-    }
-
-    function updateOptions() {
-      menu.innerHTML = "";
-      const options = selectEl.options ? Array.from(selectEl.options) : [];
-      if (options.length === 0) {
-        const labelSpan = trigger.querySelector(".custom-select-label");
-        if (labelSpan) labelSpan.textContent = selectEl.value || "(无选项)";
-        return;
-      }
-      const selOpt = (selectEl.selectedIndex >= 0 && selectEl.options[selectEl.selectedIndex]) ? selectEl.options[selectEl.selectedIndex] : options[0];
-      const labelSpan = trigger.querySelector(".custom-select-label");
-      if (labelSpan && selOpt) {
-        labelSpan.textContent = selOpt.textContent;
-        trigger.title = selOpt.textContent;
-      }
-
-      options.forEach(opt => {
-        const item = document.createElement("div");
-        item.className = "custom-select-option" + (opt.value === selectEl.value ? " selected" : "");
-        item.dataset.value = opt.value;
-        item.innerHTML = `
-          <span class="opt-label">${escapeHtml(opt.textContent)}</span>
-          <span class="opt-check">✓</span>
-        `;
-        item.addEventListener("click", (e) => {
-          e.stopPropagation();
-          selectEl.value = opt.value;
-          selectEl.dispatchEvent(new Event("change"));
-          updateOptions();
-          closeMenu();
-        });
-        menu.appendChild(item);
-      });
-    }
-
-    function positionPortalMenu() {
-      const rect = trigger.getBoundingClientRect();
-      const menuW = Math.max(Math.round(rect.width), 170);
-      menu.style.minWidth = menuW + "px";
-      menu.style.maxWidth = Math.min(420, window.innerWidth - 16) + "px";
-
-      const estHeight = Math.min(280, Math.max(44, (selectEl.options ? selectEl.options.length : 1) * 32 + 12));
-      const spaceBelow = window.innerHeight - rect.bottom;
-      const preferTop = (selectEl.dataset.placement === "top") || !!box.closest(".composer-footer-hints");
-      const openUp = (preferTop && rect.top > 120) || (spaceBelow < estHeight + 12 && rect.top > spaceBelow);
-
-      let left = Math.round(rect.left);
-      if (left + menuW > window.innerWidth - 10) {
-        left = Math.max(8, window.innerWidth - menuW - 10);
-      }
-      menu.style.left = left + "px";
-
-      if (openUp) {
-        menu.style.top = "auto";
-        menu.style.bottom = Math.max(8, Math.round(window.innerHeight - rect.top + 4)) + "px";
-      } else {
-        menu.style.bottom = "auto";
-        menu.style.top = Math.round(rect.bottom + 4) + "px";
-      }
-    }
-
-    function closeMenu() {
-      box.classList.remove("open");
-      menu.style.display = "none";
-      if (menu.parentNode === document.body) {
-        document.body.removeChild(menu);
-      }
-      activePortalMenus.delete(closeMenu);
-    }
-
-    function toggleMenu() {
-      const isOpen = box.classList.contains("open");
-      if (isOpen) {
-        closeMenu();
-      } else {
-        closeAllCustomSelects();
-        updateOptions();
-        box.classList.add("open");
-        document.body.appendChild(menu);
-        positionPortalMenu();
-        menu.style.display = "block";
-        activePortalMenus.add(closeMenu);
-      }
-    }
-
-    trigger.addEventListener("click", (e) => {
-      e.stopPropagation();
-      toggleMenu();
-    });
-
-    menu.addEventListener("click", (e) => {
-      e.stopPropagation();
-    });
-
-    selectEl.addEventListener("change", () => {
-      updateOptions();
-    });
-
-    selectEl._syncCustomSelect = updateOptions;
-    updateOptions();
-  }
-
-  function closeAllCustomSelects() {
-    Array.from(activePortalMenus).forEach(fn => {
-      try { fn(); } catch (e) {}
-    });
-    activePortalMenus.clear();
-  }
-
-  document.addEventListener("click", (e) => {
-    if (!e.target.closest(".custom-select-box") && !e.target.closest(".custom-select-menu")) {
-      closeAllCustomSelects();
-    }
-  });
-  window.addEventListener("resize", closeAllCustomSelects);
-  window.addEventListener("scroll", (e) => {
-    if (activePortalMenus.size > 0) {
-      const t = e.target;
-      if (!t || !t.closest || !t.closest(".custom-select-menu")) {
-        closeAllCustomSelects();
-      }
-    }
-  }, true);
-
-  // 全量增强应用内所有可见下拉框 (Portal 浮层防裁切)
-  try {
-    [
-      "personaSelect",
-      "contextModelSelect",
-      "quickModelCat",
-      "quickModelCtx",
-      "roleArchitectSelect",
-      "roleCoderSelect",
-      "roleTesterSelect",
-      "roleAuditorSelect",
-      "globalDevModelSelect",
-      "defaultVisionModelSelect",
-      "defaultImageModelSelect"
-    ].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) enhanceCustomSelect(el);
-    });
-    if (llmProviderSelect) enhanceCustomSelect(llmProviderSelect);
-  } catch (err) {
-    console.warn("enhanceCustomSelect safe wrapper:", err);
-  }
+  // Project drawer & custom select enhancer live in web/app-project-drawer.js & web/app-custom-select.js
 
   const btnFooterLlmConfig = document.getElementById("btnFooterLlmConfig");
   if (btnFooterLlmConfig && modalLlmConfig) {
@@ -3150,115 +2480,7 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 
-  // --- Zan 语言服务 (LSP)、原生调试 (DAP/GDB) 与编译器深度工具链 ---
-  const btnZanLsp = document.getElementById("btnZanLsp");
-  if (btnZanLsp) {
-    btnZanLsp.addEventListener("click", async () => {
-      const sym = prompt("请输入要查阅的 Zan 官方标准库或工程符号名 (例如: Form.Create / SafeExec / MemVfs):", "Form.Create");
-      if (!sym || !sym.trim()) return;
-      btnZanLsp.textContent = "查询中...";
-      btnZanLsp.disabled = true;
-      try {
-        const raw = await callNative("dispatchAction", "zan_lsp_hover:" + sym.trim());
-        const res = typeof raw === "string" ? JSON.parse(raw) : raw;
-        switchInspectorToConsole();
-        if (res.ok) {
-          showToast(`✓ LSP 符号查阅成功: ${res.symbol}`, "success");
-        } else {
-          showToast(`LSP: ${res.error || "未找到符号定义"}`, "warning");
-        }
-        await fetchState();
-      } catch (err) {
-        showToast("LSP 查询异常: " + err.message, "error");
-      } finally {
-        btnZanLsp.textContent = "LSP 符号";
-        btnZanLsp.disabled = false;
-      }
-    });
-  }
-
-  const btnZanDebug = document.getElementById("btnZanDebug");
-  if (btnZanDebug) {
-    btnZanDebug.addEventListener("click", async () => {
-      const exe = prompt("请输入要运行 GDB 源级回溯与调试分析的可执行文件路径:", "bin/test_runner.exe");
-      if (!exe || !exe.trim()) return;
-      btnZanDebug.textContent = "调试中...";
-      btnZanDebug.disabled = true;
-      try {
-        const raw = await callNative("dispatchAction", "zan_gdb_bt:" + exe.trim());
-        const res = typeof raw === "string" ? JSON.parse(raw) : raw;
-        switchInspectorToConsole();
-        if (res.ok) {
-          const crashed = res.crashed ? "检测到崩溃信标并捕获栈帧" : "✓ 目标正常运行退出，无段错误";
-          showToast(crashed + ` (捕获 ${res.frames ? res.frames.length : 0} 层栈帧)`, res.crashed ? "warning" : "success");
-        } else {
-          showToast("调试执行失败: " + (res.error || "未知原因"), "error");
-        }
-        await fetchState();
-      } catch (err) {
-        showToast("调试调用异常: " + err.message, "error");
-      } finally {
-        btnZanDebug.textContent = "GDB/DAP 调试";
-        btnZanDebug.disabled = false;
-      }
-    });
-  }
-
-  const btnZanLeaks = document.getElementById("btnZanLeaks");
-  if (btnZanLeaks) {
-    btnZanLeaks.addEventListener("click", async () => {
-      const entry = prompt("请输入要扫描 ARC 内存/对象泄漏的入口源码文件路径:", "tests/verify_harness.zan");
-      if (!entry || !entry.trim()) return;
-      btnZanLeaks.textContent = "检漏中...";
-      btnZanLeaks.disabled = true;
-      try {
-        const raw = await callNative("dispatchAction", "zan_check_leaks:" + entry.trim());
-        const res = typeof raw === "string" ? JSON.parse(raw) : raw;
-        switchInspectorToConsole();
-        if (res.ok) {
-          if (res.hasLeak) {
-            showToast("编译器检漏探针发现未释放对象，请在控制台查看 allocation 源码行号", "warning");
-          } else {
-            showToast("✓ ARC 内存健康：零泄漏 (0 unreleased objects)", "success");
-          }
-        } else {
-          showToast("检漏执行失败: " + (res.error || "编译错误"), "error");
-        }
-        await fetchState();
-      } catch (err) {
-        showToast("检漏调用异常: " + err.message, "error");
-      } finally {
-        btnZanLeaks.textContent = "内存检漏";
-        btnZanLeaks.disabled = false;
-      }
-    });
-  }
-
-  const btnZanIr = document.getElementById("btnZanIr");
-  if (btnZanIr) {
-    btnZanIr.addEventListener("click", async () => {
-      const file = prompt("请输入要导出 LLVM IR 的 Zan 源文件路径:", "src/App.zan");
-      if (!file || !file.trim()) return;
-      btnZanIr.textContent = "生成 IR...";
-      btnZanIr.disabled = true;
-      try {
-        const raw = await callNative("dispatchAction", "zan_emit_ir:" + file.trim());
-        const res = typeof raw === "string" ? JSON.parse(raw) : raw;
-        switchInspectorToConsole();
-        if (res.ok) {
-          showToast("✓ LLVM IR 导出完成，已输出至微内核终端", "success");
-        } else {
-          showToast("IR 导出未通过: " + (res.error || "语法错误"), "warning");
-        }
-        await fetchState();
-      } catch (err) {
-        showToast("IR 导出异常: " + err.message, "error");
-      } finally {
-        btnZanIr.textContent = "LLVM IR";
-        btnZanIr.disabled = false;
-      }
-    });
-  }
+  // LSP/GDB/Leaks/IR toolbar buttons live in web/app-devtools.js
 
   if (window.zan && window.zan.on) {
     window.zan.on('llm_stream',data=>{
@@ -3393,93 +2615,68 @@ document.addEventListener("DOMContentLoaded", function () {
     fetchState: (...a) => fetchState(...a),
     modalLlmConfig
   });
-  // --- 实时流动的 Agent 研发流水线渲染 ---
-  const FLOW_STAGES_ORDER = ["architect", "coding", "testing", "auditing", "committing"];
-  const FLOW_ROLE_LABELS = {
-    architect: "架构师",
-    coder: "开发员",
-    tester: "测试员",
-    auditor: "独立审计官",
-    watchdog: "Watchdog",
-    idle: "团队就绪"
-  };
-
-  function renderLiveFlowBar(flow, teamRoles, isRunning) {
-    const bar = document.getElementById("agentFlowBar");
-    const pill = document.getElementById("flowRolePill");
-    const detail = document.getElementById("flowDetailText");
-    if (!bar) return;
-
-    const stage = (flow && flow.stage) ? flow.stage : (isRunning ? "coding" : "idle");
-    const role = (flow && flow.role) ? flow.role : "idle";
-    const model = (flow && flow.model) ? flow.model : "";
-    const taskTitle = (flow && flow.taskTitle) ? flow.taskTitle : "";
-    const detailMsg = (flow && flow.detail) ? flow.detail : "";
-    bar.setAttribute("data-stage", stage);
-
-    const activeIdx = FLOW_STAGES_ORDER.indexOf(stage);
-    const steps = bar.querySelectorAll(".flow-step");
-    steps.forEach((el, idx) => {
-      el.classList.remove("done", "active", "blocked");
-      if (stage === "blocked") {
-        if (idx === 2) el.classList.add("blocked");
-        else if (idx < 2) el.classList.add("done");
-      } else if (activeIdx >= 0) {
-        if (idx < activeIdx) el.classList.add("done");
-        else if (idx === activeIdx) el.classList.add("active");
-      }
-    });
-
-    const conns = bar.querySelectorAll(".flow-connector");
-    conns.forEach((c, idx) => {
-      c.classList.remove("done", "flowing");
-      if (activeIdx > idx) c.classList.add("done");
-      else if (activeIdx >= 0 && idx === activeIdx) c.classList.add("flowing");
-      if (activeIdx === idx + 1) c.classList.add("flowing");
-    });
-
-    if (pill) {
-      const rLabel = FLOW_ROLE_LABELS[role] || ("" + role);
-      if (stage === "idle") {
-        pill.textContent = "团队就绪";
-      } else if (stage === "blocked") {
-        pill.textContent = "阻断/待确认" + (model ? (" · " + model) : "");
-      } else {
-        pill.textContent = rLabel + (model ? (" · " + model) : "");
-      }
-    }
-
-    if (pill) pill.title = pill.textContent;
-    if (detail) {
-      if (stage !== "idle" && (taskTitle || detailMsg)) {
-        const prefix = taskTitle ? ("[" + taskTitle + "] ") : "";
-        detail.textContent = prefix + detailMsg;
-        detail.title = detail.textContent;
-      } else if (teamRoles && teamRoles.roles) {
-        const archM = teamRoles.roles.architect ? teamRoles.roles.architect.effectiveModel : "";
-        const coderM = teamRoles.roles.coder ? teamRoles.roles.coder.effectiveModel : "";
-        const auditOn = teamRoles.independentAuditEnabled !== false;
-        const tail = detailMsg && detailMsg !== "研发团队待命中" ? (" · 最近: " + detailMsg) : "";
-        detail.textContent = "架构师:" + (archM || "-") + " · 开发:" + (coderM || "-") + " · 独立审计:" + (auditOn ? "开启" : "关闭") + tail;
-        detail.title = detail.textContent;
-      }
-    }
-  }
-
-  const flowStepsWrap = document.getElementById("flowPipelineSteps");
-  if (flowStepsWrap) {
-    flowStepsWrap.addEventListener("click", () => {
-      if (typeof switchMainMode === "function") switchMainMode("topology");
-    });
-  }
-  const btnFlowOpenTeam = document.getElementById("btnFlowOpenTeam");
-  if (btnFlowOpenTeam && modalLlmConfig) {
-    btnFlowOpenTeam.addEventListener("click", async () => {
-      await loadLlmArchitectureData();
-      switchLlmModalTab("team");
-      modalLlmConfig.style.display = "flex";
-    });
-  }
+  customSelectMod = window.ZanAppCustomSelect.init({ escapeHtml, llmProviderSelect });
+  projectDrawerMod = window.ZanAppProjectDrawer.init({
+    getActiveProjectId: () => activeProjectId,
+    getCachedProjects: () => cachedProjects,
+    projectDrawerPanel,
+    drawerProjectList,
+    projectSearchInput,
+    projectDrawerTrigger,
+    btnDrawerAddProj,
+    projectSelect,
+    modalAddProj,
+    viewTopology,
+    escapeHtml,
+    callNative: (...a) => callNative(...a),
+    changeProject: (...a) => changeProject(...a),
+    fetchState: (...a) => fetchState(...a),
+    fetchDiff: (...a) => fetchDiff(...a),
+    fetchTopology: (...a) => fetchTopology(...a),
+    switchInspectorToConsole: (...a) => switchInspectorToConsole(...a)
+  });
+  devtoolsMod = window.ZanAppDevtools.init({
+    codeViewerFilePath,
+    codeViewerBadge,
+    codeViewerLoading,
+    codeGutter,
+    codeText,
+    inspectorTabs,
+    paneDiff,
+    paneConsole,
+    paneCode,
+    btnCopyCode,
+    btnQuoteToChat,
+    btnClearConsole,
+    kernelLogsList,
+    taskMessageInput,
+    modalLlmConfig,
+    callNative: (...a) => callNative(...a),
+    switchInspectorToConsole: (...a) => switchInspectorToConsole(...a),
+    fetchState: (...a) => fetchState(...a),
+    switchMainMode: (...a) => switchMainMode(...a),
+    loadLlmArchitectureData: (...a) => loadLlmArchitectureData(...a),
+    switchLlmModalTab: (...a) => switchLlmModalTab(...a)
+  });
+  mentionsMod = window.ZanAppMentions.init({
+    stagedAttachments,
+    getAttachmentReader: () => attachmentReader,
+    setAttachmentReader: (r) => { attachmentReader = r; },
+    getHistoryScope: () => historyScope,
+    getProjectsMod: () => projectsMod,
+    getCachedTasks: () => cachedTasks,
+    btnAttachFile,
+    taskFileInput,
+    attachmentPreviewBar,
+    attachmentChipList,
+    btnClearAttachment,
+    chatDropZone,
+    mentionPopup,
+    mentionList,
+    taskMessageInput,
+    escapeHtml,
+    mountProjectDirectly: (...a) => mountProjectDirectly(...a)
+  });
 
   // 监听窗口最大化状态自适应切换图标 + 实时 Agent 研发环节流转事件
   if (window.zan && window.zan.on) {
