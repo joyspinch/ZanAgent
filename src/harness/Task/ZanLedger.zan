@@ -5,7 +5,7 @@ using System.Platform;
 using System.Collections.Generic;
 
 // 关联性具体子步骤契约模型 (Subtask Milestone Step)
-public class TaskStep {
+internal class TaskStep {
     public int stepId;
     public string title;
     public string actionType; // "explore", "verify", "patch", "commit"
@@ -35,7 +35,7 @@ public class TaskStep {
 
 }
 
-public class TaskRecord {
+internal class TaskRecord {
     public int id;             // 4 bytes
     public int priority;       // 4 bytes: 0=P0, 1=P1, 2=P2
     public int state;          // 4 bytes: 0=PENDING, 1=READY, 2=RUNNING, 3=COMPLETED, 4=BLOCKED, 5=FAILED

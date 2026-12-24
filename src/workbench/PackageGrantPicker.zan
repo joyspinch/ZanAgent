@@ -1,5 +1,4 @@
 using System;
-using System.IO;
 using Zan.Json;
 
 // Native user selection is the only source of file paths. A short-lived single-use

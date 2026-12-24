@@ -4,7 +4,7 @@ using System.Collections.Generic;
 using Zan.Json;
 
 // Structured Git inspection snapshot for a single local repository.
-public class GitRepoSummary {
+internal class GitRepoSummary {
     public bool isRepo;
     public string rootPath;
     public string branch;

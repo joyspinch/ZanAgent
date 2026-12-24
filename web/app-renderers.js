@@ -245,7 +245,7 @@
             <div class="step-file-meta">
               <span class="diff-stat-micro-add">+${file.add}</span>
               <span class="diff-stat-micro-del">-${file.del}</span>
-              <button class="btn-step-focus-diff" type="button" onclick="event.stopPropagation(); window.focusDiffInspector('${escapeHtml(file.path)}');" title="在右侧全局面板中审查此文件">审查</button>
+              <button class="btn-step-focus-diff" type="button" data-focus-path="${escapeHtml(file.path)}" onclick="event.stopPropagation(); window.focusDiffInspector(this.dataset.focusPath);" title="在右侧全局面板中审查此文件">审查</button>
               <span class="step-file-toggle-arrow">▾</span>
             </div>
           </summary>
@@ -342,10 +342,10 @@
               </div>
               ${isPending ? `
                 <div style="display: flex; gap: 10px; align-items: center; margin-top: 10px;">
-                  <button class="btn btn-xs btn-primary font-mono" style="padding: 4px 12px; background: #238636; border-color: #2ea043; cursor: pointer;" onclick="window.resolveUserConfirm('${escapeHtml(obj.confirmId || "")}', true)">
+                  <button class="btn btn-xs btn-primary font-mono" style="padding: 4px 12px; background: #238636; border-color: #2ea043; cursor: pointer;" data-confirm-id="${escapeHtml(obj.confirmId || "")}" onclick="window.resolveUserConfirm(this.dataset.confirmId, true)">
                     ✓ 批准执行
                   </button>
-                  <button class="btn btn-xs btn-danger font-mono" style="padding: 4px 12px; background: #da3633; border-color: var(--red); cursor: pointer;" onclick="window.resolveUserConfirm('${escapeHtml(obj.confirmId || "")}', false)">
+                  <button class="btn btn-xs btn-danger font-mono" style="padding: 4px 12px; background: #da3633; border-color: var(--red); cursor: pointer;" data-confirm-id="${escapeHtml(obj.confirmId || "")}" onclick="window.resolveUserConfirm(this.dataset.confirmId, false)">
                     ✗ 拒绝并纠偏
                   </button>
                 </div>

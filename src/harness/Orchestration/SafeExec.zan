@@ -4,7 +4,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Collections.Generic;
 
-public class ExecResult {
+internal class ExecResult {
     public int exitCode;
     public string stdout;
     public string stderr;
@@ -44,7 +44,7 @@ public class ExecResult {
     }
 }
 
-public delegate void OutputChunkHandler(string chunk);
+internal delegate void OutputChunkHandler(string chunk);
 
 public class SafeExec {
     // Only the operation that created a directory owns it. Never sweep the workspace.
@@ -520,10 +520,10 @@ public class SafeExec {
         List<string> lines = norm.Split('\n');
         if (lines.Count <= MAX_OUTPUT_LINES) return raw;
 
-        string result = "";
-        for (int i = 0; i < 5; i++) result += lines[i] + "\n";
-        result += "\n... [TRUNCATED " + (lines.Count - 55) + " LINES OF VERBOSE LOGS] ...\n\n";
-        for (int i = lines.Count - 50; i < lines.Count; i++) result += lines[i] + "\n";
-        return result;
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < 5; i++) result.Append(lines[i]).Append("\n");
+        result.Append("\n... [TRUNCATED ").Append((lines.Count - 55).ToString()).Append(" LINES OF VERBOSE LOGS] ...\n\n");
+        for (int i = lines.Count - 50; i < lines.Count; i++) result.Append(lines[i]).Append("\n");
+        return result.ToString();
     }
 }

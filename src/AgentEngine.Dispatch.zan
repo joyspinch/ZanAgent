@@ -282,6 +282,10 @@ public partial class AgentEngine {
             return "{\"ok\":true,\"projectId\":\"" + newP.id + "\",\"rootPath\":\"" + Encoding.JsonEscape(newP.rootPath) + "\"}";
         }
 
+        return DispatchSessionAndTask(action, payload, chat, proj);
+    }
+
+    private static string DispatchSessionAndTask(string action, string payload, JsonValue chat, ProjectInstance proj) {
         if (action == "temporary_session" || action == "forget_history" || action == "clear_history" || action == "delete_session" || action == "reset_context") {
             if (bgChatRunning || isWorkerTickRunning) return "{\"ok\":false,\"error\":\"任务进行中，请稍后重试\"}";
         }
@@ -523,6 +527,10 @@ public partial class AgentEngine {
             return proj.document.Sync(proj, req);
         }
 
+        return DispatchDagPlanning(action, payload, chat, proj);
+    }
+
+    private static string DispatchDagPlanning(string action, string payload, JsonValue chat, ProjectInstance proj) {
         if (action == "plan_project_dag" || action == "preview_project_dag" || action == "apply_project_dag") {
             try {
                 if (!PlanAvailable(proj)) throw new IOException("请核对当前工程并等待托管或复测结束");
@@ -913,6 +921,10 @@ public partial class AgentEngine {
             }
             return McpClient.GetPromptJson(root, server, promptName, argsJson, 10000);
         }
+        return DispatchOrchPlan(action, payload, proj);
+    }
+
+    private static string DispatchOrchPlan(string action, string payload, ProjectInstance proj) {
         if (action == "orch_plan_status") {
             string planPath = CrossRepoOrchestrator.PlanFilePath(projectMgr);
             CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);

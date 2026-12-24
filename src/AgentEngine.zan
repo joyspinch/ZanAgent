@@ -5,8 +5,8 @@ using System.Collections.Generic;
 using System.Threading;
 using Zan.Json;
 
-public delegate void EventBroadcastHandler(string eventName, string dataJson);
-public delegate void FolderPickerHandler();
+internal delegate void EventBroadcastHandler(string eventName, string dataJson);
+internal delegate void FolderPickerHandler();
 
 // 一个批次固定在派发时的项目上。线程只接收任务编号，任务内容在账本锁内快照。
 [ThreadSafe]

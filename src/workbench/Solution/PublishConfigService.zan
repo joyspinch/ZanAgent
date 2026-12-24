@@ -1,14 +1,10 @@
 using System;
 using System.IO;
-using System.Text;
 using System.Collections.Generic;
-using System.Diagnostics;
-using Zan.Json;
 using Zan.Resources;
 using Zan.Security.Cryptography;
-using Zan.IO.Compression;
 
-public class PublishTargetOption {
+internal class PublishTargetOption {
     public string id;
     public string label;
     public bool selected;
@@ -20,7 +16,7 @@ public class PublishTargetOption {
     }
 }
 
-public class MacHelperSpec {
+internal class MacHelperSpec {
     public string nameSuffix;
     public string identSuffix;
 

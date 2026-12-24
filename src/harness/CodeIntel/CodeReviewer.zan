@@ -1,6 +1,5 @@
 // Review staged text without applying it or creating a workspace index.
 using System;
-using System.Text;
 using System.IO;
 using Zan.Security.Cryptography;
 using System.Collections.Generic;

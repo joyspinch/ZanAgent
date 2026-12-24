@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Platform;
 using System.Collections.Generic;
-using System.Text;
 using Zan.Json;
 using Zan.Security.Cryptography;
 

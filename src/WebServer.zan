@@ -156,6 +156,11 @@ public class WebServer {
                 ApplyLocalCorsHeaders(optResp, allowedOrigin);
                 return optResp;
             }
+            if (req.method != "POST") {
+                HttpResponse denyResp = HttpResponse.MethodNotAllowed("POST, OPTIONS");
+                ApplyLocalCorsHeaders(denyResp, allowedOrigin);
+                return denyResp;
+            }
 
             string body = req.body != null ? req.body : "";
             string method = "";
@@ -235,7 +240,14 @@ public class WebServer {
                 return HttpResponse.NotFound();
             }
 
-            return HttpResponse.Bytes(data, data.Length, entry.mime);
+            HttpResponse assetResp = HttpResponse.Bytes(data, data.Length, entry.mime);
+            if (!devMode) {
+                // 路由前缀绑定 128-bit 进程级随机 Session Token，静态资产在当前进程生命周期内不可变
+                assetResp.SetHeader("Cache-Control", "public, max-age=31536000, immutable");
+            } else {
+                assetResp.SetHeader("Cache-Control", "no-cache");
+            }
+            return assetResp;
         } catch (Exception ex) {
             return HttpResponse.NotFound();
         }
@@ -261,11 +273,17 @@ public class WebServer {
         string origin = req.GetHeader("Origin");
         if (origin == null || origin.Length == 0) return "";
         string lo = origin.ToLower();
-        if (lo == "http://127.0.0.1" || lo.StartsWith("http://127.0.0.1:") ||
-            lo == "http://localhost" || lo.StartsWith("http://localhost:") ||
-            lo == "https://127.0.0.1" || lo.StartsWith("https://127.0.0.1:") ||
-            lo == "https://localhost" || lo.StartsWith("https://localhost:")) {
+        string selfOrigin = "http://127.0.0.1:" + currentPort.ToString();
+        if (lo == selfOrigin) {
             return origin;
+        }
+        if (devMode) {
+            if (lo == "http://127.0.0.1" || lo.StartsWith("http://127.0.0.1:") ||
+                lo == "http://localhost" || lo.StartsWith("http://localhost:") ||
+                lo == "https://127.0.0.1" || lo.StartsWith("https://127.0.0.1:") ||
+                lo == "https://localhost" || lo.StartsWith("https://localhost:")) {
+                return origin;
+            }
         }
         return "";
     }
@@ -275,7 +293,7 @@ public class WebServer {
         if (allowedOrigin != null && allowedOrigin.Length > 0) {
             resp.SetHeader("Access-Control-Allow-Origin", allowedOrigin);
             resp.SetHeader("Vary", "Origin");
-            resp.SetHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
+            resp.SetHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
             resp.SetHeader("Access-Control-Allow-Headers", "Content-Type");
         }
     }

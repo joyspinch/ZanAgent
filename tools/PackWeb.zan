@@ -116,7 +116,7 @@ public class PackWeb {
         code.Append("using System;\n");
         code.Append("using System.IO;\n");
         code.Append("using System.Collections.Generic;\n\n");
-        code.Append("public class WebAssetEntry {\n");
+        code.Append("internal class WebAssetEntry {\n");
         code.Append("    public string path;\n");
         code.Append("    public string mime;\n");
         code.Append("    public int offset;\n");
@@ -150,7 +150,7 @@ public class PackWeb {
         code.Append("            entries = index;\n");
         code.Append("        }\n");
         code.Append("    }\n\n");
-        code.Append("    public static WebAssetEntry GetEntry(string path) {\n");
+        code.Append("    internal static WebAssetEntry GetEntry(string path) {\n");
         code.Append("        Init();\n");
         code.Append("        if (entries.ContainsKey(path)) {\n");
         code.Append("            return entries[path];\n");

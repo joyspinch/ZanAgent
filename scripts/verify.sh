@@ -39,6 +39,58 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         exit 1
     fi
     echo "PASS: ZanAgent repo warnings = 0 (0 S0203, 0 W2210, 0 W2216)"
+
+    echo "==> [2b/5] Check zanc --strict-ai gate on src/ (zero violations)"
+    VERIFY_ZANC="${ZANC:-}"
+    if [ -z "$VERIFY_ZANC" ]; then
+        for cand in \
+            "${ROOT_DIR}/bin/sdk/toolchain/zanc" \
+            "${ZAN_HOME:-}/toolchain/zanc" \
+            "${ZAN_HOME:-}/build/zanc" \
+            "${ZAN_HOME:-}/bin/zanc" \
+            "${ROOT_DIR}/../zan-lang/build/zanc" \
+            "${ROOT_DIR}/../zan-lang/bin/zanc"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+                VERIFY_ZANC="$cand"
+                break
+            fi
+        done
+    fi
+    if [ -z "$VERIFY_ZANC" ]; then
+        VERIFY_ZANC="$(command -v zanc || true)"
+    fi
+    if [ -n "$VERIFY_ZANC" ]; then
+        VERIFY_SDK_ROOT="$(cd "$(dirname "$VERIFY_ZANC")/.." && pwd)"
+        if [ -d "$VERIFY_SDK_ROOT/stdlib" ]; then
+            export ZAN_STDLIB_DIR="${ZAN_STDLIB_DIR:-$VERIFY_SDK_ROOT/stdlib}"
+        fi
+        VERIFY_PKG_DIR="${ZAN_PACKAGES_PATH:-}"
+        if [ -z "$VERIFY_PKG_DIR" ]; then
+            if [ -d "$VERIFY_SDK_ROOT/packages" ]; then
+                VERIFY_PKG_DIR="$VERIFY_SDK_ROOT/packages"
+            elif [ -d "$ROOT_DIR/.zan-packages" ]; then
+                VERIFY_PKG_DIR="$ROOT_DIR/.zan-packages"
+            elif [ -d "$ROOT_DIR/../zan-packages-split" ]; then
+                VERIFY_PKG_DIR="$ROOT_DIR/../zan-packages-split"
+            fi
+        fi
+        STRICT_AI_ARGS=(--check-only --strict-ai --auto-stdlib)
+        if [ -n "$VERIFY_PKG_DIR" ]; then
+            STRICT_AI_ARGS+=(--pkg-dir "$VERIFY_PKG_DIR")
+        fi
+        STRICT_AI_LOG="$(mktemp)"
+        # shellcheck disable=SC2046
+        "$VERIFY_ZANC" "${STRICT_AI_ARGS[@]}" $(find src -name '*.zan' | sort) >"$STRICT_AI_LOG" 2>&1 || true
+        if grep -E "^src/.*(error|warning): \[" "$STRICT_AI_LOG"; then
+            echo "FAIL: zanc --strict-ai violations detected in src/!" >&2
+            rm -f "$STRICT_AI_LOG"
+            exit 1
+        fi
+        rm -f "$STRICT_AI_LOG"
+        echo "PASS: zanc --strict-ai src/ violations = 0"
+    else
+        echo "SKIP: zanc not found for --strict-ai gate"
+    fi
 else
     echo "==> [1-2/5] Skipping build (--skip-build); verifying existing binary"
     ./bin/ZanAgent --version

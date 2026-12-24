@@ -1,13 +1,9 @@
 using System;
-using System.IO;
 using System.Text;
 using System.Collections.Generic;
 using Zan.Json;
-using Zan.Security.Cryptography;
 using Zan.Net.Sockets;
-using Zan.Net.Http;
 using Zan.Net.Http.Client;
-using Zan.Net.External;
 
 public partial class LlmDriver {
     // 组装具备任务约束的精简 Harness 系统提示词 (支持 JIT 领域技能与原生 Tool Schema 去重)
@@ -289,8 +285,8 @@ public partial class LlmDriver {
             SseSink sink = SseSink.ToMemory();
             Task sseProducer = RunSseProducer(client, path, reqBody, sink);
 
-            string streamReasoning = "";
-            string streamContent = "";
+            StringBuilder reasoningSb = new StringBuilder();
+            StringBuilder contentSb = new StringBuilder();
             string lineBuffer = "";
             bool finished = false;
             bool aborted = false;
@@ -318,13 +314,13 @@ public partial class LlmDriver {
 
                             string deltaR = ExtractJsonField(data, "reasoning_content");
                             if (deltaR.Length > 0) {
-                                streamReasoning += deltaR;
+                                reasoningSb.Append(deltaR);
                                 LlmStreamChunkHandler streamCallback = OnStreamChunk;
                                 if (streamCallback != null) streamCallback(deltaR, true);
                             }
                             string deltaC = ExtractJsonField(data, "content");
                             if (deltaC.Length > 0) {
-                                streamContent += deltaC;
+                                contentSb.Append(deltaC);
                                 LlmStreamChunkHandler streamCallback = OnStreamChunk;
                                 if (streamCallback != null) streamCallback(deltaC, false);
                             }
@@ -346,10 +342,13 @@ public partial class LlmDriver {
                 return "ERROR: Request aborted by user.";
             }
 
+            string streamReasoning = reasoningSb.ToString();
             string nativeToolsText = FormatAccumulatedToolCalls(tcNames, tcArgs);
             if (nativeToolsText.Length > 0) {
-                streamContent = streamContent + (streamContent.Length > 0 ? "\n\n" : "") + nativeToolsText;
+                if (contentSb.Length > 0) contentSb.Append("\n\n");
+                contentSb.Append(nativeToolsText);
             }
+            string streamContent = contentSb.ToString();
 
             string attempt = sink.Attempt();
             int statusCode = sink.ResponseStatus();
@@ -483,8 +482,8 @@ public partial class LlmDriver {
         // 2. 备用兜底降级：系统级外部 curl 管道
         string reqBody = BuildChatRequestBody(messagesJson, this.enableNativeTools ? toolsJson : "");
 
-        string streamReasoning = "";
-        string streamContent = "";
+        StringBuilder reasoningSb = new StringBuilder();
+        StringBuilder contentSb = new StringBuilder();
         string lineBuffer = "";
         List<string> tcNames = new List<string>();
         List<string> tcArgs = new List<string>();
@@ -503,13 +502,13 @@ public partial class LlmDriver {
 
                     string deltaR = ExtractJsonField(data, "reasoning_content");
                     if (deltaR.Length > 0) {
-                        streamReasoning += deltaR;
+                        reasoningSb.Append(deltaR);
                         LlmStreamChunkHandler streamCallback = OnStreamChunk;
                         if (streamCallback != null) streamCallback(deltaR, true);
                     }
                     string deltaC = ExtractJsonField(data, "content");
                     if (deltaC.Length > 0) {
-                        streamContent += deltaC;
+                        contentSb.Append(deltaC);
                         LlmStreamChunkHandler streamCallback = OnStreamChunk;
                         if (streamCallback != null) streamCallback(deltaC, false);
                     }
@@ -531,10 +530,13 @@ public partial class LlmDriver {
 
         // A failed transfer can already have emitted partial tool arguments.
         if (!res.IsSuccess()) return "ERROR: Model transfer failed. Exit " + res.exitCode + " " + res.stderr;
+        string streamReasoning = reasoningSb.ToString();
         string curlNativeTools = FormatAccumulatedToolCalls(tcNames, tcArgs);
         if (curlNativeTools.Length > 0) {
-            streamContent = streamContent + (streamContent.Length > 0 ? "\n\n" : "") + curlNativeTools;
+            if (contentSb.Length > 0) contentSb.Append("\n\n");
+            contentSb.Append(curlNativeTools);
         }
+        string streamContent = contentSb.ToString();
 
         // 如果流式解析成功提取出思考链或内容
         if (streamReasoning.Length > 0 || streamContent.Length > 0) {
@@ -643,22 +645,25 @@ public partial class LlmDriver {
         }
         AppendNormalizedMessage(roles, contents, "user", userPrompt);
 
-        string msgsJson = "[{\"role\":\"system\",\"content\":\"" + Encoding.JsonEscape(systemPrompt) + "\"}";
+        StringBuilder msgsSb = new StringBuilder();
+        msgsSb.Append("[{\"role\":\"system\",\"content\":\"").Append(Encoding.JsonEscape(systemPrompt)).Append("\"}");
         string imgUrl = this.pendingImageDataUrl != null ? this.pendingImageDataUrl.Trim() : "";
         if (imgUrl.Length > 0) this.pendingImageDataUrl = "";
         for (int i = 0; i < roles.Count; i++) {
             bool attachImg = (i == roles.Count - 1 && roles[i] == "user" && imgUrl.Length > 0);
             if (attachImg) {
-                msgsJson += ",{\"role\":\"user\",\"content\":[" +
-                    "{\"type\":\"text\",\"text\":\"" + Encoding.JsonEscape(contents[i]) + "\"}," +
-                    "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + Encoding.JsonEscape(imgUrl) + "\"}}" +
-                    "]}";
+                msgsSb.Append(",{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"")
+                    .Append(Encoding.JsonEscape(contents[i]))
+                    .Append("\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"")
+                    .Append(Encoding.JsonEscape(imgUrl))
+                    .Append("\"}}]}");
             } else {
-                msgsJson += ",{\"role\":\"" + roles[i] + "\",\"content\":\"" + Encoding.JsonEscape(contents[i]) + "\"}";
+                msgsSb.Append(",{\"role\":\"").Append(roles[i])
+                    .Append("\",\"content\":\"").Append(Encoding.JsonEscape(contents[i])).Append("\"}");
             }
         }
-        msgsJson += "]";
-        return msgsJson;
+        msgsSb.Append("]");
+        return msgsSb.ToString();
     }
 
     // Run graph-only follow-ups before handing a final reply or ordinary tools

@@ -5,10 +5,10 @@ using System.Threading;
 using System.Diagnostics;
 using Zan.Json;
 
-public delegate void DapOutputCallback(string category, string text);
-public delegate void DapStoppedCallback(string snapshotJson);
-public delegate void DapTerminatedCallback(int exitCode);
-public delegate void DapStatusCallback(string statusJson);
+internal delegate void DapOutputCallback(string category, string text);
+internal delegate void DapStoppedCallback(string snapshotJson);
+internal delegate void DapTerminatedCallback(int exitCode);
+internal delegate void DapStatusCallback(string statusJson);
 
 public partial class DapClient {
     RpcStdioTransport rpc;

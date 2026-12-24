@@ -1,12 +1,11 @@
 using System;
 using System.IO;
-using System.Text;
 using System.Collections.Generic;
 using System.Threading;
 using System.Diagnostics;
 using Zan.Json;
 
-public class SavedEnvEntry {
+internal class SavedEnvEntry {
     public string name;
     public string val;
 
@@ -16,8 +15,8 @@ public class SavedEnvEntry {
     }
 }
 
-public delegate void RunOutputCallback(string text);
-public delegate void RunStatusCallback(string statusJson);
+internal delegate void RunOutputCallback(string text);
+internal delegate void RunStatusCallback(string statusJson);
 
 [ThreadSafe]
 public partial class RunPublishService {

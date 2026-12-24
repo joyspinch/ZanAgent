@@ -3,7 +3,7 @@ using System.IO;
 using System.Collections.Generic;
 using Zan.Json;
 
-public class KnowledgeSymbolItem {
+internal class KnowledgeSymbolItem {
     public string name;
     public string kind;
     public string ns;
@@ -39,7 +39,7 @@ public class KnowledgeSymbolItem {
     }
 }
 
-public class KnowledgeGalleryItem {
+internal class KnowledgeGalleryItem {
     public string topic;
     public string kind;
     public string path;

@@ -3,13 +3,8 @@ using System.IO;
 using System.Text;
 using System.Collections.Generic;
 using Zan.Json;
-using Zan.Security.Cryptography;
-using Zan.Net.Sockets;
-using Zan.Net.Http;
-using Zan.Net.Http.Client;
-using Zan.Net.External;
 
-public class ToolCallRequest {
+internal class ToolCallRequest {
     public string id;
     public string toolName;
     public string argumentPayload;
@@ -21,7 +16,7 @@ public class ToolCallRequest {
     }
 }
 
-public class LlmAccount {
+internal class LlmAccount {
     public string id;
     public string name;
     public string baseUrl;
@@ -46,7 +41,7 @@ public class LlmAccount {
 
 }
 
-public class LlmModelProfile {
+internal class LlmModelProfile {
     public string id;
     public string name;
     public string accountId;
@@ -80,7 +75,7 @@ public class LlmModelProfile {
 
 }
 
-public class AgentStepResult {
+internal class AgentStepResult {
     public bool isFinished;
     public string assistantMessage;
     public List<ToolCallRequest> toolCalls;
@@ -94,7 +89,7 @@ public class AgentStepResult {
     }
 }
 
-public delegate void LlmStreamChunkHandler(string chunk, bool isThinking);
+internal delegate void LlmStreamChunkHandler(string chunk, bool isThinking);
 
 public partial class LlmDriver {
     public static LlmStreamChunkHandler OnStreamChunk = null;

@@ -226,6 +226,14 @@ public class CliOrchestrator {
         }
 
         if (sub == "plan") {
+            return RunPlanSubcommand(pm, pos, runAll, limitArg, depsArg, addDepsArg, removeDepsArg, idsArg, stateArg, probeArg, cwdArg, taskIdArg, nodeTimeoutMs, nodeRetries, requireCleanGit, continueOnError, replacePlan, keepState);
+        }
+
+        Console.WriteLine("{\"ok\":false,\"error\":\"Unknown orch subcommand: " + sub + "\"}");
+        return 2;
+    }
+
+    private static int RunPlanSubcommand(ProjectManager pm, List<string> pos, bool runAll, int limitArg, string depsArg, string addDepsArg, string removeDepsArg, string idsArg, string stateArg, string probeArg, string cwdArg, int taskIdArg, int nodeTimeoutMs, int nodeRetries, bool requireCleanGit, bool continueOnError, bool replacePlan, bool keepState) {
             string action = pos.Count > 1 ? pos[1] : "list";
             string planPath = CrossRepoOrchestrator.PlanFilePath(pm);
             CrossRepoPlan plan = CrossRepoPlan.LoadFromFile(planPath);
@@ -521,10 +529,6 @@ public class CliOrchestrator {
             }
             Console.WriteLine("{\"ok\":false,\"error\":\"Unknown plan subcommand: " + action + "\"}");
             return 2;
-        }
-
-        Console.WriteLine("{\"ok\":false,\"error\":\"Unknown orch subcommand: " + sub + "\"}");
-        return 2;
     }
 
     private static ProjectManager BuildProjectManager(List<string> repos) {

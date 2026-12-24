@@ -26,6 +26,13 @@ public partial class AgentEngine {
         }
 
         if (action == "send_task_message") {
+            return HandleSendTaskMessage(payload, chat, proj);
+        }
+
+        return DispatchChatExtras(action, payload, proj);
+    }
+
+    private static string HandleSendTaskMessage(string payload, JsonValue chat, ProjectInstance proj) {
             if (isTaskRunning) {
                 return "{\"ok\":false,\"busy\":true,\"error\":\"当前已有后台任务正在执行，请等待完成或点击中止。\"}";
             }
@@ -320,6 +327,10 @@ public partial class AgentEngine {
                 if (msg.Length == 0) msg = "请基于当前任务目标，在 MemVfs 沙箱中完成代码实现并通过门禁验证。";
             }
 
+            return ExecuteTaskChatOrFallback(proj, ctx, tid, msg, persona, payload, attType, attData, selectedSkill, reviewed);
+    }
+
+    private static string ExecuteTaskChatOrFallback(ProjectInstance proj, TaskContext ctx, int tid, string msg, string persona, string payload, string attType, string attData, SkillSelection selectedSkill, string reviewed) {
             TaskRecord task = proj.ledger.GetTask(tid);
             string tTitle = task != null ? task.title : "自由探索";
             string probeCmd = ResolveDefaultProbe(proj, task);
@@ -459,8 +470,9 @@ public partial class AgentEngine {
             AddLog("[NOTICE] No valid LLM API key configured. Refusing to forge fake code.");
             isTaskRunning = false;
             return "{\"ok\":false,\"status\":\"NO_LLM_KEY\",\"message\":\"未配置大模型 API Key，已拒绝生成虚假代码。\"}";
-        }
+    }
 
+    private static string DispatchChatExtras(string action, string payload, ProjectInstance proj) {
         if (action == "set_worker_count" || action == "set_worker_auto") {
             bool mode = action == "set_worker_auto";
             if (mode && payload != "true" && payload != "false") return "{\"ok\":false,\"error\":\"无效的调度模式\"}";

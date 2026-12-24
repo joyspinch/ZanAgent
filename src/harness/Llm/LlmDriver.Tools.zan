@@ -5,9 +5,7 @@ using System.Collections.Generic;
 using Zan.Json;
 using Zan.Security.Cryptography;
 using Zan.Net.Sockets;
-using Zan.Net.Http;
 using Zan.Net.Http.Client;
-using Zan.Net.External;
 
 public partial class LlmDriver {
     public string DispatchTool(string toolName, string payload, RequestContextTrace trace = null) {
@@ -341,6 +339,10 @@ public partial class LlmDriver {
             return msg;
         }
 
+        return DispatchEditAndExecTools(toolName, payload);
+    }
+
+    private string DispatchEditAndExecTools(string toolName, string payload) {
         // 📦 AI 多文件原子批量置换 (batch_patch / multi_chunk_patch) - 事务快照保护与联合门禁
         if (toolName == "batch_patch" || toolName == "multi_chunk_patch") {
             List<FilePatchItem> patches = new List<FilePatchItem>();
@@ -535,6 +537,10 @@ public partial class LlmDriver {
         }
 
         // 🧠 AI 自主语言服务: 查阅官方语言服务符号真实声明、返回类型与文档 (杜绝猜接口，优先读 VFS)
+        return DispatchBuildAndIdeTools(toolName, payload);
+    }
+
+    private string DispatchBuildAndIdeTools(string toolName, string payload) {
         if (toolName == "zan_lsp_hover") {
             string sym = UnwrapPayloadField(payload, "symbol", "query").Trim();
             string explicitFile = (payload != null && payload.Trim().StartsWith("{")) ? ExtractJsonField(payload, "file") : "";

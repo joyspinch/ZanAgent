@@ -1,4 +1,3 @@
-using System;
 
 // Query only while a launched companion is waiting. Matching its PID prevents
 // a stale instance on the same port from releasing the next startup step.

@@ -1,6 +1,5 @@
 using System;
 using System.Text;
-using System.IO;
 using System.Collections.Generic;
 using Zan.Json;
 
@@ -179,6 +178,10 @@ public partial class LlmDriver {
             }
             return McpClient.GetPromptJson(this.workspaceRoot, server, promptName, argsJson, 10000);
         }
+        return DispatchOrchPlanTool(toolName, payload);
+    }
+
+    private string DispatchOrchPlanTool(string toolName, string payload) {
         if (toolName == "orch_status") {
             return CrossRepoOrchestrator.GetStatusJson(AgentEngine.projectMgr);
         }

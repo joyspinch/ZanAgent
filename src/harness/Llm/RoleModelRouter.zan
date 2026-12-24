@@ -1,11 +1,10 @@
 using System;
 using System.IO;
-using System.Text;
 using System.Collections.Generic;
 using Zan.Json;
 
 // 单个研发角色槽位配置（architect / coder / tester / auditor）
-public class RoleModelBinding {
+internal class RoleModelBinding {
     public string role;
     public string label;
     public string modelId;       // 为空表示回退到全局默认开发模型
@@ -32,7 +31,7 @@ public class RoleModelBinding {
 }
 
 // 运行时解析后的角色模型端点（用于按角色构造独立 LlmDriver）
-public class ResolvedRoleEndpoint {
+internal class ResolvedRoleEndpoint {
     public string role;
     public string modelId;
     public string baseUrl;
@@ -53,7 +52,7 @@ public class ResolvedRoleEndpoint {
 }
 
 // 独立审计官裁决结果（Evaluator-Optimizer 闭环）
-public class AuditVerdict {
+internal class AuditVerdict {
     public bool approved;
     public bool indeterminate = false;
 

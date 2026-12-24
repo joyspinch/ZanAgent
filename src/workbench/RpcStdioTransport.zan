@@ -1,13 +1,12 @@
 using System;
-using System.IO;
 using System.Text;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using Zan.Json;
 
-public delegate void RpcMessageHandler(JsonValue msg);
-public delegate void RpcLogHandler(string line);
+internal delegate void RpcMessageHandler(JsonValue msg);
+internal delegate void RpcLogHandler(string line);
 internal delegate void RpcExitHandler(RpcStdioTransport source, bool cleaned);
 
 [ThreadSafe]

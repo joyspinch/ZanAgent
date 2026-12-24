@@ -176,7 +176,7 @@ public class RepoMap {
         if (maxLines <= 0) maxLines = 80;
 
         string normTarget = targetFile != null ? targetFile.Replace("\\", "/").Trim() : "";
-        string result = "";
+        StringBuilder result = new StringBuilder();
         int lineCount = 0;
 
         FileSymbolMap targetMap = null;
@@ -194,11 +194,11 @@ public class RepoMap {
         }
 
         if (targetMap != null) {
-            result += "【当前目标文件】 " + targetMap.relativePath + ":\n";
+            result.Append("【当前目标文件】 ").Append(targetMap.relativePath).Append(":\n");
             lineCount++;
             for (int s = 0; s < targetMap.symbols.Count; s++) {
                 if (lineCount >= maxLines) break;
-                result += "  " + targetMap.symbols[s].signature + "\n";
+                result.Append("  ").Append(targetMap.symbols[s].signature).Append("\n");
                 lineCount++;
             }
 
@@ -227,7 +227,7 @@ public class RepoMap {
 
         // 2. 注入 1-hop 直接关联的外部类型与方法签名
         if (referencedTypes.Count > 0 && lineCount < maxLines) {
-            result += "【可能关联的类型，须用源码核对】:\n";
+            result.Append("【可能关联的类型，须用源码核对】:\n");
             lineCount++;
             for (int m = 0; m < this.fileMaps.Count; m++) {
                 FileSymbolMap fm = this.fileMaps[m];
@@ -245,11 +245,11 @@ public class RepoMap {
                 }
 
                 if (hasRef) {
-                    result += "  " + fm.relativePath + ":\n";
+                    result.Append("  ").Append(fm.relativePath).Append(":\n");
                     lineCount++;
                     for (int s = 0; s < fm.symbols.Count; s++) {
                         if (lineCount >= maxLines) break;
-                        result += "    " + fm.symbols[s].signature + "\n";
+                        result.Append("    ").Append(fm.symbols[s].signature).Append("\n");
                         lineCount++;
                     }
                 }
@@ -259,7 +259,7 @@ public class RepoMap {
 
         // 3. 剩余预算填充工程中其他核心类的类型声明纲要 (仅输出 type，不展开细节)
         if (lineCount < maxLines) {
-            result += "【全工程核心类索引 (类型总览)】:\n";
+            result.Append("【全工程核心类索引 (类型总览)】:\n");
             lineCount++;
             for (int m = 0; m < this.fileMaps.Count; m++) {
                 FileSymbolMap fm = this.fileMaps[m];
@@ -268,7 +268,7 @@ public class RepoMap {
                 for (int s = 0; s < fm.symbols.Count; s++) {
                     if (fm.symbols[s].kind == "type") {
                         if (lineCount >= maxLines) break;
-                        result += "  " + fm.symbols[s].signature + "  (" + fm.relativePath + ")\n";
+                        result.Append("  ").Append(fm.symbols[s].signature).Append("  (").Append(fm.relativePath).Append(")\n");
                         lineCount++;
                     }
                 }
@@ -276,7 +276,7 @@ public class RepoMap {
             }
         }
 
-        return result;
+        return result.ToString();
     }
 
     // Recognize a declaration prefix only. Method parameters and constraints do not declare types.
@@ -301,20 +301,23 @@ public class RepoMap {
 
     // 格式化为 JSON 用于 UI 拓扑展示
     public string ToJson() {
-        string json = "[";
+        StringBuilder json = new StringBuilder();
+        json.Append("[");
         for (int i = 0; i < this.fileMaps.Count; i++) {
-            if (i > 0) json += ",";
+            if (i > 0) json.Append(",");
             FileSymbolMap fm = this.fileMaps[i];
-            json += "{\"file\":\"" + fm.relativePath + "\",\"symbols\":[";
+            json.Append("{\"file\":\"").Append(fm.relativePath).Append("\",\"symbols\":[");
             for (int s = 0; s < fm.symbols.Count; s++) {
-                if (s > 0) json += ",";
+                if (s > 0) json.Append(",");
                 SymbolDef sym = fm.symbols[s];
-                json += "{\"kind\":\"" + sym.kind + "\",\"name\":\"" + Encoding.JsonEscape(sym.name) + "\",\"line\":" + sym.line + "}";
+                json.Append("{\"kind\":\"").Append(sym.kind)
+                    .Append("\",\"name\":\"").Append(Encoding.JsonEscape(sym.name))
+                    .Append("\",\"line\":").Append(sym.line.ToString()).Append("}");
             }
-            json += "]}";
+            json.Append("]}");
         }
-        json += "]";
-        return json;
+        json.Append("]");
+        return json.ToString();
     }
 
     // 根据代码工程真实 AST 与符号关系动态解算全貌拓扑图谱与调用链
@@ -396,20 +399,20 @@ public class RepoMap {
         }
 
         // 序列化 modules
-        string modulesJson = "[";
+        StringBuilder modulesJson = new StringBuilder();
+        modulesJson.Append("[");
         for (int i = 0; i < moduleNames.Count; i++) {
-            if (i > 0) modulesJson += ",";
-            modulesJson += "{" +
-                "\"name\":\"" + Encoding.JsonEscape(moduleNames[i]) + "\"," +
-                "\"layer\":\"" + Encoding.JsonEscape(moduleLayers[i]) + "\"," +
-                "\"file\":\"" + Encoding.JsonEscape(moduleFiles[i]) + "\"," +
-                "\"role\":\"" + Encoding.JsonEscape(moduleRoles[i]) + "\"" +
-                "}";
+            if (i > 0) modulesJson.Append(",");
+            modulesJson.Append("{\"name\":\"").Append(Encoding.JsonEscape(moduleNames[i]))
+                .Append("\",\"layer\":\"").Append(Encoding.JsonEscape(moduleLayers[i]))
+                .Append("\",\"file\":\"").Append(Encoding.JsonEscape(moduleFiles[i]))
+                .Append("\",\"role\":\"").Append(Encoding.JsonEscape(moduleRoles[i])).Append("\"}");
         }
-        modulesJson += "]";
+        modulesJson.Append("]");
 
         // 智能解算模块间调用链关系 (扫描源码中引用主要类型)
-        string callGraphJson = "[";
+        StringBuilder callGraphJson = new StringBuilder();
+        callGraphJson.Append("[");
         int edgeCount = 0;
 
         for (int i = 0; i < moduleFiles.Count; i++) {
@@ -441,24 +444,21 @@ public class RepoMap {
 
                 // 检测是否在代码中实例化或显式调用目标类型 (带空格或 new 匹配更精准)
                 if (fromContent.Contains("new " + targetType) || fromContent.Contains(targetType + ".") || fromContent.Contains(targetType + " ")) {
-                    if (edgeCount > 0) callGraphJson += ",";
+                    if (edgeCount > 0) callGraphJson.Append(",");
                     string risk = (moduleLayers[j] == "客观校验" || moduleLayers[j] == "智能推理") ? "Medium" : "Low";
                     string purpose = "分层协同: " + moduleNames[i] + " -> " + targetType;
-                    callGraphJson += "{" +
-                        "\"from\":\"" + Encoding.JsonEscape(moduleNames[i]) + "\"," +
-                        "\"to\":\"" + Encoding.JsonEscape(moduleNames[j]) + "\"," +
-                        "\"type\":\"Architectural Call\"," +
-                        "\"purpose\":\"" + Encoding.JsonEscape(purpose) + "\"," +
-                        "\"risk\":\"" + risk + "\"" +
-                        "}";
+                    callGraphJson.Append("{\"from\":\"").Append(Encoding.JsonEscape(moduleNames[i]))
+                        .Append("\",\"to\":\"").Append(Encoding.JsonEscape(moduleNames[j]))
+                        .Append("\",\"type\":\"Architectural Call\",\"purpose\":\"").Append(Encoding.JsonEscape(purpose))
+                        .Append("\",\"risk\":\"").Append(risk).Append("\"}");
                     edgeCount++;
                     nodeOutCount++;
                 }
             }
         }
-        callGraphJson += "]";
+        callGraphJson.Append("]");
 
-        return "{\"modules\":" + modulesJson + ",\"callGraph\":" + callGraphJson + "}";
+        return "{\"modules\":" + modulesJson.ToString() + ",\"callGraph\":" + callGraphJson.ToString() + "}";
     }
 
     private static int GetLayerLevel(string layer) {

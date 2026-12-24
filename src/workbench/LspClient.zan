@@ -5,8 +5,8 @@ using System.Collections.Generic;
 using System.Threading;
 using Zan.Json;
 
-public delegate void LspDiagnosticsCallback(string filePath, JsonValue snapshot);
-public delegate void LspStatusCallback(string statusJson);
+internal delegate void LspDiagnosticsCallback(string filePath, JsonValue snapshot);
+internal delegate void LspStatusCallback(string statusJson);
 
 [ThreadSafe]
 public partial class LspClient {

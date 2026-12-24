@@ -3027,12 +3027,14 @@ document.addEventListener("DOMContentLoaded", function () {
                 const msg = m[6] || "";
                 const diagDiv = document.createElement("div");
                 diagDiv.style.cssText = "margin: 4px 0; padding: 6px 10px; background: rgba(239, 68, 68, 0.12); border-left: 3px solid var(--red); border-radius: 2px; font-family: monospace; font-size: 11px;";
+                const safeLine = Number(lineNum) || 0;
+                const safeCol = Number(colNum) || 1;
                 diagDiv.innerHTML = `
                   <div style="display: flex; align-items: center; gap: 8px;">
-                    <span class="meta-badge font-mono" style="background: var(--red); color: #fff; font-size: 9px; padding: 1px 4px;">${errCode || "ERROR"}</span>
-                    <a href="javascript:void(0)" style="color: var(--accent); text-decoration: underline;" onclick="if(window.viewWorkspaceFile) window.viewWorkspaceFile('${file}', ${lineNum})">${file}:${lineNum}:${colNum}</a>
+                    <span class="meta-badge font-mono" style="background: var(--red); color: #fff; font-size: 9px; padding: 1px 4px;">${escapeHtml(errCode || "ERROR")}</span>
+                    <a href="javascript:void(0)" style="color: var(--accent); text-decoration: underline;" data-ws-file="${escapeHtml(file)}" data-ws-line="${safeLine}" onclick="if(window.viewWorkspaceFile) window.viewWorkspaceFile(this.dataset.wsFile, Number(this.dataset.wsLine))">${escapeHtml(file)}:${safeLine}:${safeCol}</a>
                   </div>
-                  <div style="color: var(--text-primary); margin-top: 2px;">${msg}</div>
+                  <div style="color: var(--text-primary); margin-top: 2px;">${escapeHtml(msg)}</div>
                 `;
                 consoleOutput.appendChild(diagDiv);
                 consoleOutput.scrollTop = consoleOutput.scrollHeight;

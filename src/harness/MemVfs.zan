@@ -5,7 +5,7 @@ using System.Collections.Generic;
 using Zan.Json;
 using Zan.Security.Cryptography;
 
-public class VfsSnapshot {
+internal class VfsSnapshot {
     public string label;
     public Dictionary<string, string> dirtyFiles;
     public List<string> deletedFiles;
@@ -35,7 +35,7 @@ public class VfsSnapshot {
     public VfsSnapshot(Dictionary<string, string> dirty, List<string> deleted) : this("Auto Snapshot", dirty, deleted) {}
 }
 
-public class VfsStagedBackup {
+internal class VfsStagedBackup {
     // Only the private plan owns restoration targets. The public lists are informational.
     internal JsonValue plan;
     internal string record;

@@ -3,7 +3,7 @@ using System.Text;
 using System.Collections.Generic;
 using Zan.Json;
 
-public class ContextEntry {
+internal class ContextEntry {
     public string role;       // "user", "agent", "tool", "system", "error"
     public string content;
     public string toolName;
@@ -104,8 +104,8 @@ public class ContextEntry {
 
 }
 
-public delegate void EntryAddedHandler(ContextEntry entry);
-public delegate void ContextCompactedHandler();
+internal delegate void EntryAddedHandler(ContextEntry entry);
+internal delegate void ContextCompactedHandler();
 
 public class TaskContext {
     internal string traceSession = "";
@@ -387,7 +387,7 @@ public class TaskContext {
     }
 }
 
-public class SessionRecord {
+internal class SessionRecord {
     public string id;
     public string title;
     public int taskId;

@@ -1,14 +1,13 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using Zan.Json;
 using Zan.Gui;
 using Zan.Gui.Markup.Forms;
 using Zan.Gui.WebView;
 using Zan.Gui.Dialogs;
 
-public delegate string BridgeHandler(string payload);
+internal delegate string BridgeHandler(string payload);
 
 public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     Form form;

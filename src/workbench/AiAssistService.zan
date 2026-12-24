@@ -1,10 +1,9 @@
 using System;
 using System.Threading;
-using System.Collections.Generic;
 using Zan.Json;
 
-public delegate void AiAssistChunkHandler(int jobId, string chunk, bool isThinking);
-public delegate void AiAssistDoneHandler(string statusJson);
+internal delegate void AiAssistChunkHandler(int jobId, string chunk, bool isThinking);
+internal delegate void AiAssistDoneHandler(string statusJson);
 
 public class AiAssistService {
     public AiAssistChunkHandler OnChunk = null;

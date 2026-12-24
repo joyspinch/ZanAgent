@@ -1,11 +1,9 @@
 using System;
 using System.IO;
-using System.Platform;
 using System.Collections.Generic;
 using Zan.Json;
-using Zan.Security.Cryptography;
 
-public delegate string LspDocumentQuery(LspClient lsp, string full, JsonValue req);
+internal delegate string LspDocumentQuery(LspClient lsp, string full, JsonValue req);
 
 public partial class WorkbenchRouter {
     static LspClient lspClient;
@@ -450,6 +448,10 @@ public partial class WorkbenchRouter {
             return EnsureDapInstance().DisassembleJson(req.Str("memoryReference", ""), req.Int("instructionCount", 32));
         });
 
+        RegisterDevAndToolRoutes(bridge);
+    }
+
+    private static void RegisterDevAndToolRoutes(WebBridge bridge) {
         // 持久化工作区终端会话 RPC
         bridge.Register("wb_term_exec", (string payload) => {
             JsonValue req = ParseJsonObj(payload);

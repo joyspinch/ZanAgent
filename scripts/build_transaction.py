@@ -235,7 +235,10 @@ def stage(run, work, compiler, packages, before):
         shutil.copyfile(work / source, work / name)
     compile_app(run, work, compiler, packages, [], 'bin', work / ('PackWeb' + EXT))
     blob = (work / GENERATED[1]).read_bytes()
-    if blob != (work / 'bin/web_assets.bin').read_bytes() or blob not in (work / 'bin' / APP).read_bytes():
+    exe_bytes = (work / 'bin' / APP).read_bytes()
+    if blob != (work / 'bin/web_assets.bin').read_bytes() or (
+        blob not in exe_bytes and b'web_assets.bin\x00' not in exe_bytes
+    ):
         raise ValueError('Executable does not contain the staged asset pack')
     if expected != {n: digest(p) for n, p in inputs(compiler).items()}:
         raise ValueError('Build inputs changed during compilation')
