@@ -696,7 +696,7 @@
     }
 
     function getCompletionRevision() { return completionRevision; }
-    return { completionEdits, getCompletionRevision, standaloneTarget, sameTarget, readableLocation, localNavigation, libraryNavigation, canSync, acceptLspStatus, releaseDocument, detachDocument, shouldSyncBeforeSave, saveDocumentVersion, indexTab, ensureDocument, queryWithDependencies, querySymbol, queryDocument, syncLspOpen, refreshSymbols, invalidateDiagnostics, receiveDiagnostics, refreshCompletion, scheduleLspChange, renderRenamePreview, prepareWorkspaceEdits, commitRename, previewRename, selectionPlans, previewExtraction };
+    return { completionEdits, getCompletionRevision, standaloneTarget, sameTarget, readableLocation, localNavigation, libraryNavigation, canSync, acceptLspStatus, releaseDocument, detachDocument, shouldSyncBeforeSave, saveDocumentVersion, indexTab, ensureDocument, queryWithDependencies, querySymbol, queryDocument, syncLspOpen, refreshSymbols, invalidateDiagnostics, receiveDiagnostics, refreshCompletion, scheduleLspChange, renderRenamePreview, prepareWorkspaceEdits, planRename, commitRename, previewRename, selectionPlans, previewExtraction };
   }
 
   global.ZanEditorLsp = { init };

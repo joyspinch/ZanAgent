@@ -47,7 +47,7 @@ function fixture() {
     getComputedStyle:()=>({visibility:ui.visible?'visible':'hidden'}),
     setTimeout(fn,ms){const timer={fn,at:now+ms};timers.add(timer);return timer;},
     clearTimeout:timer=>timers.delete(timer)});
-  for (const name of ['zan-documents','zan-relations','zan-actions','zan-builtins','zan-intellisense','editor']) {
+  for (const name of ['zan-documents','zan-relations','zan-actions','zan-builtins','zan-intellisense-catalog','zan-intellisense-docs','zan-intellisense-providers','zan-intellisense','editor-publish','editor-lsp','editor-language','editor-html-css','editor-relations','editor-debug','editor-breakpoints','editor-problems','editor-ai','editor']) {
     vm.runInContext(source(name).replace('global.ZanEditor = {', `
       projectDirs=new Set(['other']);
       global.fixture={state,registerZanMonacoLanguage,scheduleLspChange,flushPendingIndexEdits,detachDocument,
@@ -58,8 +58,8 @@ function fixture() {
   const registrations=api=>new Proxy(api,{get:(obj,k)=>obj[k] || (()=>{})});
   const monaco=state.monaco={Range:class {},editor:registrations({}),languages:registrations({
     CompletionItemKind:{Method:0,Field:3,Property:9},CompletionItemInsertTextRule:{InsertAsSnippet:4},
-    registerCompletionItemProvider(lang,p){provider=p;},
-    registerSignatureHelpProvider(lang,p){signatureProvider=p;}
+    registerCompletionItemProvider(lang,p){if(lang==='zan'&&!provider)provider=p;},
+    registerSignatureHelpProvider(lang,p){if(lang==='zan'&&!signatureProvider)signatureProvider=p;}
   })};
   registerZanMonacoLanguage(monaco);
   state.lspStatus={warmed:true,incrementalSync:true};

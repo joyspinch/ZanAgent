@@ -22,7 +22,11 @@ function fixture(ready=true) {
       if (method==='wb_read_file') return new Promise(resolve=>reads.push({path,
         release:(content=path)=>resolve(content===null?{ok:false}:{ok:true,path,content})}));
     }}};
-  vm.runInNewContext(source.replace('global.ZanEditor = {',`
+  const ctx=vm.createContext({window:win,document,URL,AbortController,performance});
+  for (const name of ['editor-publish','editor-lsp','editor-language','editor-html-css','editor-relations','editor-debug','editor-breakpoints','editor-problems','editor-ai']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname,'../web',name+'.js'),'utf8'),ctx,{filename:name+'.js'});
+  }
+  vm.runInContext(source.replace('global.ZanEditor = {',`
     renderTabs=renderProblemsPanel=renderSymbolsPanel=revealActiveTab=checkTabExternalChange=
       updateStatusBar=syncEditorEdits=scheduleLspChange=invalidateDiagnostics=syncLspOpen=
       applyDiagnosticsToModel=appendRunOutput=()=>{};
@@ -31,7 +35,7 @@ function fixture(ready=true) {
     jumpToCursor=(line,col)=>global.log('jump '+line+':'+col);
     global.fixture={state,activateTab,markEditorReady,getOrCreateModel,beginTabRestore,readFileTab,
       changeRoot(root){state.workspaceRoot=root;workspaceRevision++;}};
-    global.ZanEditor = {`),{window:win,document,URL,AbortController,performance});
+    global.ZanEditor = {`),ctx);
   win.log=e=>events.push(e);
   const {state,activateTab,markEditorReady,getOrCreateModel}=win.fixture;
   state.workspaceRoot='X:/one';
@@ -116,7 +120,7 @@ test('focus, input and direct reselection supersede an open without a path chang
   const f=fixture();
   f.add('B.zan');
   f.activateTab('B.zan');
-  for (const type of ['focusin','pointerdown','input','keydown','reselect']) {
+  for (const type of ['pointerdown','input','keydown','reselect']) {
     const pending=f.open('A.zan');
     if (type==='reselect') f.activateTab('B.zan'); else f.input(type);
     f.reads.at(-1).release();

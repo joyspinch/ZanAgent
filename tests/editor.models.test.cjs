@@ -31,19 +31,18 @@ function fixture() {
     }}};
   const ctx=vm.createContext({window:win,document,performance,URL,AbortController,TextEncoder,
     setTimeout,clearTimeout,queueMicrotask,crypto:webcrypto});
-  vm.runInContext(js('zan-history'),ctx);
+  for (const name of ['zan-history','editor-publish','editor-lsp','editor-language','editor-html-css','editor-relations','editor-debug','editor-breakpoints','editor-problems','editor-ai']) vm.runInContext(js(name),ctx);
   vm.runInContext(js('editor').replace('global.ZanEditor = {',`
     renderTabs=renderProblemsPanel=renderSymbolsPanel=revealActiveTab=checkTabExternalChange=
       updateStatusBar=syncEditorEdits=scheduleLspChange=invalidateDiagnostics=syncNavigation=
       queueProjectCheck=renderWatches=updateEditorDecorations=renderRunControls=renderDebugPanel=
       renderBreakpoints=renderSearchHits=resetProjectCheck=()=>{};
-    referenceView={start(){}};
     projectDirs=new Set();
     syncLspOpen=tab=>global.synced(tab.path);
     recovery={adopt(){},edited(){},clear(){},dispose(){},release:lease=>global.released=lease};
     global.fixture={state,markEditorReady,openInitialOrPersistedFiles,disposeTabs,commitRename,restoreDraft,
       ensureModelsForPaths,applyDiskRead,navigation,clearReferences,registerZanMonacoLanguage,queryDocument,
-      reference(model){referenceQuery={model,anchor:'ref'};}};
+      reference(model){relationsMod.setReferenceQuery({model,anchor:'ref'});}};
     global.ZanEditor = {`),ctx);
   const ed=win.ZanEditor, {state,markEditorReady,openInitialOrPersistedFiles}=win.fixture;
   ed.refreshWorkspaceSymbolIndex=()=>{};
@@ -137,7 +136,7 @@ function language(f){
   const m=f.state.monaco,commands=new Map();
   let actions;
   const api=obj=>new Proxy(obj,{get:(o,k)=>o[k]??(()=>{})});
-  m.languages=api({CodeActionTriggerType:{Invoke:1},registerCodeActionProvider:(_,p)=>{actions=p;}});
+  m.languages=api({CodeActionTriggerType:{Invoke:1},registerCodeActionProvider:(lang,p)=>{if(lang==='zan')actions=p;}});
   m.editor=api({...m.editor,registerCommand:(id,fn)=>commands.set(id,fn)});
   m.Range.fromPositions=x=>x;
   f.registerZanMonacoLanguage(m);

@@ -217,6 +217,13 @@
 
     let classMode = false, classRows = [], selectedClass = null;
     const collapsedNamespaces = new Set();
+    function resetClassView() {
+      classRows = [];
+      selectedClass = null;
+      collapsedNamespaces.clear();
+      const cf = el('classFilter');
+      if (cf) cf.value = '';
+    }
     const classKind = { class: '类', interface: '接口', struct: '结构体', field: '字段', property: '属性', method: '方法' };
 
     function renderClassMembers() {
@@ -393,6 +400,7 @@
       visitProblem,
       navigateProblem,
       renderClassMembers,
+      resetClassView,
       renderClassView,
       showClassView,
       bindClassView,

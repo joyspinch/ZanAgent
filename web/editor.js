@@ -4896,10 +4896,7 @@
     resetDebugInspection();
     editedDuringDebug.clear();
     deferredBreakpoints.clear();
-    classRows = [];
-    selectedClass = null;
-    collapsedNamespaces.clear();
-    el('classFilter').value = '';
+    resetClassView();
     state.debugPath = "";
     state.debugLine = 0;
     state.logSeq = 0;
@@ -4909,7 +4906,7 @@
     const outBox = el("editorRunOutput");
     if (outBox) outBox.innerHTML = "";
     clearReferences();
-    relationsMod.getReferenceView().start();
+    relationsMod.getReferenceView()?.start();
     renderBreakpoints();
     relationsMod.bumpSearchRequest();
     renderSearchHits([], '按 Ctrl+Shift+F 进行全局文本搜索');
@@ -5132,7 +5129,7 @@
     getNavType: () => navType
   });
 
-  const {
+  let {
     breakpointSpecs, debugBreakpointMap, breakpointInfo, updateBreakpoints,
     toggleBreakpoint, renderBreakpoints, shiftBreakpointsOnModelChanges
   } = breakpointsMod;
@@ -5141,7 +5138,7 @@
     getProjectResult, isClassMode, resetProjectCheck, queueProjectCheck,
     collectProblems, visibleProblems, refreshTreeDiagnostics, visitTreeProblem,
     renderOtherDiagnostics, renderProblemsPanel, visitProblem, navigateProblem,
-    renderClassMembers, renderClassView, showClassView, bindClassView,
+    resetClassView, renderClassMembers, renderClassView, showClassView, bindClassView,
     renderSymbolsPanel, symbolKindTag
   } = problemsMod;
 
@@ -5251,7 +5248,7 @@
     getWorkspaceRevision: () => workspaceRevision
   });
 
-  const {
+  let {
     openProjectConfigModal, renderPublishStudioStatus, renderPublishTargets,
     saveProjectConfigModal, startPublishFromStudio
   } = publishMod;
@@ -5265,17 +5262,17 @@
     return languageMod.registerProviders(monaco);
   }
 
-  const {
+  let {
     acceptLspStatus, canSync, commitRename, completionEdits, detachDocument,
     ensureDocument, indexTab, invalidateDiagnostics, libraryNavigation,
-    localNavigation, prepareWorkspaceEdits, previewExtraction, previewRename,
+    localNavigation, planRename, prepareWorkspaceEdits, previewExtraction, previewRename,
     queryDocument, querySymbol, queryWithDependencies, readableLocation,
     receiveDiagnostics, refreshCompletion, refreshSymbols, releaseDocument,
-    renderRenamePreview, sameTarget, scheduleLspChange, selectionPlans,
+    renderRenamePreview, sameTarget, saveDocumentVersion, scheduleLspChange, selectionPlans,
     shouldSyncBeforeSave, standaloneTarget, syncLspOpen
   } = lspMod;
 
-  const {
+  let {
     ambiguityAtPosition, appendRunOutput, architectureAttachment, clearReferences,
     collectImpact, collectReferences, flushPendingIndexEdits, jumpToReference,
     libraryAtPosition, matchesSymbolSource, openProjectMap, openProjectSearch,
@@ -5286,14 +5283,14 @@
     triggerDefinition, triggerReferences
   } = relationsMod;
 
-  const {
+  let {
     acceptDebugStatus, acceptRunStatus, addWatch, breakpointSuggestion,
     pauseCurrent, previewPause, refreshBreakpointSuggestions, renderDebugPanel,
     renderRunControls, renderWatches, resetDebugInspection, runBusy,
     startExecution, stopExecution, switchBottomTab, validWatch
   } = debugMod;
 
-  const {
+  let {
     detectDesignerTargetAtLine, handleAiCodeAction, handleFilePickedEvent,
     openActiveInDesigner, renderAiStatus, resolveHtmlViewCompanionPath,
     runAiAssist, runKnowledgeSearch, switchCompanionViewFile, toggleAiDrawer,

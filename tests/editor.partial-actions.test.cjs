@@ -10,6 +10,9 @@ global.window = {};
 require('../web/zan-relations.js');
 require('../web/zan-actions.js');
 require('../web/zan-builtins.js');
+require('../web/zan-intellisense-catalog.js');
+require('../web/zan-intellisense-docs.js');
+require('../web/zan-intellisense-providers.js');
 require('../web/zan-intellisense.js');
 const {ZanRelations:r, ZanActions:actions} = window;
 afterEach(() => r.clear());
@@ -218,7 +221,7 @@ async function menu(source, word, title, dependency, sibling) {
     ZanHistory:{create:()=>({capture(){},commit(){}})}};
   const ctx = vm.createContext({window:win, URL, performance, setTimeout(){}, clearTimeout(){},
     document:{addEventListener(){}, getElementById:()=>null}});
-  for (const name of ['zan-relations','zan-actions','zan-builtins','zan-intellisense','editor']) {
+  for (const name of ['zan-relations','zan-actions','zan-builtins','zan-intellisense-catalog','zan-intellisense-docs','zan-intellisense-providers','zan-intellisense','editor-publish','editor-lsp','editor-language','editor-html-css','editor-relations','editor-debug','editor-breakpoints','editor-problems','editor-ai','editor']) {
     const js = fs.readFileSync(path.join(__dirname,'../web',name+'.js'),'utf8');
     vm.runInContext(js.replace('global.ZanEditor = {',
       'projectDirs=new Set(["other"]); global.fixture={state,registerZanMonacoLanguage}; global.ZanEditor = {'),ctx,{filename:name+'.js'});
@@ -229,7 +232,7 @@ async function menu(source, word, title, dependency, sibling) {
   const api = obj => new Proxy(obj,{get:(o,k)=>o[k] || (()=>{})});
   const monaco = state.monaco = {Range:{fromPositions:p=>p},
     editor:api({registerCommand:(id,fn)=>commands.set(id,fn)}),
-    languages:api({CodeActionTriggerType:{Invoke:1},registerCodeActionProvider:(_,p)=>{provider=p;}})};
+    languages:api({CodeActionTriggerType:{Invoke:1},registerCodeActionProvider:(lang,p)=>{if(lang==='zan')provider=p;}})};
   registerZanMonacoLanguage(monaco);
   const tab = {path:dependency ? 'src/App.zan' : 'App.zan',content:source};
   const model = {id:'app',uri:tab.path,getValue:()=>source,getVersionId:()=>3,isDisposed:()=>false,

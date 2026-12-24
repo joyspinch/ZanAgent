@@ -30,11 +30,11 @@ function fixture() {
     zan:{invoke(method,p){calls.push([method,p.path]);return win.reply?.(method,p);}}};
   const ctx = vm.createContext({window:win,document,URL,performance,queueMicrotask,requestAnimationFrame:()=>1,
     setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout:fn=>timers.delete(fn)});
-  for (const name of ['zan-tabs','zan-relations','zan-builtins','zan-intellisense','editor']) {
+  for (const name of ['zan-tabs','zan-relations','zan-builtins','zan-intellisense-catalog','zan-intellisense-docs','zan-intellisense-providers','zan-intellisense','editor-publish','editor-lsp','editor-language','editor-html-css','editor-relations','editor-debug','editor-breakpoints','editor-problems','editor-ai','editor']) {
     const js=fs.readFileSync(path.join(__dirname,'../web',name+'.js'),'utf8');
     vm.runInContext(js.replace('global.ZanEditor = {',`
       projectDirs=new Set(['other']);
-      referenceView={start(){}};
+      clearReferences=()=>{};
       renderBreakpoints=renderDebugPanel=renderRunControls=openInitialOrPersistedFiles=()=>{};
       global.fixture={state,getOrCreateModel,checkTabExternalChange,onWorkspaceChanged,flushPendingIndexEdits,
         mount(bar){return tabActions=global.ZanTabs.create({bar,tabs:()=>state.tabs,active:getActiveTab,

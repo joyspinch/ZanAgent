@@ -835,6 +835,7 @@
     }
 
     function getReferenceQuery() { return referenceQuery; }
+    function setReferenceQuery(q) { referenceQuery = q; }
     function getReferenceView() { return referenceView; }
     function setReferenceView(v) { referenceView = v; }
     function getReferenceMark() { return referenceMark; }
@@ -843,7 +844,7 @@
     function setRelationRoot(v) { relationRoot = v; }
     function bumpSearchRequest() { return ++searchRequest; }
     function resetGraphInspector() { clearGraphInspector?.(); clearGraphInspector = null; }
-    return { triggerDefinition, renderSearchHits, siteRange, collectReferences, clearReferences, triggerReferences, refreshReferences, jumpToReference, openProjectSearch, runProjectSearch, appendRunOutput, rememberRemovedSource, removedSourcePaths, flushPendingIndexEdits, relationChanged, relationTrail, relationLabel, matchesSymbolSource, relationAtPosition, libraryAtPosition, ambiguityAtPosition, collectImpact, showRelations, renderRelations, architectureAttachment, previewArchitecture, openProjectMap, referenceHits, peekSymbol, registerRelations, getReferenceQuery, getReferenceView, setReferenceView, getReferenceMark, setReferenceMark, getRelationRoot, setRelationRoot, bumpSearchRequest, resetGraphInspector };
+    return { triggerDefinition, renderSearchHits, siteRange, collectReferences, clearReferences, triggerReferences, refreshReferences, jumpToReference, openProjectSearch, runProjectSearch, appendRunOutput, rememberRemovedSource, removedSourcePaths, flushPendingIndexEdits, relationChanged, relationTrail, relationLabel, matchesSymbolSource, relationAtPosition, libraryAtPosition, ambiguityAtPosition, collectImpact, showRelations, renderRelations, architectureAttachment, previewArchitecture, openProjectMap, referenceHits, peekSymbol, registerRelations, getReferenceQuery, setReferenceQuery, getReferenceView, setReferenceView, getReferenceMark, setReferenceMark, getRelationRoot, setRelationRoot, bumpSearchRequest, resetGraphInspector };
   }
 
   global.ZanEditorRelations = { init };

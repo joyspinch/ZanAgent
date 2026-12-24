@@ -80,8 +80,8 @@ async function fixture({tabs=[main,dep,a,b],active=tabs[0],legacy=false,status={
     id==='monacoEditorContainer'?{querySelector:()=>({offsetHeight:10})}:null},
     URL,performance,queueMicrotask,requestAnimationFrame:()=>1,CustomEvent:win.CustomEvent,getComputedStyle:()=>({visibility:'visible'}),
     setTimeout(fn,ms=0){const t={fn,at:now+ms};timers.add(t);return t;},clearTimeout:t=>timers.delete(t)});
-  for (const name of ['zan-documents','zan-relations','zan-actions','zan-builtins','zan-intellisense',
-    'zan-refactor','zan-workspace','zan-diagnostics','editor']) {
+  for (const name of ['zan-documents','zan-relations','zan-actions','zan-builtins','zan-intellisense-catalog','zan-intellisense-docs','zan-intellisense-providers','zan-intellisense',
+    'zan-refactor','zan-workspace','zan-diagnostics','editor-publish','editor-lsp','editor-language','editor-html-css','editor-relations','editor-debug','editor-breakpoints','editor-problems','editor-ai','editor']) {
     const js=fs.readFileSync(path.join(__dirname,'../web',name+'.js'),'utf8');
     vm.runInContext(js.replace('global.ZanEditor = {',`
       bindEvents=renderTabs=renderProblemsPanel=renderSymbolsPanel=renderWatches=updateStatusBar=
@@ -98,10 +98,10 @@ async function fixture({tabs=[main,dep,a,b],active=tabs[0],legacy=false,status={
   state.monaco={Range:class {constructor(line,column){this.startLineNumber=line;this.startColumn=column;}},
     Uri:{file:p=>p},MarkerSeverity:{Error:8},languages:stub({
       CompletionItemKind:{Method:0,Field:3,Property:9},CompletionItemInsertTextRule:{InsertAsSnippet:4},
-      registerCompletionItemProvider(_,p){providers.completion=p;},
-      registerSignatureHelpProvider(_,p){providers.signature=p;},
-      registerDefinitionProvider(_,p){providers.definition=p;},
-      registerReferenceProvider(_,p){providers.references=p;}
+      registerCompletionItemProvider(lang,p){if(lang==='zan'&&!providers.completion)providers.completion=p;},
+      registerSignatureHelpProvider(lang,p){if(lang==='zan'&&!providers.signature)providers.signature=p;},
+      registerDefinitionProvider(lang,p){if(lang==='zan'&&!providers.definition)providers.definition=p;},
+      registerReferenceProvider(lang,p){if(lang==='zan'&&!providers.references)providers.references=p;}
     }),editor:stub({getModel:()=>null,createModel(value,lang,uri){
       let changed, disposed=false, revision=1;
       const line=n=>value.split('\n')[n-1];

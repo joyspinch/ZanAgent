@@ -45,7 +45,7 @@ function fixture(storage=new Map(),native=false){
   }
   const ctx=vm.createContext({window:win,document,URL,performance,AbortController,TextEncoder,crypto:webcrypto,
     CustomEvent,Event,clearTimeout,setTimeout,queueMicrotask});
-  vm.runInContext(js('zan-tabs'),ctx);
+  for (const name of ['zan-tabs','editor-publish','editor-lsp','editor-language','editor-html-css','editor-relations','editor-debug','editor-breakpoints','editor-problems','editor-ai']) vm.runInContext(js(name),ctx);
   vm.runInContext(js('editor').replace('global.ZanEditor = {',`
     const externalCheck=checkTabExternalChange;
     if(!global.chrome) checkTabExternalChange=()=>{};
@@ -53,7 +53,7 @@ function fixture(storage=new Map(),native=false){
       renderEditorSurface=updateStatusBar=scheduleLspChange=invalidateDiagnostics=syncLspOpen=
       renderRunControls=renderDebugPanel=renderBreakpoints=renderSearchHits=
       applyDiagnosticsToModel=queueProjectCheck=refreshSymbols=indexTab=renderWatches=syncNavigation=()=>{};
-    referenceView={start(){}};
+    clearReferences=()=>{};
     appendRunOutput=global.log;
     saveMode='batch';projectDirs=new Set();
     global.test={state,getOrCreateModel,restoreDraft,activateTab,disposeTabs,saveBaseline,markEditorReady,

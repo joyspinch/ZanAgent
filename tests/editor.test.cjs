@@ -599,8 +599,8 @@ test('quick fixes preserve an inline class, accept qualified signatures and hand
   rel.update('src/C.zan', source);
   const edit = window.ZanActions.implement('src/C.zan', source, 1, 9, '  ');
   assert.equal(edit.title, '实现接口方法（2 项）');
-  assert.ok(edit.text.startsWith('\n    public System.Result<string> Map(Dictionary<string,string[]> data)'));
-  assert.match(edit.text, /System.Result<int> Map\(Dictionary<string,int\[\]> data\)/);
+  assert.ok(edit.text.startsWith('\n    public System.Result<string> Map(Dictionary<string, string[]> data)'));
+  assert.match(edit.text, /System.Result<int> Map\(Dictionary<string, int\[\]> data\)/);
   const result = source.slice(0, edit.start) + edit.text + source.slice(edit.start);
   assert.ok(result.endsWith('\n  } // trailing'));
   rel.update('src/C.zan', result);
@@ -3525,7 +3525,7 @@ function tabWindow(clock={}) {
   }});
   const win={location:{href:'https://fixture.invalid/'},addEventListener(){},ZanWorkspace:{setup:opts=>opts.commands},
     ZanMarkdown:{create:()=>({changed(){},activate(){}})},ZanHistory:{create:()=>({bind(){},detach(){},removeIf(){}})}};
-  const editorParts=['editor-publish.js','editor-lsp.js','editor-language.js','editor-relations.js','editor-debug.js','editor-ai.js']
+  const editorParts=['editor-publish.js','editor-lsp.js','editor-language.js','editor-html-css.js','editor-relations.js','editor-debug.js','editor-breakpoints.js','editor-problems.js','editor-ai.js']
     .map(name=>fs.readFileSync(path.join(__dirname,'../web',name),'utf8')).join('\n');
   const js=fs.readFileSync(path.join(__dirname,'../web/editor.js'),'utf8');
   require('node:vm').runInNewContext(editorParts+'\n'+js.replace('global.ZanEditor = {',
@@ -5835,15 +5835,18 @@ test('preview cancel matches both non-empty identifiers and never reaches back a
     const hold=invoke('wb_run_status'),start=invoke(previewStart,startArgs);
     const barrier=change && invoke(change,'switch_project:2');
     const stop=invoke(previewStop,params);
-    assert.equal(calls.length,1);
-    calls[0].finish();await hold;await flush();
-    assert.equal(calls[1].method,previewStart);calls[1].finish();await start;await flush();
     if(change) {
-      assert.deepEqual(calls.map(c=>c.method),['wb_run_status',previewStart,change]);
-      calls[2].finish();await barrier;await flush();
+      assert.deepEqual(calls.map(c=>c.method),['wb_run_status',change]);
+      calls[1].finish();await barrier;await flush();
+      calls[0].finish();await hold;await flush();
+      assert.equal((await start).cancelled,true);assert.equal((await stop).ok,true);
+    } else {
+      assert.equal(calls.length,1);
+      calls[0].finish();await hold;await flush();
+      assert.equal(calls[1].method,previewStart);calls[1].finish();await start;await flush();
+      assert.equal(calls.at(-1).method,previewStop);
+      calls.at(-1).finish({ok:false,error:'stale'});assert.equal((await stop).ok,false);
     }
-    assert.equal(calls.at(-1).method,previewStop);
-    calls.at(-1).finish({ok:false,error:'stale'});assert.equal((await stop).ok,false);
   }
 });
 test('preview stop follows the full start reply even on loss, and a retry cannot overtake it',async()=>{
@@ -5999,8 +6002,8 @@ test('RPC transport failure releases the next write once, and project change wai
   assert.deepEqual(calls.map(j=>j.method),['wb_write_file','wb_search_text']);
   calls[0].reject(Error('lost response'));await assert.rejects(first,/lost response/);await flush();
   assert.equal(calls[2].params.content,'second');calls[2].finish();await second;await flush();
-  assert.equal(calls.length,3);calls[1].finish();await search;await flush();
   assert.equal(calls.length,4);assert.equal(calls[3].params,'switch_project:2');calls[3].finish();await change;await flush();
+  calls[1].finish();await search;await flush();
   assert.equal(calls[4].method,'wb_read_file');calls[4].finish();await read;
   assert.equal(calls.length,5);assert.equal(native.length,0);
 });
@@ -6072,16 +6075,16 @@ test('bridge versioned symbol bursts share only identical unsent reads and never
   const next=symbols(other);
   other.content='do not send';other.documentVersion=0;
   const change=invoke('wb_set_project',{root:'D:/Shop'}),after=symbols(ticket);
-  await flush();assert.equal(calls.length,1);
+  await flush();assert.deepEqual(calls.map(c=>c.method),['wb_lsp_symbols','wb_set_project']);
+  calls[1].finish();await change;await flush();
   calls[0].finish({ok:false,staleTarget:true});await flush();
   assert.equal((await first).staleTarget,true);
-  assert.deepEqual(calls[1].params,ticket);calls[1].finish({ok:true,symbols:['Main']});await flush();
-  assert.deepEqual(calls[2].params,{...ticket,targetSeq:6});
+  assert.deepEqual(calls[2].params,ticket);calls[2].finish({ok:true,symbols:['Main']});await flush();
+  assert.deepEqual(calls[3].params,{...ticket,targetSeq:6});
   for (const reply of await Promise.all(again)) assert.deepEqual(reply.symbols,['Main']);
-  assert.equal(calls.length,3);
-  calls[2].finish();await flush();assert.equal(calls[3].method,'wb_set_project');assert.equal(calls.length,4);
+  assert.equal(calls.length,4);
   calls[3].finish();await flush();assert.equal(calls[4].method,'wb_lsp_symbols');
-  calls[4].finish();await Promise.all([next,change,after]);assert.equal(calls.length,5);
+  calls[4].finish();await Promise.all([next,after]);assert.equal(calls.length,5);
 });
 test('bridge versioned symbol sharing stops at dispatched writes even after they leave the queue',async()=>{
   const {invoke,calls,flush}=isolatedBridge();
@@ -6194,13 +6197,14 @@ test('bridge writes release on transport and JSON errors while cancellation, sea
   calls[5].finish(Promise.reject(Error('bad JSON')));await assert.rejects(second,/bad JSON/);await flush();
   assert.equal(calls.length,7);assert.equal(calls[6].method,'wb_lsp_save_batch');
   calls[1].finish();calls[2].finish();calls[3].finish();await flush();
-  assert.equal(calls.length,9);assert.equal(calls[7].params.query,'latest');assert.equal(calls[8].method,'wb_solution_sources');
-  calls[7].finish();calls[8].finish();await flush();assert.equal(calls.length,9);
-  calls[6].finish();await flush();assert.equal(calls.length,10);assert.equal(calls[9].method,'wb_set_project');
-  calls[9].finish();await flush();assert.equal(calls.length,12);
-  assert.equal(calls[10].params.content,'new project');assert.equal(calls[11].params.query,'after');
-  calls[10].finish();calls[11].finish();await Promise.all([batch,active,latest,poll,debug,extra,change,next,after]);
-  await flush();assert.equal(calls.length,12);
+  assert.equal(calls.length,7);
+  calls[6].finish();await flush();assert.equal(calls.length,8);assert.equal(calls[7].method,'wb_set_project');
+  calls[7].finish();await flush();assert.equal(calls.length,11);
+  assert.equal((await latest).superseded,true);
+  assert.equal(calls[8].method,'wb_solution_sources');assert.equal(calls[9].params.content,'new project');assert.equal(calls[10].params.query,'after');
+  calls[8].finish();calls[9].finish();calls[10].finish();
+  await Promise.all([batch,active,poll,debug,extra,change,next,after]);
+  await flush();assert.equal(calls.length,11);
 });
 test('bridge writes stay window-local and a failed request encoding releases both lanes',async()=>{
   const a=isolatedBridge(),b=isolatedBridge();
@@ -6265,8 +6269,10 @@ test('interactive search drops queued obsolete queries without touching tools or
   const search=query=>invoke('wb_search_text',{query,interactive:true});
   const first=search('first'),old=search('old'),tool=invoke('wb_search_text',{query:'tool'}),latest=search('latest');
   const change=invoke('wb_set_project'),after=search('after');
-  await flush();assert.equal(calls.length,1);assert.equal((await old).superseded,true);
-  for(const [i,q] of ['first','tool','latest',undefined,'after'].entries()){
+  await flush();assert.deepEqual(calls.map(c=>c.method),['wb_search_text','wb_set_project']);
+  assert.equal((await old).superseded,true);assert.equal((await latest).superseded,true);
+  calls[1].finish();await change;await flush();
+  for(const [i,q] of [[0,'first'],[2,'tool'],[3,'after']]){
     assert.equal(calls[i].params.query,q);calls[i].finish();await flush();
   }
   await Promise.all([first,tool,latest,change,after]);
