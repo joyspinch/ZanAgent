@@ -99,10 +99,11 @@ fi
 echo "==> [3/5] Run Cross-Repo Orchestrator (CLI/Git/MCP/DAG/Wave) E2E test"
 python3 tests/orch.cli-git-mcp.py
 
-echo "==> [4/5] Run Headless HTTP RPC & Parallel Wave E2E test"
+echo "==> [4/6] Run Headless HTTP RPC, Parallel Wave & Dev Capabilities E2E tests"
 python3 tests/orch.http-rpc.py
+python3 tests/dev.capabilities.py
 
-echo "==> [5/5] Run Frontend JSC Runtime Smoke Check (if jsc available)"
+echo "==> [5/6] Run Frontend JSC Runtime Smoke Check (if jsc available)"
 JSC_BIN="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
 if [ -x "$JSC_BIN" ]; then
     "$JSC_BIN" -e '
@@ -133,6 +134,26 @@ if [ -x "$JSC_BIN" ]; then
     fi
 else
     echo "SKIP: jsc not present on this platform"
+fi
+
+echo "==> [6/6] Run Node.js Frontend Unit & Regression Test Suite (if node available)"
+NODE_BIN="$(command -v node || true)"
+if [ -z "$NODE_BIN" ]; then
+    for cand in \
+        "/opt/homebrew/bin/node" \
+        "/usr/local/bin/node" \
+        "$HOME/.local"/node-*/bin/node \
+        "/Users/${USER:-qq}/.local"/node-*/bin/node; do
+        if [ -x "$cand" ]; then
+            NODE_BIN="$cand"
+            break
+        fi
+    done
+fi
+if [ -n "$NODE_BIN" ]; then
+    "$NODE_BIN" --test tests/editor.test.cjs tests/editor.*.test.cjs tests/editor.chinese-pinyin.cjs tests/workbench.ux.test.cjs
+else
+    echo "SKIP: node not found in PATH or ~/.local/node-*"
 fi
 
 echo "==> ALL LOCAL VERIFICATION GATES PASSED!"
