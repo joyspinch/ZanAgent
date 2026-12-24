@@ -277,10 +277,17 @@ public class ProjectMemory {
 
     // Compact read-only reference digest for prompt injection (strictly capped).
     public static string BuildContextSummary(string root, int maxBytes) {
-        int cap = maxBytes > 256 ? maxBytes : 2000;
+        int cap = maxBytes > 256 ? maxBytes : 3200;
         StringBuilder sb = new StringBuilder();
-        string rules = LoadRepoRulesDigest(root, cap / 2);
-        if (rules.Length > 0) sb.Append(rules);
+        int stdBudget = cap * 45 / 100;
+        if (stdBudget < 800) stdBudget = 800;
+        string standards = DevStandards.BuildPromptDigest(root, stdBudget);
+        if (standards.Length > 0 && sb.Length + standards.Length <= cap) sb.Append(standards);
+        int rulesBudget = (cap - sb.Length) / 2;
+        if (rulesBudget >= 128) {
+            string rules = LoadRepoRulesDigest(root, rulesBudget);
+            if (rules.Length > 0) sb.Append(rules);
+        }
         lock (memLock) {
             JsonValue arr = LoadArray(root);
             if (arr.Count() == 0) return sb.ToString();

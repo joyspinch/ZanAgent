@@ -288,6 +288,9 @@
 
   const planDialog=document.getElementById('taskPlanDialog');
   const planGoal=document.getElementById('taskPlanGoal'), planRows=document.getElementById('taskPlanRows');
+  const planClarify=document.getElementById('taskPlanClarify'), planClarifyBox=document.getElementById('taskPlanClarifyBox');
+  const planClarifySummary=document.getElementById('taskPlanClarifySummary'), planQuestions=document.getElementById('taskPlanQuestions');
+  const planAnswers=document.getElementById('taskPlanAnswers'), planClarifyDetails=document.getElementById('taskPlanClarifyDetails');
   const planGenerate=document.getElementById('taskPlanGenerate'), planApply=document.getElementById('taskPlanApply');
   const planClose=document.getElementById('taskPlanClose'), planNotice=document.getElementById('taskPlanNotice');
   let planning=null;
@@ -296,14 +299,24 @@
     planRows.replaceChildren();
     planApply.hidden=true;
     planGenerate.textContent='生成预览';
-    planNotice.textContent='将需求和工程代码摘要发给规划模型。确认应用前，任务清单保持不变。';
+    planNotice.textContent='建议先点击「需求澄清反问」对齐细节与验收标准，再生成任务预览。确认应用前，任务清单保持不变。';
+  }
+  function resetPlanClarify() {
+    if (planning) planning.refinedRequirement='';
+    if (planClarifyBox) planClarifyBox.hidden=true;
+    if (planClarifySummary) planClarifySummary.textContent='';
+    if (planQuestions) planQuestions.replaceChildren();
+    if (planAnswers) planAnswers.value='';
+    if (planClarifyDetails) planClarifyDetails.textContent='';
   }
   function openTaskPlan(goal='',draft=null) {
     if (!ctx.getCachedDashboardData() || planDialog.open) return;
     if (window.ZanEditor?.isFileUnsettled('TASKS.md')) return showToast('请先保存或处理 TASKS.md 的外部修改','warning');
-    planning={project:ctx.getActiveProjectId(),root:ctx.getCachedDashboardData().activeProjectRoot,session:ctx.getCurrentActiveSessionId(),draft};
+    planning={project:ctx.getActiveProjectId(),root:ctx.getCachedDashboardData().activeProjectRoot,session:ctx.getCurrentActiveSessionId(),draft,refinedRequirement:''};
     planGoal.value=goal;
     planGenerate.disabled=planClose.disabled=planGoal.disabled=planApply.disabled=false;
+    if (planClarify) planClarify.disabled=false;
+    resetPlanClarify();
     resetPlanPreview();
     planDialog.showModal();
     if (goal) planGenerate.click();
@@ -311,10 +324,56 @@
   document.getElementById('btnAiPlanDag').onclick=()=>openTaskPlan();
   planClose.onclick=()=>planDialog.close();
   planDialog.oncancel=e=>{if(planClose.disabled)e.preventDefault()};
-  planDialog.onclose=()=>{planning=null;planGoal.value='';planRows.replaceChildren()};
-  planGoal.oninput=resetPlanPreview;
-  async function requestPlan(apply) {
+  planDialog.onclose=()=>{planning=null;planGoal.value='';planRows.replaceChildren();resetPlanClarify();};
+  planGoal.oninput=()=>{resetPlanPreview();};
+  async function requestClarify() {
     const scope=planning, requirement=planGoal.value.trim();
+    if (!scope || !planDialog.open || planGenerate.disabled || (planClarify && planClarify.disabled)) return;
+    if (!requirement) {planGoal.focus();return;}
+    const current=()=>scope.project===ctx.getActiveProjectId() && scope.root===ctx.getCachedDashboardData()?.activeProjectRoot && scope.session===ctx.getCurrentActiveSessionId();
+    if (!current()) {planNotice.textContent='工程或会话已切换，请关闭后重新规划。';return;}
+    const answers=planAnswers ? planAnswers.value.trim() : '';
+    planGenerate.disabled=planApply.disabled=planGoal.disabled=true;
+    if (planClarify) planClarify.disabled=true;
+    planNotice.textContent='正在由架构师梳理需求细节、反问盲区与验收标准…';
+    try {
+      const response=await callNative('dispatchAction','clarify_project_requirement:'+JSON.stringify({project:scope.project,root:scope.root,requirement,answers}));
+      if (scope!==planning || !planDialog.open) return;
+      if (!response?.ok) {
+        planNotice.textContent=response?.error || '需求澄清失败，请检查模型配置后重试。';
+        return;
+      }
+      if (planClarifyBox) planClarifyBox.hidden=false;
+      if (planClarifySummary) planClarifySummary.textContent=(response.ready?'✓ 需求已清晰：':'? 待确认细节：')+(response.summary || '');
+      if (planQuestions) {
+        planQuestions.replaceChildren();
+        const qs=Array.isArray(response.questions)?response.questions:[];
+        for (const q of qs) {
+          const li=document.createElement('li');
+          li.textContent=String(q);
+          planQuestions.append(li);
+        }
+      }
+      const sections=[];
+      if (Array.isArray(response.features) && response.features.length) sections.push('【详细功能清单】\n- '+response.features.join('\n- '));
+      if (Array.isArray(response.acceptanceCriteria) && response.acceptanceCriteria.length) sections.push('【验收标准】\n- '+response.acceptanceCriteria.join('\n- '));
+      if (Array.isArray(response.architectureNotes) && response.architectureNotes.length) sections.push('【架构与规范要点】\n- '+response.architectureNotes.join('\n- '));
+      if (planClarifyDetails) planClarifyDetails.textContent=sections.join('\n\n');
+      if (response.refinedRequirement) scope.refinedRequirement=response.refinedRequirement;
+      planNotice.textContent=response.ready ? '需求与验收标准已对齐，可直接点击「生成预览」拆解任务。' : '请针对上方反问在补充栏回复，再点「需求澄清反问」复核或直接「生成预览」。';
+    } finally {
+      if (scope===planning) {
+        planGenerate.disabled=planApply.disabled=planGoal.disabled=false;
+        if (planClarify) planClarify.disabled=false;
+      }
+    }
+  }
+  if (planClarify) planClarify.onclick=requestClarify;
+  async function requestPlan(apply) {
+    const scope=planning;
+    const rawGoal=planGoal.value.trim();
+    const answers=planAnswers ? planAnswers.value.trim() : '';
+    const requirement=(scope && scope.refinedRequirement) ? (answers ? scope.refinedRequirement+'\n【补充确认】\n'+answers : scope.refinedRequirement) : (answers ? rawGoal+'\n【补充确认】\n'+answers : rawGoal);
     if (!scope || !planDialog.open || planGenerate.disabled || (apply&&!scope.token)) return;
     if (!requirement) {planGoal.focus();return;}
     const current=()=>scope.project===ctx.getActiveProjectId() && scope.root===ctx.getCachedDashboardData()?.activeProjectRoot && scope.session===ctx.getCurrentActiveSessionId();
@@ -322,6 +381,7 @@
     if (window.ZanEditor?.isFileUnsettled('TASKS.md')) {planNotice.textContent='请先保存或处理 TASKS.md 的外部修改';return;}
     if (!apply) resetPlanPreview();
     planGenerate.disabled=planApply.disabled=planGoal.disabled=true;
+    if (planClarify) planClarify.disabled=true;
     planClose.disabled=apply;
     planNotice.textContent=apply?'正在更新任务清单…':'正在生成预览，关闭后会忽略本次结果…';
     const action=apply?'apply_project_dag':'preview_project_dag';
@@ -354,7 +414,10 @@
       planApply.textContent=response.previous?'确认替换清单和进度':'确认创建任务';
       planApply.hidden=false;
     } finally {
-      if(scope===planning) planGenerate.disabled=planApply.disabled=planGoal.disabled=planClose.disabled=false;
+      if(scope===planning) {
+        planGenerate.disabled=planApply.disabled=planGoal.disabled=planClose.disabled=false;
+        if (planClarify) planClarify.disabled=false;
+      }
     }
   }
   planGenerate.onclick=()=>requestPlan(false);

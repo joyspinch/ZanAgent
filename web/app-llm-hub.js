@@ -833,12 +833,80 @@
     });
   }
 
-  // --- 模型与团队配置双标签页切换 ---
+  // --- 模型、团队与开发规范三标签页切换 ---
   const llmModalTabs = document.getElementById("llmModalTabs");
   const llmTabPaneProviders = document.getElementById("llmTabPaneProviders");
   const llmTabPaneTeam = document.getElementById("llmTabPaneTeam");
+  const llmTabPaneStandards = document.getElementById("llmTabPaneStandards");
+  const devStandardsEditor = document.getElementById("devStandardsEditor");
+  const standardsStatusBadge = document.getElementById("standardsStatusBadge");
+  const btnSaveStandards = document.getElementById("btnSaveStandards");
+  const btnResetStandards = document.getElementById("btnResetStandards");
+
+  async function loadDevStandards() {
+    if (!devStandardsEditor) return;
+    try {
+      const res = await callNative("dispatchAction", "get_dev_standards");
+      if (res && res.ok) {
+        devStandardsEditor.value = res.content || "";
+        if (standardsStatusBadge) {
+          standardsStatusBadge.textContent = res.customized ? "已自定义 .zan/standards.md" : "内置默认";
+          standardsStatusBadge.className = "meta-badge " + (res.customized ? "badge-green" : "badge-blue");
+        }
+      }
+    } catch (e) {
+      console.error("Failed to load dev standards:", e);
+    }
+  }
+
+  if (btnSaveStandards && devStandardsEditor) {
+    btnSaveStandards.addEventListener("click", async () => {
+      const content = devStandardsEditor.value.trim();
+      if (!content) {
+        if (window.showToast) window.showToast("规范内容不能为空，如需恢复默认请点击「恢复内置默认」", "warning");
+        return;
+      }
+      btnSaveStandards.disabled = true;
+      try {
+        const res = await callNative("dispatchAction", "save_dev_standards:" + JSON.stringify({ content }));
+        if (res && res.ok) {
+          if (standardsStatusBadge) {
+            standardsStatusBadge.textContent = "已自定义 .zan/standards.md";
+            standardsStatusBadge.className = "meta-badge badge-green";
+          }
+          if (window.showToast) window.showToast("✓ 开发基本规范已保存到 .zan/standards.md", "success");
+        } else if (window.showToast) {
+          window.showToast((res && res.error) || "保存规范失败", "error");
+        }
+      } finally {
+        btnSaveStandards.disabled = false;
+      }
+    });
+  }
+
+  if (btnResetStandards && devStandardsEditor) {
+    btnResetStandards.addEventListener("click", async () => {
+      btnResetStandards.disabled = true;
+      try {
+        const res = await callNative("dispatchAction", "reset_dev_standards");
+        if (res && res.ok) {
+          devStandardsEditor.value = res.content || "";
+          if (standardsStatusBadge) {
+            standardsStatusBadge.textContent = "内置默认";
+            standardsStatusBadge.className = "meta-badge badge-blue";
+          }
+          if (window.showToast) window.showToast("✓ 已恢复内置 Zan 开发基本规范", "success");
+        } else if (window.showToast) {
+          window.showToast((res && res.error) || "重置规范失败", "error");
+        }
+      } finally {
+        btnResetStandards.disabled = false;
+      }
+    });
+  }
+
   function switchLlmModalTab(tabKey) {
-    const target = tabKey === "team" ? "team" : "providers";
+    const target = (tabKey === "team" || tabKey === "standards") ? tabKey : "providers";
     if (llmModalTabs) {
       llmModalTabs.querySelectorAll(".llm-tab-btn").forEach(btn => {
         btn.classList.toggle("active", btn.getAttribute("data-llm-tab") === target);
@@ -846,8 +914,11 @@
     }
     if (llmTabPaneProviders) llmTabPaneProviders.style.display = target === "providers" ? "flex" : "none";
     if (llmTabPaneTeam) llmTabPaneTeam.style.display = target === "team" ? "block" : "none";
+    if (llmTabPaneStandards) llmTabPaneStandards.style.display = target === "standards" ? "block" : "none";
     if (target === "team") {
       syncGlobalRouteSelects();
+    } else if (target === "standards") {
+      loadDevStandards();
     }
   }
   if (llmModalTabs) {

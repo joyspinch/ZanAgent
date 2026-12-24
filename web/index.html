@@ -1162,6 +1162,7 @@
           <div class="llm-modal-tabs" id="llmModalTabs">
             <button type="button" class="llm-tab-btn active" data-llm-tab="providers">供应商与模型池</button>
             <button type="button" class="llm-tab-btn" data-llm-tab="team">多模型团队分工 & 路由</button>
+            <button type="button" class="llm-tab-btn" data-llm-tab="standards">开发规范</button>
           </div>
         </div>
         <button class="btn-close-modal" id="btnCloseLlmModal">&times;</button>
@@ -1364,6 +1365,24 @@
             </div>
           </div>
         </div>
+      </div>
+
+      <!-- Tab 3: 内置且用户可修改的项目开发基本规范 (.zan/standards.md) -->
+      <div class="llm-team-pane" id="llmTabPaneStandards" style="display: none; flex: 1; overflow-y: auto; padding: 18px 22px; min-height: 0;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px;">
+          <div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span style="font-size: 14px; font-weight: 600; color: var(--text-primary);">项目开发基本规范 (.zan/standards.md)</span>
+              <span id="standardsStatusBadge" class="meta-badge badge-blue">内置默认</span>
+            </div>
+            <div style="font-size: 11.5px; color: var(--text-secondary); margin-top: 3px;">内置 Zan 总纲、分层架构、数据库准则、需求验收与收敛停手线；每次对话与架构规划自动注入，可按当前项目自由修改。</div>
+          </div>
+          <div style="display: flex; gap: 6px;">
+            <button type="button" id="btnResetStandards" class="btn btn-xs btn-outline">恢复内置默认</button>
+            <button type="button" id="btnSaveStandards" class="btn btn-xs btn-primary">保存规范</button>
+          </div>
+        </div>
+        <textarea id="devStandardsEditor" class="form-control font-mono" rows="18" spellcheck="false" style="width: 100%; font-size: 12px; line-height: 1.55; resize: vertical;" placeholder="正在加载开发基本规范..."></textarea>
       </div>
 
       <!-- 底部操作栏：清爽简洁不拥挤 -->
@@ -1882,9 +1901,17 @@
     <header><strong id="taskPlanHeading">规划任务</strong><button id="taskPlanClose" class="btn btn-xs btn-outline">取消</button></header>
     <label for="taskPlanGoal">需求目标</label>
     <textarea id="taskPlanGoal" rows="3" autofocus></textarea>
+    <div id="taskPlanClarifyBox" hidden style="margin: 8px 0; padding: 10px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--bg-panel-tint);">
+      <div id="taskPlanClarifySummary" style="font-weight: 600; font-size: 12px; margin-bottom: 6px;"></div>
+      <ul id="taskPlanQuestions" style="margin: 0 0 8px 16px; padding: 0; font-size: 12px;"></ul>
+      <label for="taskPlanAnswers" style="margin: 6px 0 4px; font-size: 12px;">补充回答（回答后可再次澄清或直接生成预览）</label>
+      <textarea id="taskPlanAnswers" rows="2" style="width: 100%;" placeholder="逐条补充你的选择、数据/交互偏好或边界要求..."></textarea>
+      <div id="taskPlanClarifyDetails" style="margin-top: 8px; font-size: 12px; white-space: pre-wrap;"></div>
+    </div>
     <p id="taskPlanNotice" role="status"></p>
     <ol id="taskPlanRows"></ol>
-    <footer><button id="taskPlanGenerate" class="btn btn-sm btn-primary">生成预览</button>
+    <footer><button id="taskPlanClarify" class="btn btn-sm btn-outline" type="button">需求澄清反问</button>
+      <button id="taskPlanGenerate" class="btn btn-sm btn-primary">生成预览</button>
       <button id="taskPlanApply" class="btn btn-sm btn-primary" hidden>确认应用</button></footer>
   </dialog>
   <dialog id="skillPreview" aria-labelledby="skillPreviewHeading">

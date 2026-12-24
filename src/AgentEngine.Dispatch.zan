@@ -123,6 +123,7 @@ public partial class AgentEngine {
             action == "send_task_message" || action == "resolve_user_confirm" || action == "get_diff" ||
             action == "inspect_task_acceptance" || action == "check_task_evidence" || action == "sync_tasks_md" ||
             action == "retry_task" || action == "create_task" || action == "plan_task_steps" ||
+            action == "clarify_project_requirement" || action == "save_dev_standards" || action == "reset_dev_standards" ||
             action == "plan_project_dag" || action == "preview_project_dag" || action == "apply_project_dag" ||
             (action != null && action.StartsWith("zan_") && action != "zan_api")) {
             string blocked = SafeExec.WorkspaceBlock(proj.rootPath);
@@ -531,6 +532,42 @@ public partial class AgentEngine {
     }
 
     private static string DispatchDagPlanning(string action, string payload, JsonValue chat, ProjectInstance proj) {
+        if (action == "get_dev_standards") {
+            return DevStandards.GetJson(proj.rootPath);
+        }
+        if (action == "save_dev_standards") {
+            string content = payload != null ? payload : "";
+            if (content.Trim().StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(content);
+                    if (req != null && req.IsObject()) content = req.Str("content", "");
+                } catch (Exception ex) { Console.ErrorWriteLine("[AgentEngine.Dispatch] " + ex.Message); }
+            }
+            string saved = DevStandards.SaveJson(proj.rootPath, content);
+            AddLog("[STANDARDS] Updated project development standards (.zan/standards.md)");
+            return saved;
+        }
+        if (action == "reset_dev_standards") {
+            string reset = DevStandards.ResetJson(proj.rootPath);
+            AddLog("[STANDARDS] Reset project development standards to built-in default");
+            return reset;
+        }
+        if (action == "clarify_project_requirement") {
+            string requirement = payload != null ? payload.Trim() : "";
+            string answers = "";
+            if (requirement.StartsWith("{")) {
+                try {
+                    JsonValue req = JsonValue.ParseLenient(requirement);
+                    if (req != null && req.IsObject()) {
+                        if (req.Has("project") && req.Str("project", "") != proj.id) return "{\"ok\":false,\"error\":\"工程已切换，请重新澄清\"}";
+                        if (req.Has("root") && req.Str("root", "") != proj.rootPath) return "{\"ok\":false,\"error\":\"工程已切换，请重新澄清\"}";
+                        requirement = req.Str("requirement", "").Trim();
+                        answers = req.Str("answers", "").Trim();
+                    }
+                } catch (Exception ex) { return "{\"ok\":false,\"error\":\"无效的澄清请求参数\"}"; }
+            }
+            return ClarifyRequirementJson(proj, requirement, answers);
+        }
         if (action == "plan_project_dag" || action == "preview_project_dag" || action == "apply_project_dag") {
             try {
                 if (!PlanAvailable(proj)) throw new IOException("请核对当前工程并等待托管或复测结束");

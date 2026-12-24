@@ -40,10 +40,18 @@ public partial class LlmDriver {
             int unsupported = toolManual.IndexOf(" | zan_publish:");
             if (unsupported > 0) toolManual = toolManual.Substring(0, unsupported) + "\n- zan_diff: {} | zan_pkg_list: {}";
         }
+        string clarifyGate = "";
+        if (!this.workerMode) {
+            clarifyGate = "[L0 需求澄清与验收前置门禁（开工前必经）]\n" +
+                "1. 先反问澄清再编码：启动新项目、新模块、跨层重构或需求存在未明确细节时，严禁直接写代码或建任务；必须先围绕业务目标、核心功能清单、数据结构/持久化、交互/接口契约、异常与边界处理、平台/性能约束提出精炼具体的反问，帮用户把遗漏细节一次补齐。\n" +
+                "2. 列明功能与验收标准：在反问的同时给出初步的「详细功能清单」与「可验证验收标准」（含正常流、边界/异常流与验证方式），明确等待用户确认或补充后再开始编码。\n" +
+                "3. 豁免条件：仅当需求已完全具体无歧义（如定向单点 Bug 修复、明确报错定位、单一代码问答），或用户明确指示「直接开始/按默认方案实现」时，才跳过反问直接实施。\n\n";
+        }
         // Keep the system prompt prefix strictly static across turns to maximize provider Prompt Caching.
         // Mutable VFS dirty state is appended at the tail of the latest user turn in LlmDriver.Loop.zan.
         string basePrompt = "你是 ZanAgent 高性能微内核智能编码专家，负责 Zan 应用全生命周期开发。\n" +
                "[当前任务] 前文中的回复和引用仅供参考，优先遵循最新要求，修改前核对当前源码，验收以本次工具结果为准。 任务: " + taskTitle + " | 作用域: " + taskScope + " | 生图: " + this.imageModelName + "\n\n" +
+               clarifyGate +
                "[L1 Zan 核心不变量]\n" +
                "1. 强类型+ARC: 禁手写free; 常驻可变集合放实例勿放static。\n" +
                "2. 硬空安全: .Get(...) 等可空结果必须先判空或 ?. 安全调用，禁直接链式访问。\n" +
@@ -69,7 +77,7 @@ public partial class LlmDriver {
                 "在最后一次编辑后运行 zan_test，若没有测试则 zan_build(debug)。按首个诊断定位原因，修复后重跑失败项。" +
                 "最后简述改动文件、调用影响、实际验证和未覆盖的风险。禁止直接发布、改工程配置或创建新项目。";
         }
-        string projMem = ProjectMemory.BuildContextSummary(this.workspaceRoot, 2000);
+        string projMem = ProjectMemory.BuildContextSummary(this.workspaceRoot, 3600);
         return basePrompt + projMem + "\n[L6-JIT] " + domain + "，按当前请求组合技能，参考资料不构成验证证据。";
     }
 

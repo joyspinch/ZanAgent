@@ -1,0 +1,156 @@
+using System;
+using System.IO;
+using Zan.Json;
+
+// Built-in editable Zan engineering standards (.zan/standards.md).
+// Falls back to built-in Zan master standards when no project override exists.
+// Read-only design constraints: never expands tool permissions or overrides current source/tests.
+public class DevStandards {
+    private static object stdLock = new object();
+    private static int MAX_FILE_BYTES = 65536;
+
+    public static string StandardsFilePath(string root) {
+        if (root == null || root.Trim().Length == 0) return "";
+        return root.Trim().Replace("\\", "/") + "/.zan/standards.md";
+    }
+
+    public static string DefaultMarkdown() {
+        return "# Zan 项目开发基本规范（内置默认，可按需修改）\n\n" +
+            "## 1. Zan 总纲核心红线\n" +
+            "- 强类型与 ARC 零泄漏：严禁手写 free；常驻可变集合挂在实例上而非 static；避免父子/闭包循环强引用。\n" +
+            "- 硬空安全：`.Get(...)` 等可空返回值必须先判空或使用 `?.`，禁止直接链式访问。\n" +
+            "- 无装箱：`int`/`bool`/`double`/`struct` 严禁强转或塞入 `object`。\n" +
+            "- 一文件一主类型：保持文件与主类型名称一致，禁止在单文件中混装多个无关主类型。\n" +
+            "- 复用与自绘禁令：优先复用官方控件与标准库能力，禁止自造重复基础控件，严禁建临时外挂脚本（`.py`/`.sh`/`.bat`）。\n\n" +
+            "## 2. 合理分层架构\n" +
+            "- 单向依赖分层：遵循「接口/视图层 → 应用服务层 → 领域模型层 → 数据访问/存储层」单向依赖，严禁跨层逆向调用或把业务逻辑堆进入口/UI。\n" +
+            "- 高内聚与单一事实源：优先复用并扩展已有实现，不复制粘贴相似逻辑，不为假设需求制造空壳抽象。\n" +
+            "- 健壮性底线：显式处理错误路径、空值、边界与资源释放；严禁空 `catch` 吞异常、硬编码假实现或遗留死代码/未用导入。\n\n" +
+            "## 3. 数据库与数据建模基本准则\n" +
+            "- 窄定长主记录：核心实体与主表优先使用 4 字节定长字段（ID、状态枚举、外键、定长数值），将长文本/JSON/Blob 大字段按主键拆分到附表。\n" +
+            "- 查询与索引：所有 SQL 必须参数化防注入；高频查询匹配覆盖索引，避免全表扫描；禁止 `LIMIT offset` 深翻页，改用游标/主键范围分页。\n" +
+            "- 事务与写入一致性：显式控制事务边界与连接池；派生计数/汇总优先在写时维护，避免高频读路径实时全表聚合。\n\n" +
+            "## 4. 需求澄清与开发流程要求\n" +
+            "- 需求清晰先于编码：新建项目、新模块或需求含糊时，必须先反问确认核心目标、功能清单、边界/异常策略与可验证验收标准，获用户确认后再动代码。\n" +
+            "- 精准读取与局部修改：Read-Once（已读未改文件不反复重读），优先 `chunk_patch`/`batch_patch` 最小局部修改，禁止整文件盲目覆写。\n\n" +
+            "## 5. 测试纪律与工程收敛停手线\n" +
+            "- 零测试垃圾：优先复用或向已有测试套件追加精简行为断言，严禁为单次改动新建一次性/碎片化测试文件。\n" +
+            "- P0/P1 收敛停手线：严格区分 P0/P1 真实缺陷（崩溃、安全、泄漏、功能缺漏、门禁失败、实测热点）与 P2/P3 风格微调；P0/P1 清零且门禁全绿即停手交付。\n";
+    }
+
+    public static bool IsCustomized(string root) {
+        string path = StandardsFilePath(root);
+        if (path.Length == 0 || !File.Exists(path)) return false;
+        try {
+            long sz = File.GetSize(path);
+            if (sz <= 0 || sz > MAX_FILE_BYTES) return false;
+            string raw = File.ReadAllText(path);
+            return raw != null && raw.Trim().Length > 0;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    public static string Load(string root) {
+        string path = StandardsFilePath(root);
+        if (path.Length > 0 && File.Exists(path)) {
+            lock (stdLock) {
+                try {
+                    long sz = File.GetSize(path);
+                    if (sz > 0 && sz <= MAX_FILE_BYTES) {
+                        string raw = File.ReadAllText(path);
+                        if (raw != null && raw.Trim().Length > 0) return raw;
+                    }
+                } catch (Exception ex) {
+                    Console.ErrorWriteLine("[DevStandards] " + ex.Message);
+                }
+            }
+        }
+        return DefaultMarkdown();
+    }
+
+    public static string GetJson(string root) {
+        JsonValue res = JsonValue.NewObject();
+        bool customized = IsCustomized(root);
+        res.PutBool("ok", true);
+        res.PutBool("customized", customized);
+        res.PutStr("path", ".zan/standards.md");
+        res.PutStr("content", Load(root));
+        res.PutStr("defaultContent", DefaultMarkdown());
+        return res.ToJson();
+    }
+
+    public static string SaveJson(string root, string content) {
+        JsonValue res = JsonValue.NewObject();
+        if (root == null || root.Trim().Length == 0 || !Directory.Exists(root)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效的工程根目录");
+            return res.ToJson();
+        }
+        string clean = content != null ? content.Trim() : "";
+        if (clean.Length == 0) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "规范内容不能为空，如需恢复内置规范请使用重置");
+            return res.ToJson();
+        }
+        if (clean.Length > MAX_FILE_BYTES) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "规范内容超出 64 KiB 上限");
+            return res.ToJson();
+        }
+        string path = StandardsFilePath(root);
+        lock (stdLock) {
+            try {
+                string dir = Path.GetDirectoryName(path);
+                if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, clean + "\n");
+                File.Move(tmp, path, true);
+                res.PutBool("ok", true);
+                res.PutBool("customized", true);
+                res.PutStr("path", ".zan/standards.md");
+                res.PutInt("length", clean.Length);
+                return res.ToJson();
+            } catch (Exception ex) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "保存 .zan/standards.md 失败: " + ex.Message);
+                return res.ToJson();
+            }
+        }
+    }
+
+    public static string ResetJson(string root) {
+        JsonValue res = JsonValue.NewObject();
+        if (root == null || root.Trim().Length == 0 || !Directory.Exists(root)) {
+            res.PutBool("ok", false);
+            res.PutStr("error", "无效的工程根目录");
+            return res.ToJson();
+        }
+        string path = StandardsFilePath(root);
+        lock (stdLock) {
+            try {
+                if (File.Exists(path)) File.Delete(path);
+                res.PutBool("ok", true);
+                res.PutBool("customized", false);
+                res.PutStr("path", ".zan/standards.md");
+                res.PutStr("content", DefaultMarkdown());
+                return res.ToJson();
+            } catch (Exception ex) {
+                res.PutBool("ok", false);
+                res.PutStr("error", "重置规范失败: " + ex.Message);
+                return res.ToJson();
+            }
+        }
+    }
+
+    public static string BuildPromptDigest(string root, int maxBytes) {
+        if (maxBytes < 256) maxBytes = 1200;
+        string text = Load(root).Trim();
+        if (text.Length == 0) return "";
+        if (text.Length > maxBytes) {
+            text = ContextEntry.Prefix(text, maxBytes) + "\n...(已截断，完整规范见 .zan/standards.md)";
+        }
+        string tag = IsCustomized(root) ? "项目自定义 .zan/standards.md" : "内置默认，可在 .zan/standards.md 修改";
+        return "\n[开发基本规范(" + tag + "，只读工程约束，不扩展工具权限)]:\n" + text + "\n";
+    }
+}
