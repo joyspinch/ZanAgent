@@ -150,7 +150,7 @@
       }
       if (act === "designer") {
         const tab = getActiveTab();
-        if (typeof global.switchMainMode === "function") global.switchMainMode("designer");
+        if (typeof global.switchMainMode === "function") global.switchMainMode("designer", { skipAutoBind: true });
         if (global.ZanDesigner && typeof global.ZanDesigner.importFromSource === "function") {
           const ok = global.ZanDesigner.importFromSource(code, tab ? tab.path : "");
           if (typeof global.showToast === "function") {
@@ -304,64 +304,107 @@
       return "";
     }
 
-    async function openActiveInDesigner(focusFromCursor) {
+    async function openActiveInDesigner(focusFromCursor, options = {}) {
+      const silent = !!(options && options.silent);
+      const autoBind = !!(options && options.autoBind);
+      const notify = (msg) => { if (!silent) global.showToast?.(msg); };
       const active = getActiveTab();
       const root = state.workspaceRoot;
       const btnModeDesigner = document.getElementById("btnModeDesigner");
-      if (!active || !root || !global.ZanDesigner?.importFromSource || global.ZanDesigner.isSaving?.()) return;
-      if (!/\.(html?|zan)$/i.test(active.path)) return global.showToast?.("请打开 HTML 视图或对应的 Zan 文件");
-      const revision = getWorkspaceRevision(), originalPath = active.path;
+      if (!root || !global.ZanDesigner?.importFromSource || global.ZanDesigner.isSaving?.()) return false;
+      if (autoBind && global.ZanDesigner.isDirty?.()) return false;
 
-      const activeModel = state.modelsByKey[pathKey(active.path)];
-      const activeCode = (activeModel && !activeModel.isDisposed()) ? activeModel.getValue() : (active.content || "");
-      const cursorLine = (state.editor && state.editor.getPosition()) ? state.editor.getPosition().lineNumber : 1;
-      const targetName = focusFromCursor ? detectDesignerTargetAtLine(activeCode, active.path, cursorLine) : "";
+      const revision = getWorkspaceRevision();
+      let htmlPath = "", zanPath = "", className = "", targetName = "", originalPath = "";
+      if (active && /\.(html?|zan)$/i.test(active.path)) {
+        originalPath = active.path;
+        const activeModel = state.modelsByKey[pathKey(active.path)];
+        const activeCode = (activeModel && !activeModel.isDisposed()) ? activeModel.getValue() : (active.content || "");
+        const isZan = /\.zan$/i.test(active.path);
+        if (autoBind && isZan && !/\[\s*HtmlView\s*\(/.test(activeCode)) {
+          // 非 [HtmlView] 视图的 .zan 文件不触发自动导入
+        } else {
+          const cursorLine = (state.editor && state.editor.getPosition()) ? state.editor.getPosition().lineNumber : 1;
+          targetName = focusFromCursor ? detectDesignerTargetAtLine(activeCode, active.path, cursorLine) : "";
+          const view = isZan ? htmlViewBinding(active.path, activeCode) : { path: active.path };
+          htmlPath = relPathFromAny(view.path);
+          zanPath = isZan ? active.path : active.path.replace(/\.html?$/i, ".zan");
+          className = view.className || "";
+        }
+      } else if (!autoBind) {
+        if (!active) return false;
+        notify("请打开 HTML 视图或对应的 Zan 文件");
+        return false;
+      }
 
-      const view = /\.zan$/i.test(active.path) ? htmlViewBinding(active.path, activeCode) : {path:active.path};
-      const htmlPath = relPathFromAny(view.path);
-      const zanPath = /\.zan$/i.test(active.path) ? active.path : active.path.replace(/\.html?$/i, ".zan");
-      if (!/\.html?$/i.test(htmlPath)) return global.showToast?.("未找到 HTML 视图");
+      if (!htmlPath && autoBind && !global.ZanDesigner.hasBoundSource?.()) {
+        const files = Array.isArray(state.quickOpenFiles) ? state.quickOpenFiles : [];
+        const candidate = files.find(f => /\.html?$/i.test(f) && !/^(?:web|build|bin|publish|\.zan-packages|node_modules|tests?)\//i.test(normPath(f)));
+        if (candidate) {
+          htmlPath = relPathFromAny(candidate);
+          zanPath = htmlPath.replace(/\.html?$/i, ".zan");
+        }
+      }
+      if (!/\.html?$/i.test(htmlPath)) {
+        notify("未找到 HTML 视图");
+        return false;
+      }
+      if (autoBind) {
+        const bound = global.ZanDesigner.getBoundHtmlPath?.() || "";
+        if (bound && pathKey(bound) === pathKey(htmlPath)) return false;
+      }
       const unsettled = () => isFileUnsettled(htmlPath) || isFileUnsettled(zanPath);
-      if (unsettled()) return global.showToast?.("请先保存 HTML/Zan 文件并处理磁盘冲突，再导入设计器");
+      if (unsettled()) {
+        notify("请先保存 HTML/Zan 文件并处理磁盘冲突，再导入设计器");
+        return false;
+      }
 
       const [htmlDisk, zanDisk] = await Promise.all([
         rpcInvoke("wb_read_file", { path: htmlPath, withDigest: true, expectedRoot: root }),
         rpcInvoke("wb_read_file", { path: zanPath, withDigest: true, expectedRoot: root })
       ]);
-      if (revision !== getWorkspaceRevision() || root !== state.workspaceRoot || getActiveTab() !== active ||
-          originalPath !== active.path || global.ZanDesigner.isSaving?.()) return;
-      if (diskBlocked(htmlDisk) || diskBlocked(zanDisk)) return showDiskWarning(diskBlocked(htmlDisk)?htmlDisk:zanDisk);
+      if (revision !== getWorkspaceRevision() || root !== state.workspaceRoot || global.ZanDesigner.isSaving?.()) return false;
+      if (originalPath && (getActiveTab() !== active || originalPath !== active.path)) return false;
+      if (autoBind && global.ZanDesigner.isDirty?.()) return false;
+      if (diskBlocked(htmlDisk) || diskBlocked(zanDisk)) {
+        if (!silent) showDiskWarning(diskBlocked(htmlDisk) ? htmlDisk : zanDisk);
+        return false;
+      }
       const missing = zanDisk?.ok === false && zanDisk.missing === true;
       if (!validFileRead(htmlDisk, htmlPath, true) || (!missing &&
           (!validFileRead(zanDisk, zanPath, true) || !!htmlDisk.rawDigest !== !!zanDisk.rawDigest))) {
-        return global.showToast?.("读取设计器伴生文件失败，未更改当前画布");
+        notify("读取设计器伴生文件失败，未更改当前画布");
+        return false;
       }
       const stale = (path, disk) => state.tabs.some(tab => pathKey(tab.path) === pathKey(path) &&
         (!disk.ok || !sameDisk(tab, disk)));
       if (unsettled() || stale(htmlPath, htmlDisk) || stale(zanPath, zanDisk)) {
-        return global.showToast?.("文件已变化，请核对编辑器和磁盘内容后重新导入");
+        notify("文件已变化，请核对编辑器和磁盘内容后重新导入");
+        return false;
       }
       const ok = global.ZanDesigner.importFromSource(htmlDisk.content, htmlPath, {
-        root, paths:{htmlPath, zanPath}, className:view.className,
+        root, paths:{htmlPath, zanPath}, className,
         htmlDigest:htmlDisk.digest, zanDigest:missing ? "missing" : zanDisk.digest,
         ...(htmlDisk.rawDigest && {htmlRawDigest:htmlDisk.rawDigest, zanRawDigest:missing ? "missing" : zanDisk.rawDigest})
       });
-      if (!ok) return global.showToast?.("未找到可解析的 HTML 视图，已保留原画布");
-      if (typeof global.switchMainMode === "function") global.switchMainMode("designer");
-      else if (btnModeDesigner) btnModeDesigner.click();
+      if (!ok) {
+        notify("未找到可解析的 HTML 视图，已保留原画布");
+        return false;
+      }
+      if (!autoBind) {
+        if (typeof global.switchMainMode === "function") global.switchMainMode("designer", { skipAutoBind: true });
+        else if (btnModeDesigner) btnModeDesigner.click();
+      }
       if (ok && targetName && typeof global.ZanDesigner.focusNodeByEventOrId === "function") {
         const hit = global.ZanDesigner.focusNodeByEventOrId(targetName);
         if (hit && hit.ok) {
-          if (typeof global.showToast === "function") {
-            global.showToast("✓ 已在设计器中定位控件 #" + hit.id + " (" + targetName + ")");
-          }
-          return;
+          notify("✓ 已在设计器中定位控件 #" + hit.id + " (" + targetName + ")");
+          return true;
         }
       }
-      if (typeof global.showToast === "function") {
-        const displayName = String(htmlPath || active.name).split(/[\\/]/).pop();
-        global.showToast("已导入 " + displayName + " 到窗口设计器");
-      }
+      const displayName = String(htmlPath || (active ? active.name : "")).split(/[\\/]/).pop();
+      notify("已导入 " + displayName + " 到窗口设计器");
+      return true;
     }
 
     async function switchCompanionViewFile() {

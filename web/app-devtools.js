@@ -226,6 +226,18 @@
     }
 
     // --- 实时流动的 Agent 研发流水线渲染 ---
+    let lastFlowStage = "idle";
+    let lastFlowRunning = false;
+
+    function syncFlowBarVisibility(mode) {
+      const bar = document.getElementById("agentFlowBar");
+      if (!bar) return;
+      const isEditor = mode ? mode === "editor" : !!document.getElementById("btnModeEditor")?.classList.contains("active");
+      const isDesigner = mode ? mode === "designer" : !!document.getElementById("btnModeDesigner")?.classList.contains("active");
+      const idle = lastFlowStage === "idle" && !lastFlowRunning;
+      bar.hidden = idle && (isEditor || isDesigner);
+    }
+
     function renderLiveFlowBar(flow, teamRoles, isRunning) {
       const bar = document.getElementById("agentFlowBar");
       const pill = document.getElementById("flowRolePill");
@@ -233,6 +245,8 @@
       if (!bar) return;
 
       const stage = (flow && flow.stage) ? flow.stage : (isRunning ? "coding" : "idle");
+      lastFlowStage = stage;
+      lastFlowRunning = !!isRunning;
       const role = (flow && flow.role) ? flow.role : "idle";
       const model = (flow && flow.model) ? flow.model : "";
       const taskTitle = (flow && flow.taskTitle) ? flow.taskTitle : "";
@@ -286,6 +300,7 @@
           detail.title = detail.textContent;
         }
       }
+      syncFlowBarVisibility();
     }
 
     const flowStepsWrap = document.getElementById("flowPipelineSteps");
@@ -303,7 +318,7 @@
       });
     }
 
-    return { openCodePreview, renderLiveFlowBar };
+    return { openCodePreview, renderLiveFlowBar, syncFlowBarVisibility };
   }
 
   global.ZanAppDevtools = { init };

@@ -165,7 +165,7 @@
         }
       }
     } catch (_) {}
-    const doc = buildTemplate("dashboard");
+    const doc = buildTemplate("blank");
     cleanDesigns.set(state.source, JSON.stringify(doc));
     return doc;
   }
@@ -1388,6 +1388,9 @@
     getPendingPaths,
     checkPendingDisk,
     isSaving: () => state.saving,
+    isDirty: () => !!(state.doc && state.source && designChanged(state.doc, state.source)),
+    hasBoundSource: () => !!(state.source && state.source.paths && state.source.paths.htmlPath),
+    getBoundHtmlPath: () => (state.source?.paths?.htmlPath ? getCompanionPaths(state.doc).htmlPath : ""),
     focusNodeByEventOrId: focusNodeByEventOrId,
     getGeneratedCode: function () {
       if (!state.doc) {

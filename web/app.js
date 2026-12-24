@@ -291,7 +291,7 @@ document.addEventListener("DOMContentLoaded", function () {
   const sessionWorkbenchStage = document.getElementById("sessionWorkbenchStage");
   const topologyWorkbenchStage = document.getElementById("topologyWorkbenchStage");
 
-  function switchMainMode(mode) {
+  function switchMainMode(mode, options = {}) {
     const isEditor = (mode === "editor");
     const isDesigner = (mode === "designer");
     const isTopo = (mode === "topology");
@@ -312,6 +312,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (hideRightChrome && sidebarRight && !sidebarRight.classList.contains("collapsed")) {
       toggleRightSidebar();
     }
+    devtoolsMod?.syncFlowBarVisibility?.(mode);
 
     if (isEditor && window.ZanEditor) {
       if (typeof window.ZanEditor.checkExternalChanges === "function") {
@@ -323,6 +324,9 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     if (isDesigner && window.ZanDesigner && typeof window.ZanDesigner.onShow === "function") {
       window.ZanDesigner.onShow();
+      if (!options?.skipAutoBind && typeof window.ZanEditor?.openActiveInDesigner === "function") {
+        window.ZanEditor.openActiveInDesigner(false, { silent: true, autoBind: true });
+      }
     }
 
     if (isTopo) {
