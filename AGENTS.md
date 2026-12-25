@@ -1,5 +1,7 @@
 # ZanAgent 开发约定
 
+- **全生态研发总纲**：遵循 `docs/standards/CONSTITUTION.md` 与 `docs/standards/FRONTEND_CONSTITUTION.md`（唯一可编辑真源位于 `zan-lang/docs/standards/`，经 `zan-lang/scripts/sync_standards.py` 单向同步，勿在本仓单独分叉）。
+
 先核对用户要完成的动作、已有入口和失败恢复。对重要交互说明行业依据或待验证假设。保护输入、焦点和未保存的工作。性能结论给出同负载基线与实测结果。
 
 - 按领域和职责分目录，一个独立类型一个同名文件，分片用 `类型.职责.zan`。评审时从入口反查实现，涉及数据时沿实际读写核对实体、表和列，保持外部协议兼容。
