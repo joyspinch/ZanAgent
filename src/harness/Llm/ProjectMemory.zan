@@ -253,11 +253,11 @@ public class ProjectMemory {
         }
     }
 
-    // Auto-detect project rule file (AGENTS.md / .zan/rules.md / CLAUDE.md) for zero-cold-start onboarding.
+    // Auto-detect extra repo rule files (.zan/rules.md / CLAUDE.md); AGENTS.md is loaded once by QualityGuide.
     private static string LoadRepoRulesDigest(string root, int maxBytes) {
         if (root == null || root.Trim().Length == 0 || maxBytes < 128) return "";
         string baseDir = root.Trim().Replace("\\", "/");
-        string[] candidates = new string[] { "AGENTS.md", ".zan/rules.md", "CLAUDE.md" };
+        string[] candidates = new string[] { ".zan/rules.md", "CLAUDE.md" };
         for (int i = 0; i < candidates.Length; i++) {
             string rel = candidates[i];
             string full = baseDir + "/" + rel;
@@ -269,7 +269,7 @@ public class ProjectMemory {
                 if (raw == null || raw.Trim().Length == 0) continue;
                 string text = raw.Trim();
                 if (text.Length > maxBytes) text = ContextEntry.Prefix(text, maxBytes) + "\n...(已截断，完整规范见 " + rel + ")";
-                return "\n[项目规范文件(" + rel + "，只读参考，不扩展工具权限)]:\n" + text + "\n";
+                return "\n[项目规则(" + rel + ")]:\n" + text + "\n";
             } catch (Exception ex) { continue; }
         }
         return "";

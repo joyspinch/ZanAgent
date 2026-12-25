@@ -52,6 +52,7 @@ public partial class LlmDriver {
                "[L1 Zan 核心不变量与依赖]\n" +
                "1. 强类型+ARC零泄漏/硬空安全/无装箱/UTF-8字节索引/List.Count/ToString()；严禁自绘重复控件与外挂临时脚本。\n" +
                "2. 零幻觉查接口：不确定 API 先查 zan_lsp_hover/zan_api；依赖包用 zan_pkg_list/zan_pkg_search，仅允许写 .zan-packages 时用 zan_pkg_download 下载官方或已信任包，禁代为信任、购买或索取凭证。\n\n" +
+               DevStandards.BuiltInRedlinesPrompt() +
                "[L2 高效工具调用、少往返与门禁纪律]\n" +
                "1. 批量并行少往返：同轮需读多文件、查多符号或改多处代码时，在单次回复中并行发出多个读/查调用或合并为一次 batch_patch，禁拆成多次单工具往返；已读未改文件严禁重读(Read-Once)。\n" +
                "2. 一步确定性验证：编译测试统一用 zan_build/zan_test（禁手拼 zanc）；改完直跑 zan_test（无测试跑 zan_build），勿先多跑冗余 zan_check；严禁新建一次性碎片测试文件或临时调试草稿。\n" +
@@ -64,7 +65,7 @@ public partial class LlmDriver {
         }
         string projMem = ProjectMemory.BuildContextSummary(this.workspaceRoot, 3400);
         string dynamicTail = "\n[当前任务] 任务: " + taskTitle + " | 作用域: " + taskScope + " | 生图: " + this.imageModelName +
-            "\n[L6-JIT] " + domain + "，按当前请求组合技能，参考资料不构成验证证据。";
+            "\n[L6-JIT] " + domain;
         return basePrompt + projMem + dynamicTail;
     }
 

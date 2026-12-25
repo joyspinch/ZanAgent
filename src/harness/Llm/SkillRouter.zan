@@ -56,7 +56,7 @@ public class SkillRouter {
     public static string Checks(List<string> domains) {
         string checks = "[验收] 从已有入口核对用户任务、预期结果和失败恢复。按本次证据区分已通过、未通过、未验证和不适用。";
         checks += " 目录按领域和职责分级，文件名与主类型同名，独立类型分文件，partial 用 类型.职责.zan。由入口反查实现，改名同步检查引用和测试。";
-        if (domains.Contains("gui") || domains.Contains("web")) checks += " 实际输入检查焦点、反馈和失败后数据保留。GUI 使用标准组件，禁止自绘。";
+        if (domains.Contains("gui") || domains.Contains("web")) checks += " 实际输入检查焦点、反馈和失败后数据保留。";
         if (domains.Contains("game")) checks += " 游戏试玩输入、反馈、结算与重开，区分规则断言和主观手感。";
         if (domains.Contains("server")) checks += " 从 HTTP 动词和 URL 对照路由定位目录、文件、类和方法，沿实际调用追到 DAO、实体、表名和列名。以显式映射为准，保留兼容契约，禁止猜测单复数。核对接口响应、失败重试与实际副作用。";
         if (domains.Contains("data")) checks += " 核对业务字段到存储字段的对应关系、保存重开、数据一致性与兼容性。";

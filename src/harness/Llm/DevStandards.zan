@@ -1,36 +1,236 @@
 using System;
 using System.IO;
+using System.Platform;
+using System.Collections.Generic;
 using Zan.Json;
 
-// Built-in editable Zan engineering standards (.zan/standards.md).
-// Falls back to built-in Zan master standards when no project override exists.
+// Built-in editable Zan engineering standards (.zan/standards.md) plus on-demand
+// constitution section loader (CONSTITUTION.md / FRONTEND_CONSTITUTION.md).
+// Project-root constitution files override built-in docs/standards/* defaults.
 // Read-only design constraints: never expands tool permissions or overrides current source/tests.
 public class DevStandards {
     private static object stdLock = new object();
     private static int MAX_FILE_BYTES = 65536;
+    private static int MAX_CONSTITUTION_BYTES = 131072;
+    private static int MAX_ON_DEMAND_BYTES = 3600;
 
     public static string StandardsFilePath(string root) {
         if (root == null || root.Trim().Length == 0) return "";
         return root.Trim().Replace("\\", "/") + "/.zan/standards.md";
     }
 
+    public static string BuiltInRedlinesPrompt() {
+        return "[L1.5 Zan 默认开发红线（项目级优先，完整细则按需加载）]\n" +
+            "- 覆盖优先级：目标项目根目录自带 `CONSTITUTION.md` / `FRONTEND_CONSTITUTION.md` 时优先采用项目级版本，否则回落到 ZanAgent 内置 `docs/standards/` 默认版。\n" +
+            "- 路径唯一：所有构建与缓存严格固定在当前项目相对路径 `build/`，严禁使用系统 `/tmp`，严禁在 `build/` 下新建 `test_*`、`probe_*`、`tmp_*`、`run1/`、`round2/`、`old/`、`bak/` 等子目录；临时探针仅放 `build/_probe/` 且跑完即删，长期回归直入 `tests/`。\n" +
+            "- 目录与分层：单目录源码超过 12–15 个文件必须按业务域或职责拆分子目录，严禁平铺堆砌，禁建 `Utils/`、`Helpers/`、`Common/` 大杂烩目录；包内分层解耦、一类型一文件、禁碎拆微包。\n" +
+            "- 编码与数据：严禁手拼 JSON 与私有 `EscapeJson`，统一使用编译期映射、`Json.Bind<T>` 或 `JsonWriter`/`JsonDoc`；卫语句早退、不吞错、禁硬编码密钥/URL/超时；数据库禁物理外键与存储过程，防 N+1；跨端统一响应包、错误码段、分页游标与字段命名口径。\n" +
+            "- 前端底线：禁在 UI 主线程/渲染线程做阻塞 IO 或网络请求；遵循 4/8px 间距网格、字号阶梯、克制色板，保证空态、加载态、错误态、溢出态四态齐全。\n" +
+            "- 交付门禁：日常优先 `--check-only`；收工前检查单目录文件数、零 `/tmp` 引用、`build/_probe/` 已清空、无临时/备份文件、`git status` 洁净，并通过格式与 `--audit-names`、编译及 `--arc-guard --check-leaks` 零泄漏检查；涉及界面改动须完成真实截图复核（Web 双视口、Zan.Gui 含 DPI 与键盘、Game 三通道）。\n\n";
+    }
+
     public static string DefaultMarkdown() {
         return "# Zan 项目开发基本规范（Zan 总纲内置默认，可按需修改）\n\n" +
-            "## 1. Zan 语言与工程核心红线\n" +
-            "- 强类型与 ARC 零泄漏：禁手写 free；常驻可变集合挂实例勿挂 static；避父子/闭包循环强引用。\n" +
-            "- 硬空安全与无装箱：`.Get(...)` 等可空值先判空或 `?.`；`int`/`bool`/`double`/`struct` 严禁强转或塞入 `object`；字符串按 UTF-8 字节索引注意字符边界，`List.Count` 为属性，数字转文本用 `.ToString()`。\n" +
-            "- 工程目录与命名：遵循 `zan.proj` / `src/` / `tests/`，一文件一主类型且文件名与主类型一致；编译测试用 `zan_build`/`zan_test`，禁手拼 `zanc`、禁自造基础控件、禁 `.py`/`.sh`/`.bat` 外挂脚本。\n" +
-            "- 交付门禁：交付前确保 0 仓内警告、0 `--strict-ai` 违规、确定性行为测试通过、零临时草稿与零测试垃圾。\n\n" +
-            "## 2. 合理分层与状态治理\n" +
-            "- 单向依赖分层：接口/视图层 → 应用服务层 → 领域模型层 → 数据存储层，禁逆向调用或把业务逻辑堆进入口/UI。\n" +
-            "- 状态三级放置：请求态放调用栈/参数，进程态挂实例字段，持久化态落库/文件；高内聚复用，禁空 `catch` 吞异常、假实现与死代码。\n\n" +
-            "## 3. 数据库与数据建模基本准则\n" +
-            "- 窄定长主记录：主表与核心实体优先 4 字节定长字段（ID/状态/外键/定长数），长文本/JSON/Blob 按主键拆分附表。\n" +
-            "- 索引、分页与一致性：SQL 全参数化防注入；高频查询匹配覆盖索引；禁 `LIMIT offset` 深翻页，改用游标/主键范围分页；显式事务与连接池，派生计数写时维护。\n\n" +
-            "## 4. 需求澄清、高效执行与收敛停手线\n" +
-            "- 开工前澄清：新建项目/模块或需求含糊时先反问对齐功能清单、边界/异常策略与可验证验收标准，确认后再动代码。\n" +
-            "- 少往返与 Read-Once：已读未改不重读；同轮并行多读/多查或合并 `batch_patch`，改完直跑 `zan_test`。\n" +
-            "- P0/P1 收敛停手线：聚焦崩溃、安全、泄漏、功能缺漏、门禁失败与实测热点；P0/P1 清零且门禁全绿即停手交付。\n";
+            "## 1. 优先级、路径唯一与目录分层\n" +
+            "- 覆盖优先级：项目根目录存在 `CONSTITUTION.md` / `FRONTEND_CONSTITUTION.md` 时优先使用项目级版本，否则回落到 ZanAgent 内置默认版。\n" +
+            "- 路径唯一：构建与缓存固定在当前项目相对路径 `build/`，严禁使用系统 `/tmp` 或在 `build/` 下建 `test_*`/`probe_*`/`tmp_*`/`run1/`/`round2/`/`old/`/`bak/` 子目录；临时探针仅放 `build/_probe/` 跑完即删，长期回归直入 `tests/`。\n" +
+            "- 目录与分层：遵循 `zan.proj` / `src/` / `tests/`，包内分层解耦、一文件一主类型且文件名与主类型一致、禁碎拆微包；单目录源码超过 12–15 个文件必须按业务域或职责拆分子目录，禁建 `Utils/`、`Helpers/`、`Common/` 大杂烩目录。\n" +
+            "- 状态三级放置：请求态放调用栈/参数，进程态挂实例字段，持久化态落库/文件；接口/视图层 → 应用服务层 → 领域模型层 → 数据存储层单向依赖。\n\n" +
+            "## 2. 强类型编码、数据建模与契约\n" +
+            "- 强类型与 ARC 零泄漏：禁手写 free、禁装箱、严禁手拼 JSON 与私有 `EscapeJson`，统一使用编译期映射、`Json.Bind<T>` 或 `JsonWriter`/`JsonDoc`；卫语句早退、禁空 `catch` 吞错、禁硬编码密钥/URL/超时。\n" +
+            "- 数据库红线：禁物理外键与存储过程，防 N+1；主表优先 4 字节定长字段、大字段 1:1 拆附表；SQL 参数化、禁 `LIMIT offset` 深翻页改用游标/主键范围分页；跨端统一响应包、错误码段、分页游标与字段命名口径。\n\n" +
+            "## 3. 前端底线与交付门禁\n" +
+            "- 前端底线：禁在 UI 主线程/渲染线程做阻塞 IO 或网络请求；遵循 4/8px 间距网格、字号阶梯、克制色板，保证空态、加载态、错误态、溢出态四态齐全；禁自造基础控件与外挂脚本。\n" +
+            "- 交付门禁：日常优先 `--check-only`；收工前核对单目录文件数、零 `/tmp` 引用、`build/_probe/` 已清空、零临时/备份文件、`git status` 洁净，通过 `--strict-ai`、`--audit-names`、编译与 `--arc-guard --check-leaks` 零泄漏检查；界面改动须完成真实截图复核（Web 双视口、Zan.Gui 含 DPI 与键盘、Game 三通道）。\n";
+    }
+
+    public static string ResolveBuiltInStandardsDir() {
+        string appDir = ZanSdkLocator.AppDirectory();
+        string cwd = Environment.CurrentDirectory != null ? Environment.CurrentDirectory.Replace("\\", "/") : "";
+        string[] candidates = new string[] {
+            appDir + "/docs/standards",
+            appDir + "/../docs/standards",
+            appDir + "/../Resources/docs/standards",
+            cwd + "/docs/standards"
+        };
+        for (int i = 0; i < candidates.Length; i++) {
+            string cand = candidates[i];
+            if (cand == null || cand.Length == 0) continue;
+            try {
+                string full = Path.GetFullPath(cand).Replace("\\", "/");
+                if (!Pal.FileSystem.IsReparsePoint(full) && Directory.ExistsOnDisk(full) &&
+                    File.Exists(full + "/CONSTITUTION.md")) {
+                    return full;
+                }
+            } catch (Exception ex) {
+                continue;
+            }
+        }
+        return "";
+    }
+
+    private static string SafeReadConstitutionFile(string fullPath) {
+        if (fullPath == null || fullPath.Length == 0) return "";
+        try {
+            if (Pal.FileSystem.IsReparsePoint(fullPath) || !File.Exists(fullPath)) return "";
+            long sz = File.GetSize(fullPath);
+            if (sz <= 0 || sz > MAX_CONSTITUTION_BYTES) return "";
+            string raw = File.ReadAllText(fullPath);
+            return raw != null ? raw.Replace("\r\n", "\n") : "";
+        } catch (Exception ex) {
+            return "";
+        }
+    }
+
+    public static string ResolveConstitutionPath(string projectRoot, bool frontend, out bool isProjectOverride) {
+        isProjectOverride = false;
+        string fileName = frontend ? "FRONTEND_CONSTITUTION.md" : "CONSTITUTION.md";
+        if (projectRoot != null && projectRoot.Trim().Length > 0) {
+            string normRoot = projectRoot.Trim().Replace("\\", "/");
+            if (normRoot.EndsWith("/")) normRoot = normRoot.Substring(0, normRoot.Length - 1);
+            string projPath = normRoot + "/" + fileName;
+            try {
+                if (!Pal.FileSystem.IsReparsePoint(projPath) && File.Exists(projPath)) {
+                    long sz = File.GetSize(projPath);
+                    if (sz > 0 && sz <= MAX_CONSTITUTION_BYTES) {
+                        isProjectOverride = true;
+                        return projPath;
+                    }
+                }
+            } catch (Exception ex) {
+                isProjectOverride = false;
+            }
+        }
+        string builtInDir = ResolveBuiltInStandardsDir();
+        if (builtInDir.Length > 0) {
+            string defPath = builtInDir + "/" + fileName;
+            if (File.Exists(defPath)) return defPath;
+        }
+        return "";
+    }
+
+    internal static string ExtractMarkdownSection(string doc, string headingPrefix) {
+        if (doc == null || doc.Length == 0 || headingPrefix == null || headingPrefix.Length == 0) return "";
+        string target = "\n" + headingPrefix;
+        int start = -1;
+        if (doc.StartsWith(headingPrefix)) {
+            start = 0;
+        } else {
+            int found = doc.IndexOf(target);
+            if (found >= 0) start = found + 1;
+        }
+        if (start < 0) return "";
+        int nextH2 = doc.IndexOf("\n## ", start + headingPrefix.Length);
+        string slice = nextH2 > start ? doc.Substring(start, nextH2 - start) : doc.Substring(start);
+        return slice.Trim();
+    }
+
+    private static void AddUnique(List<string> items, string value) {
+        if (!items.Contains(value)) items.Add(value);
+    }
+
+    private static string CollectSections(string doc, List<string> prefixes, int budget) {
+        if (doc == null || doc.Length == 0 || prefixes == null || prefixes.Count == 0 || budget <= 0) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < prefixes.Count; i++) {
+            string sec = ExtractMarkdownSection(doc, prefixes[i]);
+            if (sec.Length == 0) continue;
+            if (sb.Length > 0) sb.Append("\n\n");
+            if (sb.Length + sec.Length > budget) {
+                int remain = budget - sb.Length;
+                if (remain > 96) {
+                    sb.Append(ContextEntry.Prefix(sec, remain)).Append("…[按需节选]");
+                }
+                break;
+            }
+            sb.Append(sec);
+        }
+        return sb.ToString();
+    }
+
+    // Load only task-relevant sections from CONSTITUTION.md / FRONTEND_CONSTITUTION.md on demand.
+    // Project-root files take precedence over built-in docs/standards/* defaults.
+    public static string BuildOnDemandConstitutionReference(string projectRoot, List<string> domains, RequestContextTrace trace = null) {
+        List<string> backendSections = new List<string>();
+        List<string> frontendSections = new List<string>();
+        bool hasDomains = domains != null && domains.Count > 0;
+        if (hasDomains) {
+            if (domains.Contains("server")) {
+                AddUnique(backendSections, "## 1.");
+                AddUnique(backendSections, "## 4.");
+                AddUnique(backendSections, "## 7.");
+            }
+            if (domains.Contains("data")) {
+                AddUnique(backendSections, "## 3.");
+            }
+            if (domains.Contains("debug") || domains.Contains("performance")) {
+                AddUnique(backendSections, "## 2.");
+                AddUnique(backendSections, "## 6.");
+                AddUnique(backendSections, "## 8.");
+            }
+            if (domains.Contains("migration")) {
+                AddUnique(backendSections, "## 1.");
+                AddUnique(backendSections, "## 6.");
+                AddUnique(backendSections, "## 8.");
+            }
+            if (domains.Contains("web")) {
+                AddUnique(frontendSections, "## 4.");
+                AddUnique(frontendSections, "## 2.");
+                AddUnique(frontendSections, "## 3.");
+            }
+            if (domains.Contains("gui")) {
+                AddUnique(frontendSections, "## 5.");
+                AddUnique(frontendSections, "## 2.");
+            }
+            if (domains.Contains("game")) {
+                AddUnique(frontendSections, "## 6.");
+                AddUnique(frontendSections, "## 2.");
+            }
+        }
+        if (backendSections.Count == 0 && frontendSections.Count == 0) {
+            AddUnique(backendSections, "## 1.");
+            AddUnique(backendSections, "## 6.");
+        }
+
+        StringBuilder outSb = new StringBuilder();
+        int remaining = MAX_ON_DEMAND_BYTES;
+
+        if (backendSections.Count > 0 && remaining > 256) {
+            bool projOverride = false;
+            string path = ResolveConstitutionPath(projectRoot, false, out projOverride);
+            string doc = SafeReadConstitutionFile(path);
+            if (doc.Length > 0) {
+                int budget = frontendSections.Count > 0 ? remaining / 2 : remaining;
+                string excerpt = CollectSections(doc, backendSections, budget);
+                if (excerpt.Length > 0) {
+                    string label = projOverride ? "项目级 CONSTITUTION.md" : "ZanAgent 内置 docs/standards/CONSTITUTION.md";
+                    outSb.Append("\n[按需规范节选 · ").Append(label).Append("]\n").Append(excerpt).Append("\n");
+                    remaining -= excerpt.Length;
+                    if (trace != null) {
+                        trace.Add("constitution", excerpt.Length, projOverride ? "CONSTITUTION.md" : "docs/standards/CONSTITUTION.md", 0, excerpt.Length < doc.Length);
+                    }
+                }
+            }
+        }
+
+        if (frontendSections.Count > 0 && remaining > 256) {
+            bool projOverride = false;
+            string path = ResolveConstitutionPath(projectRoot, true, out projOverride);
+            string doc = SafeReadConstitutionFile(path);
+            if (doc.Length > 0) {
+                string excerpt = CollectSections(doc, frontendSections, remaining);
+                if (excerpt.Length > 0) {
+                    string label = projOverride ? "项目级 FRONTEND_CONSTITUTION.md" : "ZanAgent 内置 docs/standards/FRONTEND_CONSTITUTION.md";
+                    outSb.Append("\n[按需规范节选 · ").Append(label).Append("]\n").Append(excerpt).Append("\n");
+                    if (trace != null) {
+                        trace.Add("constitution", excerpt.Length, projOverride ? "FRONTEND_CONSTITUTION.md" : "docs/standards/FRONTEND_CONSTITUTION.md", 0, excerpt.Length < doc.Length);
+                    }
+                }
+            }
+        }
+
+        if (outSb.Length == 0) return "";
+        return "[Zan 规范按需参考，只读设计约束，不扩展工具权限]" + outSb.ToString() + "[规范按需参考结束]\n";
     }
 
     public static bool IsCustomized(string root) {
@@ -139,13 +339,14 @@ public class DevStandards {
     }
 
     public static string BuildPromptDigest(string root, int maxBytes) {
+        // 未自定义 .zan/standards.md 时不再重复回落 DefaultMarkdown()，避免与系统提示词 L1.5 内置红线双份注入
+        if (!IsCustomized(root)) return "";
         if (maxBytes < 256) maxBytes = 1200;
         string text = Load(root).Trim();
         if (text.Length == 0) return "";
         if (text.Length > maxBytes) {
             text = ContextEntry.Prefix(text, maxBytes) + "\n...(已截断，完整规范见 .zan/standards.md)";
         }
-        string tag = IsCustomized(root) ? "项目自定义 .zan/standards.md" : "内置默认，可在 .zan/standards.md 修改";
-        return "\n[开发基本规范(" + tag + "，只读工程约束，不扩展工具权限)]:\n" + text + "\n";
+        return "\n[项目自定义开发规范(.zan/standards.md)]:\n" + text + "\n";
     }
 }

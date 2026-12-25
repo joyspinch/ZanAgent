@@ -232,6 +232,15 @@ public partial class LlmDriver {
             name == "memory_list" || name == "memory_search";
     }
 
+    // 总纲按需节选生效时，仅补充总纲未覆盖的专项技能，避免与 CONSTITUTION/FRONTEND_CONSTITUTION 双份灌入
+    private static List<string> SpecialistSkillsNotInConstitution(List<string> domains) {
+        List<string> names = new List<string>();
+        if (domains == null) return names;
+        if (domains.Contains("debug")) names.Add("zan-debugging");
+        if (domains.Contains("migration")) names.Add("app-migration");
+        return names;
+    }
+
     private string RunAutonomousLoopCore(TaskContext ctx, string sysPrompt, string userPrompt, int maxTurns, string probeCommand, ArchitectureIndex architecture, string excerpt, SkillSelection selected) {
         if (maxTurns <= 0) maxTurns = 8;
         ResetReadState();
@@ -247,7 +256,9 @@ public partial class LlmDriver {
         sysPrompt += "\n" + SkillRouter.Checks(domains);
         string channel = this.workerMode ? this.activityRole : (ctx.traceSession.Length > 0 ? "chat" : "step");
         RequestContextTrace trace = new RequestContextTrace(channel, ctx.traceSession, this.workerMode ? this.activityTask : ctx.taskId);
-        string guide = QualityGuide.Reference(ZanSdkLocator.ResolveSdkRoot(), this.workspaceRoot, SkillRouter.Skills(domains), trace, this.workerMode ? null : selected);
+        string constitutionRef = DevStandards.BuildOnDemandConstitutionReference(this.workspaceRoot, domains, trace);
+        List<string> guideSkills = constitutionRef.Length > 0 ? SpecialistSkillsNotInConstitution(domains) : SkillRouter.Skills(domains);
+        string guide = QualityGuide.Reference(ZanSdkLocator.ResolveSdkRoot(), this.workspaceRoot, guideSkills, trace, this.workerMode ? null : selected);
         if (excerpt != null) trace.Add("excerpt", excerpt.Length);
         if (architecture != null) trace.Add("architecture", architecture.summary.Length);
         string currentPrompt = userPrompt;
@@ -280,7 +291,7 @@ public partial class LlmDriver {
             string turnMsg = currentPrompt;
             if (turn == 0) {
                 string archGuide = architecture != null ? architecture.Guidance() : "";
-                turnMsg = guide + archGuide + currentPrompt + (excerpt != null ? excerpt : "");
+                turnMsg = guide + constitutionRef + archGuide + currentPrompt + (excerpt != null ? excerpt : "");
                 if (architecture != null && architecture.summary.Length > 0) turnMsg += architecture.summary;
             } else {
                 trace.NextTurn(turn + 1, currentPrompt.StartsWith("【工具反馈】"), ContextEntry.Prefix(currentPrompt, 1600).Length);

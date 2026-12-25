@@ -714,6 +714,26 @@ class VerifyPhaseAll {
             string defStd = DevStandards.DefaultMarkdown();
             Assert(defStd.Contains("一文件一主类型") && defStd.Contains("状态三级放置") && defStd.Contains("4 字节定长") && defStd.Contains("游标/主键范围分页") && defStd.Contains("--strict-ai"),
                    "DevStandards.DefaultMarkdown 内置完整 Zan 语言、工程门禁、分层状态与数据库建模基本规范", "");
+            Assert(DevStandards.BuildPromptDigest(absRoot, 1200) == "",
+                   "未自定义 .zan/standards.md 时 BuildPromptDigest 返回空，避免与 L1.5 内置红线双份注入", "");
+            Assert(compactPrompt.Contains("CONSTITUTION.md") && compactPrompt.Contains("build/_probe/") && compactPrompt.Contains("Utils/") &&
+                   compactPrompt.Contains("Json.Bind<T>") && compactPrompt.Contains("--audit-names") && compactPrompt.Contains("--arc-guard --check-leaks"),
+                   "BuildSystemPrompt 默认装载 Zan 常驻短红线与覆盖优先级", "");
+
+            List<string> serverDomains = new List<string>();
+            serverDomains.Add("server");
+            List<string> webDomains = new List<string>();
+            webDomains.Add("web");
+            File.WriteAllText(tempProj + "/CONSTITUTION.md", "# 项目自定义总纲\n\n## 1. 自定义架构\n- project-override-constitution-marker\n");
+            string projOverrideRef = DevStandards.BuildOnDemandConstitutionReference(absRoot, serverDomains);
+            Assert(projOverrideRef.Contains("项目级 CONSTITUTION.md") && projOverrideRef.Contains("project-override-constitution-marker") && !projOverrideRef.Contains("FRONTEND_CONSTITUTION.md"),
+                   "项目根目录 CONSTITUTION.md 优先覆盖内置默认版，且按需仅装载后端触发章节", projOverrideRef);
+            File.Delete(tempProj + "/CONSTITUTION.md");
+            string builtInWebRef = DevStandards.BuildOnDemandConstitutionReference(absRoot, webDomains);
+            if (DevStandards.ResolveBuiltInStandardsDir().Length > 0) {
+                Assert(builtInWebRef.Contains("ZanAgent 内置 docs/standards/FRONTEND_CONSTITUTION.md") && builtInWebRef.Contains("Web 前端规范"),
+                       "项目无自定义规范时回落至内置 docs/standards/ 并按需装载前端章节", builtInWebRef);
+            }
 
             string allTools = drv.BuildOpenAiToolsJson("general");
             string leanChatTools = drv.BuildOpenAiToolsJson("general", false, false, false);

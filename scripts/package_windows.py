@@ -68,6 +68,12 @@ def payload():
     yield ROOT / 'web/assets/markdown-it/LICENSE.txt', 'licenses/markdown-it.txt'
     yield ROOT / 'scripts/licenses/monaco.txt', 'licenses/monaco.txt'
     yield ROOT / 'web/assets/monaco/ThirdPartyNotices.txt', 'licenses/ThirdPartyNotices.txt'
+    standards_dir = ROOT / 'docs/standards'
+    if standards_dir.is_dir():
+        for name in sorted(os.listdir(standards_dir)):
+            path = standards_dir / name
+            if path.is_file() and not path.is_symlink() and name.endswith('.md'):
+                yield path, f'docs/standards/{name}'
     for base, dirs, files in os.walk(SDK, onerror=raise_error):
         dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP | {'.zan'})
         for d in dirs:
