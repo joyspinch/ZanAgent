@@ -177,13 +177,19 @@ if [ "$RUN_FULL" -eq 1 ]; then
         [ -d "/private/tmp" ] && PHASE_TMP_BASE="/private/tmp"
         PHASE_DIR="$(mktemp -d "${PHASE_TMP_BASE}/zan-phase-check-XXXXXX")"
         cp "$ROOT_DIR/src/web_assets.bin" "$PHASE_DIR/"
-        mkdir -p "$PHASE_DIR/src"
+        mkdir -p "$PHASE_DIR/bin" "$PHASE_DIR/src"
         cp "$ROOT_DIR/src/App.zan" "$PHASE_DIR/src/"
         # shellcheck disable=SC2046
-        ZAN_STDLIB_DIR="$FULL_STDLIB" "$FULL_ZANC" "$ROOT_DIR/tests/verify_phase_all.zan" $(find "$ROOT_DIR/src" -name '*.zan' ! -path "$ROOT_DIR/src/App.zan" | sort) --auto-stdlib --pkg-dir "$FULL_PKGS" -o "$PHASE_DIR/phase_bin"
-        PHASE_OUT="$(cd "$PHASE_DIR" && env -u LLM_API_KEY -u LLM_BASE_URL HOME="$PHASE_DIR" TMPDIR="$PHASE_DIR" ZAN_HOME="${ROOT_DIR}/../zan-lang" ZAN_STDLIB_DIR="$FULL_STDLIB" ZAN_PACKAGES_PATH="$FULL_PKGS" ./phase_bin 2>&1 || true)"
+        ZAN_STDLIB_DIR="$FULL_STDLIB" "$FULL_ZANC" "$ROOT_DIR/tests/verify_phase_all.zan" $(find "$ROOT_DIR/src" -name '*.zan' ! -path "$ROOT_DIR/src/App.zan" | sort) --auto-stdlib --pkg-dir "$FULL_PKGS" -o "$PHASE_DIR/bin/phase_bin"
+        PHASE_RC=0
+        PHASE_OUT="$(cd "$PHASE_DIR" && env -u LLM_API_KEY -u LLM_BASE_URL HOME="$PHASE_DIR" TMPDIR="$PHASE_DIR" ZAN_HOME="${ROOT_DIR}/../zan-lang" ZAN_STDLIB_DIR="$FULL_STDLIB" ZAN_PACKAGES_PATH="$FULL_PKGS" ./bin/phase_bin 2>&1)" || PHASE_RC=$?
         rm -rf "$PHASE_DIR"
         echo "$PHASE_OUT" | tail -n 20
+        if [ "$PHASE_RC" -ne 0 ] || ! echo "$PHASE_OUT" | grep -q "0 项失败"; then
+            echo "FAIL: tests/verify_phase_all.zan failed (exit=$PHASE_RC)" >&2
+            echo "$PHASE_OUT" | grep "\[FAIL\]" >&2 || true
+            exit 1
+        fi
     else
         echo "SKIP: zanc not found for --full native integration suite"
     fi

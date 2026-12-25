@@ -226,7 +226,7 @@ public partial class WorkbenchRouter {
                 EditorFileSnapshot current = scope.ReadProjectFile(full);
                 bool exists = current.rawDigest != "missing";
                 if (current.rawDigest != before ||
-                    (checkTime && (force || time != (exists ? "" + FileInfo.GetLastWriteTime(full) : "0"))))
+                    (checkTime && !force && time != (exists ? "" + FileInfo.GetLastWriteTime(full) : "0")))
                     return current.Conflict(path, full);
                 if (GetActiveProjectRoot() != root) return "{\"ok\":false,\"error\":\"工程已切换\"}";
                 File.Move(temp, full, exists);

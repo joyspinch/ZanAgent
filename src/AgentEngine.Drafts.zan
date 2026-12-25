@@ -347,6 +347,23 @@ public partial class AgentEngine {
             lock (SafeExec.vfsProbeLock) { blocked = DraftBlock(proj, session, revision); }
             if (blocked != "") return DraftReceipt(blocked);
         }
+        if (chat && request != null) {
+            string devModel = DraftString(request, "devModel");
+            if (devModel.Length > 0) {
+                llmModelName = devModel;
+                if (llmDriver != null) llmDriver.Configure("", "", devModel);
+            }
+            string visionModel = DraftString(request, "visionModel");
+            if (visionModel.Length > 0) {
+                if (visionModel == "off") {
+                    llmVisionEnabled = false;
+                } else {
+                    llmVisionEnabled = true;
+                    llmVisionModel = visionModel;
+                }
+                if (llmDriver != null) llmDriver.ConfigureVision(llmVisionEnabled, llmVisionModel);
+            }
+        }
         if (step || probe || command == "/test") {
             int tid = activeTaskId;
             int sid = 0;

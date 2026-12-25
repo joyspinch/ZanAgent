@@ -773,6 +773,7 @@ public partial class WorkbenchRouter {
         LspClient stopping;
         lock (lspLock) {
             stopping = lspClient;
+            lspClient = null;
             if (stopping != null) stopping.Retire();
         }
         if (stopping != null) {

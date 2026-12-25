@@ -594,7 +594,7 @@ class VerifyPhaseAll {
             Assert(flatProbe.Contains("CustomMain.zan") && flatProbe.Contains("--check-only"), "无 src 时遵循 zan.proj entry 配置", flatProbe);
 
             string prevModel = AgentEngine.llmModelName;
-            AgentEngine.DispatchAction("send_task_message", "{\"taskId\":1,\"devModel\":\"gpt-4o\",\"message\":\"/check\"}");
+            AgentEngine.DispatchAction("send_task_message", "{\"projectId\":\"" + p.id + "\",\"sessionId\":\"" + p.activeSessionId + "\",\"revision\":" + p.vfs.draftRevision + ",\"taskId\":1,\"devModel\":\"gpt-4o\",\"message\":\"/check\"}");
             Assert(AgentEngine.llmDriver != null && AgentEngine.llmDriver.GetModelName() == "gpt-4o", "send_task_message 同步切换底层 llmDriver 模型名", AgentEngine.llmDriver != null ? AgentEngine.llmDriver.GetModelName() : "null");
             AgentEngine.llmModelName = prevModel;
             if (AgentEngine.llmDriver != null) AgentEngine.llmDriver.Configure("", "", prevModel);
