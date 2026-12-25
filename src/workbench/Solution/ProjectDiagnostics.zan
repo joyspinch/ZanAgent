@@ -21,7 +21,8 @@ public class ProjectDiagnostics {
         lock (gate) {
             if (ticket > 0) {
                 if (dir != jobRoot) return Failure("工程检查已失效");
-                if (completed.ContainsKey(ticket)) return completed[ticket];
+                string doneDiag = "";
+                if (completed.TryGetValue(ticket, out doneDiag)) return doneDiag;
                 if (ticket != serial || !running) return Failure("工程检查已失效");
             } else {
                 if (running) return "{\"busy\":true}";

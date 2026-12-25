@@ -124,7 +124,8 @@ public partial class LspClient {
             if (requireDirectory && !Directory.ExistsOnDisk(full)) return scope.Unchanged() ? Foreign : Unknown;
             // A concurrent refresh invalidates this batch's directory proofs,
             // even when the semantic revision is unchanged.
-            if (batch != null && (!batch.ContainsKey("") || batch[""] != this.probeEpoch)) {
+            int batchEpoch = -1;
+            if (batch != null && (!batch.TryGetValue("", out batchEpoch) || batchEpoch != this.probeEpoch)) {
                 batch.Clear();
                 batch[""] = this.probeEpoch;
             }
@@ -135,8 +136,9 @@ public partial class LspClient {
             for (int i = 0; i < parts.Count - (folder ? 0 : 1); i++) {
                 dir = dir + (i == 0 ? "" : "/") + parts[i];
                 string key = Key(dir);
-                if (batch != null && batch.ContainsKey(key)) {
-                    state = batch[key];
+                int cachedState = 0;
+                if (batch != null && batch.TryGetValue(key, out cachedState)) {
+                    state = cachedState;
                 } else {
                     checkedDirs.Add(key);
                     if (ProjectManager.Manifest(Directory.GetFileNames(dir)) != "" ||
@@ -148,8 +150,9 @@ public partial class LspClient {
             for (int i = 0; i < checkedDirs.Count; i++) {
                 string key = checkedDirs[i];
                 bool excluded = state == Foreign && key == Key(dir);
-                bool known = this.boundaries.ContainsKey(key);
-                if ((known && this.boundaries[key] != excluded) || (!known && this.listed && excluded)) {
+                bool prevExcluded = false;
+                bool known = this.boundaries.TryGetValue(key, out prevExcluded);
+                if ((known && prevExcluded != excluded) || (!known && this.listed && excluded)) {
                     this.boundaryRevision++;
                 }
                 this.boundaries[key] = excluded;
@@ -162,7 +165,8 @@ public partial class LspClient {
 
     int OwnershipLocked(string full, Dictionary<string, int> batch = null, bool force = false) {
         if (this.retired || this.workspaceRoot != WorkbenchRouter.GetActiveProjectRoot()) return Unknown;
-        if (!force && this.ownership.ContainsKey(full)) return this.ownership[full];
+        int cachedOwner = 0;
+        if (!force && this.ownership.TryGetValue(full, out cachedOwner)) return cachedOwner;
         int before = this.boundaryRevision;
         int state = ProbeLocked(full, false, batch);
         if (before != this.boundaryRevision) {
@@ -343,8 +347,10 @@ public partial class LspClient {
                 // The tree already visited unopened folders. Verify only changed
                 // boundaries under a read watch, never trust a staged listing.
                 foreach (string dir in projects) {
-                    if (!this.boundaries.ContainsKey(dir) && !this.listed) this.boundaries[dir] = true;
-                    else if (!this.boundaries.ContainsKey(dir) || !this.boundaries[dir]) changed.Add(dir);
+                    bool prevBound = false;
+                    bool hasBound = this.boundaries.TryGetValue(dir, out prevBound);
+                    if (!hasBound && !this.listed) this.boundaries[dir] = true;
+                    else if (!hasBound || !prevBound) changed.Add(dir);
                 }
                 foreach (string dir in this.boundaries) {
                     if (this.boundaries[dir] && !projects.Contains(dir)) changed.Add(dir);

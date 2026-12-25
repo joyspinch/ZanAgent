@@ -928,9 +928,9 @@ class VerifyPhaseAll {
 
             byte[] uiHtmlBytes = WebAssets.ReadAsset("/index.html");
             string uiHtml = uiHtmlBytes != null ? Encoding.UTF8.GetString(uiHtmlBytes) : "";
-            byte[] uiCssBytes = WebAssets.ReadAsset("/style.css");
+            byte[] uiCssBytes = WebAssets.ReadAsset("/styles/base.css");
             string uiCss = uiCssBytes != null ? Encoding.UTF8.GetString(uiCssBytes) : "";
-            byte[] uiEditorBytes = WebAssets.ReadAsset("/editor.js");
+            byte[] uiEditorBytes = WebAssets.ReadAsset("/editor-language.js");
             string uiEditor = uiEditorBytes != null ? Encoding.UTF8.GetString(uiEditorBytes) : "";
             Assert(uiHtml.Contains("agentFlowBar") && uiHtml.Contains("btnToggleTheme") && uiHtml.Contains("llmModalTabs")
                    && uiCss.Contains(":root[data-theme=\"light\"]") && uiEditor.Contains("zan-light"),

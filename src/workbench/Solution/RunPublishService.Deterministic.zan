@@ -364,7 +364,8 @@ public partial class RunPublishService {
             }
             string entry = "tests/" + rel;
             if (job != null) {
-                if (!inputs.links.ContainsKey(entry) || inputs.links[entry] != TaskEvidence.LinkHash(linked)) {
+                string expectedLink = "";
+                if (!inputs.links.TryGetValue(entry, out expectedLink) || expectedLink != TaskEvidence.LinkHash(linked)) {
                     throw new IOException("测试关联的源文件已变更或资源清单发生变化，请重新完整验收 " + entry);
                 }
                 foreach (string source in linked) job.VerifyFile(source);

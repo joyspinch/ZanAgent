@@ -200,7 +200,8 @@ public partial class WorkbenchRouter {
     }
 
     internal static LspDocumentQuery FindQuery(string name) {
-        if (name.StartsWith("wb_lsp_") && queries.ContainsKey(name)) return queries[name];
+        LspDocumentQuery q = null;
+        if (name.StartsWith("wb_lsp_") && queries.TryGetValue(name, out q)) return q;
         return null;
     }
 

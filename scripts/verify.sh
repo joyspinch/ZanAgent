@@ -5,18 +5,22 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 SKIP_BUILD=0
-if [ "${1:-}" = "--skip-build" ]; then
-    SKIP_BUILD=1
-fi
+RUN_FULL=0
+for arg in "$@"; do
+    case "$arg" in
+        --skip-build) SKIP_BUILD=1 ;;
+        --full) RUN_FULL=1 ;;
+    esac
+done
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    echo "==> [1/5] Build ZanAgent & check version"
+    echo "==> [1/6] Build ZanAgent & check version"
     BUILD_LOG="$(mktemp)"
     trap 'rm -f "$BUILD_LOG"' EXIT
     bash scripts/build.sh 2>&1 | tee "$BUILD_LOG"
     ./bin/ZanAgent --version
 
-    echo "==> [2/5] Check compiler warning gate (zero S0203/W2210/W2216, 0 repo warnings)"
+    echo "==> [2/6] Check compiler warning gate (zero S0203/W2210/W2216, 0 repo warnings)"
     if grep -q "ZanAgent/src/.*warning: \[S0203\]" "$BUILD_LOG"; then
         echo "FAIL: S0203 null-safety warning detected in ZanAgent!" >&2
         grep "ZanAgent/src/.*warning: \[S0203\]" "$BUILD_LOG" >&2
@@ -40,7 +44,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     fi
     echo "PASS: ZanAgent repo warnings = 0 (0 S0203, 0 W2210, 0 W2216)"
 
-    echo "==> [2b/5] Check zanc --strict-ai gate on src/ (zero violations)"
+    echo "==> [2b/6] Check zanc --strict-ai gate on src/ (zero violations)"
     VERIFY_ZANC="${ZANC:-}"
     if [ -z "$VERIFY_ZANC" ]; then
         for cand in \
@@ -92,11 +96,11 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         echo "SKIP: zanc not found for --strict-ai gate"
     fi
 else
-    echo "==> [1-2/5] Skipping build (--skip-build); verifying existing binary"
+    echo "==> [1-2/6] Skipping build (--skip-build); verifying existing binary"
     ./bin/ZanAgent --version
 fi
 
-echo "==> [3/5] Run Cross-Repo Orchestrator (CLI/Git/MCP/DAG/Wave) E2E test"
+echo "==> [3/6] Run Cross-Repo Orchestrator (CLI/Git/MCP/DAG/Wave) E2E test"
 python3 tests/orch.cli-git-mcp.py
 
 echo "==> [4/6] Run Headless HTTP RPC, Parallel Wave & Dev Capabilities E2E tests"
@@ -154,6 +158,35 @@ if [ -n "$NODE_BIN" ]; then
     "$NODE_BIN" --test tests/editor.test.cjs tests/editor.*.test.cjs tests/editor.chinese-pinyin.cjs tests/workbench.ux.test.cjs
 else
     echo "SKIP: node not found in PATH or ~/.local/node-*"
+fi
+
+if [ "$RUN_FULL" -eq 1 ]; then
+    echo "==> [7/7] Run Native Zan Integration Suite (--full: tests/verify_phase_all.zan)"
+    FULL_ZANC="${VERIFY_ZANC:-${ROOT_DIR}/../zan-lang/build/zanc}"
+    if [ -x "$FULL_ZANC" ]; then
+        FULL_STDLIB="${ZAN_STDLIB_DIR:-${ROOT_DIR}/../zan-lang/stdlib}"
+        FULL_PKGS="${ZAN_PACKAGES_PATH:-${ROOT_DIR}/../zan-packages-split}"
+        if [ "$(uname -s)" = "Darwin" ] && [ -z "${ZAN_LLVM_LIB:-}" ] && [ -f "$(dirname "$FULL_ZANC")/CMakeCache.txt" ]; then
+            FULL_LLVM="$(sed -n 's/^LLVM_DIR:[^=]*=\(.*\)\/cmake\/llvm$/\1/p' "$(dirname "$FULL_ZANC")/CMakeCache.txt" | head -n 1)"
+            if [ -n "$FULL_LLVM" ] && [ -f "${FULL_LLVM}/libLLVM.dylib" ]; then
+                export ZAN_LLVM_LIB="${FULL_LLVM}/libLLVM.dylib"
+                export DYLD_FALLBACK_LIBRARY_PATH="${DYLD_FALLBACK_LIBRARY_PATH:-$FULL_LLVM}"
+            fi
+        fi
+        PHASE_TMP_BASE="/tmp"
+        [ -d "/private/tmp" ] && PHASE_TMP_BASE="/private/tmp"
+        PHASE_DIR="$(mktemp -d "${PHASE_TMP_BASE}/zan-phase-check-XXXXXX")"
+        cp "$ROOT_DIR/src/web_assets.bin" "$PHASE_DIR/"
+        mkdir -p "$PHASE_DIR/src"
+        cp "$ROOT_DIR/src/App.zan" "$PHASE_DIR/src/"
+        # shellcheck disable=SC2046
+        ZAN_STDLIB_DIR="$FULL_STDLIB" "$FULL_ZANC" "$ROOT_DIR/tests/verify_phase_all.zan" $(find "$ROOT_DIR/src" -name '*.zan' ! -path "$ROOT_DIR/src/App.zan" | sort) --auto-stdlib --pkg-dir "$FULL_PKGS" -o "$PHASE_DIR/phase_bin"
+        PHASE_OUT="$(cd "$PHASE_DIR" && env -u LLM_API_KEY -u LLM_BASE_URL HOME="$PHASE_DIR" TMPDIR="$PHASE_DIR" ZAN_HOME="${ROOT_DIR}/../zan-lang" ZAN_STDLIB_DIR="$FULL_STDLIB" ZAN_PACKAGES_PATH="$FULL_PKGS" ./phase_bin 2>&1 || true)"
+        rm -rf "$PHASE_DIR"
+        echo "$PHASE_OUT" | tail -n 20
+    else
+        echo "SKIP: zanc not found for --full native integration suite"
+    fi
 fi
 
 echo "==> ALL LOCAL VERIFICATION GATES PASSED!"

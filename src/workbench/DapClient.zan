@@ -187,7 +187,8 @@ public partial class DapClient {
                         f.Str("path", "") == origin.Str("path", "") && f.Str("path", "") == ToRelativePath(norm)) found = true;
                 }
                 if (!found) return stale;
-                JsonValue active = this.breakpointsByFile.ContainsKey(norm) ? this.breakpointsByFile[norm] : JsonValue.NewArray();
+                JsonValue active = null;
+                if (!this.breakpointsByFile.TryGetValue(norm, out active) || active == null) active = JsonValue.NewArray();
                 if (active.ToJson() != previous.ToJson()) return stale;
             }
             try {
