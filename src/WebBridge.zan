@@ -691,13 +691,13 @@ public partial class WebBridge : AppLoopOwner, AppLoopParticipant {
     }
 
     public string ExecuteHandler(string method, string payload) {
-        if (handlers.ContainsKey(method)) {
+        if (handlers.TryGetValue(method, out BridgeHandler handler)) {
             if (WorkbenchRouter.ChangesEditorRoot(method, payload)) {
                 if (!BeginEditorSwitch()) return "{\"ok\":false,\"error\":\"请先保存未保存的编辑，等待编辑保护更新完成后再切换工程\"}";
-                try { return handlers[method](payload); }
+                try { return handler(payload); }
                 finally { EditorRootChanged(true); }
             }
-            return handlers[method](payload);
+            return handler(payload);
         }
         return "null";
     }

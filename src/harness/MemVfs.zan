@@ -165,7 +165,7 @@ public class MemVfs {
                     this.readVersions[key] = digest;
                     return text;
                 }
-                if (this.readVersions.ContainsKey(key) && this.readVersions[key] != digest) {
+                if (this.readVersions.TryGetValue(key, out string prevDigest) && prevDigest != digest) {
                     throw new IOException(path + " 已被外部修改，请重新读取后再编辑");
                 }
                 this.readVersions.Remove(key);
@@ -199,10 +199,8 @@ public class MemVfs {
     }
 
     internal int FirstChangedLine(string path) {
-        if (!this.dirtyFiles.ContainsKey(path)) return 0;
-        if (!this.originals.ContainsKey(path)) return 1;
-        string a = this.originals[path];
-        string b = this.dirtyFiles[path];
+        if (!this.dirtyFiles.TryGetValue(path, out string b)) return 0;
+        if (!this.originals.TryGetValue(path, out string a)) return 1;
         if (a == b) return 0;
         int line = 1;
         for (int i = 0; i < a.Length && i < b.Length && a[i] == b[i]; i++) {
@@ -213,7 +211,8 @@ public class MemVfs {
 
     internal bool HasChange(string path) {
         if (this.deletedFiles.Contains(path)) return this.originals.ContainsKey(path);
-        return this.dirtyFiles.ContainsKey(path) && (!this.originals.ContainsKey(path) || this.originals[path] != this.dirtyFiles[path]);
+        if (!this.dirtyFiles.TryGetValue(path, out string dirty)) return false;
+        return !this.originals.TryGetValue(path, out string orig) || orig != dirty;
     }
 
     internal string MissingTargets(string targets) {
@@ -226,7 +225,7 @@ public class MemVfs {
     }
 
     internal string OriginalText(string path) {
-        if (this.originals.ContainsKey(path)) return this.originals[path];
+        if (this.originals.TryGetValue(path, out string orig)) return orig;
         if (this.trackOriginals || this.missing.Contains(path)) return "";
         string phys = ResolvePhysicalPath(path);
         return File.Exists(phys) ? File.ReadAllText(phys) : "";
@@ -243,9 +242,9 @@ public class MemVfs {
     internal string SearchText(string path) {
         string norm = NormalizePath(path);
         if (this.deletedFiles.Contains(norm)) return null;
-        if (this.dirtyFiles.ContainsKey(norm)) return this.dirtyFiles[norm];
+        if (this.dirtyFiles.TryGetValue(norm, out string dirtyVal)) return dirtyVal;
         if (this.missing.Contains(norm)) return null;
-        if (this.originals.ContainsKey(norm)) return this.originals[norm];
+        if (this.originals.TryGetValue(norm, out string origVal)) return origVal;
         lock (SafeExec.vfsProbeLock) {
             string phys = ResolvePhysicalPath(norm);
             if (!File.Exists(phys) || File.GetSize(phys) > 1048576) return null;
@@ -256,7 +255,7 @@ public class MemVfs {
     public bool HasEffectiveChanges() {
         if (!this.trackOriginals && !this.trackDrafts) return HasPendingChanges();
         foreach (string path in this.dirtyFiles) {
-            if (!this.originals.ContainsKey(path) || this.originals[path] != this.dirtyFiles[path]) return true;
+            if (!this.originals.TryGetValue(path, out string orig) || orig != this.dirtyFiles[path]) return true;
         }
         foreach (string path in this.deletedFiles) {
             if (this.originals.ContainsKey(path)) return true;
@@ -270,12 +269,12 @@ public class MemVfs {
         if (this.deletedFiles.Contains(norm)) {
             return null; // 已被标记删除
         }
-        if (this.dirtyFiles.ContainsKey(norm)) {
-            return this.dirtyFiles[norm];
+        if (this.dirtyFiles.TryGetValue(norm, out string dirtyContent)) {
+            return dirtyContent;
         }
         if (this.trackOriginals) {
             RememberOriginal(norm);
-            return this.originals.ContainsKey(norm) ? this.originals[norm] : null;
+            return this.originals.TryGetValue(norm, out string origContent) ? origContent : null;
         }
         string phys = ResolvePhysicalPath(norm);
         if (this.trackDrafts && phys.Length > 0) return ReadVersioned(norm, phys, false);
@@ -641,8 +640,8 @@ public class MemVfs {
         VfsSnapshot snap = new VfsSnapshot(label, this.dirtyFiles, this.deletedFiles);
         if (this.trackDrafts) {
             foreach (string path in GetChangedPaths()) {
-                if (!this.originals.ContainsKey(path)) continue;
-                snap.originals.Add(path, this.originals[path]);
+                if (!this.originals.TryGetValue(path, out string origText)) continue;
+                snap.originals.Add(path, origText);
                 snap.originalDigests.Add(path, this.originalDigests[path]);
             }
         }
@@ -658,9 +657,10 @@ public class MemVfs {
             if (!snap.deletedFiles.Contains(path)) return true;
         }
         foreach (string path in this.dirtyFiles) {
-            if (snap.dirtyFiles.ContainsKey(path)) {
-                if (this.dirtyFiles[path] != snap.dirtyFiles[path]) return true;
-            } else if (!this.originals.ContainsKey(path) || this.dirtyFiles[path] != this.originals[path]) return true;
+            string cur = this.dirtyFiles[path];
+            if (snap.dirtyFiles.TryGetValue(path, out string snapVal)) {
+                if (cur != snapVal) return true;
+            } else if (!this.originals.TryGetValue(path, out string origVal) || cur != origVal) return true;
         }
         foreach (string path in snap.dirtyFiles) {
             if (!this.dirtyFiles.ContainsKey(path)) return true;
@@ -692,8 +692,8 @@ public class MemVfs {
         if (this.trackDrafts) {
             ClearOriginals();
             foreach (string path in GetChangedPaths()) {
-                if (snap.originals.ContainsKey(path)) {
-                    this.originals.Add(path, snap.originals[path]);
+                if (snap.originals.TryGetValue(path, out string snapOrig)) {
+                    this.originals.Add(path, snapOrig);
                     this.originalDigests.Add(path, snap.originalDigests[path]);
                 } else this.missing.Add(path);
             }
@@ -785,7 +785,7 @@ public class MemVfs {
                 if (this.deletedFiles.Contains(path)) entry.PutBool("deleted", true);
                 else entry.PutStr("content", this.dirtyFiles[path]);
                 if (this.trackOriginals || this.trackDrafts) {
-                    entry.PutStr("expectedRaw", this.originalDigests.ContainsKey(path) ? this.originalDigests[path] : "missing");
+                    entry.PutStr("expectedRaw", this.originalDigests.TryGetValue(path, out string origDig) ? origDig : "missing");
                 }
                 files.Append(entry);
             }

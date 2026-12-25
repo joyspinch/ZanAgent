@@ -101,6 +101,8 @@ public partial class LlmDriver {
     public string pendingImageDataUrl = "";
     public string imageModelName = "dall-e-3";
     public bool enableNativeTools = true;
+    public bool enableStreamUsage = true;
+    public bool enablePromptCacheKey = true;
     public string activeDomain = "general";
     private string routingHint = "";
     private bool includeOrchTools = false;

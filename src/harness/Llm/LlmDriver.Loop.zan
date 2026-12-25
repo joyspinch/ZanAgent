@@ -225,6 +225,13 @@ public partial class LlmDriver {
         }
     }
 
+    private static bool IsCacheableReadOnlyTool(string name) {
+        return name == "mem_read" || name == "list_files" || name == "search_code" ||
+            name == "zan_api" || name == "zan_pkg_list" || name == "git_status" ||
+            name == "git_diff" || name == "git_log" || name == "git_branches" ||
+            name == "memory_list" || name == "memory_search";
+    }
+
     private string RunAutonomousLoopCore(TaskContext ctx, string sysPrompt, string userPrompt, int maxTurns, string probeCommand, ArchitectureIndex architecture, string excerpt, SkillSelection selected) {
         if (maxTurns <= 0) maxTurns = 8;
         ResetReadState();
@@ -413,13 +420,24 @@ public partial class LlmDriver {
             bool hasBehaviorVerifyTool = false;
             bool wasCleanlyVerified = hasBehavioralPass && failedChecks.Count == 0 && !patchFailed && !hasEditedSinceVerify;
 
+            Dictionary<string, string> turnReadCache = new Dictionary<string, string>();
             for (int i = 0; i < tools.Count; i++) {
                 if (SafeExec.abortRequested) return "ERROR: Request aborted by user.";
                 ToolCallRequest req = tools[i];
                 bool edit = req.toolName == "chunk_patch" || req.toolName == "batch_patch" || req.toolName == "multi_chunk_patch" ||
                     req.toolName == "mem_write" || req.toolName == "write_file";
+                bool readOnlyCacheable = !edit && IsCacheableReadOnlyTool(req.toolName);
                 int before = this.vfs != null ? this.vfs.interceptedWriteCount : 0;
-                string toolOutput = DispatchTool(req.toolName, req.argumentPayload, trace);
+                string cacheKey = readOnlyCacheable ? (req.toolName + "\n" + req.argumentPayload) : "";
+                string cachedOut = "";
+                string toolOutput = (readOnlyCacheable && turnReadCache.TryGetValue(cacheKey, out cachedOut)) ? cachedOut : null;
+                if (toolOutput != null) {
+                    this.lastToolOk = true;
+                } else {
+                    toolOutput = DispatchTool(req.toolName, req.argumentPayload, trace);
+                    if (readOnlyCacheable && this.lastToolOk && toolOutput != null) turnReadCache[cacheKey] = toolOutput;
+                    if (edit) turnReadCache.Clear();
+                }
                 if (toolOutput == null) toolOutput = "ERROR: 工具未返回结果";
                 // Context JSON drops CR. Preserve logical lines in model feedback
                 // without changing the VFS text, full read result or its fingerprint.
