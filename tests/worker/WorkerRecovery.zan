@@ -5,11 +5,6 @@ using System.Threading;
 using Zan.Json;
 using Zan.Security.Cryptography;
 
-// Register the real workbench handlers without creating a Form or a WebView.
-public partial class WebBridge {
-    internal WebBridge() { this.handlers = new Dictionary<string, BridgeHandler>(); }
-}
-
 // One invocation per command. Only the disposable profile and project survive a restart.
 public class WorkerRecovery {
     private static void Check(bool ok, string message) {

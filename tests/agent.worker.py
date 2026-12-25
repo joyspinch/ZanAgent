@@ -26,7 +26,7 @@ ARTIFACT_RE = re.compile(
     r'zanrt_(?:io_mt|io|sync|wasm|file|decimal|co|mem|crash|'
     r'timer_(?:base|diag|sched|gc|dbl)|'
     r'crypto_Hw(?:Aes|Asym|Base64|Cpu|Crc|Gcm|Hash|Pixel|Sm4))'
-    r')\.(?:obj|o)|libzan(?:crash|crypto|timer)\.a)(?:\.stamp)?$'
+    r')\.(?:obj|o)|libzan(?:crash|crypto|timer)\.a)(?:\.(?:stamp|lock))?$'
 )
 
 
@@ -102,6 +102,25 @@ def detect_macos_llvm_lib(compiler: Path) -> str | None:
     return None
 
 
+def resolve_node() -> str | None:
+    found = shutil.which('node')
+    if found:
+        return found
+    cands = [Path('/opt/homebrew/bin/node'), Path('/usr/local/bin/node')]
+    bases = [Path.home()]
+    for parent in ROOT.parents:
+        if parent not in bases and len(parent.parts) >= 2:
+            bases.append(parent)
+    for base in bases:
+        local_dir = base / '.local'
+        if local_dir.is_dir():
+            cands.extend(sorted(local_dir.glob('node-*/bin/node'), reverse=True))
+    for cand in cands:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
 def cleanup_worker_build(temp_root: Path, build_dir: Path, cache_dir: Path, worker_exe: Path):
     if not re.fullmatch(r'zan-worker-build-[a-f0-9]{32}', build_dir.name):
         raise RuntimeError(f'Unexpected Worker build path: {build_dir}')
@@ -170,6 +189,7 @@ def main():
 
         env = os.environ.copy()
         env['ZAN_HOME'] = str(sdk)
+        env['ZAN_PACKAGES_PATH'] = str(packages)
         env['ZAN_RUNTIME_CACHE_DIR'] = str(cache_dir)
         env['ZAN_BUILD_CACHE'] = '0'
         llvm_lib = detect_macos_llvm_lib(compiler)
@@ -202,9 +222,13 @@ def main():
         if args.build_only:
             return
 
-        node = shutil.which('node')
+        node = resolve_node()
         if not node:
             raise FileNotFoundError('Node.js (node) is required to run tests/agent.worker.cjs (or pass --build-only)')
+        node_dir = str(Path(node).parent)
+        path_parts = env.get('PATH', '').split(os.pathsep)
+        if node_dir not in path_parts:
+            env['PATH'] = node_dir + os.pathsep + env.get('PATH', '')
         subprocess.run([node, str(ROOT / 'tests/agent.worker.cjs'), str(worker_exe), *args.scenarios],
                        cwd=ROOT, env=env, check=True)
     finally:

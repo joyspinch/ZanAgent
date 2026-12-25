@@ -43,7 +43,7 @@ class RecoveryRace {
         AgentEngine.Initialize();
         if (WorkbenchRouter.GetActiveProjectRoot() != root + "/project" || AgentEngine.llmDriver.HasApiKey())
             throw new IOException("Unexpected project or model configuration");
-        WebBridge bridge = new WebBridge(); // parameterless constructor from WorkerRecovery.zan
+        WebBridge bridge = new WebBridge(); // headless parameterless constructor from WebBridge.zan
         WorkbenchRouter.Register(bridge);
         string channel = root + "/" + role + "/";
         try {

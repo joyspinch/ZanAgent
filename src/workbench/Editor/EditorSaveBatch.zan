@@ -154,9 +154,13 @@ public class EditorSaveBatch {
         string dir = Path.GetDirectoryName(parent);
         CheckJournalPath(parent, true);
         CheckJournalPath(dir, true);
-        while (Key(dir).StartsWith(Key(prefix))) {
-            dir = Path.GetDirectoryName(dir);
-            CheckJournalPath(dir, true);
+        if (prefix != "/") {
+            while (Key(dir).StartsWith(Key(prefix))) {
+                string next = Path.GetDirectoryName(dir);
+                if (next == "" || next == dir) break;
+                dir = next;
+                CheckJournalPath(dir, true);
+            }
         }
         string key = Key(root);
         string file = parent + "/" + Digest(key) + ".pending";
