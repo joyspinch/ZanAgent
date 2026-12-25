@@ -29,7 +29,8 @@ public partial class LspClient {
     bool SameOpenLocked(string full, JsonValue req) {
         if (!req.Has("openVersion")) return true;
         string uri = PathToUri(full);
-        return this.openedVersions.ContainsKey(uri) && req.Int("openVersion", 0) == this.openedVersions[uri];
+        int openedVer = 0;
+        return this.openedVersions.TryGetValue(uri, out openedVer) && req.Int("openVersion", 0) == openedVer;
     }
 
     string CheckOwnershipLocked(string full, bool force) {
@@ -172,7 +173,8 @@ public partial class LspClient {
     public int DocumentVersion(string filePath) {
         string uri = PathToUri(filePath);
         lock (docLock) {
-            if (this.docVersions.ContainsKey(uri)) return this.docVersions[uri];
+            int ver = 0;
+            if (this.docVersions.TryGetValue(uri, out ver)) return ver;
         }
         return 0;
     }
@@ -231,8 +233,8 @@ public partial class LspClient {
         string uri = PathToUri(filePath);
         int ver = 0;
         lock (docLock) {
-            if (this.docVersions.ContainsKey(uri)) {
-                int current = this.docVersions[uri];
+            int current = 0;
+            if (this.docVersions.TryGetValue(uri, out current)) {
                 if (editRange != null && (!this.incrementalSync || current != baseVersion)) return 0;
                 nextDocumentVersion = nextDocumentVersion + 1;
                 ver = nextDocumentVersion;
@@ -589,9 +591,10 @@ public partial class LspClient {
         string uri = PathToUri(filePath);
         string key = uri.ToLower();
         lock (docLock) {
-            if (!this.retired && !this.suspended.Contains(uri) && this.latestDiagnostics.ContainsKey(key) && this.docVersions.ContainsKey(uri)) {
-                JsonValue snapshot = this.latestDiagnostics[key];
-                if (snapshot.Int("version", 0) == this.docVersions[uri]) return snapshot;
+            JsonValue snapshot = null;
+            int docVer = 0;
+            if (!this.retired && !this.suspended.Contains(uri) && this.latestDiagnostics.TryGetValue(key, out snapshot) && this.docVersions.TryGetValue(uri, out docVer)) {
+                if (snapshot.Int("version", 0) == docVer) return snapshot;
             }
         }
         return null;
@@ -639,9 +642,10 @@ public partial class LspClient {
             snapshot.PutInt("version", version);
             snapshot.Put("diagnostics", diags);
             lock (docLock) {
+                int curVer = 0;
                 if (this.retired || (this.single && wire != this.singleUri) ||
                     this.workspaceRoot != WorkbenchRouter.GetActiveProjectRoot() ||
-                    !this.docVersions.ContainsKey(uri) || version != this.docVersions[uri]) return;
+                    !this.docVersions.TryGetValue(uri, out curVer) || version != curVer) return;
                 Stamp(snapshot, this.targetSeq);
                 diagnosticSequence = diagnosticSequence + 1;
                 snapshot.PutInt("sequence", diagnosticSequence);

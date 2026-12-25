@@ -82,8 +82,9 @@ public class CodeReviewer {
         }
         if (count < 4 || body.Length < 80) return;
         string hash = Hex.Encode(Sha256.Hash(body.ToString()));
-        if (seen.ContainsKey(hash)) {
-            report.AddFinding(new ReviewFinding(path, start, "WARN", "ARCH011_REUSE", "方法体与 " + seen[hash] + " 相同，请核对能否复用。", hash));
+        string existingLoc = null;
+        if (seen.TryGetValue(hash, out existingLoc)) {
+            report.AddFinding(new ReviewFinding(path, start, "WARN", "ARCH011_REUSE", "方法体与 " + existingLoc + " 相同，请核对能否复用。", hash));
         } else seen.Add(hash, path + ":" + start);
     }
 
@@ -264,12 +265,14 @@ public class CodeReviewer {
             Dictionary<string, int> counts = new Dictionary<string, int>();
             foreach (ReviewFinding f in old.findings) {
                 string key = f.ruleId + "|" + f.snippet;
-                if (!counts.ContainsKey(key)) counts.Add(key, 0);
-                counts[key] = counts[key] + 1;
+                int prevCount = 0;
+                counts.TryGetValue(key, out prevCount);
+                counts[key] = prevCount + 1;
             }
             foreach (ReviewFinding f in current.findings) {
                 string key = f.ruleId + "|" + f.snippet;
-                if (counts.ContainsKey(key) && counts[key] > 0) { counts[key] = counts[key] - 1; continue; }
+                int curCount = 0;
+                if (counts.TryGetValue(key, out curCount) && curCount > 0) { counts[key] = curCount - 1; continue; }
                 result.AddFinding(f);
             }
         }

@@ -70,8 +70,9 @@ public class ProjectInstance {
 
     public TaskContext GetContext(int taskId) {
         lock (this.contexts) {
-            if (this.contexts.ContainsKey(taskId)) {
-                return this.contexts[taskId];
+            TaskContext existing = null;
+            if (this.contexts.TryGetValue(taskId, out existing)) {
+                return existing;
             }
             TaskContext ctx = new TaskContext(taskId);
             // 初始化一条系统欢迎引导
@@ -136,7 +137,8 @@ public class ProjectInstance {
         ctx.historyOwner = rec;
         ctx.onEntryAdded = (ContextEntry entry) => {
             lock (this.historyLock) {
-                if (!this.sessionContexts.ContainsKey(rec.id) || this.sessionContexts[rec.id] != ctx) return;
+                TaskContext bound = null;
+                if (!this.sessionContexts.TryGetValue(rec.id, out bound) || bound != ctx) return;
                 if (entry.toolName == "no_model") return;
                 if (rec.temporary) {
                     rec.messageCount++;
@@ -347,7 +349,8 @@ public class ProjectInstance {
             SessionRecord rec = FindSession(id);
             if (rec == null) rec = GetActiveSession();
             if (rec == null) return GetContext(1);
-            if (this.sessionContexts.ContainsKey(rec.id)) return this.sessionContexts[rec.id];
+            TaskContext existing = null;
+            if (this.sessionContexts.TryGetValue(rec.id, out existing)) return existing;
             return OpenHistory(rec);
         }
     }
@@ -467,9 +470,10 @@ public class ProjectInstance {
 
     private void DetachHistory(SessionRecord rec, bool remove, string replacement) {
         string id = rec.id;
-        if (this.sessionContexts.ContainsKey(id)) {
-            this.sessionContexts[id].onEntryAdded = null;
-            this.sessionContexts[id].historyOwner = null;
+        TaskContext detached = null;
+        if (this.sessionContexts.TryGetValue(id, out detached)) {
+            detached.onEntryAdded = null;
+            detached.historyOwner = null;
             this.sessionContexts.Remove(id);
         }
         rec.storedBytes = 0;

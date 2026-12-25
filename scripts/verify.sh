@@ -161,7 +161,7 @@ else
 fi
 
 if [ "$RUN_FULL" -eq 1 ]; then
-    echo "==> [7/7] Run Native Zan Integration Suite (--full: tests/verify_phase_all.zan)"
+    echo "==> [7/8] Run Native Zan Integration Suite (--full: tests/verify_phase_all.zan)"
     FULL_ZANC="${VERIFY_ZANC:-${ROOT_DIR}/../zan-lang/build/zanc}"
     if [ -x "$FULL_ZANC" ]; then
         FULL_STDLIB="${ZAN_STDLIB_DIR:-${ROOT_DIR}/../zan-lang/stdlib}"
@@ -190,6 +190,9 @@ if [ "$RUN_FULL" -eq 1 ]; then
             echo "$PHASE_OUT" | grep "\[FAIL\]" >&2 || true
             exit 1
         fi
+
+        echo "==> [8/8] Run Native RPC Stdio Transport Suite (--full: tests/editor.rpc-transport.py)"
+        python3 -B "$ROOT_DIR/tests/editor.rpc-transport.py"
     else
         echo "SKIP: zanc not found for --full native integration suite"
     fi

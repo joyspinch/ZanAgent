@@ -162,7 +162,8 @@ public class EditorRecovery {
     }
 
     static bool PreviewMatches(string id, string version, string nonce) {
-        return IsHex(nonce, 32) && previews.ContainsKey(id) && previews[id] == version + nonce;
+        string expected = null;
+        return IsHex(nonce, 32) && previews.TryGetValue(id, out expected) && expected == version + nonce;
     }
 
     static string Preview(string file, string root, string id, string version) {
@@ -200,7 +201,8 @@ public class EditorRecovery {
         string nonce = req.Str("claimNonce", "");
         if ((op != "drop" || req.Has("claimToken")) && !IsHex(token, 32)) return Changed;
         if (op != "drop" && !IsHex(version, 64)) return Changed;
-        EditorRecovery current = held.ContainsKey(id) ? held[id] : null;
+        EditorRecovery current = null;
+        held.TryGetValue(id, out current);
         EditorSaveOwner claim = null;
         if (current == null) {
             claim = EditorSaveOwner.TryClaimDraft(activeDirKey, id);
@@ -305,8 +307,8 @@ public class EditorRecovery {
         if (activeRoot != root || activeDirKey != EditorSaveBatch.FileKey(dir)) return Changed;
         for (int i = 0; i < 2; i++) {
             string actual = i == 0 ? id : originalId;
-            if (actual == "" || !held.ContainsKey(actual)) continue;
-            EditorRecovery entry = held[actual];
+            EditorRecovery entry = null;
+            if (actual == "" || !held.TryGetValue(actual, out entry)) continue;
             if (entry.original || entry.token != token || entry.lastPutId != putId ||
                 entry.lastTargetId != id || entry.lastOriginalId != originalId) continue;
             if (!Matches(dir, root, actual, entry.version, entry.lastPath)) return Changed;
@@ -382,7 +384,8 @@ public class EditorRecovery {
         string token = req.Str("claimToken", "");
         string sourceId = "";
         string requestKey = "";
-        EditorRecovery target = held.ContainsKey(id) ? held[id] : null;
+        EditorRecovery target = null;
+        held.TryGetValue(id, out target);
         if (first || req.Has("claimToken")) {
             if (req.Has("expectedVersion")) return RejectedPut("认领草稿不能使用普通写入版本");
             if (!IsHex(token, 32)) return RejectedPut("草稿认领标识无效");
@@ -391,7 +394,8 @@ public class EditorRecovery {
             if (!IsHex(sourceId, 32) || !IsHex(expected, 64) || (first && (sourceId == id || req.Has("version"))))
                 return RejectedPut("草稿原件标识或版本无效");
             requestKey = Hex.Encode(Sha256.Hash(req.ToJson()));
-            EditorRecovery source = held.ContainsKey(sourceId) ? held[sourceId] : null;
+            EditorRecovery source = null;
+            held.TryGetValue(sourceId, out source);
             // At capacity the original itself became the destination.
             EditorRecovery retry = target;
             if (first && source != null && source.lastWrite == requestKey) retry = source;

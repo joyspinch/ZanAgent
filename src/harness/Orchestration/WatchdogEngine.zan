@@ -72,11 +72,9 @@ public class WatchdogEngine {
 
         // (b) 失败重试次数超标
         lock (this.watchdogLock) {
-            if (this.retryCounters.ContainsKey(taskId)) {
-                int currentFails = this.retryCounters[taskId];
-                if (currentFails >= this.maxRetries) {
-                    return "[WATCHDOG_THRASHING_BREAKER]: Task #" + taskId + " 连续遭遇 " + currentFails + " 次门禁失败陷入死循环，触发停滞熔断！";
-                }
+            int currentFails = 0;
+            if (this.retryCounters.TryGetValue(taskId, out currentFails) && currentFails >= this.maxRetries) {
+                return "[WATCHDOG_THRASHING_BREAKER]: Task #" + taskId + " 连续遭遇 " + currentFails + " 次门禁失败陷入死循环，触发停滞熔断！";
             }
         }
         return null;
@@ -84,18 +82,17 @@ public class WatchdogEngine {
 
     public void RecordFailure(int taskId) {
         lock (this.watchdogLock) {
-            if (this.retryCounters.ContainsKey(taskId)) {
-                this.retryCounters[taskId] = this.retryCounters[taskId] + 1;
-            } else {
-                this.retryCounters.Add(taskId, 1);
-            }
+            int cur = 0;
+            this.retryCounters.TryGetValue(taskId, out cur);
+            this.retryCounters[taskId] = cur + 1;
         }
     }
 
     public int GetFailureCount(int taskId) {
         lock (this.watchdogLock) {
-            if (this.retryCounters.ContainsKey(taskId)) {
-                return this.retryCounters[taskId];
+            int cur = 0;
+            if (this.retryCounters.TryGetValue(taskId, out cur)) {
+                return cur;
             }
             return 0;
         }

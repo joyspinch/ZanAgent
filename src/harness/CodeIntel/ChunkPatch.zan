@@ -74,9 +74,7 @@ public class ChunkPatch {
 
             // 读取基准内容：优先读本次批处理暂存字典（支持同批次内连续多次修改同一文件），次选读 VFS 内存/物理磁盘
             string currentSource = null;
-            if (stagedFiles.ContainsKey(normPath)) {
-                currentSource = stagedFiles[normPath];
-            } else {
+            if (!stagedFiles.TryGetValue(normPath, out currentSource)) {
                 currentSource = vfs.ReadText(normPath);
             }
 

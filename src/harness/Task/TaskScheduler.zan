@@ -51,8 +51,8 @@ public class TaskScheduler {
             lock (this.schedulerLock) {
                 foreach (string raw in task.dependencies.Split(',')) {
                     int id = ParseTaskId(raw);
-                    if (!this.handoffs.ContainsKey(id)) continue;
-                    WorkerHandoff handoff = this.handoffs[id];
+                    WorkerHandoff handoff = null;
+                    if (!this.handoffs.TryGetValue(id, out handoff)) continue;
                     TaskRecord owner = this.ledger.GetTask(id);
                     if (owner == null || owner.state != 3 || owner.review.Length > 0 || owner.evidence?.kind == "manual" || owner.evidence?.kind == "targeted" || handoff.task != owner) continue;
                     lock (SafeExec.vfsProbeLock) { text += handoff.Describe(this.workspaceRoot); }
@@ -189,19 +189,10 @@ public class TaskScheduler {
         if (task == null) return;
         List<string> scopes = ResolveTaskFileScopes(task);
         for (int i = 0; i < scopes.Count; i++) {
-            string p = scopes[i];
-            if (this.activePathLeases.ContainsKey(p)) {
-                this.activePathLeases[p] = workerId;
-            } else {
-                this.activePathLeases.Add(p, workerId);
-            }
+            this.activePathLeases[scopes[i]] = workerId;
         }
 
-        if (this.taskLeasedFiles.ContainsKey(task.id)) {
-            this.taskLeasedFiles[task.id] = scopes;
-        } else {
-            this.taskLeasedFiles.Add(task.id, scopes);
-        }
+        this.taskLeasedFiles[task.id] = scopes;
     }
 
     public void ReleaseTaskLease(int taskId) {
@@ -211,12 +202,10 @@ public class TaskScheduler {
     }
 
     private void ReleaseTaskLeaseUnlocked(int taskId) {
-        if (this.taskLeasedFiles.ContainsKey(taskId)) {
-            List<string> files = this.taskLeasedFiles[taskId];
+        List<string> files = null;
+        if (this.taskLeasedFiles.TryGetValue(taskId, out files)) {
             for (int i = 0; i < files.Count; i++) {
-                if (this.activePathLeases.ContainsKey(files[i])) {
-                    this.activePathLeases.Remove(files[i]);
-                }
+                this.activePathLeases.Remove(files[i]);
             }
             this.taskLeasedFiles.Remove(taskId);
         }
@@ -477,11 +466,7 @@ public class TaskScheduler {
 
     public void AcquirePathLease(string path, int workerId) {
         lock (this.schedulerLock) {
-            if (this.activePathLeases.ContainsKey(path)) {
-                this.activePathLeases[path] = workerId;
-            } else {
-                this.activePathLeases.Add(path, workerId);
-            }
+            this.activePathLeases[path] = workerId;
         }
     }
 

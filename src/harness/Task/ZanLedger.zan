@@ -181,13 +181,15 @@ internal class TaskRecord {
     }
 
     public string ToJson(bool selected = false) {
-        string stepsJson = "[";
+        StringBuilder stepsSb = new StringBuilder();
+        stepsSb.Append("[");
         List<TaskStep> snapshot = this.steps;
         for (int i = 0; i < snapshot.Count; i++) {
-            if (i > 0) stepsJson += ",";
-            stepsJson += snapshot[i].ToJson();
+            if (i > 0) stepsSb.Append(",");
+            stepsSb.Append(snapshot[i].ToJson());
         }
-        stepsJson += "]";
+        stepsSb.Append("]");
+        string stepsJson = stepsSb.ToString();
         TaskEvidence proof = this.evidence;
         string evidenceJson = "";
         if (proof != null) {
@@ -323,11 +325,7 @@ public class ZanLedger {
             TaskRecord rec = new TaskRecord(id, priority, 0, 0, 0, title, probeCommand, dependencies);
             rec.writeFiles = writeFiles;
             rec.requirements = requirements != null ? requirements.Replace("\r", "").Replace("\t", "    ").Trim() : "";
-            if (this.taskTable.ContainsKey(id)) {
-                this.taskTable[id] = rec;
-            } else {
-                this.taskTable.Add(id, rec);
-            }
+            this.taskTable[id] = rec;
             AppendWalEvent("DECLARE", rec);
         }
     }
@@ -339,8 +337,8 @@ public class ZanLedger {
 
     internal void SetState(int id, int state, int progress, int assignedWorker, TaskEvidence evidence, bool clearReview = false) {
         lock (this.ledgerLock) {
-            if (!this.taskTable.ContainsKey(id)) return;
-            TaskRecord rec = this.taskTable[id];
+            TaskRecord rec = null;
+            if (!this.taskTable.TryGetValue(id, out rec)) return;
             rec.InheritRetry(state == 3 ? null : rec);
             if (state == 0 || (state == 2 && (rec.state != 2 || assignedWorker != rec.assignedWorker))) {
                 rec.impactRows = "[]";
@@ -371,8 +369,8 @@ public class ZanLedger {
 
     internal void WorkerStage(int id, int worker, string phase, int step) {
         lock (this.ledgerLock) {
-            if (!this.taskTable.ContainsKey(id)) return;
-            TaskRecord task = this.taskTable[id];
+            TaskRecord task = null;
+            if (!this.taskTable.TryGetValue(id, out task)) return;
             if (task.state != 2 || task.assignedWorker != worker) return;
             task.phase = phase;
             task.updatedAtMs = DateTime.Now().epochMs;
@@ -406,8 +404,8 @@ public class ZanLedger {
 
     internal void WorkerProgress(int id, int worker, string rows, string coverage = "") {
         lock (this.ledgerLock) {
-            if (!this.taskTable.ContainsKey(id)) return;
-            TaskRecord task = this.taskTable[id];
+            TaskRecord task = null;
+            if (!this.taskTable.TryGetValue(id, out task)) return;
             if (task.state == 2 && task.assignedWorker == worker) {
                 if (rows != task.impactRows) task.updatedAtMs = DateTime.Now().epochMs;
                 task.impactRows = rows;
@@ -418,8 +416,8 @@ public class ZanLedger {
 
     public void UpdateTaskStep(int id, int stepId, string status, string summary) {
         lock (this.ledgerLock) {
-            if (!this.taskTable.ContainsKey(id)) return;
-            TaskRecord rec = this.taskTable[id];
+            TaskRecord rec = null;
+            if (!this.taskTable.TryGetValue(id, out rec)) return;
             rec.UpdateStep(stepId, status, summary);
             rec.updatedAtMs = DateTime.Now().epochMs;
             // The WAL has no step bodies. Completion already persisted the exact same evidence.
@@ -430,8 +428,8 @@ public class ZanLedger {
     // 在账本锁内复制租约对应的任务，避免工作线程读取正在更新的步骤列表。
     internal TaskRecord SnapshotWorkerTask(int id, int worker) {
         lock (this.ledgerLock) {
-            if (!this.taskTable.ContainsKey(id)) return null;
-            TaskRecord t = this.taskTable[id];
+            TaskRecord t = null;
+            if (!this.taskTable.TryGetValue(id, out t)) return null;
             if (t.state != 2 || t.assignedWorker != worker) return null;
             TaskRecord copy = new TaskRecord(t.id, t.priority, t.state, t.progress, worker, t.title, t.probeCommand, t.dependencies);
             copy.requirements = t.requirements;
@@ -451,7 +449,8 @@ public class ZanLedger {
 
     public TaskRecord GetTask(int id) {
         lock (this.ledgerLock) {
-            if (this.taskTable.ContainsKey(id)) return this.taskTable[id];
+            TaskRecord rec = null;
+            if (this.taskTable.TryGetValue(id, out rec)) return rec;
             return null;
         }
     }
@@ -470,14 +469,15 @@ public class ZanLedger {
     // 格式化输出 JSON
     public string ToJson() {
         lock (this.ledgerLock) {
-            string res = "[";
+            StringBuilder res = new StringBuilder();
+            res.Append("[");
             List<int> keys = this.taskTable.Keys;
             for (int i = 0; i < keys.Count; i++) {
-                if (i > 0) res += ",";
-                res += this.taskTable[keys[i]].ToJson();
+                if (i > 0) res.Append(",");
+                res.Append(this.taskTable[keys[i]].ToJson());
             }
-            res += "]";
-            return res;
+            res.Append("]");
+            return res.ToString();
         }
     }
 
@@ -543,14 +543,13 @@ public class ZanLedger {
                 if (fields.Count > 10) rec.requirements = fields[10].Replace("%0A", "\n").Replace("%7C", "|").Replace("%25", "%");
                 rec.updatedAtMs = updated;
 
-                if (this.taskTable.ContainsKey(id)) {
+                TaskRecord prev = null;
+                if (this.taskTable.TryGetValue(id, out prev)) {
                     // Rebuild from existing WAL events, including retries queued
                     // by older versions. A new declaration may reuse the same id.
-                    if (op != "DECLARE" && state != 3) rec.InheritRetry(this.taskTable[id]);
-                    this.taskTable[id] = rec;
-                } else {
-                    this.taskTable.Add(id, rec);
+                    if (op != "DECLARE" && state != 3) rec.InheritRetry(prev);
                 }
+                this.taskTable[id] = rec;
             }
         } catch (Exception e) {
             // Ignore corruption recovery

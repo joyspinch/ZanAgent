@@ -45,7 +45,8 @@ internal class WorkerImpact {
         if (text == null || text.Length > 262144 || text.Length > remaining) return "未扫描";
         remaining -= text.Length;
         string digest = Hex.Encode(Sha256.Hash(text));
-        if (digests.ContainsKey(path) && digests[path] == digest) return hints[path];
+        string prevDigest = null;
+        if (digests.TryGetValue(path, out prevDigest) && prevDigest == digest) return hints[path];
         JsonValue match = field.Scan(path, text, text.ToLower());
         string hint = "未识别到字段";
         if (match != null) {
@@ -135,14 +136,17 @@ internal class WorkerImpact {
         remaining = 1048576;
         foreach (string path in targets) {
             bool changed = vfs.HasChange(path);
-            string test = changed && links.ContainsKey(path) ? links[path] : "";
+            string linkedTest = null;
+            string test = changed && links.TryGetValue(path, out linkedTest) ? linkedTest : "";
+            string readBy = null;
+            bool hasReadBy = changed && reads.TryGetValue(path, out readBy);
             string group = ChangeImpact.Category(path);
             JsonValue row = JsonValue.NewObject();
             row.PutStr("path", path);
             row.PutStr("group", group);
             row.PutBool("changed", changed);
             row.PutStr("test", test);
-            if (changed && reads.ContainsKey(path)) row.PutStr("readBy", reads[path]);
+            if (hasReadBy) row.PutStr("readBy", readBy);
             if (changed && field != null) {
                 string hint = FieldHint(vfs, path);
                 row.PutStr("field", field.field);
@@ -152,7 +156,7 @@ internal class WorkerImpact {
             rows.Append(row);
             string status = "待改";
             if (!changed) pending.Add(path);
-            else if (reads.ContainsKey(path)) status = "已改，运行时读取于 " + reads[path];
+            else if (hasReadBy) status = "已改，运行时读取于 " + readBy;
             else if (test.Length == 0) { unknown.Add(path); status = "已改，未确认直接测试关联"; }
             else status = test == path ? "已改，运行通过" : "已改，直接链接于 " + test;
             lines.Add("[" + group + "] " + path + " · " + status);

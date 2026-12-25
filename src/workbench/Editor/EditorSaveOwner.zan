@@ -201,7 +201,7 @@ internal class EditorSaveOwner {
         owner.isEditLease = true;
         lock (activity) {
             int count = 0;
-            if (editCounts.ContainsKey(key)) count = editCounts[key];
+            editCounts.TryGetValue(key, out count);
             if (count == 0) {
                 long h = TryLockFile(key, "edit_");
                 editHandles[key] = h;
@@ -276,7 +276,8 @@ internal class EditorSaveOwner {
         #else
         bool localEdited = false;
         lock (activity) {
-            localEdited = editCounts.ContainsKey(this.key) && editCounts[this.key] > 0;
+            int cnt = 0;
+            localEdited = editCounts.TryGetValue(this.key, out cnt) && cnt > 0;
         }
         if (localEdited || ProbeFileStatus(this.key, "edit_") == EditorSaveBatch.Occupied)
             throw new IOException(relative + " 有未保存的编辑，请先处理后再" + this.operation);
@@ -351,12 +352,13 @@ internal class EditorSaveOwner {
         if (this.isEditLease) {
             this.isEditLease = false;
             lock (activity) {
-                if (editCounts.ContainsKey(this.key)) {
-                    int next = editCounts[this.key] - 1;
+                int curCount = 0;
+                if (editCounts.TryGetValue(this.key, out curCount)) {
+                    int next = curCount - 1;
                     if (next <= 0) {
                         editCounts.Remove(this.key);
-                        if (editHandles.ContainsKey(this.key)) {
-                            long h = editHandles[this.key];
+                        long h = 0;
+                        if (editHandles.TryGetValue(this.key, out h)) {
                             editHandles.Remove(this.key);
                             if (h != 0) File.Unlock(h);
                         }

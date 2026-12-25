@@ -75,8 +75,52 @@ def peer():
             return
 
 
+def resolve_toolchain(sdk, repo):
+    is_win = os.name == 'nt'
+    exe_ext = '.exe' if is_win else ''
+    compiler = None
+    env_zanc = os.environ.get('ZANC', '').strip()
+    candidates = []
+    if env_zanc:
+        candidates.append(Path(env_zanc))
+    candidates.extend([
+        sdk / 'toolchain' / f'zanc{exe_ext}',
+        repo / '../zan-lang/build' / f'zanc{exe_ext}',
+        repo / '../zan-lang/bin' / f'zanc{exe_ext}',
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            compiler = cand.resolve()
+            break
+    if compiler is None:
+        compiler = (sdk / 'toolchain' / f'zanc{exe_ext}').resolve()
+
+    stdlib = None
+    for cand in [Path(os.environ.get('ZAN_STDLIB_DIR', '')) if os.environ.get('ZAN_STDLIB_DIR') else None,
+                 sdk / 'stdlib', compiler.parent.parent / 'stdlib']:
+        if cand and cand.is_dir():
+            stdlib = cand.resolve()
+            break
+
+    packages = None
+    for cand in [Path(os.environ.get('ZAN_PACKAGES_PATH', '')) if os.environ.get('ZAN_PACKAGES_PATH') else None,
+                 sdk / 'packages', repo / '.zan-packages', repo / '../zan-packages-split']:
+        if cand and cand.is_dir():
+            packages = cand.resolve()
+            break
+
+    return compiler, stdlib or (sdk / 'stdlib'), packages or (sdk / 'packages')
+
+
+def is_reparse_or_symlink(p):
+    if os.name == 'nt':
+        return bool(p.lstat().st_file_attributes & 0x400)
+    return p.is_symlink()
+
+
 def run(source, sdk):
-    compiler = sdk / 'toolchain/zanc.exe'
+    repo = Path(__file__).resolve().parent.parent
+    compiler, stdlib, packages = resolve_toolchain(sdk, repo)
     probe = Path(__file__).parent / 'transport/RpcTransportProbe.zan'
     parent = Path(tempfile.gettempdir()).resolve()
     work = Path(tempfile.mkdtemp(dir=parent, prefix='zan-rpc-'))
@@ -95,25 +139,36 @@ def run(source, sdk):
         shutil.copyfile(__file__, work / 'peer.py')
         cache = work / 'cache'
         cache.mkdir()
-        env = dict(os.environ, ZAN_HOME=str(sdk), ZAN_SDK_PATH=str(sdk),
-                   ZAN_TOOLCHAIN_DIR=str(sdk / 'toolchain'), ZAN_STDLIB_DIR=str(sdk / 'stdlib'),
-                   ZAN_PACKAGES_PATH=str(sdk / 'packages'), ZAN_BUILD_CACHE='0',
+        env = dict(os.environ, ZAN_HOME=str(compiler.parent.parent), ZAN_SDK_PATH=str(sdk),
+                   ZAN_TOOLCHAIN_DIR=str(compiler.parent), ZAN_STDLIB_DIR=str(stdlib),
+                   ZAN_PACKAGES_PATH=str(packages), ZAN_BUILD_CACHE='0',
                    ZAN_RUNTIME_CACHE_DIR=str(cache))
-        settings = dict(cwd=work, env=env, stdin=subprocess.DEVNULL,
-                        creationflags=subprocess.IDLE_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW)
-        exe = work / 'probe.exe'
-        build = subprocess.run([compiler, probe.name, 'RpcStdioTransport.zan', '--auto-stdlib',
-                                '--pkg-dir', sdk / 'packages', '-o', exe], timeout=300, **settings)
+        if sys.platform == 'darwin' and not env.get('ZAN_LLVM_LIB'):
+            cmake_cache = compiler.parent / 'CMakeCache.txt'
+            if cmake_cache.is_file():
+                for ln in cmake_cache.read_text(encoding='utf-8', errors='ignore').splitlines():
+                    if ln.startswith('LLVM_DIR:') and '/cmake/llvm' in ln:
+                        llvm_lib = ln.split('=', 1)[1].rsplit('/cmake/llvm', 1)[0]
+                        if (Path(llvm_lib) / 'libLLVM.dylib').is_file():
+                            env['ZAN_LLVM_LIB'] = str(Path(llvm_lib) / 'libLLVM.dylib')
+                            env.setdefault('DYLD_FALLBACK_LIBRARY_PATH', llvm_lib)
+                        break
+        settings = dict(cwd=work, env=env, stdin=subprocess.DEVNULL)
+        if os.name == 'nt':
+            settings['creationflags'] = subprocess.IDLE_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
+        exe = work / ('probe.exe' if os.name == 'nt' else 'probe')
+        build = subprocess.run([str(compiler), probe.name, 'RpcStdioTransport.zan', '--auto-stdlib',
+                                '--pkg-dir', str(packages), '-o', str(exe)], timeout=300, **settings)
         print('compiler exit', build.returncode, flush=True)
         if build.returncode:
             return build.returncode
-        result = subprocess.run([exe, sys.executable, work / 'peer.py', work], timeout=75, **settings)
+        result = subprocess.run([str(exe), sys.executable, str(work / 'peer.py'), str(work)], timeout=75, **settings)
         print('probe exit', result.returncode, flush=True)
         return result.returncode
     finally:
         if (work.parent != parent or work.resolve() != work or not work.name.startswith('zan-rpc-')
                 or not os.path.samestat(identity, work.stat())
-                or any(p.lstat().st_file_attributes & 0x400 for p in (work, *work.rglob('*')))):
+                or any(is_reparse_or_symlink(p) for p in (work, *work.rglob('*')))):
             raise RuntimeError(f'Unexpected test directory, retained {work}')
         shutil.rmtree(work)
 

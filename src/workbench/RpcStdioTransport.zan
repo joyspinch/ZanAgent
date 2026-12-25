@@ -28,6 +28,12 @@ public class RpcStdioTransport {
     public RpcLogHandler OnLog;
     internal RpcExitHandler OnExit;
 
+    #if !WINDOWS
+    [DllImport("crt", EntryPoint = "signal")]
+    private static extern nint PosixSignal(int sig, nint handler);
+    static bool sigpipeIgnored = false;
+    #endif
+
     public RpcStdioTransport() {
         this.running = false;
         this.exited = false;
@@ -55,6 +61,14 @@ public class RpcStdioTransport {
     public bool Start(string exe, List<string> args, string cwd) {
         Stop();
         if (exe == null || exe.Length == 0) return false;
+        #if !WINDOWS
+        if (!sigpipeIgnored) {
+            // Writing to a child whose stdin pipe closed raises SIGPIPE (13) on POSIX;
+            // ignore it so broken-pipe writes return false cleanly instead of killing the host.
+            PosixSignal(13, 1);
+            sigpipeIgnored = true;
+        }
+        #endif
         ProcessSpawn? child = ProcessSpawn.SpawnManaged(exe, args, cwd != null ? cwd : "");
         if (child == null) return false;
 
@@ -157,10 +171,11 @@ public class RpcStdioTransport {
             long deadline = Stopwatch.GetMilliseconds() + (long)(timeoutMs > 0 ? timeoutMs : 5000);
             while (true) {
                 lock (this.stateLock) {
-                    if (session != this.generation || !this.responses.ContainsKey(responseKey)) return null;
+                    if (session != this.generation) return null;
+                    KeyValuePair<long, JsonValue> reply = null;
+                    if (!this.responses.TryGetValue(responseKey, out reply)) return null;
                     // A timely final frame survives EOF and a late polling
                     // wakeup. A frame delivered after the deadline does not.
-                    KeyValuePair<long, JsonValue> reply = this.responses[responseKey];
                     if (reply != null) return reply.Key < deadline ? reply.Value : null;
                     if (!this.running || this.exited || Stopwatch.GetMilliseconds() >= deadline) return null;
                 }
@@ -278,7 +293,8 @@ public class RpcStdioTransport {
 
     void Deliver(ProcessSpawn p, string key, JsonValue msg) {
         lock (this.stateLock) {
-            if (this.proc == p && this.responses.ContainsKey(key) && this.responses[key] == null) {
+            KeyValuePair<long, JsonValue> existing = null;
+            if (this.proc == p && this.responses.TryGetValue(key, out existing) && existing == null) {
                 this.responses[key] = new KeyValuePair<long, JsonValue>(Stopwatch.GetMilliseconds(), msg);
             }
         }

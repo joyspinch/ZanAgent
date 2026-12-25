@@ -36,8 +36,9 @@ public class RepoMap {
             }
             long modified = FileInfo.GetLastWriteTime(fullPath);
             long size = File.GetSize(fullPath);
-            if (previous != null && modified > 0 && modified < previous.lastScannedMs / 1000 && index.ContainsKey(rel) && index[rel].modified == modified && index[rel].size == size) {
-                this.fileMaps.Add(index[rel]);
+            FileSymbolMap cached = null;
+            if (previous != null && modified > 0 && modified < previous.lastScannedMs / 1000 && index.TryGetValue(rel, out cached) && cached.modified == modified && cached.size == size) {
+                this.fileMaps.Add(cached);
                 continue;
             }
             FileSymbolMap fMap = ExtractSymbols(rel, fullPath);
@@ -155,8 +156,9 @@ public class RepoMap {
         foreach (FileSymbolMap file in this.fileMaps) {
             if (paths.Contains(file.relativePath)) continue;
             foreach (SymbolDef symbol in file.symbols) {
-                if (!locations.ContainsKey(symbol.signature)) continue;
-                notes += locations[symbol.signature] + " ↔ " + file.relativePath + ":" + symbol.line + " " + symbol.signature + "\n";
+                string loc = null;
+                if (!locations.TryGetValue(symbol.signature, out loc)) continue;
+                notes += loc + " ↔ " + file.relativePath + ":" + symbol.line + " " + symbol.signature + "\n";
                 if (++count >= 5) return notes;
             }
         }

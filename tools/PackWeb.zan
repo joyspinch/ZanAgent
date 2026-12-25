@@ -152,8 +152,9 @@ public class PackWeb {
         code.Append("    }\n\n");
         code.Append("    internal static WebAssetEntry GetEntry(string path) {\n");
         code.Append("        Init();\n");
-        code.Append("        if (entries.ContainsKey(path)) {\n");
-        code.Append("            return entries[path];\n");
+        code.Append("        WebAssetEntry entry = null;\n");
+        code.Append("        if (entries.TryGetValue(path, out entry)) {\n");
+        code.Append("            return entry;\n");
         code.Append("        }\n");
         code.Append("        return null;\n");
         code.Append("    }\n\n");
