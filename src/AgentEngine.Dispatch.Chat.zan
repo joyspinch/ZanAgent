@@ -11,13 +11,14 @@ public partial class AgentEngine {
         if (action == "get_project_files") {
             List<string> fileEntries = new List<string>();
             ScanDirRecursive(proj.rootPath, proj.rootPath, fileEntries);
-            string filesJson = "[";
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"files\":[");
             for (int i = 0; i < fileEntries.Count && i < 200; i++) {
-                if (i > 0) filesJson += ",";
-                filesJson += fileEntries[i];
+                if (i > 0) sb.Append(",");
+                sb.Append(fileEntries[i]);
             }
-            filesJson += "]";
-            return "{\"ok\":true,\"files\":" + filesJson + "}";
+            sb.Append("]}");
+            return sb.ToString();
         }
 
         if (action == "get_repomap") {

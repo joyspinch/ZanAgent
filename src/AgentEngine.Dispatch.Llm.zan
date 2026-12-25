@@ -23,13 +23,14 @@ public partial class AgentEngine {
                 llmDriver = new LlmDriver(proj.vfs, proj.rootPath);
                 llmDriver.Configure(llmApiKey, llmBaseUrl, llmModelName);
             }
-            string json = "[";
+            StringBuilder sb = new StringBuilder();
+            sb.Append("[");
             for (int i = 0; i < llmDriver.accounts.Count; i++) {
-                if (i > 0) json += ",";
-                json += llmDriver.accounts[i].ToJson();
+                if (i > 0) sb.Append(",");
+                sb.Append(llmDriver.accounts[i].ToJson());
             }
-            json += "]";
-            return json;
+            sb.Append("]");
+            return sb.ToString();
         }
 
         if (action == "get_llm_models") {
@@ -37,13 +38,14 @@ public partial class AgentEngine {
                 llmDriver = new LlmDriver(proj.vfs, proj.rootPath);
                 llmDriver.Configure(llmApiKey, llmBaseUrl, llmModelName);
             }
-            string json = "[";
+            StringBuilder sb = new StringBuilder();
+            sb.Append("[");
             for (int i = 0; i < llmDriver.models.Count; i++) {
-                if (i > 0) json += ",";
-                json += llmDriver.models[i].ToJson();
+                if (i > 0) sb.Append(",");
+                sb.Append(llmDriver.models[i].ToJson());
             }
-            json += "]";
-            return json;
+            sb.Append("]");
+            return sb.ToString();
         }
 
         if (action == "save_llm_account") {

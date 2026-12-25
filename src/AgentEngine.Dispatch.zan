@@ -392,12 +392,13 @@ public partial class AgentEngine {
             List<string> dirtyPaths = proj.vfs.GetDirtyPaths();
             int dirtyCount = dirtyPaths.Count;
 
-            string tasksJson = "[";
+            StringBuilder tasksJson = new StringBuilder();
+            tasksJson.Append("[");
             for (int i = 0; i < tasks.Count; i++) {
-                if (i > 0) tasksJson += ",";
-                tasksJson += tasks[i].ToJson();
+                if (i > 0) tasksJson.Append(",");
+                tasksJson.Append(tasks[i].ToJson());
             }
-            tasksJson += "]";
+            tasksJson.Append("]");
 
             // 动态利用 RepoMap AST 解析当前项目真实源文件与调用链
             string dynamicTopo = proj.repoMap.GenerateDynamicTopology(dirtyPaths);
@@ -422,7 +423,7 @@ public partial class AgentEngine {
                 "\"readyTasks\":" + ready + "," +
                 "\"dirtyFilesCount\":" + dirtyCount + "" +
                 "}," +
-                "\"tasks\":" + tasksJson + "," +
+                "\"tasks\":" + tasksJson.ToString() + "," +
                 innerTopo +
                 "}";
             return res;

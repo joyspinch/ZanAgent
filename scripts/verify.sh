@@ -21,25 +21,26 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     ./bin/ZanAgent --version
 
     echo "==> [2/6] Check compiler warning gate (zero S0203/W2210/W2216, 0 repo warnings)"
-    if grep -q "ZanAgent/src/.*warning: \[S0203\]" "$BUILD_LOG"; then
+    REPO_SRC_PAT="ZanAgent/(bin/\.zan-build-[^/]+/)?src/"
+    if grep -Eq "${REPO_SRC_PAT}.*warning: \[S0203\]" "$BUILD_LOG"; then
         echo "FAIL: S0203 null-safety warning detected in ZanAgent!" >&2
-        grep "ZanAgent/src/.*warning: \[S0203\]" "$BUILD_LOG" >&2
+        grep -E "${REPO_SRC_PAT}.*warning: \[S0203\]" "$BUILD_LOG" >&2
         exit 1
     fi
-    if grep -q "ZanAgent/src/.*warning: \[W2210\]" "$BUILD_LOG"; then
+    if grep -Eq "${REPO_SRC_PAT}.*warning: \[W2210\]" "$BUILD_LOG"; then
         echo "FAIL: W2210 Sendable thread-capture warning detected in ZanAgent!" >&2
-        grep "ZanAgent/src/.*warning: \[W2210\]" "$BUILD_LOG" >&2
+        grep -E "${REPO_SRC_PAT}.*warning: \[W2210\]" "$BUILD_LOG" >&2
         exit 1
     fi
-    if grep -q "ZanAgent/src/.*warning: \[W2216\]" "$BUILD_LOG"; then
+    if grep -Eq "${REPO_SRC_PAT}.*warning: \[W2216\]" "$BUILD_LOG"; then
         echo "FAIL: W2216 unguarded exception warning detected!" >&2
-        grep "ZanAgent/src/.*warning: \[W2216\]" "$BUILD_LOG" >&2
+        grep -E "${REPO_SRC_PAT}.*warning: \[W2216\]" "$BUILD_LOG" >&2
         exit 1
     fi
-    REPO_WARN_COUNT="$(grep -c "ZanAgent/src/.*warning: \[" "$BUILD_LOG" || true)"
+    REPO_WARN_COUNT="$(grep -Ec "${REPO_SRC_PAT}.*warning: \[" "$BUILD_LOG" || true)"
     if [ "${REPO_WARN_COUNT:-0}" -gt 0 ]; then
         echo "FAIL: ZanAgent compiler warning count regressed ($REPO_WARN_COUNT > 0)" >&2
-        grep "ZanAgent/src/.*warning: \[" "$BUILD_LOG" >&2
+        grep -E "${REPO_SRC_PAT}.*warning: \[" "$BUILD_LOG" >&2
         exit 1
     fi
     echo "PASS: ZanAgent repo warnings = 0 (0 S0203, 0 W2210, 0 W2216)"
@@ -161,7 +162,7 @@ else
 fi
 
 if [ "$RUN_FULL" -eq 1 ]; then
-    echo "==> [7/8] Run Native Zan Integration Suite (--full: tests/verify_phase_all.zan)"
+    echo "==> [7/10] Run Native Zan Integration Suite (--full: tests/verify_phase_all.zan)"
     FULL_ZANC="${VERIFY_ZANC:-${ROOT_DIR}/../zan-lang/build/zanc}"
     if [ -x "$FULL_ZANC" ]; then
         FULL_STDLIB="${ZAN_STDLIB_DIR:-${ROOT_DIR}/../zan-lang/stdlib}"
@@ -191,8 +192,22 @@ if [ "$RUN_FULL" -eq 1 ]; then
             exit 1
         fi
 
-        echo "==> [8/8] Run Native RPC Stdio Transport Suite (--full: tests/editor.rpc-transport.py)"
+        echo "==> [8/10] Run Native RPC Stdio Transport Suite (--full: tests/editor.rpc-transport.py)"
         python3 -B "$ROOT_DIR/tests/editor.rpc-transport.py"
+
+        echo "==> [9/10] Run Atomic Build Transaction Safety Suite (--full: tests/build.safety.py)"
+        python3 -B "$ROOT_DIR/tests/build.safety.py"
+
+        echo "==> [10/10] Run Native SDK Ownership Suite (--full: tests/verify_sdk_ownership.zan)"
+        OWN_BIN="$(mktemp "${PHASE_TMP_BASE}/zan-sdk-own-XXXXXX")"
+        ZAN_STDLIB_DIR="$FULL_STDLIB" "$FULL_ZANC" "$ROOT_DIR/tests/verify_sdk_ownership.zan" --auto-stdlib --pkg-dir "$FULL_PKGS" -o "$OWN_BIN"
+        OWN_RC=0
+        "$OWN_BIN" || OWN_RC=$?
+        rm -f "$OWN_BIN"
+        if [ "$OWN_RC" -ne 0 ]; then
+            echo "FAIL: tests/verify_sdk_ownership.zan failed (exit=$OWN_RC)" >&2
+            exit 1
+        fi
     else
         echo "SKIP: zanc not found for --full native integration suite"
     fi

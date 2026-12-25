@@ -84,7 +84,7 @@ internal sealed class TaskAcceptance {
             keys.Add(hash, line);
         }
         if (original) return true;
-        int at = positions.ContainsKey(requirement) ? positions[requirement] : -1;
+        int at = positions.TryGetValue(requirement, out int posVal) ? posVal : -1;
         if (at >= 0 && !marked.ContainsKey(at)) marked.Add(at, true);
         if (claims != null) {
             if (claims.Count() >= 256) throw new IOException("本批测试标记过多，请拆分测试文件");
@@ -110,7 +110,7 @@ internal sealed class TaskAcceptance {
 
     internal int MarkerIndex(string hash) {
         IndexCriteria();
-        return active.ContainsKey(hash) ? active[hash] : -1;
+        return active.TryGetValue(hash, out int idx) ? idx : -1;
     }
 
     // Match a retired requirement only against conditions from its own entry.
@@ -120,7 +120,7 @@ internal sealed class TaskAcceptance {
         for (int i = 0; i < prior.Length; i += 192) {
             if (active.ContainsKey(prior.Substring(i + 64, 64))) continue;
             string hash = prior.Substring(i + 128, 64);
-            if (observed.ContainsKey(hash) && (first == 0 || observed[hash] < first)) first = observed[hash];
+            if (observed.TryGetValue(hash, out int obsLine) && (first == 0 || obsLine < first)) first = obsLine;
         }
         return first;
     }
@@ -133,8 +133,10 @@ internal sealed class TaskAcceptance {
         if (line > 0 || !migration || (!markedHere && (links.otherHeader || links.observed.Keys.Count < 2))) return line;
         string linked = TaskEvidence.LinkHash(inputs.all);
         foreach (string entry in retryBindings) {
-            if (entry == path || !retryAssertions.ContainsKey(entry) || retryAssertions[entry] != digest ||
-                !retryLinks.ContainsKey(entry) || retryLinks[entry] != linked) continue;
+            string rAssert = "";
+            string rLink = "";
+            if (entry == path || !retryAssertions.TryGetValue(entry, out rAssert) || rAssert != digest ||
+                !retryLinks.TryGetValue(entry, out rLink) || rLink != linked) continue;
             line = Displaced(retryBindings[entry], links.observed);
             if (line > 0) return line;
         }
@@ -160,7 +162,8 @@ internal sealed class TaskAcceptance {
         Dictionary<string, string> history = proof == null ? retryBindings : proof.bindings;
         bool migration = proof == null && inputs != null && inputs.all.Count > 0 && retryBindings != null &&
             retryAssertions != null && retryLinks != null;
-        if (inputs != null && history != null && history.ContainsKey(path)) links.priorEntry = history[path];
+        string histEntry = "";
+        if (inputs != null && history != null && history.TryGetValue(path, out histEntry)) links.priorEntry = histEntry;
         if (migration || links.priorEntry.Length > 0) links.observed = new Dictionary<string, int>();
         int displaced = 0;
         if (original != null && original.Contains("// zan-test-input:")) {
@@ -212,8 +215,9 @@ internal sealed class TaskAcceptance {
         if (mismatch != 0) return mismatch;
         // The disk original may already have been relabeled before the worker
         // started. Compare the same named checks even for an unchanged test file.
-        if (proof == null && bindingHash.Length > 0 && retryBindings != null && retryBindings.ContainsKey(path)) {
-            links.Compare(retryBindings[path], firstLine, true);
+        string retryBind = "";
+        if (proof == null && bindingHash.Length > 0 && retryBindings != null && retryBindings.TryGetValue(path, out retryBind)) {
+            links.Compare(retryBind, firstLine, true);
             if (links.errorLine > 0) {
                 diagnostic = "待核对上次验收的断言。" + links.error;
                 wordingReview = links.reviewable;
@@ -231,10 +235,11 @@ internal sealed class TaskAcceptance {
         string previous = "";
         string priorConditions = "";
         string priorBindings = "";
-        if (proof != null && proof.baselines.ContainsKey(path)) {
-            previous = proof.baselines[path];
-            if (proof.assertions.ContainsKey(path)) priorConditions = proof.assertions[path];
-            if (proof.bindings.ContainsKey(path)) priorBindings = proof.bindings[path];
+        string baseVal = "";
+        if (proof != null && proof.baselines.TryGetValue(path, out baseVal)) {
+            previous = baseVal;
+            if (proof.assertions.TryGetValue(path, out string assertVal)) priorConditions = assertVal;
+            if (proof.bindings.TryGetValue(path, out string bindVal)) priorBindings = bindVal;
         }
         else if (original != null && (original.Contains("// zan-accept:") || original.Contains("// zan-check:"))) {
             Dictionary<string, int> prior = new Dictionary<string, int>();
@@ -257,8 +262,7 @@ internal sealed class TaskAcceptance {
             string hash = previous.Substring(i, 64);
             if (keys.ContainsKey(hash)) continue;
             lost = true;
-            if (active.ContainsKey(hash)) {
-                int index = active[hash];
+            if (active.TryGetValue(hash, out int index)) {
                 string label = index < 0 ? "重名需求" : ContextEntry.Prefix(criteria[index], 160);
                 diagnostic = "缺少原有需求标记「" + label + "」。请核对断言并恢复标记，若测试已迁移请重新完整验收。";
                 return firstLine;
@@ -335,7 +339,8 @@ internal sealed class TaskAcceptance {
                 if (File.Exists(full) && File.GetSize(full) <= 2097152) content = File.ReadAllText(full);
             } catch (Exception ex) { content = null; }
             if (content != null) bytes += content.Length;
-            if (content == null || !proof.files.ContainsKey(path) || Hex.Encode(Sha256.Hash(content)) != proof.files[path]) {
+            string expectedHash = "";
+            if (content == null || !proof.files.TryGetValue(path, out expectedHash) || Hex.Encode(Sha256.Hash(content)) != expectedHash) {
                 skipped.AppendStr(path);
                 continue;
             }
@@ -357,8 +362,9 @@ internal sealed class TaskAcceptance {
                 mismatch.PutStr("message", "测试关联的源码或资源清单已变化，请重新完整验收。");
                 warnings.Append(mismatch);
             }
+            string proofBind = "";
             if (line == 0 && task.state == 3 && task.review.Length == 0 && proof.reachedAll &&
-                proof.bindings.ContainsKey(path) && map.bindingHash == proof.bindings[path]) {
+                proof.bindings.TryGetValue(path, out proofBind) && map.bindingHash == proofBind) {
                 for (int i = first; i < claims.Count(); i++) {
                     JsonValue claim = claims.At(i);
                     if (claim.Int("conditionLine", 0) > 0) claim.PutBool("reached", true);

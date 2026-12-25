@@ -292,11 +292,7 @@ public class MemVfs {
             this.deletedFiles.Remove(norm);
         }
 
-        if (this.dirtyFiles.ContainsKey(norm)) {
-            this.dirtyFiles[norm] = content;
-        } else {
-            this.dirtyFiles.Add(norm, content);
-        }
+        this.dirtyFiles[norm] = content;
 
         this.interceptedWriteCount++;
         this.draftRevision++;
@@ -373,12 +369,15 @@ public class MemVfs {
     public string GetDirtySummary() {
         List<string> keys = this.dirtyFiles.Keys;
         if (keys.Count == 0) return "工作区纯净无脏页";
-        string s = "存在 " + keys.Count + " 个内存修改脏文件: ";
+        StringBuilder sb = new StringBuilder();
+        sb.Append("存在 ");
+        sb.Append(keys.Count.ToString());
+        sb.Append(" 个内存修改脏文件: ");
         for (int i = 0; i < keys.Count; i++) {
-            if (i > 0) s += ", ";
-            s += keys[i];
+            if (i > 0) sb.Append(", ");
+            sb.Append(keys[i]);
         }
-        return s;
+        return sb.ToString();
     }
 
     private static List<string> SplitNormalizedLines(string content) {
@@ -526,7 +525,12 @@ public class MemVfs {
         // 3. 按 3 行上下文窗口合并输出标准 Unified Diff Hunks
         int context = 3;
         int totalOps = opKind.Count;
-        string diff = "--- a/" + path + "\n+++ b/" + path + "\n";
+        StringBuilder diff = new StringBuilder();
+        diff.Append("--- a/");
+        diff.Append(path);
+        diff.Append("\n+++ b/");
+        diff.Append(path);
+        diff.Append("\n");
 
         int idx = 0;
         while (idx < totalOps) {
@@ -584,36 +588,46 @@ public class MemVfs {
             if (!hasOldStart) oldStart = hunkStart < totalOps ? opOldIdx[hunkStart] : 0;
             if (!hasNewStart) newStart = hunkStart < totalOps ? opNewIdx[hunkStart] : 0;
 
-            diff += "@@ -" + oldStart + "," + oldCount + " +" + newStart + "," + newCount + " @@\n";
+            diff.Append("@@ -");
+            diff.Append(oldStart.ToString());
+            diff.Append(",");
+            diff.Append(oldCount.ToString());
+            diff.Append(" +");
+            diff.Append(newStart.ToString());
+            diff.Append(",");
+            diff.Append(newCount.ToString());
+            diff.Append(" @@\n");
             for (int h = hunkStart; h < hunkEnd; h++) {
                 int kind = opKind[h];
-                if (kind == 0) diff += " " + opText[h] + "\n";
-                else if (kind == -1) diff += "-" + opText[h] + "\n";
-                else diff += "+" + opText[h] + "\n";
+                if (kind == 0) diff.Append(" ");
+                else if (kind == -1) diff.Append("-");
+                else diff.Append("+");
+                diff.Append(opText[h]);
+                diff.Append("\n");
             }
 
             idx = hunkEnd;
         }
 
-        return diff;
+        return diff.ToString();
     }
 
     // 生成内存中的 Unified Diff 格式文本
     public string GenerateUnifiedDiff() {
-        string diff = "";
+        StringBuilder diff = new StringBuilder();
         List<string> dirtyKeys = this.dirtyFiles.Keys;
         for (int k = 0; k < dirtyKeys.Count; k++) {
             string path = dirtyKeys[k];
             string newContent = this.dirtyFiles[path];
             string oldContent = OriginalText(path);
-            diff += BuildUnifiedDiffForFile(path, oldContent, newContent);
+            diff.Append(BuildUnifiedDiffForFile(path, oldContent, newContent));
         }
 
         for (int d = 0; d < this.deletedFiles.Count; d++) {
             string delPath = this.deletedFiles[d];
-            diff += BuildUnifiedDiffForFile(delPath, OriginalText(delPath), "");
+            diff.Append(BuildUnifiedDiffForFile(delPath, OriginalText(delPath), ""));
         }
-        return diff;
+        return diff.ToString();
     }
 
     // 生成指定单一文件的内存 Diff
@@ -703,15 +717,24 @@ public class MemVfs {
 
     // 导出检查点时间线 JSON
     public string GetSnapshotsJson() {
-        string json = "[";
+        StringBuilder sb = new StringBuilder();
+        sb.Append("[");
         for (int i = 0; i < this.snapshots.Count; i++) {
-            if (i > 0) json += ",";
+            if (i > 0) sb.Append(",");
             VfsSnapshot s = this.snapshots[i];
             int count = s.dirtyFiles != null ? s.dirtyFiles.Count : 0;
-            json += "{\"index\":" + i + ",\"label\":\"" + Encoding.JsonEscape(s.label) + "\",\"timestampMs\":" + s.timestampMs + ",\"dirtyCount\":" + count + "}";
+            sb.Append("{\"index\":");
+            sb.Append(i.ToString());
+            sb.Append(",\"label\":\"");
+            sb.Append(Encoding.JsonEscape(s.label));
+            sb.Append("\",\"timestampMs\":");
+            sb.Append(s.timestampMs.ToString());
+            sb.Append(",\"dirtyCount\":");
+            sb.Append(count.ToString());
+            sb.Append("}");
         }
-        json += "]";
-        return json;
+        sb.Append("]");
+        return sb.ToString();
     }
 
 

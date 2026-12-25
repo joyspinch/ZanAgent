@@ -287,8 +287,8 @@ internal class TaskDocument {
             }
         }
         foreach (TaskRecord t in tasks) {
-            if (!replace && starts.ContainsKey(t.id)) {
-                int at = starts[t.id];
+            int at = 0;
+            if (!replace && starts.TryGetValue(t.id, out at)) {
                 string original = lines[at];
                 int offset = original.IndexOf("- [") + 3;
                 lines[at] = original.Substring(0, offset) + Mark(t) + original.Substring(offset + 1);
@@ -458,9 +458,8 @@ internal class TaskDocument {
         Dictionary<string, int> files = new Dictionary<string, int>();
         int found = 0;
         foreach (TaskRecord t in tasks) {
-            if (!entries.ContainsKey(t.id)) continue;
+            if (!entries.TryGetValue(t.id, out TaskRecord item)) continue;
             found++;
-            TaskRecord item = entries[t.id];
             if (item.title != t.title && item.probeCommand.Length == 0) item.probeCommand = t.probeCommand;
             if (item.priority != t.priority || item.writeFiles != t.writeFiles || item.dependencies != t.dependencies ||
                 (item.probeCommand.Length > 0 && item.probeCommand != t.probeCommand) ||
@@ -481,8 +480,8 @@ internal class TaskDocument {
             if (reasons.ContainsKey(task.id)) continue;
             foreach (string path in task.writeFiles.Split(',')) {
                 string key = path.Trim().Replace("\\", "/").ToLower();
-                if (!files.ContainsKey(key)) continue;
-                reasons.Add(task.id, "与 #" + files[key] + " 共用 " + path);
+                if (!files.TryGetValue(key, out int ownerId)) continue;
+                reasons.Add(task.id, "与 #" + ownerId + " 共用 " + path);
                 break;
             }
             // Another task can compile or read this file without owning its write scope.
@@ -490,8 +489,8 @@ internal class TaskDocument {
             if (reasons.ContainsKey(task.id) || proof == null || task.state != 3) continue;
             foreach (string path in proof.files) {
                 string key = path.ToLower();
-                if (!files.ContainsKey(key)) continue;
-                reasons.Add(task.id, "验收记录涉及 #" + files[key] + " 的 " + path);
+                if (!files.TryGetValue(key, out int ownerId)) continue;
+                reasons.Add(task.id, "验收记录涉及 #" + ownerId + " 的 " + path);
                 break;
             }
         }
@@ -506,15 +505,18 @@ internal class TaskDocument {
             foreach (string dep in t.dependencies.Split(',')) {
                 int parent = TaskScheduler.ParseTaskId(dep);
                 if (parent <= 0) continue;
-                if (!children.ContainsKey(parent)) children.Add(parent, new List<int>());
-                children[parent].Add(t.id);
+                if (!children.TryGetValue(parent, out List<int> list)) {
+                    list = new List<int>();
+                    children.Add(parent, list);
+                }
+                list.Add(t.id);
             }
         }
         List<int> queue = reasons.Keys;
         for (int i = 0; i < queue.Count; i++) {
             int parent = queue[i];
-            if (!children.ContainsKey(parent)) continue;
-            foreach (int child in children[parent]) {
+            if (!children.TryGetValue(parent, out List<int> kids)) continue;
+            foreach (int child in kids) {
                 if (reasons.ContainsKey(child)) continue;
                 reasons.Add(child, "依赖 #" + parent);
                 queue.Add(child);
@@ -568,19 +570,20 @@ internal class TaskDocument {
                 JsonValue rows = JsonValue.NewArray();
                 TaskRegression regression = new TaskRegression();
                 foreach (TaskRecord t in tasks) {
-                    bool present = entries.ContainsKey(t.id);
-                    if (!reasons.ContainsKey(t.id) && present && Mark(entries[t.id]) == Mark(t)) continue;
+                    bool present = entries.TryGetValue(t.id, out TaskRecord docItem);
+                    bool hasReason = reasons.TryGetValue(t.id, out string reasonText);
+                    if (!hasReason && present && Mark(docItem) == Mark(t)) continue;
                     JsonValue row = JsonValue.NewObject();
                     row.PutInt("id", t.id);
-                    row.PutStr("reason", reasons.ContainsKey(t.id) ? reasons[t.id] : (present ? "按本地进度更新标记" : "补回本地任务"));
+                    row.PutStr("reason", hasReason ? reasonText : (present ? "按本地进度更新标记" : "补回本地任务"));
                     if (present) row.PutInt("line", starts[t.id] + 1);
-                    bool direct = reasons.ContainsKey(t.id) && reasons[t.id] == "需求变更";
+                    bool direct = hasReason && reasonText == "需求变更";
                     if (direct) {
                         row.PutStr("before", t.title + "\n" + t.requirements);
-                        row.PutStr("after", entries[t.id].title + "\n" + entries[t.id].requirements);
+                        row.PutStr("after", docItem.title + "\n" + docItem.requirements);
                     }
-                    if (mode == "preview" && reasons.ContainsKey(t.id)) {
-                        row.Put("regression", regression.Preview(t, direct ? entries[t.id] : null));
+                    if (mode == "preview" && hasReason) {
+                        row.Put("regression", regression.Preview(t, direct ? docItem : null));
                     }
                     rows.Append(row);
                 }
@@ -620,7 +623,7 @@ internal class TaskDocument {
                     else if (!project.scheduler.RetryTask(id, reviewed.reviewVersion)) return "{\"ok\":false,\"error\":\"任务状态已变化，请重新核对\"}";
                 } else if (mode == "apply") {
                     foreach (int key in reasons) {
-                        ledger.ReviewTask(key, reasons[key], entries.ContainsKey(key) ? entries[key] : null);
+                        ledger.ReviewTask(key, reasons[key], entries.TryGetValue(key, out TaskRecord entryVal) ? entryVal : null);
                     }
                 } else if (mode != "preview") throw new IOException("无效的同步方式");
                 project.scheduler.RefreshDag();
